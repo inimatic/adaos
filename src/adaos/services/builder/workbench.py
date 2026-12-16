@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,7 +19,7 @@ from adaos.domain.project_events import (
     BUILDER_PREVIEW_TRANSITIONED,
 )
 from adaos.sdk.core.decorators import subscribe
-from adaos.services.agent_context import get_ctx
+from adaos.services.agent_context import get_ctx, use_ctx
 from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
 from adaos.services.runtime_paths import current_state_dir
 from adaos.services.webspace_id import coerce_webspace_id
@@ -46,6 +47,24 @@ def safe_source_webspace_id(value: Any) -> str:
     token = coerce_webspace_id(value, fallback=fallback)
     token = re.sub(r"[^A-Za-z0-9_.:-]+", "-", str(token or "").strip()).strip(".:-_")
     return token or fallback
+
+
+def _matches_exact_preview_relation(relation: Any, source: str, scenario_id: Any) -> bool:
+    """Match the owned relation purpose of the *addressed* presentation.
+
+    A Builder presentation is also a bounded DEV host. Its parent's exact
+    Preview is still an owned destination; it does not acquire ownership of
+    that host's own child or of another project's Preview.
+    """
+    scenario = str(scenario_id or "").strip()
+    if not relation or not scenario or relation.source_webspace_id != source:
+        return False
+    purpose = relation_purpose_for_scenario(scenario)
+    if relation.purpose != purpose:
+        return False
+    if purpose == BUILDER_SELF_HOST:
+        return (getattr(relation, "metadata", {}) or {}).get("scenario_id") == scenario
+    return True
 
 
 def source_webspace_id_for(value: Any) -> str:
@@ -1311,10 +1330,16 @@ class BuilderWorkbenchService:
         _schedule_projection_publish(self, source_id, preview_state=preview_state)
         return binding
 
-    def existing_preview_target(self, webspace_id: str) -> dict[str, Any] | None:
+    def existing_preview_target(
+        self, webspace_id: str, *, expected_source_webspace_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Read execution intent without creating topology or refreshing UI state."""
         incoming = self.relationships.get_incoming(safe_source_webspace_id(webspace_id))
         if incoming is None:
+            return None
+        # A self-hosting Preview can own Builder actions in its own workspace.
+        # The incoming relationship still owns the addressed Preview pin.
+        if expected_source_webspace_id is not None and incoming.source_webspace_id != expected_source_webspace_id:
             return None
         binding = _read_json(self.binding_path(incoming.source_webspace_id))
         if str(binding.get("preview_webspace_id") or binding.get("dev_webspace_id") or "") != webspace_id:
@@ -1415,6 +1440,7 @@ class BuilderWorkbenchService:
                 active_draft_id=active_draft_id,
                 runtime_scenario_id=runtime_scenario_id,
                 dev_webspace_id=dev_id,
+                prepare_topic=False,
             )
             relation_payload = relation.to_dict() if relation is not None else None
             if (
@@ -1446,6 +1472,7 @@ class BuilderWorkbenchService:
             "dialog": self.dialog_widget_config(
                 source_id,
                 dev_webspace_id=dev_id,
+                prepare_topic=False,
             ),
             "created_at": None,
             "updated_at": None,
@@ -1796,6 +1823,53 @@ class BuilderWorkbenchService:
         self.set_preview_target(source_webspace_id=source, target=target)
         return target
 
+    def exact_preview_selection(
+        self, *, source_webspace_id: str, preview_webspace_id: str, scenario_id: str,
+    ) -> dict[str, Any]:
+        """Verify the current relation and logical component without changing either."""
+        source = safe_source_webspace_id(source_webspace_id)
+        relation = self.relationships.require_preview_target(preview_webspace_id)
+        if not _matches_exact_preview_relation(relation, source, scenario_id):
+            raise ValueError("Exact Preview source does not own the destination")
+        selection = self.get_workspace_binding(source).get("selection") or {}
+        kind, identity = selection.get("object_type"), str(selection.get("object_id") or "").strip()
+        if kind == "scenario":
+            selected_scenario = identity
+        elif kind == "project" and identity:
+            from .authoring_scope import resolve_authoring_scope
+            from .workflow import BuilderWorkflowService
+
+            scope = resolve_authoring_scope(BuilderWorkflowService.from_context(), f"project:{identity}")
+            if scope["object_type"] != "scenario" or scope["object_id"] != scenario_id:
+                raise ValueError("Exact Preview requires the current owned primary scenario")
+            selected_scenario = scenario_id
+            if selection.get("primary_ref") not in {None, f"scenario:{scenario_id}"}:
+                raise ValueError("Exact Preview selected Project changed")
+        else:
+            raise ValueError("Exact Preview requires a selected scenario-backed Project")
+        if not identity or selected_scenario != scenario_id:
+            raise ValueError("Exact Preview differs from the selected Project")
+        return {"kind": kind, "id": identity}
+
+    def begin_exact_preview_materialization(
+        self, *, source_webspace_id: str, preview_webspace_id: str,
+        scenario_id: str, stage: str, revision: str, recover_operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Admit a synchronous owner delivery, never caller-asserted readiness."""
+        source = safe_source_webspace_id(source_webspace_id)
+        if stage not in {"prototype", "automation"} or not str(revision or "").strip():
+            raise ValueError("Exact Preview requires a development stage and revision")
+        selection = self.exact_preview_selection(source_webspace_id=source,
+            preview_webspace_id=preview_webspace_id, scenario_id=scenario_id)
+        operation, _ = self.reconciler.request(
+            source_webspace_id=source, preview_webspace_id=preview_webspace_id,
+            project_kind=selection["kind"], project_id=selection["id"], desired_scenario=scenario_id,
+            target_stage=stage, target_revision=revision,
+            recover_operation_id=recover_operation_id,
+        )
+        return operation
+
+
     def review_preview_destination(
         self, source_webspace_id: str, operation_id: str, *, base_url: str | None = None
     ) -> dict[str, Any]:
@@ -1807,9 +1881,12 @@ class BuilderWorkbenchService:
         current = self.reconciler.describe(source)
         evidence = current.get("review_evidence") or {}
         preview = str(evidence.get("preview_webspace_id") or "")
-        relation = self.relationships.get_incoming(preview) if preview else None
+        try:
+            relation = self.relationships.require_preview_target(preview) if preview else None
+        except ValueError:
+            relation = None
         if (current.get("status") != "ready" or not operation_id or evidence.get("operation_id") != operation_id
-                or not relation or relation.purpose != BUILDER_PROJECT_PREVIEW or relation.source_webspace_id != source):
+                or not _matches_exact_preview_relation(relation, source, evidence.get("scenario_id"))):
             raise ValueError("Reopen the selected Alpha revision in Builder to renew its Preview")
         selected = self.existing_preview_target(preview) or {}
         scenario = selected.get("scenario_id") or selected.get("object_id")
@@ -1825,6 +1902,53 @@ class BuilderWorkbenchService:
                 "url": navigation.build_url(destination, base_url=base_url or public_app_base()),
                 "source_webspace_id": source, "preview_webspace_id": preview, "target": selected,
                 "label": selected.get("label") or scenario, "evidence": dict(evidence)}
+
+    def preview_inspection(self, source_webspace_id: str, scenario_id: str) -> dict[str, Any]:
+        """Read the selected exact materialization, without selecting or opening it."""
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+
+        source = safe_source_webspace_id(source_webspace_id)
+        status = {"schema": "adaos.ui.workspace_preview.v1", "source_webspace_id": source}
+        binding = self.get_workspace_binding(source)
+        target = binding.get("preview_target") or {}
+        selected = target.get("scenario_id") or target.get("object_id")
+        if (not scenario_id or selected != scenario_id or target.get("stage") not in {"prototype", "automation"}
+                or not target.get("revision")):
+            return {**status, "status": "not_selected"}
+        current = self.reconciler.describe(source)
+        exact = current.get("exact_target") or {}
+        if (current.get("desired_scenario") != scenario_id or exact.get("stage") != target["stage"]
+                or exact.get("revision") != target["revision"]):
+            return {**status, "status": "stale"}
+        if current.get("status") in {"requested", "applying", "preparing", "accepted", "pending"}:
+            return {**status, "status": "preparing"}
+        if current.get("status") != "ready":
+            return {**status, "status": "stale" if current.get("status") in {"drifted", "superseded"} else "unavailable"}
+        try:
+            address = self.review_preview_destination(source, current["operation_id"])["destination"]
+            result = {**status, "status": "ready", "operation_id": current["operation_id"], "destination": address}
+            validator = Draft202012Validator(json.loads(files("adaos.abi").joinpath("ui.workspace_preview.v1.schema.json").read_text(encoding="utf-8")))
+            if not validator.is_valid(result) or address["webspace_id"] == source:
+                return {**status, "status": "unavailable"}
+            return result
+        except (KeyError, ValueError, RuntimeError):
+            return {**status, "status": "stale"}
+
+    def exact_preview_observation(self, source_webspace_id: str, expected: Mapping[str, Any]) -> dict[str, Any]:
+        """Observe a reviewed address only; never select, materialize or retarget."""
+        from importlib.resources import files
+        from jsonschema import Draft202012Validator
+
+        validator = Draft202012Validator(json.loads(files("adaos.abi").joinpath("ui.workspace_preview.v1.schema.json").read_text(encoding="utf-8")))
+        if (not validator.is_valid(expected) or expected.get("status") != "ready"
+                or expected["source_webspace_id"] != source_webspace_id
+                or expected["destination"]["webspace_id"] == source_webspace_id):
+            raise ValueError("Invalid exact Preview observation address")
+        actual = self.preview_inspection(source_webspace_id, expected["destination"]["expected_scenario_id"])
+        if actual == expected or actual.get("status") != "ready":
+            return actual
+        return {"schema":"adaos.ui.workspace_preview.v1","source_webspace_id":source_webspace_id,"status":"stale"}
 
     def observed_prototype_preview(self, source_webspace_id: str, scenario_id: str, revision: str) -> dict[str, Any]:
         """Read the exact review destination without changing which project occupies a shared Preview."""
@@ -1853,8 +1977,12 @@ class BuilderWorkbenchService:
         claimed = navigation.validate_destination(destination)
         if not claimed.get("expected_ui_digest") or claimed.get("webspace_id") != webspace_id:
             raise ValueError("Open the reviewed Alpha before attaching feedback to its revision")
-        relation = self.relationships.get_incoming(webspace_id)
-        if relation is None or relation.purpose != BUILDER_PROJECT_PREVIEW:
+        try:
+            relation = self.relationships.require_preview_target(webspace_id)
+        except ValueError:
+            relation = None
+        if relation is None or not _matches_exact_preview_relation(
+                relation, relation.source_webspace_id, claimed.get("expected_scenario_id")):
             raise ValueError("The reviewed Alpha belongs to a different desktop")
         source = relation.source_webspace_id
         operation = self.reconciler.describe(source).get("operation_id")
@@ -2032,6 +2160,7 @@ class BuilderWorkbenchService:
         active_draft_id: str | None = None,
         runtime_scenario_id: str | None = None,
         dev_webspace_id: str | None = None,
+        prepare_topic: bool = True,
     ) -> dict[str, Any]:
         source_id = self.resolve_source_webspace_id(source_webspace_id)
         relation = self.relationships.get_outgoing(source_id)
@@ -2039,9 +2168,10 @@ class BuilderWorkbenchService:
             relation.target_webspace_id if relation is not None else f"{source_id}-dev"
         )).strip()
         try:
-            from adaos.services.conversation_links import ensure_builder_topic
+            from adaos.services.conversation_links import ensure_builder_topic, resolve_builder_topic
 
-            topic = ensure_builder_topic(
+            topic_address = ensure_builder_topic if prepare_topic else resolve_builder_topic
+            topic = topic_address(
                 source_id,
                 active_draft_id=active_draft_id,
                 scenario_id=runtime_scenario_id,
@@ -2603,14 +2733,19 @@ class BuilderWorkbenchService:
         return {"schema": "adaos.builder.runtime_projection.v1",
             "source_webspace_id": source_webspace_id, "selection": _selection_with_conversation(raw, source_webspace_id)}
 
-    async def publish_selection_projection(self, source_webspace_id: str) -> None:
+    async def publish_selection_projection(
+        self, source_webspace_id: str, *, expected_scenario: str | None = None,
+    ) -> bool:
         from adaos.services.yjs.doc import async_get_ydoc
 
         snapshot = await asyncio.to_thread(self.selection_projection, source_webspace_id)
         async with async_get_ydoc(source_webspace_id, prefer_live_room=True, load_mark_roots=["data"]) as ydoc:
+            if expected_scenario is not None and ydoc.get_map("ui").get("current_scenario") != expected_scenario:
+                return False
             data = ydoc.get_map("data")
             with ydoc.begin_transaction() as txn:
                 data.set(txn, "builder", snapshot)
+        return True
 
     async def publish_projection(self, source_webspace_id: str | None = None, *, preview_state: Mapping[str, Any] | None = None) -> dict[str, Any]:
         source_id = await asyncio.to_thread(
@@ -2661,6 +2796,28 @@ def _payload_from_event(evt: Any) -> dict[str, Any]:
     if isinstance(payload, Mapping):
         return dict(payload)
     return {}
+
+
+def _event_type(evt: Any, payload: Mapping[str, Any]) -> str | None:
+    # SDK subscriptions pass the payload with the bus envelope in _meta.
+    meta = payload.get("_meta")
+    return getattr(evt, "type", None) or (meta.get("event_type") if isinstance(meta, Mapping) else None)
+
+
+def _committed_preview_identity(
+    webspace_id: str, scenario_id: str, payload: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
+
+    # The event wakes the observer. The materializer owns the evidence.
+    receipt = describe_webspace_rebuild_state(webspace_id).get("builder_preview_receipt")
+    if (not receipt or receipt.get("request_id") != payload.get("request_id")
+            or receipt.get("operation_id") != payload.get("operation_id")):
+        return None
+    identity = receipt.get("identity")
+    if isinstance(identity, Mapping) and identity.get("scenario_id") == scenario_id:
+        return identity
+    return None
 
 
 def _schedule_projection_publish(
@@ -2737,13 +2894,12 @@ async def _on_builder_context_selected(evt: Any) -> None:
 
 
 @subscribe("desktop.webspace.reloaded")
+@subscribe("builder.preview.materialized")
 async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
     """Restore dynamic Builder context after scenario materialization.
 
-    A governed webspace reset rebuilds scenario-owned branches before emitting
-    ``desktop.webspace.reloaded``.  Builder selection is runtime-owned state,
-    so the durable workbench binding must be projected once the rebuild has
-    completed instead of allowing the scenario seed to become authoritative.
+    Reloads and exact Preview deliveries rebuild scenario-owned branches.
+    Restore runtime-owned selection from the durable binding after either.
     """
 
     payload = _payload_from_event(evt)
@@ -2759,6 +2915,9 @@ async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
         BUILDER_WORKBENCH_SCENARIO_ID,
     }:
         return
+    if (_event_type(evt, payload) == "builder.preview.materialized"
+            and _committed_preview_identity(source_webspace_id, scenario_id, payload) is None):
+        return
     service = BuilderWorkbenchService()
     # A Builder opened inside another Builder's preview is a bounded self-host.
     # Claim that topology as soon as scenario materialization tells us the
@@ -2772,7 +2931,8 @@ async def _on_builder_source_webspace_reloaded(evt: Any) -> None:
     )
     # Entity restoration is a small, separate readiness boundary. Heavy context
     # inspection must not make the UI display another project's seed first.
-    await service.publish_selection_projection(source_webspace_id)
+    if not await service.publish_selection_projection(source_webspace_id, expected_scenario=scenario_id):
+        return
     if not await asyncio.to_thread(service.binding_path(source_webspace_id).is_file):
         return
     _schedule_projection_publish(service, source_webspace_id)
@@ -2784,12 +2944,29 @@ async def _on_builder_workbench_ensure_requested(evt: Any) -> None:
     source_webspace_id = str(payload.get("source_webspace_id") or payload.get("webspace_id") or "").strip() or None
     if not source_webspace_id:
         return
-    await BuilderWorkbenchService().ensure_dev_webspace(
-        source_webspace_id,
-        active_draft_id=str(payload.get("active_draft_id") or "").strip() or None,
-        runtime_scenario_id=str(payload.get("runtime_scenario_id") or "").strip() or None,
-        preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
-    )
+    with _preview_host_context():
+        service = BuilderWorkbenchService()
+        scenario_id = str(payload.get("runtime_scenario_id") or "").strip() or None
+        if scenario_id:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            selected = binding.get("runtime_scenario_id")
+            if selected and selected != scenario_id:
+                return
+        await service.ensure_dev_webspace(
+            source_webspace_id,
+            active_draft_id=str(payload.get("active_draft_id") or "").strip() or None,
+            runtime_scenario_id=scenario_id,
+            preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
+        )
+
+
+def _preview_host_context():
+    """Address node-owned Webspaces even when a Trial emitted the event."""
+    try:
+        owner = getattr(get_ctx(), "authority_context", None)
+    except RuntimeError:
+        owner = None
+    return use_ctx(owner) if owner is not None else nullcontext()
 
 
 @subscribe(BUILDER_PREVIEW_DESIRED)
@@ -2803,37 +2980,38 @@ async def _on_builder_preview_selected(evt: Any) -> None:
     if object_type != "scenario" or not scenario_id:
         return
     source_webspace_id = str(payload.get("source_webspace_id") or payload.get("webspace_id") or "").strip() or None
-    service = BuilderWorkbenchService()
-    reason = str(payload.get("reason") or "").strip()
-    force_revision = reason == "builder_follow_active_revision"
-    if force_revision:
-        binding = service.get_workspace_binding(source_webspace_id)
-        target = binding.get("preview_target") or {}
-        if not (target.get("follow_active") and target.get("stage") == "prototype"
-            and (target.get("scenario_id") or target.get("object_id")) == scenario_id
-            and str(target.get("revision") or "") == str(payload.get("revision") or "")
-            and str(payload.get("revision") or "")):
-            return
-    if reason in {"builder_project_created", "builder_project_switched"}:
-        binding = service.get_workspace_binding(source_webspace_id)
-        desired_scenario = str(binding.get("runtime_scenario_id") or "").strip()
-        if desired_scenario and desired_scenario != scenario_id:
-            _log.info(
-                "builder preview selection superseded source_webspace=%s scenario=%s desired_scenario=%s reason=%s",
-                source_webspace_id,
-                scenario_id,
-                desired_scenario,
-                reason,
-            )
-            return
-    await service.ensure_dev_webspace(
-        source_webspace_id,
-        active_draft_id=str(payload.get("draft_id") or "").strip() or None,
-        runtime_scenario_id=scenario_id,
-        preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
-        wait_for_rebuild=bool(payload.get("wait_for_rebuild", False)),
-        **({"force_runtime_reload": True} if force_revision else {}),
-    )
+    with _preview_host_context():
+        service = BuilderWorkbenchService()
+        reason = str(payload.get("reason") or "").strip()
+        force_revision = reason == "builder_follow_active_revision"
+        if force_revision:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            target = binding.get("preview_target") or {}
+            if not (target.get("follow_active") and target.get("stage") == "prototype"
+                and (target.get("scenario_id") or target.get("object_id")) == scenario_id
+                and str(target.get("revision") or "") == str(payload.get("revision") or "")
+                and str(payload.get("revision") or "")):
+                return
+        if reason in {"builder_project_created", "builder_project_switched"}:
+            binding = await asyncio.to_thread(service.get_workspace_binding, source_webspace_id)
+            desired_scenario = str(binding.get("runtime_scenario_id") or "").strip()
+            if desired_scenario and desired_scenario != scenario_id:
+                _log.info(
+                    "builder preview selection superseded source_webspace=%s scenario=%s desired_scenario=%s reason=%s",
+                    source_webspace_id,
+                    scenario_id,
+                    desired_scenario,
+                    reason,
+                )
+                return
+        await service.ensure_dev_webspace(
+            source_webspace_id,
+            active_draft_id=str(payload.get("draft_id") or "").strip() or None,
+            runtime_scenario_id=scenario_id,
+            preview_state=payload.get("preview_state") if isinstance(payload.get("preview_state"), Mapping) else None,
+            wait_for_rebuild=bool(payload.get("wait_for_rebuild", False)),
+            force_runtime_reload=force_revision,
+        )
 
 
 @subscribe(BUILDER_PREVIEW_OBSERVED)
@@ -2886,19 +3064,39 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
         service.relationships.get_incoming,
         preview_webspace_id,
     )
-    if incoming is None or incoming.purpose != BUILDER_PROJECT_PREVIEW:
+    if incoming is None:
+        return
+    self_host_operation = None
+    if incoming.purpose == BUILDER_SELF_HOST:
+        # A self-hosted DEV Builder manages its own Preview as well. Observe
+        # the parent's exact operation only, never adopt that child's activity
+        # as a new parent selection (or weaken the ordinary topology guard).
+        self_host_operation = await asyncio.to_thread(
+            service.reconciler.describe, incoming.source_webspace_id,
+        )
+        if (
+            self_host_operation.get("preview_webspace_id") != preview_webspace_id
+            or not self_host_operation.get("exact_target")
+            or not _matches_exact_preview_relation(
+                incoming, incoming.source_webspace_id, self_host_operation.get("desired_scenario"),
+            )
+        ):
+            return
+        try:
+            await asyncio.to_thread(service.relationships.require_preview_target, preview_webspace_id)
+        except ValueError:
+            return
+    elif incoming.purpose != BUILDER_PROJECT_PREVIEW:
         return
     core_identity = None
-    if getattr(evt, "type", None) == "builder.preview.materialized":
-        from adaos.services.scenario.webspace_runtime import describe_webspace_rebuild_state
-
-        # The event wakes the observer. The materializer owns the evidence.
-        completed = describe_webspace_rebuild_state(preview_webspace_id).get("builder_preview_receipt") or {}
-        if (not completed or completed.get("request_id") != payload.get("request_id")
-                or completed.get("operation_id") != payload.get("operation_id")):
+    if _event_type(evt, payload) == "builder.preview.materialized":
+        core_identity = _committed_preview_identity(preview_webspace_id, observed_scenario, payload)
+        if core_identity is None:
             return
-        core_identity = completed.get("identity")
-        if not isinstance(core_identity, Mapping) or core_identity.get("scenario_id") != observed_scenario:
+        if self_host_operation is not None and (
+            payload.get("operation_id") != self_host_operation.get("operation_id")
+            or observed_scenario != self_host_operation.get("desired_scenario")
+        ):
             return
     await asyncio.to_thread(
         service.reconciler.observe,
@@ -2907,6 +3105,6 @@ async def _on_builder_preview_webspace_reloaded(evt: Any) -> None:
         observed_scenario=observed_scenario,
         observed_version=str(payload.get("version") or payload.get("revision") or "").strip() or None,
         operation_id=str(payload.get("operation_id") or "") if core_identity else None,
-        materialization_identity=core_identity if isinstance(core_identity, Mapping) else None,
+        materialization_identity=core_identity,
         reason=str(payload.get("reason") or payload.get("action") or "webspace_reloaded"),
     )

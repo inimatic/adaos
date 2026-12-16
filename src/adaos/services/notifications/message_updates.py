@@ -155,24 +155,33 @@ def _result_text(payload, outcome):
     return f"{heading}\n{result}" if heading else result
 
 
-def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, text, *, phase=None):
-    from adaos.services.notifications.delivery import _enqueue
-
-    message_key = digest(message_id)
-    previous = con.execute("""SELECT c.update_intent_id, i.status, json_extract(e.payload_json,'$.payload.text') AS text
+def _previous_copy_edit(con, original_id, message_id):
+    return con.execute("""SELECT c.update_intent_id, i.status, json_extract(e.payload_json,'$.payload.text') AS text
         FROM notification_message_copy_edits c JOIN conversation_output_intents i ON i.intent_id=c.update_intent_id
         JOIN conversation_response_outbox e ON e.envelope_id=i.envelope_id
-        WHERE c.original_intent_id=? AND c.message_id_digest=?""", (original_id, message_key)).fetchone()
+        WHERE c.original_intent_id=? AND c.message_id_digest=?""", (original_id, digest(message_id))).fetchone()
+
+
+def _copy_edit_needed(previous, text, phase):
     if previous:
         if phase == "processing":
             # The first confirmed choice is immutable. A delayed wake cannot
             # put an earlier acknowledgement on a copy that has moved on.
-            return 0
+            return False
         # A late provider acknowledgement must settle before the following edit can reach this copy.
         if previous["status"] not in {"delivered", "suppressed", "dead_letter"}:
-            return 0
+            return False
         if previous["status"] in {"delivered", "dead_letter"} and previous["text"] == text:
-            return 0
+            return False
+    return True
+
+
+def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, text, *, previous, phase=None):
+    from adaos.services.notifications.delivery import _enqueue
+
+    if not _copy_edit_needed(previous, text, phase):
+        return 0
+    message_key = digest(message_id)
     edit = {"original_intent_id": original_id, "external_message_id": message_id,
             "render_digest": digest(text), "previous_intent_id": previous["update_intent_id"] if previous else None}
     if phase:
@@ -189,26 +198,51 @@ def _enqueue_copy_edit(service, con, record, endpoint, original_id, message_id, 
 def _record_check(service, con, original_id, outcome, now, *, review=False, immediate=False):
     from adaos.services.notifications.delivery import _row_record
 
+    if not outcome:
+        # There is no domain outcome to publish. Advance only the existing
+        # durable schedule, atomically preserving any qualified future check
+        # or legacy registered update. No redundant probe read or copy work.
+        con.execute("""INSERT INTO notification_message_updates VALUES(?,?,NULL)
+            ON CONFLICT(original_intent_id) DO UPDATE SET
+              check_after=excluded.check_after, update_intent_id=NULL
+            WHERE (notification_message_updates.update_intent_id IS NULL
+                   OR notification_message_updates.update_intent_id='')
+              AND (? OR notification_message_updates.check_after<=?)""",
+            (original_id, now + _CHECK_SECONDS, bool(immediate), now))
+        return 0
     probe = con.execute("SELECT * FROM notification_message_updates WHERE original_intent_id=?",
                         (original_id,)).fetchone()
     if probe and (probe["update_intent_id"] or not immediate and probe["check_after"] > now):
         return False
-    copy = _delivered_copy(con, original_id, result_review=review) if outcome else None
+    copy = _delivered_copy(con, original_id, result_review=review)
     enqueued = 0
     if copy:
         original, payload, ids = copy
-        record = _row_record(con, original["notification_id"])
-        endpoint = con.execute("SELECT * FROM notification_endpoints WHERE endpoint_id=?",
-                               (original["endpoint_id"],)).fetchone()
-        route_row = con.execute("SELECT payload_json FROM conversation_reply_routes WHERE route_id=?",
-                                (original["route_id"],)).fetchone()
-        route = json.loads(route_row[0]) if route_row else None
         text = outcome if review else _result_text(payload, outcome)
-        if (text and endpoint and endpoint["route_id"] == original["route_id"]
-            and _editable_binding(endpoint, route, record, payload["data"]["route_digest"], now)
-            and original["content_revision"] == record["content_revision"]):
-            enqueued = sum(_enqueue_copy_edit(service, con, record, endpoint, original_id, mid, text,
-                                             phase=None if review else outcome[0]) for mid in ids)
+        phase = None if review else outcome[0]
+        # Current delivered-copy identities and the previous edit receipts
+        # are observed under this same existing writer transaction. An equal
+        # settled render or an in-flight edit cannot enqueue any effect.
+        # Only a prospective new edit needs recipient/endpoint/route
+        # hydration; it still goes through the exact existing binding check.
+        pending = []
+        if text:
+            for mid in ids:
+                previous = _previous_copy_edit(con, original_id, mid)
+                if _copy_edit_needed(previous, text, phase):
+                    pending.append((mid, previous))
+        if pending:
+            record = _row_record(con, original["notification_id"])
+            endpoint = con.execute("SELECT * FROM notification_endpoints WHERE endpoint_id=?",
+                                   (original["endpoint_id"],)).fetchone()
+            route_row = con.execute("SELECT payload_json FROM conversation_reply_routes WHERE route_id=?",
+                                    (original["route_id"],)).fetchone()
+            route = json.loads(route_row[0]) if route_row else None
+            if (endpoint and endpoint["route_id"] == original["route_id"]
+                    and _editable_binding(endpoint, route, record, payload["data"]["route_digest"], now)
+                    and original["content_revision"] == record["content_revision"]):
+                enqueued = sum(_enqueue_copy_edit(service, con, record, endpoint, original_id, mid, text,
+                                                 previous=previous, phase=phase) for mid, previous in pending)
     con.execute(
         """INSERT INTO notification_message_updates VALUES (?,?,?)
            ON CONFLICT(original_intent_id) DO UPDATE SET

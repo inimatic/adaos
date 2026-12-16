@@ -236,15 +236,17 @@ def test_common_recovery_resumes_reviewed_beta_publication_but_cannot_start_one(
 
 def test_private_finalize_recovers_after_project_commit_before_runtime_selection(tmp_path, monkeypatch):
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
+    from adaos.domain.application import SelectedRuntimeEdition
+    from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
     candidate = SimpleNamespace(release_digest="sha256:" + "c" * 64, package_digest="sha256:" + "d" * 64)
     application = SimpleNamespace(publisher_ref="subnet:home", visibility="private")
-    selections = []
+    current = [RuntimeChannelSnapshot.from_legacy("desktop", ())]
     store = SimpleNamespace(get_channels=lambda _: {"channels": {"stable": "sha256:" + "a" * 64}},
-        list_runtime_selections=lambda: selections)
+        read_application_runtime_channel=lambda _: current[0])
     def publish_trial(application_id, _candidate_id, **kwargs):
         assert kwargs["mode"] == "link_only"
-        selections.append(SimpleNamespace(application_id=application_id, release_digest=candidate.release_digest,
-            source="stable_installation", webspace_id="desktop"))
+        edition = SelectedRuntimeEdition(application_id, "stable_installation", candidate.release_digest, "workspace", 1)
+        current[0] = current[0].with_edition(edition, (edition.place("desktop"),))
         return {"mode": kwargs["mode"]}
     distribution = SimpleNamespace(applications=SimpleNamespace(store=store),
         candidates=SimpleNamespace(load=lambda _: candidate), project_release_is_current=lambda _: True,
@@ -262,3 +264,54 @@ def test_private_finalize_recovers_after_project_commit_before_runtime_selection
         actor_ref="user:owner", subnet_ref="subnet:home", expected_revision=1)
     assert result["trial_publication"]["mode"] == "link_only"
     assert result["visibility_transition"] is None and application.visibility == "private"
+
+
+def test_workbench_public_beta_plan_precedes_independent_local_stable_adoption(operations):
+    """Use real owner projections/journal; no publisher worker or remote writes."""
+    from adaos.services.applications.dashboard import project_application_dashboard
+    from adaos.services.artifact_pipeline.candidates import CandidateStore
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.domain.application import ApplicationInstallation
+
+    ops,subnet,activations,candidate=operations
+    app=ops.store.get_application("example")
+    app=ops.service.register(replace(app,visibility="public",revision=app.revision+1),expected_revision=app.revision)
+    beta=ops.store.get_release("example",candidate.release_digest)
+    stable=replace(beta,project_release=replace(beta.project_release,version="0.0.9",release_digest=None),
+                   lifecycle="stable",accepted_candidate_id="prior-stable")
+    ops.service.register_release(stable)
+    ops.service.move_channel("example","stable",stable.release_digest,publisher_ref=subnet,expected_release_digest=None)
+    ops.store.save_installation(ApplicationInstallation(installation_id="installation:example",application_id="example",
+        installed_release_digest=stable.release_digest,component_refs=({"component_ref":"skill:example",
+            "package_digest":candidate.package_digest,"lifecycle":"bound"},),data_policy="retain",status="active",revision=1),
+        expected_revision=0)
+    candidate=replace(candidate,source_tree="1"*40,verification_source_ref=local_candidate().verification_source_ref)
+    CandidateStore(ops.state/"artifact_pipeline/candidates").save(candidate)
+    channel=ApplicationRuntimeChannel(ops.state,"example")
+    before=channel.read_snapshot()
+    assert before.selected_edition.source=="local_trial" and before.selected_edition.release_digest==beta.release_digest
+    distribution=ops.store.get_channels("example")
+    model=ops.service.get_model("example",subscriber_subnet_ref=subnet)
+    model["lifecycle"]=ops.observer.snapshot("example")
+    projected=project_application_dashboard(model,local_subnet_ref=subnet,
+        public_stable={"version":"0.0.9","release_digest":stable.release_digest})
+    positions={row["id"]:row for row in projected["positions"]}
+    assert projected["active_position_id"]=="private_beta"
+    assert positions["private_beta"]["version"]=="0.1.0"
+    publication=positions["private_beta"]["actions"]["publish_beta"]
+    assert publication["eligible"] and publication["requires_review"]
+    assert publication["tool_id"]=="applications.development.publish_prerelease"
+    assert publication["arguments"]=={"candidate_id":candidate.candidate_id,"expected_prerelease_digest":None}
+    # The established SDK admission creates a durable queue receipt for the
+    # exact reviewed target without invoking the remote effect or Finalize.
+    args=dict(application_id="example",candidate_id=candidate.candidate_id,expected_prerelease_digest=None,
+        actor_ref="user:owner",subnet_ref=subnet,capability="applications.publish",expected_revision=app.revision,
+        idempotency_key="cw:public-beta-before-stable",queue=True,source_webspace_id="desktop")
+    planned=applications.publish_prerelease(**args)
+    assert planned["status"]=="planned" and planned["queued_for_core"] and planned["effects_started"] is False
+    assert planned["intent"]["candidate_id"]==candidate.candidate_id and planned["intent"]["mode"]=="prerelease"
+    assert applications.publish_prerelease(**args)==planned
+    assert channel.read_snapshot()==before
+    assert ops.store.get_channels("example")==distribution
+    assert ops.store.get_installation("example").installed_release_digest==stable.release_digest
+    assert model["lifecycle"]["candidate"]["candidate_id"]==candidate.candidate_id

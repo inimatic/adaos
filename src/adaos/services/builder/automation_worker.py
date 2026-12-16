@@ -12,7 +12,7 @@ from typing import Callable, Sequence
 from adaos.apps.bootstrap import init_ctx
 from adaos.services.agent_context import get_ctx
 from adaos.services.builder.automation import BuilderAutomationService, _now_iso
-from adaos.services.builder.worker_identity import worker_core_identity, worker_runtime_identity
+from adaos.services.builder.worker_identity import write_worker_handshake as _write_worker_handshake
 from adaos.services.runtime_lifecycle import admit_runtime_work
 from adaos.services.settings import Settings
 
@@ -46,36 +46,6 @@ def _worker_root_from_environment(session_id: str) -> Path | None:
         / "builder"
         / "automation_workers"
         / _session_token(session_id)
-    )
-
-
-def _write_worker_handshake(
-    worker_root: Path,
-    session_id: str,
-    *,
-    status: str,
-) -> None:
-    identity = worker_core_identity()
-    expected = str(os.getenv('ADAOS_BUILDER_WORKER_CORE_IDENTITY') or '').strip()
-    if expected and json.loads(expected) != identity:
-        raise RuntimeError('automation worker Core identity mismatch before initialization')
-    worker_root.mkdir(parents=True, exist_ok=True)
-    (worker_root / "ready.json").write_text(
-        json.dumps(
-            {
-                "schema": "adaos.builder.automation_worker_ready.v1",
-                "session_id": str(session_id),
-                "status": status,
-                "pid": os.getpid(),
-                "core_identity": identity,
-                "runtime_identity": worker_runtime_identity(),
-                "recorded_at": _now_iso(),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
     )
 
 

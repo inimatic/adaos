@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.ui.activity_observation.v1",
+  "title": "Read-only human activity observation projected by an existing owner",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject_ref", "generation", "state", "current_ref", "moments"],
+  "properties": {
+    "schema": {"const": "adaos.ui.activity_observation.v1"},
+    "subject_ref": {"type": "string", "minLength": 1, "maxLength": 200},
+    "generation": {"type": ["integer", "null"], "minimum": 0},
+    "state": {"enum": ["ready", "unavailable"]},
+    "current_ref": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+    "moments": {
+      "type": "object", "minProperties": 1, "maxProperties": 8,
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+      "additionalProperties": {"$ref": "#/$defs/moment"}
+    }
+  },
+  "$defs": {
+    "moment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "status_label", "status_label_i18n", "current", "completed", "disabled"],
+      "properties": {
+        "status": {"enum": ["completed", "working", "ready", "waiting", "blocked", "failed", "unknown", "not_started"]},
+        "status_label": {"type": "string", "minLength": 1, "maxLength": 400},
+        "status_label_i18n": {
+          "type": "object", "additionalProperties": false, "required": ["translations"],
+          "properties": {"translations": {
+            "type": "object", "additionalProperties": false, "minProperties": 1,
+            "properties": {"en": {"type": "string", "minLength": 1, "maxLength": 400}, "ru": {"type": "string", "minLength": 1, "maxLength": 400}}
+          }}
+        },
+        "current": {"type": "boolean"},
+        "completed": {"type": "boolean"},
+        "disabled": {"type": "boolean"}
+      }
+    }
+  }
+}

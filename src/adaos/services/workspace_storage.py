@@ -25,10 +25,17 @@ def repository_guard(path: Path, *, max_entries: int = 20_000, max_seconds: floa
     if intent_base is not None:
         try:
             intents = _read_intents(intent_base)
-        except ValueError:
+            physical = path.resolve()
+            for key, intent in intents.items():
+                registered = Path(key)
+                resolved = registered.resolve()
+                previous = Path(intent.get("physical_path") or key)
+                if (registered.is_relative_to(path) or path.is_relative_to(registered)
+                        or resolved.is_relative_to(physical) or physical.is_relative_to(resolved)
+                        or previous.is_relative_to(physical) or physical.is_relative_to(previous)):
+                    return "unfinished_git_removal_requires_review"
+        except (ValueError, TypeError, OSError, RuntimeError):
             return "invalid_git_removal_state"
-        if any(Path(key).is_relative_to(path) or path.is_relative_to(Path(key)) for key in intents):
-            return "unfinished_git_removal_requires_review"
     pending = [path]
     deadline = time.monotonic() + max_seconds
     entries = 0
@@ -100,9 +107,32 @@ def _repositories(workspace: Path) -> list[Path]:
     return sorted({path.resolve() for path in paths if (path / ".git").exists() and path.resolve().is_relative_to(workspace)})
 
 
-def _worktrees(workspace: Path) -> tuple[list[dict[str, Any]], list[str]]:
+def _worktree_scratch_roots(workspace: Path, base: Path | None = None) -> tuple[Path, Path | None]:
+    """Admit the scratch-root alias only with its committed relocation receipt."""
+    logical = workspace / ".tmp"
+    state_base = base or workspace / ".adaos"
+    spec = next(spec for spec in hygiene.STORAGE_CATALOG if spec.id == "repository_temp")
+    try:
+        physical = logical.resolve()
+        if hygiene._spec_path(spec, workspace, state_base) != physical:
+            return logical, None
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError):
+        return logical, None
+    if physical == logical:
+        return logical, physical
+    receipt = hygiene._external_storage_root(physical, workspace, state_base)
+    if receipt and receipt[0] == physical and receipt[1] == Path(".tmp"):
+        try:
+            if str(physical.stat().st_dev) == str(receipt[2]["active_volume_id"]):
+                return logical, physical
+        except OSError:
+            pass
+    return logical, None
+
+
+def _worktrees(workspace: Path, base: Path | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     records, errors = [], []
-    scratch = workspace / ".tmp"
+    scratch, physical = _worktree_scratch_roots(workspace, base)
     deadline = time.monotonic() + 10
     for repository in _repositories(workspace):
         try:
@@ -118,7 +148,8 @@ def _worktrees(workspace: Path) -> tuple[list[dict[str, Any]], list[str]]:
                         # Keep Git's registered alias: relocated tasks remain
                         # worktrees even when their physical data is external.
                         path = Path(record["path"]).absolute()
-                        if path.is_relative_to(scratch) and path != scratch:
+                        if ((path.is_relative_to(scratch) and path != scratch)
+                                or (physical is not None and path.is_relative_to(physical) and path != physical)):
                             records.append({**record, "path": str(path), "repository": str(repository)})
                     record = {}
                     continue
@@ -196,23 +227,38 @@ def inspect_workspace_storage(workspace_root: Path, *, reserve_bytes: int = 0) -
 
 def _worktree_decision(record: dict[str, Any], workspace: Path, base: Path, policy: dict[str, int], now: float) -> str:
     path = Path(record["path"])
-    scratch = workspace / ".tmp"
-    if not path.is_relative_to(scratch) or path == scratch or path.resolve() != path:
+    logical, scratch = _worktree_scratch_roots(workspace, base)
+    if scratch is None:
+        return "unsafe_worktree_path"
+    if path.is_relative_to(logical) and path != logical:
+        resolved = scratch / path.relative_to(logical)
+    elif path.is_relative_to(scratch) and path != scratch:
+        resolved = scratch / path.relative_to(scratch)
+    else:
+        return "unsafe_worktree_path"
+    # Only the registered root may be relocated. A nested junction/symlink
+    # remains protected even when its target is on the same scratch volume.
+    try:
+        if path.resolve() != resolved or resolved.resolve() != resolved:
+            return "unsafe_worktree_path"
+    except (OSError, RuntimeError):
         return "unsafe_worktree_path"
     if not path.exists():
         return "missing_registration_requires_review"
     if "locked" in record:
         return "git_worktree_locked"
-    if _read_intents(base).get(str(path)):
+    intents = _read_intents(base)
+    if (intents.get(str(path)) or intents.get(str(resolved))
+            or any(intent.get("physical_path") == str(resolved) for intent in intents.values())):
         return "unfinished_git_removal_requires_review"
     pins = hygiene._load_pins(base)
     manifest = None
     # Worktree ownership is declared on its task directory, outside the checkout.
     # A manifest inside a checkout would itself be an untracked source file.
-    for parent in (path, *path.parents):
+    for parent in (resolved, *resolved.parents):
         if parent == scratch:
             break
-        if hygiene._pin_for(parent, workspace=workspace, pins=pins):
+        if hygiene._pin_for(parent, workspace=workspace, pins=pins, base=base):
             return "pinned"
         if hygiene._active_lease(parent, now=now):
             return "active_lease"
@@ -222,7 +268,7 @@ def _worktree_decision(record: dict[str, Any], workspace: Path, base: Path, poli
                 return "owner_not_complete"
             if entry.get("schema") != hygiene.MANIFEST_SCHEMA:
                 return "invalid_manifest"
-            if manifest is None and parent != path:
+            if manifest is None and parent != resolved:
                 manifest = entry
     if manifest is None:
         return "unmanaged_worktree"
@@ -250,7 +296,9 @@ def _read_intents(base: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     payload = hygiene._read_json(path)
-    if not payload or payload.get("schema") != "adaos.workspace.worktree_intents.v1" or not isinstance(payload.get("intents"), dict):
+    if (not payload or payload.get("schema") != "adaos.workspace.worktree_intents.v1"
+            or not isinstance(payload.get("intents"), dict)
+            or any(not isinstance(item, dict) for item in payload["intents"].values())):
         raise ValueError("invalid worktree removal intent state; operator review required")
     return payload["intents"]
 
@@ -260,13 +308,16 @@ def _write_intent(base: Path, record: dict[str, Any], *, clear: bool = False) ->
     if clear:
         intents.pop(record["path"], None)
     else:
-        intents[record["path"]] = {"repository": record["repository"], "HEAD": record["HEAD"], "started_at": hygiene._utc_now()}
+        intents[record["path"]] = {
+            "repository": record["repository"], "HEAD": record["HEAD"],
+            "physical_path": str(Path(record["path"]).resolve()), "started_at": hygiene._utc_now(),
+        }
     hygiene._atomic_write_json(base / "state/maintenance/worktree-removal-intents.json", {"schema": "adaos.workspace.worktree_intents.v1", "intents": intents})
 
 
 def plan_workspace_worktrees(workspace_root: Path, *, base_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:
     workspace, base = hygiene._resolve_roots(workspace_root=workspace_root, base_dir=base_dir)
-    records, errors = _worktrees(workspace)
+    records, errors = _worktrees(workspace, base)
     policy = _policy(workspace)
     current = time.time() if now is None else now
     deadline = time.monotonic() + 10
@@ -295,7 +346,7 @@ def _maintain_workspace_storage(workspace_root: Path, *, apply: bool = False, ba
             if record["reason"] != "eligible" or time.monotonic() >= deadline:
                 continue
             # Check the registration again as well as HEAD, dirty state and leases.
-            fresh, errors = _worktrees(workspace)
+            fresh, errors = _worktrees(workspace, base)
             current = next((item for item in fresh if item["path"] == record["path"] and item["repository"] == record["repository"]), None)
             if errors or current is None or current.get("HEAD") != record["HEAD"]:
                 removed.append({"path": record["path"], "status": "registration_changed"})
@@ -315,7 +366,16 @@ def _maintain_workspace_storage(workspace_root: Path, *, apply: bool = False, ba
                 removed.append({"path": record["path"], "status": "blocked", "error": type(exc).__name__})
     scratch_plan = hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base, persist=False, spec_ids={"repository_temp"})
     # This routine owns only repository scratch, never runtime, evidence or recovery.
-    candidates = [item for item in scratch_plan["candidates"] if item["spec_id"] == "repository_temp"]
+    candidates = []
+    scratch_skipped = dict(scratch_plan["skipped_counts"])
+    for item in scratch_plan["candidates"]:
+        if item["spec_id"] != "repository_temp":
+            continue
+        manifest = hygiene._read_json(hygiene._manifest_path(Path(item["path"]))) or {}
+        if manifest.get("schema") != hygiene.MANIFEST_SCHEMA or manifest.get("status") != "complete":
+            scratch_skipped["owner_not_complete"] = scratch_skipped.get("owner_not_complete", 0) + 1
+            continue
+        candidates.append({**item, "required_manifest_status": "complete"})
     cleanup = None
     resumed = []
     if apply and candidates:
@@ -337,7 +397,7 @@ def _maintain_workspace_storage(workspace_root: Path, *, apply: bool = False, ba
     result = {
         "schema": "adaos.workspace.maintenance.v1", "ok": plan["ok"] and not unfinished and not any(item["status"] in {"blocked", "error"} for item in [*removed, *resumed, *([cleanup] if cleanup else [])]),
         "dry_run": not apply, "report": report, "worktree_plan": plan, "worktree_results": removed,
-        "scratch_candidates": candidates, "scratch_skipped": scratch_plan["skipped_counts"], "cleanup_job": cleanup, "resumed_jobs": resumed, "unfinished_git_removals": unfinished,
+        "scratch_candidates": candidates, "scratch_skipped": scratch_skipped, "cleanup_job": cleanup, "resumed_jobs": resumed, "unfinished_git_removals": unfinished,
     }
     if apply:
         # Bounded receipt storage: replace latest, keep no ever-growing log history.

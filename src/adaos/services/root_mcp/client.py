@@ -39,22 +39,27 @@ class RootMcpClient:
                 default_headers=self.config.headers(),
             )
 
-    def foundation(self) -> dict[str, Any]:
-        return dict(self._request("GET", "/v1/root/mcp/foundation"))
+    def foundation(self, *, target_id: str | None = None) -> dict[str, Any]:
+        return dict(self._request("GET", "/v1/root/mcp/foundation",
+            **({"params": {"target_id": target_id}} if target_id else {})))
 
-    def list_contracts(self, *, surface: str | None = None, plane_id: str | None = None) -> dict[str, Any]:
+    def list_contracts(self, *, surface: str | None = None, plane_id: str | None = None,
+                       target_id: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {}
         if surface:
             params["surface"] = surface
         if plane_id:
             params["plane_id"] = plane_id
+        if target_id:
+            params["target_id"] = target_id
         return dict(self._request("GET", "/v1/root/mcp/contracts", params=params))
 
-    def list_planes(self) -> dict[str, Any]:
-        return self.call("development.list_planes")
+    def list_planes(self, *, target_id: str | None = None) -> dict[str, Any]:
+        return self.call("development.list_planes", **({"arguments": {"target_id": target_id}} if target_id else {}))
 
-    def get_plane(self, plane_id: str) -> dict[str, Any]:
-        return self.call("development.get_plane", arguments={"plane_id": str(plane_id)})
+    def get_plane(self, plane_id: str, *, target_id: str | None = None) -> dict[str, Any]:
+        return self.call("development.get_plane", arguments={"plane_id": str(plane_id),
+            **({"target_id": target_id} if target_id else {})})
 
     def list_descriptors(self) -> dict[str, Any]:
         return dict(self._request("GET", "/v1/root/mcp/descriptors"))
@@ -72,8 +77,11 @@ class RootMcpClient:
         purpose: str = "authoring",
         if_none_match: str | None = None,
         since_digest: str | None = None,
+        target_id: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {}
+        if target_id:
+            params["target_id"] = target_id
         if level:
             params["level"] = level
         if query:
@@ -394,6 +402,9 @@ class RootMcpClient:
 
     def get_dev_ticket(self, ticket_id: str) -> dict[str, Any]:
         return self.call("dev_ticket.show", arguments={"ticket_id": str(ticket_id)})
+
+    def get_dev_ticket_work_progress(self, ticket_id: str) -> dict[str, Any]:
+        return self.call("dev_ticket.show", arguments={"ticket_id": str(ticket_id), "projection": "work_progress"})
 
     def get_core_dev_ticket_backlog(self, **filters: Any) -> dict[str, Any]:
         arguments = {key: value for key, value in filters.items() if value is not None}

@@ -674,7 +674,8 @@ def test_component_application_owners_use_bounded_reference_index(monkeypatch) -
         store = Store()
 
         @staticmethod
-        def component_references():
+        def component_references(*, component_refs):
+            assert component_refs <= {"skill:gmail", "skill:unknown"}
             calls["references"] += 1
             return {
                 "components": {
@@ -704,6 +705,97 @@ def test_component_application_owners_use_bounded_reference_index(monkeypatch) -
         "skill:unknown": [],
     }
     assert calls["references"] == 3
+
+
+def test_prepared_component_owner_query_reads_only_matching_installations(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.service import ApplicationService
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, installation, release
+
+    store = ApplicationStore(tmp_path)
+    values = {}
+    for app_id, skill in (("mail_reader", "mail"), ("other_app", "push"), ("removed_app", "mail")):
+        definition = application(app_id, app_id)
+        store.save_application(definition, expected_revision=0)
+        exact = release(definition, app_id, supporting=(f"skill:{skill}",))
+        store.put_release(exact)
+        value = installation(exact, status="removed" if app_id == "removed_app" else "active")
+        values[app_id] = store.save_installation(value, expected_revision=0)
+    navigation = ApplicationRegistryProjection(tmp_path).navigation
+    navigation.rebuild(store)
+    monkeypatch.setattr(applications, "_service", lambda: ApplicationService(store))
+    native_installation = store.get_installation
+    hydrated = []
+
+    def observe_installation(application_id):
+        hydrated.append(application_id)
+        return native_installation(application_id)
+
+    monkeypatch.setattr(store, "get_installation", observe_installation)
+    monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("addressed owner lookup scanned every installation"))
+    navigation.begin_installation(replace(values["other_app"], revision=2, status="removed"))
+
+    assert applications.get_component_application_owner_index(("skill:mail", "skill:unknown")) == {
+        "skill:mail": [{"application_id": "mail_reader", "title": "Mail_Reader"}], "skill:unknown": [],
+    }
+    assert hydrated == ["mail_reader"]
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        applications.get_component_application_owners("skill:push")
+
+
+def test_full_detail_observes_logical_beta_before_the_first_workspace_placement(tmp_path, monkeypatch) -> None:
+    from adaos.services.applications.cbs import ApplicationCBSService
+
+    beta = {"source": "local_trial", "release_digest": "sha256:" + "a" * 64, "revision": 4}
+    model = {
+        "application": {"application_id": "notes"},
+        "selected_edition": beta,
+        "installation": {"status": "active", "installed_release_digest": "sha256:" + "b" * 64},
+        "runtime_selections": [],
+    }
+    monkeypatch.setattr(applications, "_application_models", lambda **_: [model])
+    monkeypatch.setattr(applications, "_local_development_index", lambda **_: {})
+    monkeypatch.setattr(applications, "_enrich_application_models", lambda models, **_: [dict(models[0])])
+    monkeypatch.setattr(applications, "_with_application_runtime_facts", lambda value, *_: value)
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    monkeypatch.setattr(applications, "_service", lambda: pytest.fail("the logical edition is already observed"))
+    monkeypatch.setattr(
+        ApplicationCBSService, "lifecycle_projection",
+        lambda _service, _ref, *, runtime_selection, **_: dict(runtime_selection),
+    )
+    projection = applications.get_application("notes", webspace_id="new-home")
+    assert projection["cbs_lifecycle"] == beta
+
+
+@pytest.mark.parametrize(('admission', 'same_release', 'status'), [
+    ('admitted', True, 'trial_active'), ('expiring', True, 'trial_expiring'),
+    ('expired', True, 'expired'), ('recovery_required', True, 'blocked'),
+    ('unavailable', True, 'not_available'), ('admitted', False, 'stale'),
+])
+def test_application_cbs_detail_reports_the_current_runtime_admission(tmp_path, monkeypatch, admission,
+                                                              same_release, status) -> None:
+    beta = {"source": "local_trial", "release_digest": "sha256:" + "a" * 64, "revision": 4}
+    model = {"application": {"application_id": "notes"}, "selected_edition": beta, "runtime_selections": []}
+    current = {**beta, "admission": admission, "reason": "ObservedAdmission", "selected": True}
+    if not same_release:
+        current["release_digest"] = "sha256:" + "b" * 64
+    monkeypatch.setattr(applications, "_application_models", lambda **_: [model])
+    monkeypatch.setattr(applications, "_local_development_index", lambda **_: {})
+    monkeypatch.setattr(applications, "_enrich_application_models", lambda models, **_: [dict(models[0])])
+    monkeypatch.setattr(applications, "_with_application_runtime_facts",
+                        lambda value, *_: {**value, "lifecycle": {"runtime": current}})
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
+    projection = applications.get_application("notes", webspace_id="new-home")
+    activation = projection["cbs_lifecycle"]["activation"]
+    assert activation["status"] == status
+    assert activation["release_digest"] == beta["release_digest"]
+    assert activation["reason"] == ("ObservedAdmission" if same_release else "RuntimeSelectionChanged")
 
 
 def test_sdk_component_placement_plans_forward_exact_cas_context(monkeypatch) -> None:
@@ -1352,6 +1444,7 @@ def test_home_pin_batch_replaces_complete_desktop_selection(monkeypatch) -> None
         "targets": [
             {"webspace_id": "desktop", "pinned": True, "installed": True},
             {"webspace_id": "family", "pinned": False, "installed": True},
+            {"webspace_id": "untouched", "pinned": False, "installed": True},
         ],
     }
     snapshots = {

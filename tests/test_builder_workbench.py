@@ -1749,7 +1749,7 @@ def test_builder_workbench_exposes_ticket_builder_work_stream(tmp_path: Path) ->
     assert any(entry["kind"] == "user_comment" for entry in stream["entries"])
 
 
-def test_get_workspace_binding_migrates_runtime_dialog_topic(tmp_path: Path) -> None:
+def test_get_workspace_binding_projects_runtime_dialog_without_preparing_chat(tmp_path: Path, monkeypatch) -> None:
     service = BuilderWorkbenchService(state_dir=tmp_path / "state")
     stale = service.set_active_draft(
         source_webspace_id="desktop",
@@ -1766,6 +1766,12 @@ def test_get_workspace_binding_migrates_runtime_dialog_topic(tmp_path: Path) -> 
     }
     path.write_text(json.dumps(stale), encoding="utf-8")
 
+    from adaos.services import conversation_links
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("A binding read must not provision chat or migrate messages")
+
+    monkeypatch.setattr(conversation_links, "ensure_builder_topic", unexpected_write)
     migrated = service.get_workspace_binding("desktop")
 
     assert migrated["active_draft_id"] == "draft.prototype"
@@ -1816,6 +1822,36 @@ async def test_builder_project_changed_does_not_trigger_duplicate_preview_reload
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested,should_refresh", [("current", True), ("previous", False)])
+async def test_trial_refresh_uses_node_workspaces_and_checks_current_selection(monkeypatch, requested, should_refresh):
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.builder import workbench
+
+    node = SimpleNamespace()
+    trial = SimpleNamespace(authority_context=node)
+    calls = []
+
+    class Workbench:
+        def get_workspace_binding(self, source):
+            assert source == "dev1"
+            assert get_ctx() is node
+            return {"runtime_scenario_id": "current"}
+
+        async def ensure_dev_webspace(self, source, *, runtime_scenario_id, **kwargs):
+            assert get_ctx() is node
+            calls.append((source, runtime_scenario_id))
+
+    monkeypatch.setattr(workbench, "BuilderWorkbenchService", Workbench)
+    with use_ctx(trial):
+        await workbench._on_builder_workbench_ensure_requested(
+            {"source_webspace_id": "dev1", "runtime_scenario_id": requested},
+        )
+        assert get_ctx() is trial
+
+    assert calls == ([("dev1", "current")] if should_refresh else [])
+
+
+@pytest.mark.asyncio
 async def test_builder_preview_selected_skips_superseded_builder_event(monkeypatch) -> None:
     import adaos.services.builder.workbench as workbench_module
 
@@ -1859,8 +1895,9 @@ async def test_builder_source_reload_republishes_durable_selection(monkeypatch, 
     claimed: list[tuple[str, str]] = []
     restored: list[str] = []
 
-    async def restore_selection(_self, source):
-        restored.append(source)
+    async def restore_selection(_self, source, *, expected_scenario):
+        restored.append((source, expected_scenario))
+        return True
 
     monkeypatch.setattr(BuilderWorkbenchService, "publish_selection_projection", restore_selection)
 
@@ -1890,7 +1927,7 @@ async def test_builder_source_reload_republishes_durable_selection(monkeypatch, 
     )
 
     assert scheduled == ["desktop"]
-    assert restored == ["desktop", "unbound"]
+    assert restored == [("desktop", "builder"), ("unbound", "builder")]
     assert claimed == [("desktop", "builder"), ("unbound", "builder")]
 
 

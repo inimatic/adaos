@@ -23,7 +23,12 @@ import uuid
 
 import anyio
 
-from .continuation_observation import bind_observation, install_journal
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.execution import ExecutionAttempt
+from adaos.domain.invocation import InvocationAdmissionError, InvocationEnvelope
+from adaos.services.invocation_journal import intent_actor
+
+from .continuation_observation import bind_observation, install_journal, record_execution
 
 _log = logging.getLogger(__name__)
 _ADMITTED: ContextVar[dict | None] = ContextVar("admitted_continuation_call", default=None)
@@ -48,7 +53,7 @@ def _connect(path: Path) -> Iterator[sqlite3.Connection]:
         db.row_factory = sqlite3.Row
         # The versioned migration creates both durable schemas. Do not take
         # write/schema locks on every lease heartbeat or approval read.
-        if db.execute("PRAGMA user_version").fetchone()[0] < 1:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 2:
             db.execute("""CREATE TABLE IF NOT EXISTS continuations (
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, key TEXT NOT NULL,
                 binding TEXT NOT NULL, status TEXT NOT NULL, due REAL NOT NULL,
@@ -151,7 +156,7 @@ def _without_approval(value: dict) -> dict:
 def admitted_tool(ctx: Any, manager: Any, body: Any, request: Any, *, mutating: bool) -> Iterator[None]:
     """Bind only after admission; called by Core around the actual local dispatch."""
     from adaos.services.policy.caller import current_caller, current_caller_scope
-    from adaos.services.policy.invocation import current_invocation
+    from adaos.services.policy.invocation import current_envelope, current_invocation
 
     actor = current_caller()
     skill, tool = body.tool.split(":", 1)
@@ -161,7 +166,7 @@ def admitted_tool(ctx: Any, manager: Any, body: Any, request: Any, *, mutating: 
     admission = {
         "ctx": ctx, "manager": manager, "body": body, "request": request,
         "actor": actor, "scope": current_caller_scope(), "identity": current_invocation(),
-        "skill": skill, "tool": tool, "mutating": mutating, "armed": [],
+        "envelope": current_envelope(), "skill": skill, "tool": tool, "mutating": mutating, "armed": [],
     }
     marker = _ADMITTED.set(admission)
     try:
@@ -176,14 +181,32 @@ def admitted_tool(ctx: Any, manager: Any, body: Any, request: Any, *, mutating: 
         _ADMITTED.reset(marker)
 
 
-def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
-    from adaos.services.policy.invocation import current_envelope
+def _owner(admission: dict) -> str:
+    envelope = admission["envelope"]
+    if envelope is not None:
+        app = envelope.application
+        return json.dumps(["application", app.application_id, app.release_digest, app.webspace_id,
+                           intent_actor(envelope.principal), envelope.principal.subject.ref(), admission["skill"]])
+    return json.dumps([admission["actor"].to_dict(), admission["skill"]], sort_keys=True)
 
-    if current_envelope() is not None:
-        # Do not persist a five-minute browser lookup ref or silently replay
-        # an admitted operation through the legacy identity reconstruction.
-        # The common continuation/attempt adapter is a separate IIA gate.
-        raise PermissionError("continuation_invocation_adapter_required")
+
+def _exact_registration(admission: dict, envelope: InvocationEnvelope, *, pin: dict, interval: float) -> dict:
+    from adaos.services.policy.invocation import current_invocation_attempt, invocation_is_accepted
+
+    attempt = current_invocation_attempt()
+    if (not invocation_is_accepted() or attempt.envelope != envelope or attempt.journal is None
+            or envelope.logical_target is not None or envelope.approval_ref is not None
+            or envelope.effect != "local_write"):
+        raise PermissionError("continuation_exact_local_mutation_required")
+    body = admission["body"]
+    arguments = body.model_dump(mode="json", include={"arguments"})["arguments"]
+    if canonical_payload_digest(arguments) != envelope.input_digest:
+        raise InvocationAdmissionError("authority_invalid", "continuation_input_changed")
+    return {"parent": {"invocation_id": envelope.invocation_id, "envelope_digest": envelope.digest},
+            "body": {"tool": body.tool, "arguments": arguments}, "pin": pin, "interval": interval}
+
+
+def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
     admission = _ADMITTED.get()
     if not admission or not admission["mutating"] or admission["actor"] is None:
         raise PermissionError("continuation_admitted_mutation_required")
@@ -205,28 +228,37 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
         raise PermissionError("continuation_tool_must_declare_durable_replay")
     if ttl > _tool_ttl_limit(descriptor, admission['tool']):
         raise ValueError('continuation_ttl_exceeds_declared_limit')
-    actor = admission["actor"].to_dict()
-    scope = admission["scope"]
-    owner = json.dumps([actor, admission["skill"]], sort_keys=True)
-    headers = admission["request"].headers
-    request_state = admission["request"].state
-    pin = _runtime_pin(manager, admission["skill"], body.dev)
+    owner = _owner(admission)
+    envelope = admission["envelope"]
     replay = _REPLAY.get()
-    if replay is not None and _same_runtime(replay["pin"],pin):
-        pin = replay["pin"]  # Keep the original frozen binding across a slot copy.
-    binding = {
-        "actor": actor, "scope": scope.to_dict() if scope else None,
-        "identity": identity, "body": _without_approval(body.model_dump(mode="json")),
-        "pin": pin,
-        "headers": {k: headers[k] for k in ("x-adaos-route",) if k in headers},
-        "ingress": {
-            "root_routed": bool(getattr(request_state, "adaos_root_routed", False)),
-            "development_access": bool(getattr(request_state, "adaos_development_access", False)),
-        },
-        "interval": interval,
-    }
+    if envelope is not None and replay is not None:
+        receipt = _record(admission, key, outcome=None)
+        if receipt is None:
+            raise PermissionError("continuation_replay_key_changed")
+        return receipt
+    pin = _runtime_pin(manager, admission["skill"], body.dev)
+    if envelope is not None:
+        binding = _exact_registration(admission, envelope, pin=pin, interval=interval)
+    else:
+        scope = admission["scope"]
+        headers = admission["request"].headers
+        request_state = admission["request"].state
+        binding = {
+            "actor": admission["actor"].to_dict(), "scope": scope.to_dict() if scope else None,
+            "identity": identity, "body": _without_approval(body.model_dump(mode="json")),
+            "pin": replay["pin"] if replay is not None else pin,
+            "headers": {k: headers[k] for k in ("x-adaos-route",) if k in headers},
+            "ingress": {
+                "root_routed": bool(getattr(request_state, "adaos_root_routed", False)),
+                "development_access": bool(getattr(request_state, "adaos_development_access", False)),
+            },
+            "interval": interval,
+        }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":"))
+    if envelope is not None and len(encoded.encode("utf-8")) > 64 * 1024:
+        raise ValueError("continuation_binding_too_large")
     now = time.time()
+    armed_until = min(now + 600, envelope.control.deadline_at) if envelope is not None else now + 600
     job_id = "continuation." + uuid.uuid4().hex
     with _connect(_database(admission["ctx"])) as db:
         db.execute("BEGIN IMMEDIATE")
@@ -239,7 +271,7 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
                 raise ValueError("continuation_binding_conflict")
             return _receipt(row)
         db.execute("INSERT INTO continuations(id,owner,key,binding,status,due,expires,lease_until) VALUES(?,?,?,?,?,?,?,?)",
-                   (job_id, owner, key, encoded, "armed", now + interval, now + ttl, now + 600))
+                   (job_id, owner, key, encoded, "armed", now + interval, now + ttl, armed_until))
         bind_observation(db, job_id, admission["ctx"], identity)
         row = db.execute("SELECT * FROM continuations WHERE id=?", (job_id,)).fetchone()
     admission["armed"].append(job_id)
@@ -249,7 +281,7 @@ def defer_current(*, key: str, retry_after_s: float, ttl_s: float) -> dict:
 def _receipt(row: Any) -> dict:
     receipt = {"id": row["id"], "key": row["key"], "status": row["status"],
                "attempts": row["attempts"], "expires_at": row["expires"], "error": row["error"]}
-    if _deadline_expired(row):
+    if _deadline_expired(row) and "parent" not in json.loads(row["binding"]):
         receipt["next_action"] = {
             "kind": "review_deadline_renewal", "continuation_id": row["id"],
             "expected_digest": json.loads(row["binding"])["pin"]["digest"],
@@ -264,17 +296,31 @@ def _deadline_expired(row: Any) -> bool:
 
 def current_record(key: str, *, outcome: str | None = None) -> dict | None:
     from adaos.sdk.access import require
-    require("workspace.write" if outcome else "workspace.read")
     admission = _ADMITTED.get()
     if not admission or admission["actor"] is None:
         raise PermissionError("continuation_admitted_call_required")
     if outcome and not admission["mutating"]:
         raise PermissionError("continuation_admitted_mutation_required")
-    owner = json.dumps([admission["actor"].to_dict(), admission["skill"]], sort_keys=True)
+    envelope = admission["envelope"]
+    exact_writer = envelope is not None and envelope.permission_id == "workspace.write"
+    require("workspace.write" if outcome or exact_writer else "workspace.read")
+    return _record(admission, key, outcome=outcome)
+
+
+def _record(admission: dict, key: str, *, outcome: str | None) -> dict | None:
+    owner = _owner(admission)
+    replay = _REPLAY.get()
     with _connect(_database(admission["ctx"])) as db:
+        if outcome:
+            db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT * FROM continuations WHERE owner=? AND key=?", (owner, key)).fetchone()
         if row is None:
             return None
+        if replay is not None and "parent" in replay:
+            if row["id"] != replay["claim_id"]:
+                raise PermissionError("continuation_replay_key_changed")
+            if row["status"] != "running" or row["lease"] != replay["claim_lease"] or row["expires"] <= time.time():
+                raise PermissionError("continuation_lease_lost")
         if outcome:
             if outcome not in {"completed", "blocked", "cancelled"}:
                 raise ValueError("continuation_outcome_invalid")
@@ -282,6 +328,22 @@ def current_record(key: str, *, outcome: str | None = None) -> dict | None:
                 db.execute("UPDATE continuations SET status=?,lease=NULL,lease_until=NULL WHERE id=?", (outcome, row["id"]))
                 row = db.execute("SELECT * FROM continuations WHERE id=?", (row["id"],)).fetchone()
         return _receipt(row)
+
+
+def observe_execution(attempt: ExecutionAttempt) -> None:
+    """Publish bounded process evidence on the owning Core continuation."""
+    admission, replay = _ADMITTED.get(), _REPLAY.get()
+    if admission is None or replay is None or attempt.owner_ref != f"skill:{admission['skill']}":
+        return
+    try:
+        with _connect(_database(admission["ctx"])) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id FROM continuations WHERE id=? AND status='running' AND lease=?",
+                             (replay["claim_id"], replay["claim_lease"])).fetchone()
+            if row is not None:
+                record_execution(db, row["id"], attempt)
+    except sqlite3.Error:
+        _log.warning("continuation execution observation unavailable id=%s", replay["claim_id"])
 
 
 def _claim(path: Path, now: float) -> dict | None:
@@ -317,7 +379,7 @@ async def run_once(ctx: Any) -> bool:
 
 async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
     binding = json.loads(row["binding"])
-    marker = _REPLAY.set(binding)
+    marker = _REPLAY.set({**binding, "claim_id": row["id"], "claim_lease": row["lease"]})
     failure = None
     deferred_by_lifecycle = False
     async def heartbeat() -> None:
@@ -328,13 +390,21 @@ async def _reconcile_claim(ctx: Any, path: Path, row: dict) -> bool:
                           (time.time() + 120, row["id"], row["lease"]))
     heartbeat_task = asyncio.create_task(heartbeat())
     try:
-        await _dispatch(ctx, binding)
+        if "parent" in binding:
+            from adaos.services.applications.continuation_execution import dispatch_exact_continuation
+
+            await dispatch_exact_continuation(ctx, path, row, binding)
+        else:
+            await _dispatch(ctx, binding)
     except asyncio.CancelledError:
         # A crash or shutdown leaves the lease for bounded recovery. The app
         # reconciles its durable effect receipts rather than submitting anew.
         raise
     except Exception as exc:
-        failure = f"{type(exc).__name__}: {str(exc)[:500]}"
+        failure = f"{type(exc).__name__}: {str(exc)[:500]}" if "parent" not in binding else (
+            f"{type(exc).__name__}: {exc.code}:{exc.reason}" if isinstance(exc, InvocationAdmissionError)
+            else type(exc).__name__
+        )
         approval = _action_approval_rejection(exc)
         if approval:
             # Keep the complete pending-action reference. The generic error
@@ -474,7 +544,10 @@ def reconcile_equivalent_runtime_rejections(ctx: Any) -> int:
     manager = SkillManager(repo=ctx.skills_repo,registry=SqliteSkillRegistry(ctx.sql),
         git=ctx.git,paths=ctx.paths,bus=getattr(ctx,"bus",None),caps=ctx.caps,settings=ctx.settings)
     for row in rows:
-        binding = json.loads(row["binding"]);body=binding["body"]
+        binding = json.loads(row["binding"])
+        if "parent" in binding:
+            continue
+        body = binding["body"]
         skill = body["tool"].split(":",1)[0]
         try:
             equivalent = _same_runtime(binding["pin"],_runtime_pin(manager,skill,bool(body.get("dev"))))
@@ -517,6 +590,8 @@ def operator_readmit_runtime(
         if row is None:
             raise ValueError('continuation_not_found')
         binding = json.loads(row['binding'])
+        if "parent" in binding:
+            raise PermissionError("continuation_exact_readmission_required")
         body = binding['body'];skill, tool = body['tool'].split(':', 1)
         dev = bool(body.get('dev'))
         status = manager.dev_runtime_status(skill) if dev else manager.runtime_status(skill)

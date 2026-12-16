@@ -234,20 +234,36 @@ def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, An
     ]
     result = copy.deepcopy(catalog)
     result["components"] = [*result.get("components", []), *generated]
-    contract_projection = project_component_contract()
-    contract_units = {unit["id"]: unit for unit in contract_projection["retrieval_units"]}
+    from adaos.services.ui_component_contracts import component_family_projections
+    contract_projections = component_family_projections()
+    contract_projection = contract_projections[0]
+    contract_units = {unit["id"]: unit for projection in contract_projections for unit in projection["retrieval_units"]}
+    workspace = contract_projections[1]
     for component in result["components"]:
-        if component["id"] in {"visual.imageCompare", "layout.group", "feedback.taskProgress"}:
+        if component["id"] in {"visual.imageCompare", "layout.group", "feedback.taskProgress", "visual.workspacePreview"}:
             from adaos.services.ui_widget_inputs import input_contracts
             component["manifest"]["input_contract"] = copy.deepcopy(input_contracts()[component["id"]])
+        if component["id"] == "ui.list":
+            from adaos.services.ui_widget_inputs import input_contracts
+            component["manifest"]["steps_input_contract"] = copy.deepcopy(input_contracts()["ui.list.steps"])
         if component["id"] == "visual.imageCompare":
             component["manifest"]["annotation_document_schema"] = _read_json(_ABI_ROOT / "image.annotations.v1.schema.json")
         if component["id"] == "feedback.taskProgress":
             component["manifest"]["task_record_schema"] = _read_json(_ABI_ROOT / "ui.task_progress.v1.schema.json")
+            component["manifest"]["next_action_schema"] = _read_json(_ABI_ROOT / "ui.task_next_action.v1.schema.json")
+        if component["id"] == "visual.workspacePreview":
+            component["manifest"]["observation_schema"] = _read_json(_ABI_ROOT / "ui.workspace_preview.v1.schema.json")
         if component["id"] in contract_units:
             component["component_contract"] = copy.deepcopy(contract_units[component["id"]])
-            component["events"] = copy.deepcopy(contract_units[component["id"]]["content"]["events"])
-    result["component_contracts"] = [contract_projection["provenance"]]
+            if contract_units[component["id"]]["content"].get("registration") != "verified_existing":
+                component["events"] = copy.deepcopy(contract_units[component["id"]]["content"]["events"])
+        surface = workspace.get("semantic_surfaces", {}).get(component["id"])
+        if surface is not None:
+            mapping = next(item for item in workspace["mappings"] if item["id"] == surface["mapping_id"])
+            component["semantic_surface_contract"] = {**copy.deepcopy(surface),
+                "provenance": copy.deepcopy(workspace["provenance"]), "required_realizations": list(mapping["required"]),
+                "obligations": list(mapping["obligations"]), "native_support": "fixture_profile_only"}
+    result["component_contracts"] = [projection["provenance"] for projection in contract_projections]
     result["discovery_policy"] = contract_projection["discovery_policy"]
     result["coverage"] = {
         "scope": "abi_widget_catalog_inventory_only",
@@ -268,12 +284,14 @@ def ui_capability_catalog(
     adapter = ui_domain_adapter(domain_packs)
     if adapter is not None:
         return copy.deepcopy(adapter.ui_capability_catalog())
-    from adaos.services.ui_component_contracts import CONTRACT_PATH
+    from adaos.services.ui_component_contracts import component_family_projections
     fingerprint = hashlib.sha256(_CATALOG_PATH.read_bytes() + _CATALOG_SCHEMA_PATH.read_bytes()
         + _WEBUI_SCHEMA_PATH.read_bytes()
         + (_ABI_ROOT / "image.annotations.v1.schema.json").read_bytes()
         + (_ABI_ROOT / "ui.task_progress.v1.schema.json").read_bytes()
-        + json.dumps(project_component_contract()["provenance"], sort_keys=True).encode()).hexdigest()
+        + (_ABI_ROOT / "ui.task_next_action.v1.schema.json").read_bytes()
+        + (_ABI_ROOT / "ui.workspace_preview.v1.schema.json").read_bytes()
+        + json.dumps([projection["provenance"] for projection in component_family_projections()], sort_keys=True).encode()).hexdigest()
     result = copy.deepcopy(_generic_ui_capability_catalog(fingerprint))
     recipes = [
         copy.deepcopy(dict(recipe))
@@ -1436,6 +1454,8 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                 source_widget.get("dataSource"), Mapping
             ):
                 continue
+            if source_widget["dataSource"].get("kind") == "static" and source_widget["dataSource"].get("literal") is True:
+                continue
             serialized_source = json.dumps(
                 source_widget["dataSource"], ensure_ascii=False, sort_keys=True
             )
@@ -1542,6 +1562,20 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                             static_event_state_values.setdefault(
                                 str(state_key), set()
                             ).update(values)
+                        if (candidate.get("type") == "ui.list" and candidate_inputs.get("variant") == "steps"
+                                and candidate_data_source.get("literal") is True
+                                and action.get("on") == "select" and event_field == candidate_inputs.get("itemIdKey")
+                                and state_key == candidate_inputs.get("selectedStateKey")):
+                            # A bounded step inspection can select only the
+                            # explicitly eligible literal identities. This is
+                            # not proof that any owner command is available.
+                            disabled = candidate_inputs.get("disabledKey")
+                            eligible_values = {
+                                str(_read_path(row, event_field)) for row in candidate_rows
+                                if isinstance(row, Mapping) and _read_path(row, str(disabled)) is not True
+                                and isinstance(_read_path(row, event_field), (str, int))
+                            }
+                            controlled_state_values.setdefault(str(state_key), set()).update(eligible_values)
                     if isinstance(value, (str, int, float, bool)) and not str(
                         value
                     ).startswith("$"):
@@ -1825,6 +1859,13 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                         ),
                     }
                 )
+            if widget_type == "ui.chat" and inputs.get("draftOnly") is True:
+                if inputs.get("sendCommand") or any(isinstance(action, Mapping) and action.get("on") == "send" for action in actions):
+                    findings.append({"code": "ui.chat.draft_only_send_conflict", "severity": "error",
+                        "path": f"{widget_path}.inputs.draftOnly", "message": "Draft-only conversation must not declare a send effect."})
+                if not isinstance(inputs.get("conversation"), Mapping) or not inputs["conversation"].get("owner"):
+                    findings.append({"code": "ui.chat.draft_only_scope_missing", "severity": "error",
+                        "path": f"{widget_path}.inputs.conversation", "message": "Draft-only conversation requires a declared scoped conversation owner."})
             if widget_type == "ui.list":
                 card = inputs.get("card") if isinstance(inputs.get("card"), Mapping) else {}
                 if "imagePath" in inputs or "imagePath" in card:

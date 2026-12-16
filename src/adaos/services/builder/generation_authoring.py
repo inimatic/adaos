@@ -23,6 +23,40 @@ from .prototype_publications import PrototypePublications
 from .task_spec import verify_identity
 
 
+def _unaccepted_initial_canvas(workflow, scope, head):
+    """Recognize the owner's first empty edition without discarding earlier meaning."""
+    from .prototype_history import PrototypeHistoryService
+    from .prototype_stage import is_initial_canvas
+
+    revision = head.get("head_revision")
+    if (scope["object_type"] != "scenario" or revision != "001" or head.get("status") != "working"
+            or head.get("stable") or head.get("acceptance")):
+        return False
+    subject = (scope["object_type"], scope["object_id"])
+    history = PrototypeHistoryService(workflow)
+    try:
+        if history.list(*subject, limit=1)["total"] != 1:
+            return False
+        initial = history.read(*subject, revision)
+        current, current_revision, _ = workflow._prototype_webui_snapshot(*subject)
+    except (OSError, ValueError):
+        return False
+    webui = initial["after_webui"]
+    return (webui.get("generated_by") in {"builder_skill", "scenario_default"} and current_revision == revision
+            and is_initial_canvas(webui) and is_initial_canvas(current)
+            and _canvas_with_localized_title(current) == _canvas_with_localized_title(webui))
+
+
+def _canvas_with_localized_title(webui):
+    """The scaffold retains the title fallback that its live key resolves."""
+    value = copy.deepcopy(webui)
+    page = value["ui"]["application"]["desktop"]["pageSchema"]
+    title = page.get("title_i18n")
+    if isinstance(title, str) and isinstance(page.get("title"), str):
+        page["title_i18n"] = {"key": title, "fallback": page["title"]}
+    return value
+
+
 def accepted_generation_meaning(workflow, *, journal_dir, baseline, claimed_brief=None):
     """Resolve cumulative meaning from the committed head, never a skill cache.
 
@@ -47,7 +81,8 @@ def accepted_generation_meaning(workflow, *, journal_dir, baseline, claimed_brie
         head=current['prototype']
         reference=head.get('publication_ref')
         if not reference:
-            if head.get('head_revision') is not None or baseline:
+            if baseline or (head.get('head_revision') is not None
+                            and not _unaccepted_initial_canvas(workflow, scope, head)):
                 raise InterpretationRunRejected()
             return {'brief':None,'baseline':None,'receipt':None}
         publication=PrototypePublications(workflow.state_dir).load(reference)
@@ -146,7 +181,8 @@ def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
     """Recover a failed turn's admitted Brief, independently of the accepted UI.
 
     The current accepted Brief is the baseline meaning, not the failed turn's
-    meaning. Neither a skill cache nor today's prompt may substitute for it.
+    meaning. Reuse its exact retained provider output, when available, under
+    the original Run. Neither a skill cache nor today's prompt may substitute.
     """
     from .generation_journals import GenerationJournals
     from .generation_origin import verify_origin
@@ -167,6 +203,7 @@ def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
     origin = inputs['origin']
     record = GenerationOutputs._read(directory / (origin['generation_plan_ref'].replace(':', '-') + '.json'))
     task, plan, brief = record['task_spec'], record['generation_plan'], record['brief']
+    baseline = record.get('baseline')
     verify_identity(task, id_key='task_spec_id', prefix='task:')
     verify_identity(brief, id_key='brief_id', prefix='brief:')
     verify_origin(origin, plan, task=task)
@@ -175,7 +212,7 @@ def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
             or task['interpretation_status'] != 'admitted'
             or task['brief_ref'] != brief['brief_id']
             or task['brief_digest'] != brief['digest'] or plan['brief_digest'] != brief['digest']
-            or digest(record.get('baseline')) != plan.get('baseline_digest')):
+            or (digest(baseline) if baseline is not None else None) != plan.get('baseline_digest')):
         raise InterpretationRunRejected()
     with _LOCK:
         current = workflow.lifecycle_state(origin['object_type'], origin['object_id'])
@@ -183,13 +220,22 @@ def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
                 or (current.get('change') or {}).get('change_id') != origin['change_id']
                 or current['prototype'].get('head_revision') != expected_revision):
             raise InterpretationRunRejected()
-        basis = accepted_generation_meaning(workflow, journal_dir=directory, baseline=record['baseline'])
-        if not basis['receipt'] or basis['receipt']['revision'] != expected_revision:
+        basis = accepted_generation_meaning(workflow, journal_dir=directory, baseline=baseline)
+        if basis['receipt'] is not None and basis['receipt']['revision'] != expected_revision:
             raise InterpretationRunRejected()
-    return {'schema': 'adaos.builder.retained_generation_meaning.v1', 'status': 'admitted',
+    result = {'schema': 'adaos.builder.retained_generation_meaning.v1', 'status': 'admitted',
         'project_ref': project_ref, 'job_id': job_id, 'base_ref': expected_revision,
-        'brief': copy.deepcopy(brief), 'baseline': copy.deepcopy(record['baseline']),
+        'brief': copy.deepcopy(brief), 'baseline': copy.deepcopy(baseline),
         'generation_plan_ref': plan['generation_plan_id'], 'provider_calls': 0}
+    try:
+        output_ref = GenerationOutputs(workflow.state_dir).reference(
+            journal_dir=directory, binding=inputs['binding'], origin=origin,
+            plan=inputs['plan'], wire=inputs['wire'])
+    except FileNotFoundError:
+        return result
+    return {**result, 'core_generation_result': {
+        'journal_ref': owner['journal_ref'], 'request_id': inputs['wire']['request_id'],
+        'output_ref': output_ref, 'binding_ref': inputs['binding']['binding_id']}}
 
 
 def _completed_preparation(workflow, inputs):

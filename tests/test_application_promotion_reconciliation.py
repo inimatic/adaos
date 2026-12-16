@@ -1,4 +1,5 @@
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 
 import pytest
@@ -6,6 +7,7 @@ import pytest
 from test_application_lifecycle_operations import operations
 from test_native_trial_runtime import activation_record, native_paths
 from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot, canonical_payload_digest
+from adaos.services.applications import promotion_reconciliation
 from adaos.services.applications.promotion_reconciliation import reconcile_completed_workspace_promotions
 from adaos.services.artifact_pipeline.publication import PROMOTION_OPERATION_SCHEMA
 from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -34,10 +36,38 @@ def installed_promotion(ops, candidate):
     return installed, record, path
 
 
-def test_completed_publication_repairs_stale_channel_without_acceptance_or_data_effects(operations):
-    ops, _, _, candidate = operations
+@pytest.mark.parametrize('prepared', [False, True])
+def test_completed_publication_repairs_stale_channel_without_acceptance_or_data_effects(operations, monkeypatch, prepared):
+    ops, subnet, _, candidate = operations
     installed, _, _ = installed_promotion(ops, candidate)
     before = ops.store.get_release('example', candidate.release_digest).to_dict()
+    workspace_locks = []
+    if prepared:
+        navigation = ops.store._navigation_projection()
+        navigation.rebuild(ops.store)
+        navigation.rebuild_operations(ops.store)
+        monkeypatch.setattr(ops.owner, 'application_registry_profile_required', True)
+        assert navigation.workspace_promotion_candidates(subnet) == ('example',)
+        native_lock = promotion_reconciliation.mutation_lock
+
+        @contextmanager
+        def lock(path, *args, **kwargs):
+            if path.name == '.workspace-writer.lock':
+                workspace_locks.append(path)
+            with native_lock(path, *args, **kwargs):
+                yield
+
+        def forbidden(*args, **kwargs):
+            pytest.fail('prepared promotion reconciliation enumerated native inventory')
+
+        monkeypatch.setattr(promotion_reconciliation, 'mutation_lock', lock)
+        monkeypatch.setattr(type(ops.store), 'list_installations', forbidden)
+        monkeypatch.setattr(type(ops.store), 'list_selected_runtime_editions', forbidden)
+        navigation.begin_channels('example')
+        assert reconcile_completed_workspace_promotions(ops.owner) == []
+        assert workspace_locks == []
+        assert navigation.recover_pending(ops.store, older_than_seconds=0)['recovered'] == 1
+
     result = reconcile_completed_workspace_promotions(ops.owner)
     assert result == [{'application_id': 'example', 'candidate_id': candidate.candidate_id,
                       'release_digest': candidate.release_digest, 'status': 'reconciled'}]
@@ -46,6 +76,30 @@ def test_completed_publication_repairs_stale_channel_without_acceptance_or_data_
     assert ops.store.get_release('example', candidate.release_digest).to_dict() == before
     assert ops.store.get_installation('example').to_dict() == installed.to_dict()
     assert reconcile_completed_workspace_promotions(ops.owner) == []
+    if prepared:
+        assert len(workspace_locks) == 1
+
+
+def test_prepared_promotion_rechecks_edition_after_candidate_read(operations, monkeypatch):
+    ops, _, _, candidate = operations
+    installed_promotion(ops, candidate)
+    navigation = ops.store._navigation_projection()
+    navigation.rebuild(ops.store)
+    read_candidates = type(navigation).workspace_promotion_candidates
+
+    def replace_selected_edition(projection, publisher_ref):
+        candidates = read_candidates(projection, publisher_ref)
+        assert candidates == ('example',)
+        selected = ops.store.get_runtime_selection('desktop', 'example')
+        ops.store.save_runtime_selection(replace(selected, source='local_trial',
+            runtime_root_ref=f'trial:{candidate.candidate_id}', revision=selected.revision + 1),
+            expected_revision=selected.revision)
+        return candidates
+
+    monkeypatch.setattr(type(navigation), 'workspace_promotion_candidates', replace_selected_edition)
+    assert reconcile_completed_workspace_promotions(ops.owner) == []
+    assert ops.store.get_runtime_selection('desktop', 'example').source == 'local_trial'
+    assert 'stable' not in ops.store.get_channels('example')['channels']
 
 
 def test_completed_publication_supersedes_older_unknown_operation_for_another_release(operations):

@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
 import json
 from types import SimpleNamespace
 
+import pytest
 from click import unstyle
 from typer.testing import CliRunner
 
 from adaos.apps.cli.commands import dev_project
+
+
+def test_registry_rebuild_reports_superseded_source_scan_as_incomplete(monkeypatch):
+    outcome = {"status": "superseded", "reason": "project_registry_sources_changed", "indexed": 0}
+    monkeypatch.setattr(dev_project.compositions, "rebuild_registry_projection", lambda: outcome)
+    result = CliRunner().invoke(dev_project.app, ["registry-rebuild", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.output) == outcome
 
 
 def test_application_registry_cli_repairs_observations_without_reexecuting_owner_effects(tmp_path, monkeypatch):
@@ -45,6 +55,352 @@ def test_candidate_runtime_cannot_repair_shared_application_registry(monkeypatch
     result = CliRunner().invoke(dev_project.app, ["registry-recover", "--json"])
     assert result.exit_code != 0
     assert "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-discard-snapshot", "--epoch-id", "apreg.epoch.test", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-recover", "--project-id", "target", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+    result = CliRunner().invoke(dev_project.app, ["registry-recover", "--application-id", "target",
+                                                "--application-fact", "installation", "--json"])
+    assert result.exit_code != 0 and "Shared Application repair denied" in result.output
+
+
+def test_registry_recovers_only_the_addressed_native_release_projection(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection, NavigationProjectionUnavailable
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, release
+
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    registry = ApplicationRegistryProjection(state)
+    nav = registry.navigation
+    nav.rebuild(store)
+    target = store.save_application(application("target"), expected_revision=0)
+    other = store.save_application(application("other"), expected_revision=0)
+    wanted = store.put_release(release(target))
+    untouched = store.put_release(release(other))
+    target_ref = (wanted.application_id, wanted.release_digest)
+    other_ref = (untouched.application_id, untouched.release_digest)
+    native = store._release_path(*target_ref)
+    original = native.read_bytes()
+    expected = nav.release_interface(*target_ref, current_source=True)
+    neighboring = nav.release_interface(*other_ref, current_source=True)
+    with registry._connect() as con:
+        con.execute("""UPDATE application_release_interface SET payload_json='{}'
+                       WHERE application_id=? AND release_digest=?""", target_ref)
+    with pytest.raises(NavigationProjectionUnavailable, match="invalid_prepared_interface"):
+        nav.release_interface(*target_ref, current_source=True)
+
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(ApplicationNavigationProjection, "rebuild",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+    monkeypatch.setattr(ApplicationStore, "list_releases",
+                        lambda *_, **__: pytest.fail("addressed recovery opened release history"))
+    runner = CliRunner()
+    arguments = ["registry-recover", "--application-id", wanted.application_id,
+                 "--release-digest", wanted.release_digest, "--json"]
+    repaired = runner.invoke(dev_project.app, arguments)
+    assert repaired.exit_code == 0, repaired.output
+    assert json.loads(repaired.output) == {"status": "recovered", "application_id": wanted.application_id,
+                                         "release_digest": wanted.release_digest, "changed": True}
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+    assert nav.release_interface(*other_ref, current_source=True) == neighboring
+    assert native.read_bytes() == original
+
+    again = runner.invoke(dev_project.app, arguments)
+    assert again.exit_code == 0 and json.loads(again.output)["changed"] is False
+    diagnostics = ["registry-diagnostics", *arguments[1:]]
+    current = runner.invoke(dev_project.app, diagnostics)
+    assert current.exit_code == 0, current.output
+    observed = json.loads(current.output)
+    binding = {"source_bytes_digest": "sha256:" + hashlib.sha256(original).hexdigest(),
+               "source_record_digest": expected["source_record_digest"],
+               "descriptor_digest": expected["descriptor_digest"],
+               "permission_profile_digest": wanted.permission_profile_digest}
+    assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
+    assert observed["source"]["permission_profile_digest"] == binding["permission_profile_digest"]
+
+    source_id = nav.release_validation_source(*target_ref).source_id
+    with registry._connect() as con:
+        con.execute("DELETE FROM validation_report WHERE source_id=?", (source_id,))
+        con.execute("DELETE FROM projection_source WHERE source_id=?", (source_id,))
+    legacy = runner.invoke(dev_project.app, arguments)
+    assert legacy.exit_code == 0 and json.loads(legacy.output)["changed"] is True
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+
+    invalid_payload = json.loads(original)
+    invalid_payload["permission_profile_digest"] = "sha256:" + "f" * 64
+    invalid_payload["acceptance_evidence"][0]["note"] = "private release source text"
+    invalid_bytes = json.dumps(invalid_payload).encode()
+    native.write_bytes(invalid_bytes)
+    stale = runner.invoke(dev_project.app, diagnostics)
+    assert stale.exit_code == 0, stale.output
+    assert "private release source text" not in stale.output
+    observed = json.loads(stale.output)
+    assert observed["source"]["status"] == "invalid"
+    assert observed["projection"]["validation_status"] == "valid"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    assert nav.release_interface(*target_ref, current_source=True) is None
+    with pytest.raises(ValueError, match="permission_profile_digest mismatch"):
+        store.get_release_access_declarations(*target_ref, verify_release_record=True)
+
+    refused = runner.invoke(dev_project.app, arguments)
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == "application_release_source_invalid"
+    assert native.read_bytes() == invalid_bytes
+    rejected = runner.invoke(dev_project.app, diagnostics)
+    observed = json.loads(rejected.output)
+    assert observed["projection"]["validation_status"] == "invalid"
+    assert observed["projection"]["checked_digest"] == "sha256:" + hashlib.sha256(invalid_bytes).hexdigest()
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    refused = runner.invoke(dev_project.app, arguments)
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == "application_release_source_invalid"
+    with registry._connect() as con:
+        assert con.execute("SELECT count(*) FROM validation_report WHERE source_id=? AND status='invalid'",
+                           (source_id,)).fetchone()[0] == 1
+
+    native.unlink()
+    missing = runner.invoke(dev_project.app, arguments)
+    assert missing.exit_code == 1 and json.loads(missing.output)["reason"] == "application_release_source_unavailable"
+    observed = json.loads(runner.invoke(dev_project.app, diagnostics).output)
+    assert observed["source"]["status"] == observed["projection"]["validation_status"] == "missing"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "stale", **binding}
+    native.write_bytes(original)
+    restored = runner.invoke(dev_project.app, arguments)
+    assert restored.exit_code == 0 and json.loads(restored.output)["changed"] is True
+    observed = json.loads(runner.invoke(dev_project.app, diagnostics).output)
+    assert observed["source"]["status"] == "valid"
+    assert observed["projection"]["last_known_good_binding"] == {"status": "current", **binding}
+    assert nav.release_interface(*target_ref, current_source=True) == expected
+    assert nav.release_interface(*other_ref, current_source=True) == neighboring
+
+
+@pytest.mark.parametrize("fact", ["definition", "installation"])
+def test_registry_retains_validation_for_a_single_interrupted_current_record(tmp_path, monkeypatch, fact):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+    from adaos.services.applications.registry_source_validation import ApplicationRecordFact
+    from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+    from test_application_registry_navigation import application, installation, release
+
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    registry = ApplicationRegistryProjection(state)
+    nav = registry.navigation
+    nav.rebuild(store)
+    app = store.save_application(application("target"), expected_revision=0)
+    neighbor = store.save_application(application("neighbor"), expected_revision=0)
+    stable = store.put_release(release(app))
+    update = store.put_release(release(app, version="1.1.0"))
+    store.save_installation(installation(stable), expected_revision=0)
+    neighboring = store.put_release(release(neighbor, presentation="neighbor_screen"))
+    store.save_installation(installation(neighboring), expected_revision=0)
+    kind = ApplicationRecordFact(fact)
+    source = nav.current_record_validation_source(app.application_id, kind)
+    neighbor_source = nav.current_record_validation_source(neighbor.application_id, kind)
+    neighbor_bytes = neighbor_source.path.read_bytes()
+    neighbor_report = nav.observe_source_validation(neighbor_source, "sha256:" + hashlib.sha256(neighbor_bytes).hexdigest())
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state)))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    runner = CliRunner()
+    identity = ["--application-id", app.application_id, "--application-fact", fact, "--json"]
+
+    initial = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    assert initial.exit_code == 0, initial.output
+    first = json.loads(initial.output)["projection"]["last_known_good_binding"]
+    assert first["status"] == "current" and first["revision"] == 1
+    if kind == ApplicationRecordFact.INSTALLATION:
+        assert first["installed_release_digest"] == stable.release_digest
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(ApplicationNavigationProjection, f"finish_{fact}", lambda *_: False)
+        if kind == ApplicationRecordFact.DEFINITION:
+            store.save_application(replace(app, revision=2, display={"title": "Updated"}), expected_revision=1)
+        else:
+            store.save_installation(installation(update, revision=2), expected_revision=1)
+    committed = source.path.read_bytes()
+    invalid = json.loads(committed)
+    invalid["application_id"] = "wrong-owner"
+    invalid_bytes = json.dumps(invalid).encode()
+    source.path.write_bytes(invalid_bytes)
+    read_native = store.get_application if kind == ApplicationRecordFact.DEFINITION else store.get_installation
+    with pytest.raises(ApplicationStoreError, match="path identity mismatch"):
+        read_native(app.application_id)
+    with monkeypatch.context() as addressed:
+        addressed.setattr(ApplicationNavigationProjection, "rebuild",
+                          lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+        refused = runner.invoke(dev_project.app, ["registry-recover", *identity])
+    assert refused.exit_code == 1 and json.loads(refused.output)["reason"] == f"application_{fact}_source_invalid"
+    assert nav.recover_pending(store, older_than_seconds=0)["pending"] == 1
+    stale = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    assert stale.exit_code == 0 and "wrong-owner" not in stale.output
+    rejected = json.loads(stale.output)
+    assert rejected["projection"]["validation_status"] == rejected["source"]["status"] == "invalid"
+    assert rejected["projection"]["checked_digest"] == "sha256:" + hashlib.sha256(invalid_bytes).hexdigest()
+    assert rejected["projection"]["last_known_good_binding"] == {**first, "status": "stale"}
+    assert source.path.read_bytes() == invalid_bytes
+
+    source.path.write_bytes(committed)
+    if kind == ApplicationRecordFact.DEFINITION:
+        assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    else:
+        registry.start_epoch(runtime_instance_id="after-interrupted-installation")
+        assert nav.rebuild(store)["status"] == "ready"
+        assert nav.diagnostics()["pending_intents"] == 0
+    restored = runner.invoke(dev_project.app, ["registry-diagnostics", *identity])
+    second = json.loads(restored.output)["projection"]["last_known_good_binding"]
+    assert second["status"] == "current" and second["revision"] == 2
+    assert second["source_bytes_digest"] == "sha256:" + hashlib.sha256(committed).hexdigest()
+    if kind == ApplicationRecordFact.INSTALLATION:
+        assert second["installed_release_digest"] == update.release_digest
+    assert read_native(app.application_id).revision == 2
+    with registry._connect() as con:
+        con.execute("DELETE FROM validation_report WHERE source_id=?", (source.source_id,))
+        con.execute("DELETE FROM projection_source WHERE source_id=?", (source.source_id,))
+    with monkeypatch.context() as addressed:
+        addressed.setattr(ApplicationNavigationProjection, "rebuild",
+                          lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+        backfilled = runner.invoke(dev_project.app, ["registry-recover", *identity])
+    assert backfilled.exit_code == 0 and json.loads(backfilled.output)["status"] == "recovered"
+    assert nav.observe_source_validation(source, second["source_bytes_digest"])["last_known_good_binding"] == second
+    assert source.path.read_bytes() == committed
+    assert neighbor_source.path.read_bytes() == neighbor_bytes
+    assert nav.observe_source_validation(neighbor_source, neighbor_report["checked_digest"]) == neighbor_report
+
+
+def test_registry_recover_clears_quarantine_for_only_the_corrected_dev_source(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    state, projects = tmp_path / "state", tmp_path / "projects"
+    registry = ApplicationRegistryProjection(state)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state))
+    target = _project("target", "scenario:target")
+    _write_project(projects, target)
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    manifest = projects / "target" / "project.yaml"
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    assert _rebuild(registry, projects)["invalid"] == 1
+    unrelated = registry.get_development_project("unrelated")
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(dev_project.compositions, "require_ctx", lambda _: ctx)
+    monkeypatch.setattr(dev_project.compositions, "_root_parent", lambda: projects)
+    monkeypatch.setattr(ApplicationRegistryProjection, "rebuild_development_projects",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+
+    arguments = ["registry-recover", "--project-id", "target", "--json"]
+    runner = CliRunner()
+    rejected = runner.invoke(dev_project.app, arguments)
+    assert rejected.exit_code == 1 and json.loads(rejected.output)["status"] == "rejected"
+    assert registry.get_development_project("target") is None
+
+    _write_project(projects, target)
+    recovered = runner.invoke(dev_project.app, arguments)
+    assert recovered.exit_code == 0, recovered.output
+    outcome = json.loads(recovered.output)
+    assert outcome["status"] == "recovered" and outcome["project_ref"] == "project:target"
+    assert outcome["observation"]["source"]["status"] == "valid"
+    assert outcome["observation"]["projection"]["status"] == "current"
+    assert registry.get_development_project("target")["primary_ref"] == "scenario:target"
+    assert registry.get_development_project("unrelated") == unrelated
+
+
+def test_registry_recovers_only_the_addressed_workspace_manifest(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.project_install import _parse_workspace_project
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    state, workspace, dev = tmp_path / "state", tmp_path / "workspace", tmp_path / "dev"
+    projects = workspace / "projects"
+    registry = ApplicationRegistryProjection(state)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state, workspace_dir=lambda: workspace))
+    target = _project("target", "scenario:workspace_target")
+    _write_project(dev, _project("target", "scenario:dev_target"))
+    _rebuild(registry, dev)
+    _write_project(projects, target)
+    _write_project(projects, _project("unrelated", "scenario:unrelated"))
+    manifest = projects / "target" / "project.yaml"
+    good_manifest = manifest.read_bytes()
+    manifest.write_text("id: [unterminated\n", encoding="utf-8")
+    schema = dev_project.compositions._schema_path().read_bytes()
+    assert registry.rebuild_workspace_projects(projects, parser=_parse_workspace_project, schema_bytes=schema)["invalid"] == 1
+    unrelated = registry.workspace_projects_by_ids(("unrelated",))
+    dev_target = registry.get_development_project("target")
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(dev_project.compositions, "require_ctx", lambda _: ctx)
+    monkeypatch.setattr(ApplicationRegistryProjection, "rebuild_workspace_projects",
+                        lambda *_, **__: pytest.fail("addressed recovery entered the global rebuild"))
+    arguments = ["--project-id", "target", "--workspace", "--json"]
+    runner = CliRunner()
+
+    initial = runner.invoke(dev_project.app, ["registry-diagnostics", *arguments])
+    assert initial.exit_code == 0, initial.output
+    assert json.loads(initial.output)["source"]["status"] == "invalid"
+    assert json.loads(initial.output)["projection"]["status"] == "current"
+    wrong_identity = good_manifest.replace(b"id: target", b"id: unrelated", 1)
+    assert wrong_identity != good_manifest
+    manifest.write_bytes(wrong_identity)
+    diagnosed = runner.invoke(dev_project.app, ["registry-diagnostics", *arguments])
+    assert diagnosed.exit_code == 0, diagnosed.output
+    assert json.loads(diagnosed.output)["source"]["status"] == "invalid"
+    rejected = runner.invoke(dev_project.app, ["registry-recover", *arguments])
+    assert rejected.exit_code == 1 and json.loads(rejected.output)["status"] == "rejected"
+
+    manifest.write_bytes(good_manifest)
+    (manifest.parent / "README.md").write_text("# Current Workspace source\n", encoding="utf-8")
+    recovered = runner.invoke(dev_project.app, ["registry-recover", *arguments])
+    assert recovered.exit_code == 0, recovered.output
+    observation = json.loads(recovered.output)["observation"]
+    assert observation["source"]["status"] == "valid" and observation["projection"]["status"] == "current"
+    [indexed] = registry.workspace_projects_by_ids(("target",))
+    assert indexed["readme"] == "# Current Workspace source\n"
+    assert indexed["primary_ref"] == "scenario:workspace_target"
+    assert registry.workspace_projects_by_ids(("unrelated",)) == unrelated
+    assert registry.get_development_project("target") == dev_target
+
+
+@pytest.mark.parametrize("verify_snapshot", (True, False))
+def test_registry_cli_discards_only_the_addressed_closed_snapshot(tmp_path, monkeypatch, verify_snapshot):
+    from adaos.services import runtime_identity
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    registry = ApplicationRegistryProjection(tmp_path)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(dev_project, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    epoch = registry.start_epoch(runtime_instance_id="runtime.previous")
+    epoch_id = epoch["epoch_id"]
+    runner = CliRunner()
+
+    def discard(target):
+        response = runner.invoke(dev_project.app, ["registry-discard-snapshot", "--epoch-id", target, "--json"])
+        return response.exit_code, json.loads(response.output)
+
+    code, denied = discard(epoch_id)
+    assert code == 1 and denied["reason"] == "projection_epoch_open"
+    seal = registry.seal_epoch(epoch_id, verify_snapshot=verify_snapshot)
+    prior = registry.snapshot_trust_state(for_startup=True)
+    code, denied = discard("apreg.epoch.other")
+    assert code == 1 and denied["reason"] == "projection_epoch_changed"
+    assert registry.latest_epoch() == seal
+
+    code, discarded = discard(epoch_id)
+    assert code == 0 and discarded["status"] == "discarded" and discarded["changed"] is True
+    assert registry.latest_epoch()["projection_digest"] == seal["projection_digest"]
+    assert registry.snapshot_trust_state(for_startup=True)["reason"] == "discarded_by_operator"
+    code, retried = discard(epoch_id)
+    assert code == 0 and retried == {**discarded, "changed": False}
+
+    committed = {}
+    registry.start_epoch(runtime_instance_id="runtime.next", previous_snapshot_trust=prior, startup_trust_sink=committed)
+    assert committed["trusted_snapshot"] is False and committed["reason"] == "discarded_by_operator"
+    assert registry.runtime_start_snapshot_trust_state()["projection_status"] == "untrusted_rebuild"
+    assert registry.navigation.interactive_navigation_readiness(require_prepared=True) == "preparing"
 
 
 def test_registry_cli_exposes_separate_placement_observation_repair(tmp_path, monkeypatch):
@@ -137,6 +493,19 @@ def test_dev_project_registry_diagnostics_outputs_projection_payload(monkeypatch
     assert result.exit_code == 0, result.output
     assert '"projection_status": "ready"' in result.output
     assert '"trusted_snapshot": true' in result.output
+
+
+def test_dev_project_registry_diagnostics_can_observe_one_project_without_global_diagnostics(monkeypatch) -> None:
+    def unexpected():
+        pytest.fail("exact source diagnostics enumerated the registry")
+
+    observation = {"project_ref": "project:kanban", "source": {"status": "invalid"}, "projection": {"status": "stale"}}
+    monkeypatch.setattr(dev_project, "_registry_diagnostics", unexpected)
+    monkeypatch.setattr(dev_project.compositions, "inspect_registry_project_source",
+                        lambda target, *, workspace: observation if target == "kanban" and not workspace else pytest.fail(target))
+    result = CliRunner().invoke(dev_project.app, ["registry-diagnostics", "--project-id", "kanban", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == observation
 
 
 def test_dev_project_create_can_adopt_existing_primary_component(monkeypatch) -> None:

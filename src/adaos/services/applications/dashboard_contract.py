@@ -88,6 +88,10 @@ def dashboard_schema():
         "groups": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
             "id": {"enum": ["private", "public"]}, "position_ids": {"type": "array", "items": {"type": "string"}}},
             "required": ["id", "position_ids"], "additionalProperties": False}},
-        "operation": {"type": ["object", "null"]}, "read_only": {"const": True}},
+        "operation": {"type": ["object", "null"]},
+        "operation_observation": {"type": "object", "properties": {
+            "status": {"const": "preparing"}, "reason": {"const": "operation_profile_unprepared"}},
+            "required": ["status", "reason"], "additionalProperties": False},
+        "read_only": {"const": True}},
         "required": ["schema", "application_id", "revision", "publisher_local", "positions", "groups", "read_only"],
         "additionalProperties": True}

@@ -14,7 +14,7 @@ from adaos.services.builder.semantic_prototype import compile_semantic_prototype
 from adaos.services.builder.semantic_ui import _operation_root
 from adaos.services.builder.workflow import BuilderWorkflowError
 from test_builder_semantic_graph import make_graph_project
-from test_builder_semantic_label_requests import native_label_builder as _native_label_builder  # noqa: F401
+from test_builder_semantic_label_requests import explicit_prototype_execution, native_label_builder as _native_label_builder  # noqa: F401
 
 
 @pytest.fixture
@@ -231,7 +231,7 @@ def test_native_column_move_obeys_the_selected_project_conversation_guard(_nativ
         raise AssertionError('target mismatch must stop before binding lookup or source mutation')
     monkeypatch.setattr(module, '_resolve_builder_context_for_turn', forbidden)
     before = (root / 'semantic.webui.json').read_bytes()
-    result = module.chat(text='Move column "State" before "Name" in view "Records" in English', _meta={
+    result = explicit_prototype_execution(module, text='Move column "State" before "Name" in view "Records" in English', _meta={
         'builder_selected_target': {'object_type': 'scenario', 'object_id': 'semantic_labels'},
         'thread_id': 'prompt-project:scenario:another-project'})
     assert result['status'] == 'builder_target_mismatch'

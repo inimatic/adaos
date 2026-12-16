@@ -90,13 +90,13 @@ def finish_generation_failure(*, journal_dir, request_id: str, outcome: str,
 
 def generation_publication_projection(*, publication_ref: str) -> dict[str, Any]:
     """Read canonical accepted UI/meaning for delivery without source recompile."""
-    from adaos.sdk import access
+    from adaos.sdk.core.authoring import _require_authoring_access
     from adaos.sdk.builder.workflow import _service
     from adaos.services.builder.generation_authoring import (
         generation_publication_projection as project,
     )
 
-    access.require('applications.develop')
+    _require_authoring_access(effect="observe")
     return project(_service(), publication_ref=publication_ref)
 
 
@@ -265,17 +265,33 @@ def candidate_status(
     *,
     webspace_id: str,
     timeout_seconds: float = 30.0,
+    execution_adapter: str | None = None,
 ) -> dict[str, Any]:
-    """Read one Prototype candidate through the public SDK contract."""
+    """Read a Prototype session using the adapter in its submission receipt.
+
+    Existing callers without a receipt retain their compatibility route.
+    Explicit installed observations never fall back to mutable DEV.
+    """
 
     from adaos.services.builder.prototype_requests import candidate_status as status
-
     from adaos.services.agent_context import get_ctx
-    # Trial sessions belong to the sealed runtime that admitted the request.
-    # Polling must not resolve a same-named mutable DEV skill instead.
-    if getattr(get_ctx(), "authority_context", None) is not None:
-        global _WORKSPACE_PORT
-        from adaos.adapters.builder.legacy_dev_skill import WorkspaceSkillPrototypeExecution
+    from adaos.adapters.builder.legacy_dev_skill import (
+        WorkspaceSkillPrototypeExecution, PersonalChatGPTPrototypeExecution,
+    )
+
+    global _WORKSPACE_PORT, _PERSONAL_PORT
+    sealed = getattr(get_ctx(), "authority_context", None) is not None
+    if execution_adapter not in {
+        None, "legacy_dev_skill.v1", "workspace_skill.v1", "personal_chatgpt_prototype.v1",
+    }:
+        raise ValueError("Unknown Prototype execution adapter")
+    if sealed and execution_adapter == "legacy_dev_skill.v1":
+        raise ValueError("Sealed Prototype sessions cannot be observed through mutable DEV")
+    if execution_adapter == "personal_chatgpt_prototype.v1":
+        if _PERSONAL_PORT is None:
+            _PERSONAL_PORT = PersonalChatGPTPrototypeExecution()
+        port = _PERSONAL_PORT
+    elif sealed or execution_adapter == "workspace_skill.v1":
         if _WORKSPACE_PORT is None:
             _WORKSPACE_PORT = WorkspaceSkillPrototypeExecution()
         port = _WORKSPACE_PORT
@@ -289,19 +305,49 @@ def candidate_status(
     )
 
 
-def add_reference(*, project_ref: str, name: str, media_type: str, text: str) -> dict[str, Any]:
+def add_reference(*, project_ref: str, name: str, media_type: str, text: str,
+                  selected_variant: str | None = None, source_reference: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Retain an explicit text/HTML design reference; never execute or fetch it."""
     from adaos.sdk import access
     access.require('applications.develop')
     access.require('workspace.write')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
-    return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type, text=text)
+    return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type,
+                                          text=text, selected_variant=selected_variant, source_reference=source_reference)
+
+
+def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en') -> dict[str, Any]:
+    """Export a design task for the owner's current, exact Prototype."""
+    from adaos.sdk import access
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.builder.design_handoff import retain_task
+
+    _require_authoring_access(effect='mutate')
+    access.require('applications.develop')
+    access.require('workspace.read')
+    access.require('workspace.write')
+    state = _generation_workflow().describe('scenario', scenario_id, include_inspection=False)
+    return retain_task(state, statement=statement, locale=locale)
+
+
+def validate_design_handoff(scenario_id: str, *, task: Mapping[str, Any],
+                            reference: Mapping[str, Any]) -> dict[str, Any]:
+    """Check the exact task base and retained project design before execution."""
+    from adaos.sdk import access
+    from adaos.services.builder.design_handoff import resolve_task
+
+    access.require('workspace.read')
+    state = _generation_workflow().describe('scenario', scenario_id, include_inspection=False)
+    verified = resolve_task(task, state)
+    result = reference_context(project_ref=verified['project_ref'], receipts=[reference])
+    return {**verified, 'reference': result[0]['receipt']}
 
 
 def reference_context(*, project_ref: str, receipts: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Verify exact project ownership and content before adding model input."""
     from adaos.sdk import access
-    access.require('applications.develop')
+    from adaos.sdk.core.authoring import _require_authoring_access
+    _require_authoring_access(effect="observe")
     access.require('workspace.read')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().resolve(project_ref=project_ref, receipts=receipts)

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
+import re
 from typing import Any
 
+from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
+
+
+ROUTED_MEMBER_CREDENTIAL_HEADER = "x-adaos-member-credential"
 
 def _headers(headers: Any) -> dict[str, Any]:
     if not isinstance(headers, dict):
@@ -34,6 +40,28 @@ def _owner_route(headers: dict[str, Any]) -> bool:
     return (authenticated is None and principal is None) or (
         authenticated == "1" and principal == "verified"
     )
+
+
+def local_member_link_headers(headers: dict[str, Any], *, token_local: str | None) -> dict[str, str]:
+    credential = headers.get(ROUTED_MEMBER_CREDENTIAL_HEADER)
+    if (not token_local or headers.get("x-adaos-route-authenticated") != "1"
+            or headers.get("x-adaos-route-principal") != "verified"
+            or not isinstance(credential, str)
+            or not re.fullmatch(re.escape(MEMBER_LINK_BEARER_PREFIX) + r"[A-Za-z0-9_-]{43}", credential)):
+        raise ValueError("invalid_member_route")
+    return {"Authorization": f"Bearer {credential}", "X-AdaOS-Token": token_local, "X-AdaOS-Route": "root-routed",
+            "X-AdaOS-Route-Authenticated": "1", "X-AdaOS-Route-Principal": "verified"}
+
+
+def is_authenticated_root_loopback(connection: Any, token_local: str | None) -> bool:
+    """Recognize the authenticated inner hop from the Root route bridge."""
+    client = connection.client
+    headers = connection.headers
+    return bool(client and client.host in {"127.0.0.1", "::1"} and token_local
+                and headers.get("x-adaos-route") == "root-routed"
+                and headers.get("x-adaos-route-authenticated") == "1"
+                and headers.get("x-adaos-route-principal") == "verified"
+                and hmac.compare_digest(headers.get("x-adaos-token", "").encode("utf-8"), token_local.encode("utf-8")))
 
 
 def local_http_headers(headers: Any, *, token_local: str | None, zone_id: str = "") -> dict[str, str]:

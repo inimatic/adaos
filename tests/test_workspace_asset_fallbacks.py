@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -454,6 +455,7 @@ def test_collect_skill_decls_materializes_catalog_from_active_runtime_slot(
 
 
 def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(tmp_path, monkeypatch):
+    from adaos.services.scenario.webspace_components import skill_catalog
     from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
 
     runtime_base = tmp_path / "runtime"
@@ -466,12 +468,18 @@ def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(t
     monkeypatch.setattr(webspace_runtime_module, "get_local_skill_capacity",
                         lambda: [{"name": "provider", "active": True}])
     monkeypatch.setattr(webspace_runtime_module, "_skill_decls_cache_ttl_s", lambda: 60.0)
+    clock = [1.0]
+    monkeypatch.setattr(skill_catalog, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], perf_counter=skill_catalog.time.perf_counter,
+    ))
     runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
         base_dir=runtime_base, repo_root=tmp_path / "repo",
     )))
     versions, slots = [], []
+    reads = []
     original_version = SkillRuntimeEnvironment.resolve_active_version
     original_slot = SkillRuntimeEnvironment.read_active_slot
+    original_read = Path.read_bytes
 
     def version(self):
         versions.append(self.skill_name)
@@ -481,8 +489,14 @@ def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(t
         slots.append(self.skill_name)
         return original_slot(self, number)
 
+    def read(path):
+        if path.name == "webui.json":
+            reads.append(path)
+        return original_read(path)
+
     monkeypatch.setattr(SkillRuntimeEnvironment, "resolve_active_version", version)
     monkeypatch.setattr(SkillRuntimeEnvironment, "read_active_slot", slot)
+    monkeypatch.setattr(Path, "read_bytes", read)
     def collect():
         versions.clear(); slots.clear()
         result = runtime._collect_skill_decls("workspace", include_remote=False, include_component_updates=False)
@@ -491,7 +505,12 @@ def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(t
 
     first = collect()
     assert first["web_desktop_skill"]["runtime_slot"] == "A"
+    assert len(reads) == 2
+    reads.clear()
+    clock[0] += 61.0
     assert collect() == first
+    assert not reads
+    assert "local_sources" not in runtime._last_skill_catalog_timings_ms
     _write_active_skill_runtime(skills_root, "web_desktop_skill",
                                webui={"apps": [{"id": "desktop.b"}]}, slot="B")
     # No TTL expiry or synthetic invalidation needed to detect a different
@@ -500,6 +519,42 @@ def test_skill_catalog_observes_each_current_slot_once_and_fences_desktop_slot(t
     assert changed["provider"] == first["provider"]
     assert changed["web_desktop_skill"]["runtime_slot"] == "B"
     assert changed["web_desktop_skill"]["apps"][0]["id"] == "desktop.b"
+
+
+def test_member_catalog_change_refreshes_members_without_reloading_local_ui(tmp_path, monkeypatch):
+    from adaos.services.scenario.webspace_components.container import WebspaceRuntimeContainer
+
+    runtime_base = tmp_path / "runtime"
+    for name in ("provider", "web_desktop_skill"):
+        _write_active_skill_runtime(runtime_base / "workspace" / "skills", name,
+                                    webui={"apps": [{"id": name}]})
+    monkeypatch.setattr(webspace_runtime_module, "_RUNTIME", WebspaceRuntimeContainer.create_default())
+    monkeypatch.setattr(webspace_runtime_module, "_local_node_id", lambda: "fixture")
+    monkeypatch.setattr(webspace_runtime_module, "get_local_skill_capacity", lambda: [{"name": "provider"}])
+    monkeypatch.setattr(webspace_runtime_module, "_member_snapshot_rebuild_targets", lambda: ["desktop"])
+    monkeypatch.setattr(webspace_runtime_module, "_member_snapshot_desktop_material_fingerprint", lambda _node: "member-v2")
+    monkeypatch.setattr(webspace_runtime_module, "_schedule_member_snapshot_rebuild", lambda **_kwargs: None)
+    runtime = WebspaceScenarioRuntime(SimpleNamespace(paths=_PathsStub(
+        base_dir=runtime_base, repo_root=tmp_path / "repo",
+    )))
+    observed_members = []
+
+    def collect_members():
+        observed_members.append(f"member-{len(observed_members) + 1}")
+        return [{"skill": observed_members[-1]}]
+
+    monkeypatch.setattr(runtime, "_collect_remote_skill_decls", collect_members)
+    first = runtime._collect_skill_decls("workspace", include_component_updates=False)
+    assert [entry["skill"] for entry in first] == ["provider", "web_desktop_skill", "member-1"]
+    assert runtime._collect_skill_decls("workspace", include_component_updates=False) == first
+    assert observed_members == ["member-1"]
+
+    asyncio.run(webspace_runtime_module._on_subnet_member_snapshot_changed({"node_id": "member"}))
+
+    second = runtime._collect_skill_decls("workspace", include_component_updates=False)
+    assert second[:-1] == first[:-1]
+    assert second[-1]["skill"] == "member-2"
+    assert "local_sources" not in runtime._last_skill_catalog_timings_ms
 
 
 def test_skill_declarations_cannot_republish_a_pre_invalidation_generation():

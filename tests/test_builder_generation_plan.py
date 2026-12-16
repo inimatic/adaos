@@ -117,6 +117,47 @@ def test_schema_and_task_inventory_must_agree_without_legacy_aliases():
         admit_generation_input(messages, model='exact', text=text, transport='root')
 
 
+@pytest.mark.parametrize('change', [None, 'replace', 'omit'])
+def test_generation_keeps_the_selected_design_reference_without_changing_the_brief(change, tmp_path):
+    from adaos.sdk.builder import prototype
+    from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
+    from adaos.services.builder_context import digest
+
+    intent, task, proposal = prepared()
+    task, brief = admit_interpretation(task, proposal, intent)
+    store = BuilderReferenceArtifacts(state_dir=tmp_path)
+    artifact = store.add(project_ref='scenario:review', name='decision.html',
+                         media_type='text/html', text='<h1>Review a result</h1>')
+    references = store.resolve(project_ref='scenario:review', receipts=[artifact])
+    plan = compile_generation_plan(task, model='exact', transport='personal',
+                                   reference_artifacts_digest=digest(references))
+    request = {
+        'instruction': intent['statement'], 'task_spec_ref': task['task_spec_id'],
+        'generation_plan_ref': plan['generation_plan_id'],
+        'prototype_brief': prototype.model_context(brief, compact=True),
+        'reference_artifacts': copy.deepcopy(references),
+    }
+    if change == 'replace':
+        request['reference_artifacts'][0]['text'] = '<p>A different design</p>'
+    elif change == 'omit':
+        del request['reference_artifacts']
+    messages = [
+        {'role': 'user', 'content': json.dumps({'stable_builder_context': {
+            'semantic_invariants': prototype.semantic_generation_guidance()}})},
+        {'role': 'user', 'content': json.dumps({'builder_request': request})},
+    ]
+    output = {'format': {'type': 'json_schema', 'strict': True, 'schema':
+        prototype.semantic_provider_contract(version='v2', brief=brief)}}
+    if change:
+        with pytest.raises(GenerationInputRejected, match='context.design_reference_conflict'):
+            admit_generation_input(messages, model='exact', text=output, transport='personal', plan=plan)
+    else:
+        admission = admit_generation_input(messages, model='exact', text=output, transport='personal', plan=plan)
+        assert admission['reference_artifacts_digest'] == digest(references)
+        assert plan['brief_digest'] == brief['digest']
+        assert references[0]['execution'] == 'never'
+
+
 def test_wire_receipt_tracks_actual_units_without_copying_credentials():
     receipt = context_receipt([{'role': 'system', 'content': 'policy'},
         {'role': 'user', 'content': json.dumps({'builder_request': {'instruction': 'show'}})}],

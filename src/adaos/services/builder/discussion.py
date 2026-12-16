@@ -138,11 +138,19 @@ def plan_requirements(items):
     return [{key: item[key] for key in REQUIREMENT} for item in items if item["state"] == "agreed"]
 
 
-def prototype_execution_brief(items, locale):
+def prototype_execution_brief(items, locale, *, create_first=False):
     """Derive the executable instruction, not another set of requirements."""
-    lines = ["Доработай существующий прототип по утверждённым условиям. Сохрани остальное поведение."
-             if locale == "ru" else
-             "Revise the existing prototype against the approved checks. Preserve other behavior."]
+    if create_first:
+        introduction = ("Создай первый интерактивный прототип по согласованным условиям. "
+                        "Выбери компоновку по пользовательскому сценарию."
+                        if locale == "ru" else
+                        "Create the first interactive prototype against the approved checks. "
+                        "Choose the layout based on the user workflow.")
+    else:
+        introduction = ("Доработай существующий прототип по утверждённым условиям. Сохрани остальное поведение."
+                        if locale == "ru" else
+                        "Revise the existing prototype against the approved checks. Preserve other behavior.")
+    lines = [introduction]
     for item in items:
         if item["lane"] == "prototype":
             lines.extend([item["title"], *("- " + criterion for criterion in item["acceptance_criteria"])])
@@ -188,8 +196,8 @@ def is_reviewed_prototype_intake_replay(workflow, metadata):
                 or not sources - {response} <= set(plan.get("source_message_ids") or [])):
             return False
         issues = plan.get("issues") or []
-        return any(request == _legacy_intake_summary(prototype_execution_brief(issues, locale))
-                   for locale in ("ru", "en"))
+        return any(request == _legacy_intake_summary(prototype_execution_brief(issues, locale, create_first=create_first))
+                   for locale in ("ru", "en") for create_first in (False, True))
     return False
 
 

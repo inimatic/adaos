@@ -5,6 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from adaos.sdk.core.authoring import _authoring_context
+
+
+_TRIAL_PREPARATION_ACTIONS = frozenset({
+    "candidate_preparation_started",
+    "candidate_prepared",
+    "candidate_preparation_failed",
+    "candidate_preparation_unknown",
+})
+
 
 def _service():
     from adaos.services.builder.workflow import BuilderWorkflowService
@@ -14,6 +24,26 @@ def _service():
 
 def get_state(object_type: str, object_id: str) -> dict[str, Any]:
     return dict(_service().describe(object_type, object_id))
+
+
+def get_workbench_state(
+    object_type: str, object_id: str, *, source_webspace_id: str | None = None
+) -> dict[str, Any]:
+    """Use one governed workflow read for current work and its Preview data."""
+    state = _service().describe(object_type, object_id, include_inspection=False)
+    if object_type == "scenario" and source_webspace_id:
+        from adaos.services.builder.preview_data_profiles import BuilderPreviewDataProfileService
+
+        try:
+            state["data_profile"] = BuilderPreviewDataProfileService.from_context().projection_from_workflow_state(
+                object_id, webspace_id=source_webspace_id, workflow_state=state,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            state["data_profile"] = {
+                "profile_id": "", "generation": 0, "status": "unavailable", "ready": False,
+                "error": f"{type(exc).__name__}: {exc}", "options": [],
+            }
+    return state
 
 
 def get_delivery_checkpoint(object_type: str, object_id: str, *, change_id: str) -> dict[str, Any]:
@@ -72,6 +102,38 @@ def get_process_stages(object_type: str, object_id: str, *, revision: str | None
     from adaos.services.builder.process_stages import process_stages
 
     return process_stages(get_state(object_type, object_id), revision=revision)
+
+
+def project_activity(workflow_state: Mapping[str, Any], *, subject_ref: str, clarification_pending: bool = False) -> dict[str, Any]:
+    """Read-only experience projection over the already obtained owner snapshot."""
+    from adaos.services.builder.activity_projection import project_builder_activity
+    return project_builder_activity(workflow_state, subject_ref=subject_ref, clarification_pending=clarification_pending)
+
+
+def project_activity_content(workflow_state: Mapping[str, Any], *, subject_ref: str, title: str,
+                             composition: Mapping[str, Any] | None = None,
+                             clarification_pending: bool = False) -> dict[str, Any]:
+    """Project a human decision's content without granting a command or a read port.
+
+    Use the exact already addressed workflow cut. An optional Brief may come
+    only from that cut's committed Prototype, not a latest model journal or
+    a mutable source file. Its absence never blocks the ordinary workbench.
+    """
+    from pathlib import Path
+    from adaos.services.builder.activity_experience import project_builder_experience
+    from adaos.services.builder.prototype_publications import PrototypePublications
+
+    publication = None
+    head = workflow_state.get("prototype") or {}
+    if head.get("publication_ref"):
+        try:
+            publication = PrototypePublications(Path(_service().state_dir)).load(head["publication_ref"])
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            # Read-only optional evidence: the caller still sees the exact
+            # Change and the fact that audience/outcome were not separately available.
+            pass
+    return project_builder_experience(workflow_state, subject_ref=subject_ref, title=title,
+        composition=composition, publication=publication, clarification_pending=clarification_pending)
 
 
 def save_specification_delta(object_type: str, object_id: str, delta: Mapping[str, Any], *,
@@ -268,14 +330,22 @@ def record_project_placement(
     *,
     expected_generation: int,
 ) -> dict[str, Any]:
-    return dict(
-        _service().record_project_placement(
-            object_type,
-            object_id,
-            placement,
-            expected_generation=expected_generation,
+    placement = dict(placement)
+    # The compatibility Trial uses its derived placement id. Explicit ids
+    # may replace an existing record and require the primary permission.
+    trial = placement.get("kind") == "trial" and not placement.get("placement_id")
+    with _authoring_context(
+        "builder.workflow.record_project_placement",
+        effect="external_write" if trial else "primary",
+    ):
+        return dict(
+            _service().record_project_placement(
+                object_type,
+                object_id,
+                placement,
+                expected_generation=expected_generation,
+            )
         )
-    )
 
 
 def rebase_change(
@@ -326,17 +396,22 @@ def transition(
     metadata: Mapping[str, Any] | None = None,
     expected_generation: int | None = None,
 ) -> dict[str, Any]:
-    return dict(
-        _service().transition(
-            object_type,
-            object_id,
-            action,
-            actor=actor,
-            reason=reason,
-            metadata=metadata,
-            expected_generation=expected_generation,
+    action = str(action or "").strip().lower()
+    with _authoring_context(
+        "builder.workflow.transition",
+        effect="external_write" if action in _TRIAL_PREPARATION_ACTIONS else "primary",
+    ):
+        return dict(
+            _service().transition(
+                object_type,
+                object_id,
+                action,
+                actor=actor,
+                reason=reason,
+                metadata=metadata,
+                expected_generation=expected_generation,
+            )
         )
-    )
 
 
 def stage_prototype_review_evidence(object_type: str, object_id: str, *, expected_change_id: str,
@@ -353,6 +428,40 @@ def stage_prototype_review_evidence(object_type: str, object_id: str, *, expecte
     return _service().stage_prototype_review_evidence(object_type, object_id, reviewer=reviewer,
         expected_change_id=expected_change_id, expected_generation=expected_generation, expected_revision=expected_revision,
         expected_webui_digest=expected_webui_digest, behavior_checks=behavior_checks, visual_checks=visual_checks)
+
+
+def get_prototype_review_plan(object_type: str, object_id: str) -> dict[str, Any]:
+    from adaos.services.builder.human_review import review_plan
+
+    return review_plan(_service(), object_type, object_id)
+
+
+def confirm_prototype_review(object_type: str, object_id: str, *, plan_digest: str, confirmed: bool,
+                             preview_review: Mapping[str, Any]) -> dict[str, Any]:
+    """Record the current user's checks of an exact live Preview."""
+    from adaos.sdk import access
+    from adaos.sdk.builder.preview import canonical_source_webspace_id, inspection_projection
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.builder.human_review import accept_reviewed_preview, preview_identity, review_plan, review_viewports
+    from adaos.services.builder.workflow import BuilderWorkflowError
+
+    _require_authoring_access(effect="mutate")
+    actor = access.current_user()
+    room = str((access.invocation() or {}).get("webspace_id") or "").strip()
+    if not actor or not room:
+        raise PermissionError("Prototype confirmation requires an authenticated user and desktop")
+    owner_preview = inspection_projection(object_id, source_webspace_id=room)
+    if owner_preview.get("status") != "ready":
+        raise BuilderWorkflowError("Open this exact Prototype in Preview before confirming it")
+    if any(preview_review.get(key) != value for key, value in preview_identity(owner_preview).items()):
+        raise BuilderWorkflowError("The confirmed views belong to another Preview")
+    service = _service()
+    reviewer = "user:" + actor["id"]
+    plan = review_plan(service, object_type, object_id)
+    recorded = review_viewports(service.state_dir, canonical_source_webspace_id(room), owner_preview, plan, reviewer)
+    return accept_reviewed_preview(service, object_type, object_id,
+        reviewer={"id": reviewer, "kind": "human"}, plan_digest=plan_digest,
+        confirmed=confirmed, recorded_preview=recorded, owner_preview=owner_preview)
 
 
 def accept_prototype(
@@ -407,6 +516,14 @@ def build_context_packet(
     enforce_context_coverage: bool = False,
     persist: bool = False,
 ) -> dict[str, Any]:
+    # The observation entry point also has a legacy persistence option.
+    # It needs a separately qualified mutation, never a read admission.
+    if persist:
+        from adaos.services.policy.invocation import current_envelope
+        from adaos.sdk.core.authoring import _require_authoring_access
+
+        if current_envelope() is not None:
+            _require_authoring_access(effect="mutate")
     return dict(
         _service().build_context_packet(
             object_type,
@@ -458,14 +575,19 @@ __all__ = [
     "save_specification_delta",
     "accept_prototype",
     "stage_prototype_review_evidence",
+    "get_prototype_review_plan",
+    "confirm_prototype_review",
     "build_context_packet",
     "create_conversation_interaction",
     "create_conversation_input_interaction",
     "get_interaction_frame",
     "get_process_explanation",
     "get_process_stages",
+    "project_activity",
+    "project_activity_content",
     "get_project_placement_navigation",
     "get_state",
+    "get_workbench_state",
     "plan_implementation_change",
     "invoke_command",
     "invoke_interaction_response",

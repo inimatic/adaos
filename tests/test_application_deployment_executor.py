@@ -24,6 +24,7 @@ from adaos.services.project_deployment import (
     ProjectDeploymentRuntime,
     ProjectDeploymentStore,
 )
+from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 
 
 SOURCE = ArtifactSourceRef(
@@ -173,11 +174,7 @@ class Adapter:
         return {"ok": True}
 
 
-class PaginatedRuntime(ProjectDeploymentRuntime):
-    def inspect(self, *args: Any, **kwargs: Any):
-        kwargs["limit"] = min(int(kwargs.get("limit", 50)), 50)
-        return super().inspect(*args, **kwargs)
-
+class RemovalObservationRuntime(ProjectDeploymentRuntime):
     def remove(self, activation_id: str, **kwargs: Any):
         class Result:
             uncertain = False
@@ -788,9 +785,10 @@ def test_snapshot_store_rejects_symlinked_data(tmp_path: Path) -> None:
         raise AssertionError("snapshot accepted a symbolic link")
 
 
-def test_remove_enumerates_every_activation_page(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+def test_remove_observes_owned_and_exact_shared_activations(tmp_path: Path, monkeypatch, prepared) -> None:
     release = _release("1.0.0", "a")
-    runtime = PaginatedRuntime(
+    runtime = RemovalObservationRuntime(
         store=ProjectDeploymentStore(state_dir=tmp_path),
         releases=Releases(release),
         inventory=Inventory(),
@@ -815,10 +813,46 @@ def test_remove_enumerates_every_activation_page(tmp_path: Path) -> None:
             )
         )
 
-    removed = executor(_plan("remove", release))
+    package = release.packages[0]
+    original = runtime.store.get_deployment("application-deployment:app_test")
+    ids = {"matching": package.digest, "different": "sha256:" + "b" * 64}
+    for label, digest in ids.items():
+        runtime.store.put_activation(ComponentActivation(
+            activation_id=f"retired-{label}", deployment_id=f"application-deployment:retired-{label}",
+            component_ref="scenario:app", node_id="node-local", release_digest=original.release_digest,
+            package_digest=digest, generation=1, status="active",
+            created_at="2026-09-05T12:00:00+00:00", updated_at="2026-09-05T12:00:00+00:00",
+        ))
+    if prepared:
+        assert ActivationObservationIndex(runtime.store).rebuild()["status"] == "ready"
+
+    passes, reads = [], []
+    read = runtime.store.iter_authoritative_activations
+    get = runtime.store.get_activation
+
+    def observe():
+        passes.append(True)
+        yield from read()
+
+    def get_exact(identity):
+        reads.append(identity)
+        return get(identity)
+
+    monkeypatch.setattr(runtime.store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(runtime.store, "get_activation", get_exact)
+    monkeypatch.setattr(runtime, "inspect", lambda *_args, **_kwargs: pytest.fail("removal requested an inspect page"))
+    plan = _plan("remove", release)
+    plan["removal"] = {"components": [{
+        "component_ref": "scenario:app", "package_digest": package.digest, "remove_package": True,
+    }]}
+    removed = executor(plan)
 
     assert removed["status"] == "removed"
-    assert len(removed["deployment_operations"]) == 75
+    assert passes == ([] if prepared else [True])
+    outcomes = [operation["activation_id"] for operation in removed["deployment_operations"]]
+    assert len(outcomes) == 76 and outcomes[-1] == "retired-matching"
+    assert "retired-different" not in outcomes
+    assert sorted(reads) == (sorted(outcomes) if prepared else [])
 
 
 def _local_guarded_executor(tmp_path):
@@ -916,7 +950,8 @@ def test_local_reviewed_update_rolls_back_if_the_new_workspace_plan_is_blocked(t
     assert hooks.calls == ["1.0.0"]
 
 
-def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub(tmp_path):
+@pytest.mark.parametrize("observed_catalog", [False, True])
+def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub(tmp_path, observed_catalog):
     import hashlib
     from datetime import datetime, timedelta, timezone
 
@@ -933,7 +968,8 @@ def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub
     publisher = ApplicationService(ApplicationStore(publisher_state))
     app = publisher.register(Application(application_id="private-release-example", legacy_project_id="app",
         publisher_ref="subnet:publisher", slug="release-example", display={"title": "Private Release"},
-        visibility="private", entrypoints=({"entrypoint_id": "main", "presentation_ref": "skill:worker"},),
+        visibility="public" if observed_catalog else "private",
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "skill:worker"},),
         publisher={"publisher_ref": "subnet:publisher", "display_name": "Publisher", "subnet_short_ref": "publisher",
                    "release_key_ref": "subnet-key:release", "release_key_fingerprint": "sha256:" + "a" * 64,
                    "home_zone": "zone-a", "trust_relation": "local"}))
@@ -989,12 +1025,75 @@ def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub
     guest.executor = ApplicationDeploymentExecutor(runtime=runtime, state_dir=guest_state, workspace_root=workspace)
     assert guest.store.list_applications() == ()
     now = datetime.now(timezone.utc)
+    if observed_catalog:
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from adaos.services.applications import ApplicationAccessService
+        from adaos.services.applications.trusted_metadata import MetadataSigner, TrustedMetadataAuthority, TrustedMetadataError
+
+        stable = publisher.store.get_release(app.application_id, plans[1].release.release_digest)
+        publisher.store.set_channel(app.application_id, "stable", stable.release_digest, expected_release_digest=None)
+        authority = TrustedMetadataAuthority(tmp_path / "signed-public-catalog", publisher_ref=app.publisher_ref,
+            signers={role: MetadataSigner.generate(role) for role in ("root", "targets", "snapshot", "freshness")})
+        pin = authority.signers["root"].key_id
+        federation = ApplicationRegistryProjection(guest_state).federation
+        target = authority.release_target(app, stable, channels=("stable",),
+            package_sizes={item.digest: len(publisher_executor.package_store.read(item.digest))
+                           for item in plans[1].packages},
+            attestation_set_digest="sha256:" + "b" * 64)
+        bundle = authority.publish([target], now=now)
+        assert federation.import_catalog(pin, bundle, now=now, publisher_ref=app.publisher_ref) == 1
+        observed = federation.observe_release(pin, app.application_id, stable.release_digest, now=now)
+        assert observed["state"] == "current" and observed["origin_ref"] == app.publisher_ref
+        assert guest.store.list_applications() == guest.store.list_installations() == ()
+        with pytest.raises(FileNotFoundError):
+            guest.plan_operation(app.application_id, "install", release_digest=stable.release_digest,
+                actor_ref="user:guest", subnet_ref="subnet:guest", capability="applications.plan",
+                idempotency_key="federated-fact-alone", expected_revision=0)
+        assert guest.store.list_operations(app.application_id) == ()
+
+        next_time = now + timedelta(minutes=1)
+        changed = authority.publish([target], now=next_time)
+        with pytest.raises(TrustedMetadataError):
+            federation.import_catalog(pin, {**changed, "schema": "unrecognized"}, now=next_time,
+                                      publisher_ref=app.publisher_ref)
+        unsigned = {**changed, "targets": {**changed["targets"], "signatures": []}}
+        with pytest.raises(TrustedMetadataError):
+            federation.import_catalog(pin, unsigned, now=next_time, publisher_ref=app.publisher_ref)
+        assert federation.import_catalog(pin, changed, now=next_time, publisher_ref=app.publisher_ref) == 1
+        with pytest.raises(TrustedMetadataError, match="rollback"):
+            federation.import_catalog(pin, bundle, now=next_time, publisher_ref=app.publisher_ref)
+        live = federation.observe_release(pin, app.application_id, stable.release_digest, now=next_time)
+        expiry = datetime.fromisoformat(live["expires_at"])
+        with pytest.raises(TrustedMetadataError, match="stale"):
+            federation.import_catalog(pin, changed, now=expiry + timedelta(seconds=1), publisher_ref=app.publisher_ref)
+        assert federation.observe_release(pin, app.application_id, stable.release_digest, now=expiry)["state"] == "stale"
+        assert guest.store.list_applications() == guest.store.list_installations() == ()
+
     data = guest.executor.snapshots.data_root / app.application_id / "example.json"
     for stage, plan in zip(("beta", "stable"), plans, strict=True):
         digest = plan.release.release_digest
         if stage == "stable":
-            publisher.store.set_channel(app.application_id, "stable", digest,
-                                        expected_release_digest=plans[0].release.release_digest)
+            if observed_catalog:
+                installation = guest.store.get_installation(app.application_id)
+                existing_operations = guest.store.list_operations(app.application_id)
+                channel_before = guest.store.read_application_runtime_channel(app.application_id)
+                package_presence = [receiver.packages.has(item.digest) for item in plan.packages]
+                with pytest.raises(FileNotFoundError):
+                    guest.plan_operation(app.application_id, "update", release_digest=digest,
+                        actor_ref="user:guest", subnet_ref="subnet:guest", capability="applications.plan",
+                        idempotency_key="metadata-alone-update", expected_revision=installation.revision)
+                with pytest.raises(FileNotFoundError):
+                    ApplicationAccessService(guest).grant_access(app.application_id, release_digest=digest,
+                        subject_ref="user:participant", application_roles=("reader",),
+                        issuer_ref="user:guest", idempotency_key="metadata-alone-grant")
+                assert guest.store.list_application_access_grants(app.application_id) == ()
+                assert guest.store.list_operations(app.application_id) == existing_operations
+                assert guest.store.get_installation(app.application_id) == installation
+                assert guest.store.read_application_runtime_channel(app.application_id) == channel_before
+                assert [receiver.packages.has(item.digest) for item in plan.packages] == package_presence
+            else:
+                publisher.store.set_channel(app.application_id, "stable", digest,
+                                            expected_release_digest=plans[0].release.release_digest)
         lifecycle = {"runtime": {"source": "local_trial", "release_digest": digest, "admission": "admitted"},
                      "candidate": {"candidate_id": "accepted-" + stage, "release_digest": digest, "accepted": True}}
         invitation = dict(stage=stage, release_digest=digest, expected_revision=app.revision,
@@ -1008,8 +1107,11 @@ def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub
         assert guest.store.get_application(app.application_id).visibility == "link"
         assert guest.store.get_application(app.application_id).publisher["trust_relation"] == "unverified"
         assert not guest.store.get_channels(app.application_id)["channels"]
-        assert publisher.store.get_application(app.application_id).visibility == "private"
+        assert publisher.store.get_application(app.application_id).visibility == app.visibility
         assert receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")["operation"] == operation
+        if observed_catalog and stage == "stable":
+            assert guest.store.get_installation(app.application_id) == installation
+            assert guest.store.read_application_runtime_channel(app.application_id) == channel_before
         applied = guest.apply_operation(operation["operation_id"], plan_digest=operation["plan_digest"],
             idempotency_key=operation["idempotency_key"], actor_ref="user:guest", subnet_ref="subnet:guest", capability="applications.apply")
         assert applied.status == "succeeded", applied
@@ -1028,14 +1130,15 @@ def test_private_release_links_install_beta_then_update_to_stable_on_a_clean_hub
         if stage == "beta":
             data.parent.mkdir(parents=True, exist_ok=True)
             data.write_text('{"guest": "retained"}', encoding="utf-8")
-            publisher.store.set_channel(app.application_id, "stable", digest, expected_release_digest=None)
-            stable_invitation = issuer.issue(app.application_id, **{**invitation, "stage": "stable",
-                "idempotency_key": "share-same-digest-as-stable"})
-            stable_review = receiver.plan_install(stable_invitation["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
-            assert stable_review["status"] == "already_installed" and stable_review["stage"] == "stable"
-            assert guest.store.get_installation(app.application_id).revision == 1
-            receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
-            assert workspace_release_kind(guest.store, app.application_id, digest) == "stable"
+            if not observed_catalog:
+                publisher.store.set_channel(app.application_id, "stable", digest, expected_release_digest=None)
+                stable_invitation = issuer.issue(app.application_id, **{**invitation, "stage": "stable",
+                    "idempotency_key": "share-same-digest-as-stable"})
+                stable_review = receiver.plan_install(stable_invitation["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
+                assert stable_review["status"] == "already_installed" and stable_review["stage"] == "stable"
+                assert guest.store.get_installation(app.application_id).revision == 1
+                receiver.plan_install(issued["link"], actor_ref="user:guest", subnet_ref="subnet:guest")
+                assert workspace_release_kind(guest.store, app.application_id, digest) == "stable"
     assert data.read_text(encoding="utf-8") == '{"guest": "retained"}'
 
 

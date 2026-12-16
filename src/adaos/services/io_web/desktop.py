@@ -6,6 +6,7 @@ import logging
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Dict, List, Optional
 
 from adaos.services.agent_context import AgentContext, get_ctx
@@ -153,6 +154,15 @@ class WebDesktopSnapshot:
             "widgetOrder": _clone_text_list(self.widget_order),
             "hiddenSections": _clone_text_list(self.hidden_sections),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopApplicationPinEdit:
+    workspace: workspace_index.WebspaceManifest
+    snapshot: WebDesktopSnapshot
+    application_aliases: dict[str, tuple[str, ...]]
+    selected: list[str]
+    update_icon_order: bool
 
 
 def _clone_pinned_widgets(items: Any) -> List[Dict[str, Any]]:
@@ -662,6 +672,21 @@ class WebDesktopService:
         if not has_overlay:
             return WebDesktopInstalled(apps=[], widgets=[])
         return overlay_installed
+
+    def observe_application_home(self, webspace_id: str) -> WebDesktopSnapshot:
+        """Read the Home Application fields from one durable Workspace row."""
+        row = workspace_index.observe_workspace_manifest(self._resolve_webspace(webspace_id))
+        overlay = row.desktop_overlay if row else {}
+        installed = overlay.get("installed", {})
+        return WebDesktopSnapshot(
+            installed=WebDesktopInstalled(
+                apps=_iter_ids(installed.get("apps")), widgets=_iter_ids(installed.get("widgets")),
+                removed_apps=_iter_ids(installed.get("removedApps")),
+                removed_widgets=_iter_ids(installed.get("removedWidgets")),
+            ),
+            pinned_applications=workspace_index.effective_application_pins(overlay),
+            pinned_widgets=[], topbar=[], page_schema={},
+        )
 
     def get_pinned_widgets(self, webspace_id: Optional[str] = None) -> List[Dict[str, Any]]:
         webspace = self._resolve_webspace(webspace_id)
@@ -1501,6 +1526,91 @@ class WebDesktopService:
                 self.set_pinned_applications_async(next_pinned, webspace),
                 name=f"web-desktop-set-pinned-applications-{webspace}",
             )
+
+    def _commit_application_pins(self, edits: list[DesktopApplicationPinEdit]) -> dict[str, bool]:
+        """Commit authorized pin edits together, then project each affected room."""
+        from adaos.services.application_launcher_events import publish_application_dashboard_pin_changed
+
+        reconciled = {}
+        changed_applications: dict[str, tuple[str, ...]] = {}
+
+        def patch(overlay: dict[str, Any], *, edit: DesktopApplicationPinEdit) -> None:
+            snapshot, selected = edit.snapshot, edit.selected
+            editable = {ref for aliases in edit.application_aliases.values() for ref in aliases}
+            selected_refs = set(selected)
+            desktop = overlay.setdefault("desktop", {})
+            before = set(workspace_index.effective_application_pins(desktop))
+            installed = _coerce_dict(desktop.get("installed", snapshot.installed.to_dict()))
+            existing_apps = _clone_text_list(installed.get("apps"))
+            reconciled[edit.workspace.workspace_id] = bool(selected_refs.difference(existing_apps))
+            installed["apps"] = list(dict.fromkeys([*existing_apps, *selected]))
+            installed["removedApps"] = [ref for ref in _clone_text_list(installed.get("removedApps"))
+                                        if ref not in selected_refs]
+            pins = _clone_text_list(desktop.get("pinnedApplications", snapshot.pinned_applications))
+            retained = [ref for ref in pins if ref not in editable or ref in selected_refs]
+            desktop["installed"] = installed
+            desktop["pinnedApplications"] = list(dict.fromkeys([*retained, *selected]))
+            after = set(desktop["pinnedApplications"])
+            changed_applications[edit.workspace.workspace_id] = tuple(
+                application_id for application_id, aliases in edit.application_aliases.items()
+                if before.isdisjoint(aliases) != after.isdisjoint(aliases)
+            )
+            if edit.update_icon_order:
+                current = _clone_text_list(desktop.get("iconOrder", getattr(snapshot, "icon_order", ())))
+                desktop["iconOrder"] = [*selected, *(ref for ref in current if ref not in editable)]
+
+        workspace_index.patch_existing_workspace_overlays([
+            (edit.workspace, partial(patch, edit=edit)) for edit in edits
+        ])
+        for edit in edits:
+            room = edit.workspace.workspace_id
+            for application_id in changed_applications.get(room, ()):
+                publish_application_dashboard_pin_changed(application_id, room)
+            self._project_current_application_pins(room)
+        return reconciled
+
+    def _project_current_application_pins(self, webspace: str) -> None:
+        def apply(doc: Any, txn: Any, row: workspace_index.WebspaceManifest | None) -> None:
+            if row is None or not row.has_installed_overlay or not row.has_pinned_applications_overlay:
+                return
+            installed = row.installed_overlay or {}
+            self._apply_installed_state(doc, txn, WebDesktopInstalled(
+                apps=_clone_text_list(installed.get("apps")), widgets=_clone_text_list(installed.get("widgets")),
+            ))
+            self._apply_pinned_applications_state(doc, txn, row.pinned_applications_overlay)
+            if row.has_icon_order_overlay:
+                self._apply_icon_order_state(doc, txn, row.icon_order_overlay)
+
+        def mutate(doc: Any, txn: Any) -> None:
+            apply(doc, txn, workspace_index.observe_workspace_manifest(webspace))
+
+        if mutate_live_room(webspace, mutate, root_names=["data", "ui"], source="io_web.desktop",
+                            owner="core:desktop", channel="core.desktop.live_room"):
+            return
+
+        async def project() -> None:
+            from adaos.services.yjs.sidecar_authority import SidecarYjsAuthorityError
+
+            for attempt in range(2):
+                try:
+                    async with _desktop_async_write_meta():
+                        async with async_get_ydoc(webspace, load_mark_roots=["data", "ui"]) as doc:
+                            row = await asyncio.to_thread(workspace_index.observe_workspace_manifest, webspace)
+                            with doc.begin_transaction() as txn:
+                                apply(doc, txn, row)
+                    return
+                except SidecarYjsAuthorityError as exc:
+                    if attempt == 0 and str(exc) == "sidecar_authority_update_409":
+                        continue
+                    _log.warning("Application pin projection deferred webspace=%s reason=%s", webspace, exc)
+                    return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(project())
+        else:
+            loop.create_task(project(), name=f"web-desktop-project-application-pins-{webspace}")
 
     def set_topbar_with_live_room(
         self,

@@ -1,7 +1,7 @@
 import pytest
 import y_py as Y
 
-from adaos.services.yjs.sync_protocol import decode_state_vector, encode_server_sync_update
+from adaos.services.yjs.sync_protocol import decode_state_vector, document_checkpoint_fingerprint, encode_server_sync_update
 from adaos.services.yjs.sync_protocol import SyncReplayBudget
 
 
@@ -114,6 +114,34 @@ def test_same_generation_resync_is_small_and_delivers_deletions():
     assert len(update) < 100
     Y.apply_update(browser, update)
     assert browser.get_map("data").get("large") is None
+
+
+def test_checkpoint_fingerprint_ignores_native_delete_set_client_order():
+    updates = []
+    for client_id in (1, 5):
+        source = Y.YDoc(client_id=client_id)
+        data = source.get_map("data")
+        with source.begin_transaction() as txn:
+            data.set(txn, f"deleted-{client_id}", True)
+            data.set(txn, f"keep-{client_id}", True)
+            data.pop(txn, f"deleted-{client_id}")
+        updates.append(Y.encode_state_as_update(source))
+
+    live, replayed = Y.YDoc(), Y.YDoc()
+    for update in updates:
+        Y.apply_update(live, update)
+    for update in reversed(updates):
+        Y.apply_update(replayed, update)
+
+    assert dict(live.get_map("data")) == dict(replayed.get_map("data"))
+    vector = decode_state_vector(Y.encode_state_vector(replayed))
+    assert decode_state_vector(Y.encode_state_vector(live)) == vector
+    assert document_checkpoint_fingerprint(live) == document_checkpoint_fingerprint(replayed)
+
+    with replayed.begin_transaction() as txn:
+        replayed.get_map("data").pop(txn, "keep-5")
+    assert decode_state_vector(Y.encode_state_vector(replayed)) == vector
+    assert document_checkpoint_fingerprint(live) != document_checkpoint_fingerprint(replayed)
 
 
 def test_foreign_compacted_room_vector_never_reaches_native_diff_encoder():

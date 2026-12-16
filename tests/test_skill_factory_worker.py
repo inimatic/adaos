@@ -476,6 +476,46 @@ def test_implementation_sdk_contract_explains_existing_communication_ports():
     assert "output_policy_revision" in contract["select_output_routes"]["confirmation"]
 
 
+def test_builder_sdk_bundle_exposes_native_background_job_contract():
+    from adaos.services.applications.data_lifecycle import require_native_tools
+
+    bundle = worker_module._implementation_sdk_contract_bundle()
+    contracts = bundle["manifest_contracts"]
+    execution = contracts["application_execution"]
+    assert execution["skill_capability"] == "execution.jobs"
+    assert {"adaos.sdk.execution.capabilities", "adaos.sdk.execution.cancel"} <= {
+        function["name"] for function in bundle["contracts"]
+    }
+
+    owner = contracts["owned_skill_data_lifecycle"]
+    lifecycle = owner["background_owner_cutover"]["lifecycle"]
+    manifest = {
+        "events": {"subscribe": ["sys.ready"]},
+        "lifecycle": lifecycle,
+        "tools": {name: {} for name in lifecycle.values()},
+    }
+    with pytest.raises(ValueError, match="data_lifecycle.execution=native_tools"):
+        require_native_tools(manifest)
+    require_native_tools({**manifest, "data_lifecycle": owner["declaration"]})
+
+
+@pytest.mark.parametrize(
+    ("brief", "durable_work"),
+    [
+        ("Возобновить распознавание после перезапуска Core", True),
+        ("Добавить прослушивание короткого отрывка выбранной записи", False),
+    ],
+)
+def test_builder_selects_recovery_guidance_for_the_requested_behavior(brief, durable_work):
+    rules = worker_module._selected_prompt_rule_capsules(
+        target_type="scenario", repair_hints={"evidence_text": brief}, context_packet={}
+    )
+    recovery = next((rule for rule in rules if rule["id"] == "adaos.builder.durable_work.v1"), None)
+    assert (recovery is not None) == durable_work
+    if recovery is not None:
+        assert any("manifest_contracts.application_execution" in rule for rule in recovery["rules"])
+
+
 def test_preservable_feedback_unwraps_latest_structured_outcome(tmp_path: Path) -> None:
     run_root = tmp_path / "run"
     (run_root / "output").mkdir(parents=True)
@@ -1427,8 +1467,10 @@ def test_descriptor_query_includes_accepted_automation_requirements() -> None:
     assert "Never retain a credential value" in query
 
 
+@pytest.mark.parametrize("large_catalog", [False, True])
 def test_application_automation_prefetches_exact_contract_groups(
     monkeypatch: pytest.MonkeyPatch,
+    large_catalog: bool,
 ) -> None:
     calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -1455,6 +1497,15 @@ def test_application_automation_prefetches_exact_contract_groups(
                 }
             }
         else:
+            tools = []
+            if large_catalog and arguments["item_id"] == "catalog_and_detail":
+                # The compact result fits, but its formatted form exceeds the budget.
+                tools = [
+                    {
+                        "name": "inspect",
+                        "parameters": {"record": {"name": {"type": "string"}}},
+                    }
+                ] * 900
             result = {
                 "descriptor_item": {
                     "schema": "adaos.descriptor.item.v1",
@@ -1463,7 +1514,7 @@ def test_application_automation_prefetches_exact_contract_groups(
                     "level": "std",
                     "item": {
                         "group_id": arguments["item_id"],
-                        "tools": [],
+                        "tools": tools,
                     },
                 }
             }
@@ -1505,20 +1556,24 @@ def test_application_automation_prefetches_exact_contract_groups(
     )
 
     assert result is not None
-    assert [item["item"]["group_id"] for item in result["details"]] == [
+    requested = [
         "catalog_and_detail",
         "lifecycle",
         "setup_and_placement",
     ]
+    assert [item["item"]["group_id"] for item in result["details"]] == (
+        requested[1:] if large_catalog else requested
+    )
     assert [
         arguments["item_id"]
         for name, arguments in calls
         if name == "get_descriptor_item"
-    ] == [
-        "catalog_and_detail",
-        "lifecycle",
-        "setup_and_placement",
-    ]
+    ] == requested
+    assert [
+        call["item_id"]
+        for call in result["evidence"]["calls"]
+        if call["tool"] == "get_descriptor_item"
+    ] == requested
     assert (
         worker_module._descriptor_working_set_persisted_size(result)
         <= worker_module.DESCRIPTOR_WORKING_SET_MAX_BYTES
@@ -13062,6 +13117,13 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "Exact external MCP contracts" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
+    assert "Preserve any existing inline" in prompt
+    assert "qualify `skill.yaml:data_lifecycle` before packaging" in prompt
+    assert "manifest_contracts.owned_skill_data_lifecycle" in prompt
+    assert "`storage.relational` in the skill capabilities and the project's permission profile" in prompt
+    assert "Initialize the database through `adaos.sdk.data.lifecycle.ensure_database`" in prompt
+    assert "Prototype-only fixture values and the nouns in" in prompt
+    assert "only from an accepted functional obligation or an existing reviewed binding" in prompt
 
 
 @pytest.mark.parametrize("continuation", [False, True])

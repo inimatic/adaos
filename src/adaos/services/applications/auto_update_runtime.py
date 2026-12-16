@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 import hashlib
 from collections.abc import Mapping
@@ -124,8 +125,15 @@ def _startup_delay_s() -> float:
 
 async def _sync_once(trigger: str, notice: dict | None) -> bool:
     ctx = get_ctx()
-    result = await asyncio.to_thread(sync_workspace_sparse_to_registry, ctx, trigger=trigger,
-                                     registry_notice=notice, preserve_dirty_development=True)
+    stopped = threading.Event()
+    try:
+        result = await asyncio.to_thread(
+            sync_workspace_sparse_to_registry, ctx, trigger=trigger, registry_notice=notice,
+            preserve_dirty_development=True, stop_requested=lambda: stopped.is_set() or not is_accepting_new_work(),
+        )
+    except asyncio.CancelledError:
+        stopped.set()
+        raise
     auto_update = result.get("application_auto_update") if isinstance(result, dict) else None
     if (isinstance(result, dict) and result.get("deferred")
             or isinstance(auto_update, dict) and auto_update.get("status") == "deferred"):

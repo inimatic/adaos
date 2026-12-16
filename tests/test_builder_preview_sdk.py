@@ -46,26 +46,63 @@ def test_open_follow_active_resolves_current_revision_not_retained_pin(monkeypat
     })]
 
 
-def test_open_existing_pinned_preview_does_not_follow_new_head(monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+def test_open_existing_pinned_preview_does_not_follow_new_head(monkeypatch, drift):
     from adaos.services.workspaces import index
 
     service = _Workbench(follow_active=False)
     service.relationships = SimpleNamespace(require_preview_target=lambda _: None)
     monkeypatch.setattr(preview, "_service", lambda: service)
     monkeypatch.setattr(index, "get_workspace", lambda _: {})
-    monkeypatch.setattr(preview, "select_target", lambda *a, **kw: pytest.fail("Explicit pin must stay selected"))
+    monkeypatch.setattr(preview, "_confirmed_prototype_drift_before_navigation", lambda *a: drift)
+    calls = []
+    monkeypatch.setattr(preview, "select_target", lambda *a, **kw: calls.append((a, kw)) or {"ok": True})
     assert preview.ensure_selected_target("desktop")["recreated"] is False
     assert service.target["revision"] == "003"
+    assert calls == ([(("scenario", "recipes"), {"stage": "prototype", "revision": "003",
+        "source_webspace_id": "desktop", "via_owner": True, "follow_active": False})] if drift else [])
+
+
+@pytest.mark.parametrize("head,drift", [("003", False), ("003", True), ("004", False)])
+def test_open_only_reuses_exact_ready_follow_active_head(monkeypatch, head, drift):
+    from adaos.services.workspaces import index
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    service = _Workbench()
+    service.relationships = SimpleNamespace(require_preview_target=lambda _: None)
+    service.preview_inspection = lambda source, scenario: {
+        "status": "ready", "operation_id": "preview-ready", "destination": {
+            "webspace_id": "desktop-dev", "expected_scenario_id": "recipes", "expected_revision": "003",
+            "preview_stage": "prototype", "expected_ui_digest": "sha256:" + "a" * 64}}
+    monkeypatch.setattr(preview, "_service", lambda: service)
+    monkeypatch.setattr(index, "get_workspace", lambda _: {})
+    monkeypatch.setattr(preview, "_confirmed_prototype_drift_before_navigation", lambda *a: drift)
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(describe=lambda *a: {
+        "active_phase": "prototype", "prototype": {"head_revision": head},
+        "capabilities": {"can_preview_prototype": True}}))
+    calls = []
+    monkeypatch.setattr(preview, "select_target", lambda *a, **kw: calls.append(a) or {"ok": True})
+    result = preview.ensure_selected_target("desktop")
+    retain = head == "003" and not drift
+    assert result["ok"] and bool(result.get("retained_review")) is retain
+    assert calls == ([] if retain else [("scenario", "recipes")])
 
 
 @pytest.mark.parametrize("stage,revision", [("prototype", "071"), ("automation", "task.fixed")])
 @pytest.mark.parametrize("kind", ["project", "scenario"])
-@pytest.mark.parametrize("materialized", [{"ok": True}, {"ok": False}, {"ok": True, "accepted": False}])
+@pytest.mark.parametrize("materialized", [
+    {"ok": True, "preview_operation_id": "preview-current"},
+    {"ok": True}, {"ok": True, "preview_operation_id": "preview-superseded"},
+    {"ok": False}, {"ok": True, "accepted": False},
+])
 def test_revision_selection_persists_actual_target_and_keeps_project_identity(monkeypatch, kind, stage, revision, materialized):
     from adaos.services.builder.workflow import BuilderWorkflowService
     from adaos.sdk.developer import compositions
 
     service = _Workbench()
+    exact_operation_fixture(service, kind=kind, project_id="app",
+                            scenario_id="screen" if kind=="project" else "app",
+                            preview_id="desktop-dev", stage=stage, revision=revision)
     monkeypatch.setattr(preview, "_service", lambda: service)
     monkeypatch.setattr(compositions, "get", lambda _: {"components": {"owned": [
         {"ref": "scenario:screen", "role": "primary"}]}})
@@ -85,7 +122,8 @@ def test_revision_selection_persists_actual_target_and_keeps_project_identity(mo
     monkeypatch.setattr(preview, "materialize_revision", lambda **kw: pytest.fail('Default SDK Preview cannot write a detached second document'))
     monkeypatch.setattr("adaos.sdk.data.events.publish", lambda *args, **kwargs: events.append((args, kwargs)))
     result = preview.select_target(kind, "app", stage=stage, revision=revision)
-    if materialized.get("ok") is False or materialized.get("accepted") is False:
+    if (materialized.get("ok") is False or materialized.get("accepted") is False
+            or materialized.get("preview_operation_id") != "preview-current"):
         assert result["ok"] is False
         assert service.set_calls == []
         assert service.target["revision"] == "003"
@@ -97,6 +135,7 @@ def test_revision_selection_persists_actual_target_and_keeps_project_identity(mo
     assert selections[0][1]["prepare_runtime"] is False
     assert len(renders) == 1
     assert renders[0]["revision"] == revision
+    assert renders[0]["event_payload"]["exact_preview_operation"] is True
     assert renders[0]["scenario_id"] == workflows[0][1]
     assert result["delivery_timings_ms"]["materialize_requested_revision"] >= 0
     assert result["delivery_timings_ms"]["total"] >= result["delivery_timings_ms"]["select_project_topology"]
@@ -113,6 +152,8 @@ def test_waiting_automation_follows_available_prototype_but_explicit_selection_f
     from adaos.services.builder.workflow import BuilderWorkflowService
 
     service = _Workbench()
+    exact_operation_fixture(service, kind="scenario", project_id="app", scenario_id="app",
+                            preview_id="desktop-dev", stage="prototype", revision="006")
     monkeypatch.setattr(preview, "_service", lambda: service)
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(describe=lambda *args: {
         "active_phase": "automation", "prototype": {"head_revision": "006"},
@@ -123,7 +164,8 @@ def test_waiting_automation_follows_available_prototype_but_explicit_selection_f
         "ok": True, "preview_webspace_id": "desktop-dev", "binding": {
             "selection": {"object_type": "scenario", "object_id": "app", "title": "Example"}},
     })
-    monkeypatch.setattr(preview, "materialize_revision_via_owner", lambda **kwargs: renders.append(kwargs) or {"ok": True})
+    monkeypatch.setattr(preview, "materialize_revision_via_owner", lambda **kwargs: renders.append(kwargs) or {
+        "ok": True, "preview_operation_id": "preview-current"})
     monkeypatch.setattr("adaos.sdk.data.events.publish", lambda *args, **kwargs: None)
     if follow_active:
         result = preview.select_target("scenario", "app", stage="automation", follow_active=True)
@@ -135,6 +177,34 @@ def test_waiting_automation_follows_available_prototype_but_explicit_selection_f
         with pytest.raises(ValueError, match="automation Preview is not available"):
             preview.select_target("scenario", "app", stage="automation")
         assert not renders
+
+
+def test_slow_exact_prototype_persists_only_a_correlated_pending_intent(monkeypatch):
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    service = _Workbench()
+    exact_operation_fixture(service, kind="scenario", project_id="app", scenario_id="app",
+                            preview_id="desktop-dev", stage="prototype", revision="006")
+    monkeypatch.setattr(preview, "_service", lambda: service)
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(describe=lambda *args: {
+        "active_phase": "prototype", "prototype": {"head_revision": "006"},
+        "capabilities": {"can_preview_prototype": True},
+    }))
+    monkeypatch.setattr(preview, "select_project", lambda *args, **kwargs: {
+        "ok": True, "preview_webspace_id": "desktop-dev", "binding": {
+            "selection": {"object_type": "scenario", "object_id": "app"}},
+    })
+    monkeypatch.setattr("adaos.sdk.data.events.publish", lambda *args, **kwargs: None)
+    monkeypatch.setattr(preview, "materialize_revision_via_owner", lambda **kwargs: {
+        "ok": False, "accepted": False, "status": "pending", "preview_operation_id": "other-operation"})
+    rejected = preview.select_target("scenario", "app", stage="prototype", follow_active=True)
+    assert rejected["reason"] == "preview_operation_unconfirmed"
+    assert not service.set_calls
+    monkeypatch.setattr(preview, "materialize_revision_via_owner", lambda **kwargs: {
+        "ok": False, "accepted": False, "status": "pending", "preview_operation_id": "preview-current"})
+    pending = preview.select_target("scenario", "app", stage="prototype", follow_active=True)
+    assert pending["ok"] is False and pending["status"] == "pending"
+    assert service.target["revision"] == "006" and service.target["follow_active"] is True
 
 
 def test_project_preview_recreation_keeps_aggregate_identity_and_pinned_revision(monkeypatch):
@@ -207,6 +277,42 @@ class _Workbench:
             "description": description,
         }
         return {"selection": dict(self.selection)}
+
+
+def exact_operation_fixture(service, *, kind, project_id, scenario_id, preview_id, stage, revision,
+                            operation_id="preview-current"):
+    """An owner-addressed receipt, distinct from a materialization response."""
+    selected = {"kind": kind, "id": project_id}
+    current = {"operation_id": operation_id, "selected_project": selected,
+               "preview_webspace_id": preview_id, "desired_scenario": scenario_id,
+               "exact_target": {"stage": stage, "revision": revision}, "status": "ready"}
+    service.reconciler = SimpleNamespace(describe=lambda _: current)
+    service.exact_preview_selection = lambda **kwargs: selected
+    return current
+
+
+@pytest.mark.parametrize("fault", ["operation", "selection", "preview", "scenario", "stage", "revision", "failed"])
+def test_exact_operation_matching_never_accepts_a_different_owner_address(monkeypatch, fault):
+    owner = _Workbench()
+    current = exact_operation_fixture(owner, kind="project", project_id="app", scenario_id="screen",
+                                      preview_id="desktop-dev", stage="prototype", revision="002")
+    monkeypatch.setattr(preview, "_service", lambda: owner)
+    args = {"kind":"project", "project_id":"app", "stage":"prototype", "revision":"002",
+            "operation_id":"preview-current"}
+    assert preview._matches_current_exact_operation("desktop", "desktop-dev", "screen", **args)
+    if fault == "operation":
+        current["operation_id"]="preview-other"
+    elif fault == "selection":
+        owner.exact_preview_selection=lambda **kw:{"kind":"project","id":"other"}
+    elif fault == "preview":
+        current["preview_webspace_id"]="other"
+    elif fault == "scenario":
+        current["desired_scenario"]="other"
+    elif fault in {"stage", "revision"}:
+        current["exact_target"][fault]="other"
+    else:
+        current["status"]="failed"
+    assert not preview._matches_current_exact_operation("desktop", "desktop-dev", "screen", **args)
 
 
 @pytest.mark.parametrize("materialized_ok", [True, False])
@@ -391,6 +497,7 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
         event_payload={
             "source_webspace_id": "desktop",
             "draft_id": "draft.applications",
+            "exact_preview_operation": True,
             "_meta": {"cmd_id": "builder.ui.applications.027"},
         },
     )
@@ -409,6 +516,7 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
     assert captured["json"]["preview_stage"] == "prototype"
     assert captured["json"]["preview_label"] == "Preview 027"
     assert captured["json"]["request_id"] == "builder.ui.applications.027"
+    assert captured["json"]["exact_preview_operation"] is True
     assert captured["json"]["prewarm_room"] is True
     assert captured["trust_env"] is False
     assert captured["closed"] is True
@@ -461,6 +569,107 @@ def test_exact_automation_observes_owner_after_timeout_without_another_apply(mon
         assert materialize()["retained_owner_materialization"] is True
     assert calls == (["observe", "apply", "observe"] if when == "after_timeout"
                      else ["observe", "observe"] if when == "pending" else ["observe"])
+
+
+@pytest.mark.parametrize("when", ["already_ready", "after_timeout", "pending", "wrong_operation", "wrong_revision", "dependency_changed"])
+def test_exact_prototype_recovers_correlated_owner_without_reapplying(monkeypatch, tmp_path, when):
+    from requests import ReadTimeout
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    def request():
+        return reconciler.request(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+            project_kind="scenario", project_id="builder", desired_scenario="builder",
+            target_stage="prototype", target_revision="013")[0]
+
+    operation = request() if when != "after_timeout" else None
+    calls = []
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+        "scenario_id": "builder", "revision": "012" if when == "wrong_revision" else "013",
+        "source_fingerprint": "prototype_sha256_" + "a" * 64, "user_id": "guest", "roles": [],
+        "policy_fingerprint": None, "dependencies_fingerprint": "sha256_" + "b" * 64}
+
+    class Session:
+        def post(self, url, **kwargs):
+            nonlocal operation
+            if not url.endswith("/observe"):
+                calls.append("apply")
+                operation = request()
+                raise ReadTimeout("the owner accepted the exact request")
+            calls.append("observe")
+            if when in {"already_ready", "after_timeout"}:
+                reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                    observed_scenario="builder", operation_id=operation["operation_id"], materialization_identity=identity)
+            result = {"ok": when not in {"pending", "dependency_changed"},
+                "accepted": when not in {"pending", "dependency_changed"}, "retained_owner_materialization": True,
+                "preview_operation_id": "older" if when == "wrong_operation" else operation["operation_id"],
+                "materialization_identity": identity}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **_: "http://127.0.0.1:8777")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token", lambda **_: "local-token")
+    monkeypatch.setattr(preview, "_service", lambda: SimpleNamespace(reconciler=reconciler,
+        exact_preview_selection=lambda **_: {"kind": "scenario", "id": "builder"}))
+    result = preview.materialize_revision_via_owner("desktop-dev", scenario_id="builder", revision="013",
+        preview_stage="prototype", event_payload={"source_webspace_id": "desktop", "exact_preview_operation": True})
+    if when in {"already_ready", "after_timeout"}:
+        assert result["ok"] and result["retained_owner_materialization"] is True
+        assert reconciler.describe("desktop")["review_evidence"]["ui_digest"] == "sha256:" + "a" * 64
+    else:
+        assert result["status"] == "pending" and result["ok"] is False
+        assert not reconciler.describe("desktop").get("review_evidence")
+    assert calls == (["apply", "observe"] if when == "after_timeout" else ["observe"])
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_explicit_reopen_replaces_only_the_correlated_drifted_prototype(monkeypatch, tmp_path, confirmed):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = dict(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                  project_kind="scenario", project_id="builder", desired_scenario="builder",
+                  target_stage="prototype", target_revision="014")
+    operation, _ = reconciler.request(**target)
+    operation_id = operation["operation_id"]
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev", "scenario_id": "builder",
+                "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation_id, materialization_identity=identity)
+    calls = []
+
+    class Session:
+        def post(self, url, *, json, **kwargs):
+            if url.endswith("/observe"):
+                calls.append("observe")
+                if confirmed:
+                    reconciler.observe_exact_prototype_drift("desktop", operation_id,
+                        {**identity, "revision": None, "source_fingerprint": "dev_committed"})
+                result = {"ok": False, "accepted": False, "status": "drifted", "preview_operation_id": operation_id}
+            else:
+                calls.append("apply")
+                assert json["recover_preview_operation_id"] == operation_id
+                assert (json["scenario_id"], json["preview_stage"], json["revision"]) == ("builder", "prototype", "014")
+                replacement, _ = reconciler.request(**target, recover_operation_id=operation_id)
+                result = {"ok": True, "accepted": True, "preview_operation_id": replacement["operation_id"]}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: result)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("requests.Session", Session)
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_base_url", lambda **_: "http://127.0.0.1:8777")
+    monkeypatch.setattr("adaos.apps.cli.active_control.resolve_control_token", lambda **_: "local-token")
+    monkeypatch.setattr(preview, "_service", lambda: SimpleNamespace(reconciler=reconciler,
+        exact_preview_selection=lambda **_: {"kind": "scenario", "id": "builder"}))
+    result = preview.materialize_revision_via_owner("desktop-dev", scenario_id="builder", revision="014",
+        preview_stage="prototype", event_payload={"source_webspace_id": "desktop", "exact_preview_operation": True})
+    assert calls == (["observe", "apply"] if confirmed else ["observe"])
+    assert result["ok"] is confirmed
+    assert (result["preview_operation_id"] != operation_id) is confirmed
 
 
 def test_ensure_dev_webspace_via_owner_uses_active_local_control(monkeypatch) -> None:

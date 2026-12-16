@@ -12,6 +12,7 @@ import yaml
 
 from adaos.domain.application import Application, utc_now
 from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.core.authoring import _authoring_context
 from adaos.sdk.developer import compositions, projects
 from adaos.services.applications import (
     ApplicationAccessError,
@@ -24,6 +25,7 @@ from adaos.services.applications import (
     get_application_service,
     get_stable_source_publisher,
 )
+from adaos.services.applications.distribution import read_candidate_release_projection
 from adaos.services.artifact_pipeline.runtime_trust import artifact_signing_public_identity
 from adaos.services.applications.publication_readiness import candidate_publication_blocker
 from adaos.services.policy.skill_capabilities import require_skill_capability
@@ -277,13 +279,12 @@ def _adopt_legacy_workspace_installation(
             publisher_ref=application.publisher_ref,
             expected_release_digest=None,
         )
-    try:
-        selection = service.store.get_runtime_selection(
-            webspace_id, application.application_id
-        )
-    except FileNotFoundError:
-        selection = None
-    if selection is None:
+    cut = service.store.read_application_runtime_channel(application.application_id)
+    edition = cut.selected_edition
+    if edition is None:
+        if cut.edition_revision or cut.placements_revision:
+            # A native retirement is not a missing compatibility anchor.
+            return application
         service.select_runtime(
             webspace_id=webspace_id,
             application_id=application.application_id,
@@ -294,37 +295,24 @@ def _adopt_legacy_workspace_installation(
             actor_ref="system:legacy-workspace-adoption",
             subnet_ref=application.publisher_ref,
             capability="applications.apply",
+            expected_channel=cut.review_payload(),
         )
-    elif selection.release_digest != slot.release_digest:
-        if selection.source == "local_trial" and selection.runtime_root_ref.startswith(
-            "trial:"
-        ):
-            # Re-entering the same or a newer Trial must preserve the explicit
-            # Beta selection. Its lifecycle journal will decide whether the
-            # operation is idempotent, replaceable, or requires recovery.
-            return application
-        if (
-            selection.source != "stable_installation"
-            or selection.runtime_root_ref != "workspace"
-        ):
-            raise ValueError(
-                "Legacy Workspace adoption cannot replace an active Trial runtime"
-            )
+    elif edition.source == "local_trial":
+        # Re-entering Builder does not place or replace a selected Beta.
+        return application
+    elif edition.release_digest != slot.release_digest:
+        if edition.source != "stable_installation" or edition.runtime_root_ref != "workspace":
+            raise ValueError("Legacy Workspace adoption cannot replace an active Trial runtime")
         # A prior Project-only promotion can commit the Workspace lock and
         # installation before the Application lifecycle observes the result.
         # Exact slot evidence makes this a deterministic recovery, not a new
         # release choice.  Keep it compare-and-swap so concurrent placement
         # still fails closed.
-        service.select_runtime(
-            webspace_id=webspace_id,
-            application_id=application.application_id,
-            source="stable_installation",
-            release_digest=slot.release_digest,
-            runtime_root_ref="workspace",
-            expected_revision=selection.revision,
+        service.reconcile_installed_runtime_edition(
+            application.application_id, slot.release_digest,
+            expected_channel=cut.review_payload(),
             actor_ref="system:legacy-workspace-adoption",
             subnet_ref=application.publisher_ref,
-            capability="applications.apply",
         )
     return application
 
@@ -419,6 +407,30 @@ def verify_candidate_access(
 ) -> dict[str, Any]:
     """Run access-aware Builder verification before a Candidate becomes Trial."""
 
+    payload = dict(evidence) if isinstance(evidence, Mapping) else {}
+    release_scope = str(payload.get("release_scope") or "trial").strip().lower()
+    with _authoring_context(
+        "builder.applications.verify_candidate_access",
+        effect="external_write" if release_scope == "trial" else "primary",
+    ):
+        return _verify_candidate_access(
+            project_id, candidate_id, payload=payload, release_scope=release_scope,
+            actor_ref=actor_ref, webspace_id=webspace_id, application_id=application_id,
+            publication_webspace_id=publication_webspace_id,
+        )
+
+
+def _verify_candidate_access(
+    project_id: str,
+    candidate_id: str,
+    *,
+    payload: Mapping[str, Any],
+    release_scope: str,
+    actor_ref: str,
+    webspace_id: str,
+    application_id: str | None,
+    publication_webspace_id: str | None,
+) -> dict[str, Any]:
     if application_id is not None:
         application = _application_service().store.get_application(application_id)
         if application.legacy_project_id != project_id:
@@ -426,8 +438,9 @@ def verify_candidate_access(
     else:
         application = _ensure_application_for_project(
             project_id, actor_ref=actor_ref, webspace_id=webspace_id)
-    distribution = _distribution_service()
-    release = distribution.candidate_release_projection(
+    applications = _application_service()
+    release = read_candidate_release_projection(
+        applications,
         application.application_id,
         candidate_id,
         publisher_ref=application.publisher_ref,
@@ -441,9 +454,7 @@ def verify_candidate_access(
             "application_id": application.application_id,
             "release_digest": release.release_digest,
         }
-    payload = dict(evidence) if isinstance(evidence, Mapping) else {}
-    management = ApplicationAccessManagementService(distribution.applications)
-    release_scope = str(payload.get("release_scope") or "trial").strip().lower()
+    management = ApplicationAccessManagementService(applications)
     if release_scope == "publication":
         # Publication must promote the Final Verification that admitted the
         # exact healthy Trial.  Re-running the trial evidence under the
@@ -456,13 +467,14 @@ def verify_candidate_access(
         activation = TrialActivationStore(
             _state_dir() / "artifact_pipeline/trial-activations"
         ).load(candidate_id)
-        target_webspace_id = str(
-            publication_webspace_id or (activation.get("target") or {}).get("webspace_id") or ""
-        ).strip()
+        # An explicit scoped request still verifies that actual placement.
+        # Otherwise publisher review concerns the logical selected edition;
+        # the activation's original room is provenance only.
+        target_webspace_id = str(publication_webspace_id or "").strip() or None
         candidate_digest = str(
             (activation.get("candidate_ref") or {}).get("package_digest") or ""
         ).strip()
-        if not target_webspace_id or not candidate_digest:
+        if not candidate_digest:
             raise ValueError(
                 "The exact healthy Trial identity is unavailable for publication"
             )
@@ -594,7 +606,14 @@ def verify_candidate_access(
 
 
 def _coordinator() -> ApplicationDevelopmentCoordinator:
-    return ApplicationDevelopmentCoordinator(_state_dir())
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    try:
+        ctx = _ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    return ApplicationDevelopmentCoordinator(_state_dir(),
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)))
 
 
 def _local_subnet_ref() -> str:
@@ -952,7 +971,7 @@ def _promote_local_trial_final_verification(
     management: ApplicationAccessManagementService,
     *,
     application_id: str,
-    webspace_id: str,
+    webspace_id: str | None,
     candidate_id: str,
     candidate_digest: str,
     release_digest: str,
@@ -1054,6 +1073,7 @@ def _create_application_effect(
     protection: Mapping[str, Any] | None,
     kind: str,
     owner_application_id: str | None,
+    existing_project_digest: str | None = None,
 ) -> Mapping[str, Any]:
     from adaos.sdk.developer import compositions
 
@@ -1063,7 +1083,11 @@ def _create_application_effect(
     except FileNotFoundError:
         existing = None
     project: Mapping[str, Any] | None = None
-    if existing is None:
+    if existing_project_digest is not None:
+        project = compositions.get(application_id)
+        if project["manifest_digest"] != existing_project_digest:
+            raise ValueError("Project changed before Application registration")
+    elif existing is None:
         try:
             project = compositions.get(application_id)
         except compositions.ProjectCompositionNotFound:
@@ -1085,8 +1109,8 @@ def _create_application_effect(
             and existing.visibility == visibility
             and existing.kind == kind
             and existing.owner_application_id == owner_application_id
-            and existing.display.get("title") == title
-            and existing.display.get("summary") == summary
+            and existing.display.get("title") == title.strip()
+            and existing.display.get("summary") == (summary.strip() or None)
             and tuple(existing.entrypoints) == expected_entrypoints
             and dict(existing.protection) == dict(Application(
                 application_id=application_id,
@@ -1175,6 +1199,7 @@ def create_application(
     capability: str,
     expected_revision: int,
     idempotency_key: str,
+    existing_project_digest: str | None = None,
 ) -> dict[str, Any]:
     """Create a publisher-owned Application with the supplied title, brief and visibility.
 
@@ -1182,6 +1207,7 @@ def create_application(
     status=succeeded, receipt_ref=operation_id and selected_project_ref from the persisted
     result.application.legacy_project_id. Use the reviewed title and visibility='private' for a chat draft.
     A component ID or proposed slug alone is insufficient to identify its owning Project.
+    An existing Project digest requires that exact source and prevents scaffolding a replacement.
     """
     publisher = publisher_context()
     if subnet_ref != publisher["publisher_ref"]:
@@ -1198,6 +1224,8 @@ def create_application(
         "protection": dict(protection or {}),
         "source_webspace_id": str(source_webspace_id or "").strip() or "desktop",
     }
+    if existing_project_digest is not None:
+        intent["existing_project_digest"] = existing_project_digest
 
     def execute() -> Mapping[str, Any]:
         return _create_application_effect(
@@ -1215,6 +1243,7 @@ def create_application(
             expected_revision=expected_revision,
             publisher=publisher,
             protection=protection,
+            existing_project_digest=existing_project_digest,
         )
 
     operation = _execute_development(
@@ -1234,6 +1263,44 @@ def create_application(
         return {**operation, "decision_receipt": {"status": "succeeded", "receipt_ref": operation["operation_id"],
                                                  "selected_project_ref": "project:" + saved["legacy_project_id"]}}
     return operation
+
+
+def register_project_draft(project_id: str, *, primary_ref: str, source_webspace_id: str) -> dict[str, Any]:
+    """Complete an explicit Project creation before handing it to Builder chat."""
+    from adaos.sdk import access
+
+    access.require("applications.develop")
+    project = compositions.get(project_id)
+    primary = [entry["ref"] for entry in project["components"]["owned"] if entry.get("role") == "primary"]
+    owner = compositions.project_for_component(primary_ref)
+    if primary != [primary_ref] or not owner or owner["id"] != project_id or owner["primary_ref"] != primary_ref:
+        raise ValueError("The Project no longer owns the selected primary component")
+
+    application = _application_for_project(project_id)
+    subnet_ref = _local_subnet_ref()
+    if application is not None:
+        if application.publisher_ref != subnet_ref or application.lifecycle != "active":
+            raise PermissionError("The local publisher cannot develop this Application")
+        return {"status": "succeeded", "application_id": application.application_id}
+
+    caller = access.caller()
+    invocation = access.invocation() or {}
+    if not caller or not invocation.get("idempotency_key"):
+        raise PermissionError("Project draft registration requires an authenticated creation request")
+    catalog = project["catalog"]
+    operation = create_application(
+        project_id,
+        title=str(catalog.get("title") or project_id).strip()[:160],
+        summary=str(catalog.get("description") or "").strip()[:500],
+        source_webspace_id=source_webspace_id,
+        actor_ref=f"{caller['kind']}:{caller['id']}",
+        subnet_ref=subnet_ref,
+        capability="applications.develop",
+        expected_revision=0,
+        idempotency_key=f"project-draft:{invocation['idempotency_key']}",
+        existing_project_digest=project["manifest_digest"],
+    )
+    return {"status": operation["status"], "application_id": project_id, "operation_id": operation["operation_id"]}
 
 
 def _delete_application_development_effect(
@@ -1809,7 +1876,6 @@ def _reconcile_promoted_project_runtime(
     health = dict(activation.get("health_evidence") or {})
     binding = dict(activation.get("runtime_binding") or {})
     trial_webspace_id = str(target.get("webspace_id") or "").strip()
-    webspace_id = production_webspace_id(trial_webspace_id)
     if (
         activation.get("status") not in {"active", "completed"}
         or identity.get("candidate_id") != candidate_id
@@ -1840,6 +1906,26 @@ def _reconcile_promoted_project_runtime(
             "Active WorkspaceLock differs from the accepted Trial and Project promotion"
         )
 
+    store = distribution.applications.store
+    cut = store.read_application_runtime_channel(application_id)
+    edition = cut.selected_edition
+    from adaos.services.applications.publication_attempts import current_publication_channel_review
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+    reviewed = current_publication_channel_review(application_id, candidate_id)
+    if (reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload())
+            and not (edition and edition.source == "stable_installation"
+                     and edition.release_digest == candidate.release_digest)):
+        raise PublicationPreconditionFailed("ReviewedApplicationChannelChanged")
+    if edition is None and (cut.edition_revision or cut.placements_revision):
+        raise ValueError("Completed promotion cannot revive a retired Application channel")
+    if (edition is not None and edition.source != "stable_installation"
+            and (edition.source, edition.runtime_root_ref, edition.release_digest) != (
+                "local_trial", f"trial:{candidate_id}", candidate.release_digest)):
+        raise ValueError("Application recovery cannot replace a different selected Trial")
+    # Activation target is provenance for an existing edition. A deleted
+    # origin room neither blocks logical recovery nor gets recreated.
+    webspace_id = (trial_webspace_id if edition and cut.placement(trial_webspace_id) else
+                   production_webspace_id(trial_webspace_id) if edition is None else None)
     installation = distribution.applications.reconcile_workspace_installation(
         application_id, candidate.release_digest, lock
     )
@@ -1863,20 +1949,6 @@ def _reconcile_promoted_project_runtime(
         raise ValueError(
             "Application runtime recovery requires exact native CBS admission"
         )
-    try:
-        selection = distribution.applications.store.get_runtime_selection(
-            webspace_id, application_id
-        )
-    except FileNotFoundError:
-        selection = None
-    if selection is not None and selection.release_digest != candidate.release_digest:
-        if (
-            selection.source != "stable_installation"
-            or selection.runtime_root_ref != "workspace"
-        ):
-            raise ValueError(
-                "Application recovery cannot replace a non-stable RuntimeSelection"
-            )
     native_activation = None
     if native_admission is not None:
         native_activation = (
@@ -1884,44 +1956,53 @@ def _reconcile_promoted_project_runtime(
                 application_id=application_id,
                 release_digest=candidate.release_digest,
                 admission=native_admission,
-                webspace_id=webspace_id,
+                webspace_id=webspace_id or "",
                 actor_ref=actor_ref,
                 subnet_ref=release.publisher_ref,
                 allow_exact_trial_transition=True,
+                expected_channel=cut.review_payload(),
             )
         )
         if native_activation.get("status") not in {"activated", "current"}:
             raise ValueError(
                 "Native CBS admission did not activate the stable runtime"
             )
-        selection = distribution.applications.store.get_runtime_selection(
-            webspace_id, application_id
-        )
-    elif (
-        selection is None
-        or selection.release_digest != candidate.release_digest
-        or selection.source != "stable_installation"
-        or selection.runtime_root_ref != "workspace"
-    ):
-        selection = distribution.applications.select_runtime(
+    elif edition is not None:
+        if (edition.source, edition.release_digest, edition.runtime_root_ref) != (
+                "stable_installation", candidate.release_digest, "workspace"):
+            distribution.applications.reconcile_installed_runtime_edition(
+                application_id, candidate.release_digest, expected_channel=cut.review_payload(),
+                actor_ref=actor_ref, subnet_ref=release.publisher_ref,
+                allow_exact_trial_transition=True)
+    else:
+        distribution.applications.select_runtime(
             webspace_id=webspace_id,
             application_id=application_id,
             source="stable_installation",
             release_digest=candidate.release_digest,
             runtime_root_ref="workspace",
-            expected_revision=selection.revision if selection is not None else 0,
+            expected_revision=0,
             actor_ref=actor_ref,
             subnet_ref=release.publisher_ref,
             capability="applications.apply",
+            expected_channel=cut.review_payload(),
         )
+    observed = store.read_application_runtime_channel(application_id)
+    edition = observed.selected_edition
+    if edition is None or (edition.source, edition.release_digest, edition.runtime_root_ref) != (
+            "stable_installation", candidate.release_digest, "workspace"):
+        raise ValueError("Exact completed Project edition is not reconciled")
+    selection = observed.placement(webspace_id) if webspace_id else None
     return {
         "status": "native_cbs_reconciled" if native_admission is not None else "reconciled",
         "candidate_id": candidate_id,
         "release_digest": candidate.release_digest,
         "workspace_lock_digest": observed_lock_digest,
         "installation_revision": installation.revision,
-        "runtime_selection_revision": selection.revision,
-        "webspace_id": webspace_id,
+        "runtime_selection_revision": selection.revision if selection else None,
+        "webspace_id": selection.webspace_id if selection else None,
+        "selected_edition": edition.to_dict(),
+        "runtime_channel_cut": observed.review_payload(),
         "native_cbs_activation": native_activation,
         "admission_digest": (
             native_admission.get("admission_digest")
@@ -2082,31 +2163,6 @@ def _carry_forward_unchanged_access_verification(
     }
 
 
-def _trial_runtime_selection(candidate_id: str, selections: Sequence[Any]):
-    """Resolve one Trial target from a channel projected to many Webspaces."""
-
-    exact = tuple(selections)
-    if len(exact) == 1:
-        return exact[0]
-    if not exact:
-        return None
-
-    from adaos.services.artifact_pipeline.trial_activation import (
-        TrialActivationStore,
-    )
-
-    activation = TrialActivationStore(
-        _state_dir() / "artifact_pipeline/trial-activations"
-    ).load(candidate_id)
-    target_webspace_id = str(
-        (activation.get("target") or {}).get("webspace_id") or ""
-    ).strip()
-    matches = [
-        item for item in exact if item.webspace_id == target_webspace_id
-    ]
-    return matches[0] if len(matches) == 1 else None
-
-
 def _promote_stable_effect(
     application_id: str,
     candidate_id: str,
@@ -2139,18 +2195,28 @@ def _promote_stable_effect(
         project_release_is_current
         or _completed_project_promotion_is_current(candidate_id, candidate)
     )
-    selections = [
-        item
-        for item in distribution.applications.store.list_runtime_selections()
-        if item.application_id == application_id
-        and item.release_digest == candidate.release_digest
-        and item.source in {"local_trial", "stable_installation"}
-    ]
+    from adaos.services.applications.publication_attempts import current_publication_channel_review
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+    store = distribution.applications.store
+    def exact_edition(snapshot):
+        edition = snapshot.selected_edition
+        return edition if (edition and edition.release_digest == candidate.release_digest
+            and (edition.source, edition.runtime_root_ref) in {
+                ("local_trial", f"trial:{candidate_id}"), ("stable_installation", "workspace")}) else None
+
+    cut = store.read_application_runtime_channel(application_id)
+    trial_selection = exact_edition(cut)
+    reviewed = current_publication_channel_review(application_id, candidate_id)
+    committed_exact = bool(project_promotion_is_current and trial_selection
+                           and trial_selection.source == "stable_installation")
+    if not committed_exact and (
+            reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload())
+            or reviewed is None and cut.selected_edition is not None and not cut.placements):
+        raise PublicationPreconditionFailed("ReviewedApplicationChannelChanged")
     runtime_reconciliation = None
     access_verification_recovery = None
     recovery_publication_verification = None
     recovery_trial_publication = None
-    trial_selection = _trial_runtime_selection(candidate_id, selections)
     if trial_selection is None:
         runtime_reconciliation = _reconcile_promoted_project_runtime(
             distribution,
@@ -2159,14 +2225,7 @@ def _promote_stable_effect(
             candidate=candidate,
             actor_ref=actor_ref,
         )
-        selections = [
-            item
-            for item in distribution.applications.store.list_runtime_selections()
-            if item.application_id == application_id
-            and item.release_digest == candidate.release_digest
-            and item.source in {"local_trial", "stable_installation"}
-        ]
-        trial_selection = _trial_runtime_selection(candidate_id, selections)
+        trial_selection = exact_edition(store.read_application_runtime_channel(application_id))
     if trial_selection is None and project_promotion_is_current:
         from adaos.services.artifact_pipeline.trial_activation import (
             TrialActivationStore,
@@ -2209,7 +2268,7 @@ def _promote_stable_effect(
             _promote_local_trial_final_verification(
                 management,
                 application_id=application_id,
-                webspace_id=recovery_webspace_id,
+                webspace_id=None,
                 candidate_id=candidate_id,
                 candidate_digest=candidate.package_digest,
                 release_digest=candidate.release_digest,
@@ -2234,25 +2293,17 @@ def _promote_stable_effect(
             candidate=candidate,
             actor_ref=actor_ref,
         )
-        selections = [
-            item
-            for item in distribution.applications.store.list_runtime_selections()
-            if item.application_id == application_id
-            and item.release_digest == candidate.release_digest
-            and item.source in {"local_trial", "stable_installation"}
-        ]
-        trial_selection = _trial_runtime_selection(candidate_id, selections)
+        trial_selection = exact_edition(store.read_application_runtime_channel(application_id))
     if trial_selection is None:
         raise ValueError(
-            "Application stable promotion requires one unambiguous exact Trial "
-            "RuntimeSelection"
+            "Application stable promotion requires an exact selected RuntimeEdition"
         )
     publication_verification = (
         recovery_publication_verification
         or _promote_local_trial_final_verification(
             management,
             application_id=application_id,
-            webspace_id=trial_selection.webspace_id,
+            webspace_id=None,
             candidate_id=candidate_id,
             candidate_digest=candidate.package_digest,
             release_digest=candidate.release_digest,
@@ -2548,6 +2599,7 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 if isinstance(intent.get("protection"), Mapping)
                 else None
             ),
+            existing_project_digest=intent.get("existing_project_digest"),
         )
     if action == "update_metadata":
         return _update_application_metadata_effect(
@@ -2697,6 +2749,12 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
             )
             from adaos.services.applications.trial_runtime import reviewed_beta_runtime
 
+            try:
+                verify_candidate_access(application.legacy_project_id, candidate_id,
+                    evidence={"release_scope": "publication"}, actor_ref=actor_ref,
+                    application_id=application_id, publication_webspace_id=intent.get("source_webspace_id"))
+            except ApplicationAccessError as exc:
+                raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
             publication_stage("testing")
             try:
                 with reviewed_beta_runtime(_ctx(), candidate_id, candidate.release_digest):
@@ -2717,13 +2775,6 @@ def _replay_development_operation(operation: Mapping[str, Any]) -> Mapping[str, 
                 raise PublicationPreconditionFailed(exc.code, evidence={
                     **exc.evidence, "development_ticket_id": ticket,
                 }) from exc
-            publication_stage("verification")
-            try:
-                verify_candidate_access(application.legacy_project_id, candidate_id,
-                    evidence={"release_scope": "publication"}, actor_ref=actor_ref,
-                    application_id=application_id, publication_webspace_id=intent.get("source_webspace_id"))
-            except ApplicationAccessError as exc:
-                raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
             publication_stage("publishing")
         try:
             distribution.reconcile(candidate_id)

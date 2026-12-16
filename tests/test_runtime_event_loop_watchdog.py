@@ -234,6 +234,89 @@ def test_watchdog_acks_responsive_loop_without_stall(monkeypatch) -> None:
         watchdog.stop()
 
     assert probes[0]["stalled"] is False
+    # This fake loop calls the callback on the watchdog thread. It cannot
+    # establish an observation of the requested actual loop thread's CPU.
+    assert probes[0]["owner_thread_window"] is None
+
+
+def test_owner_ack_window_preserves_actual_interval_and_unavailable_clock() -> None:
+    current, window = watchdog_module._owner_ack_window(None, 10.0, 1_000_000)
+    assert current == (10.0, 1_000_000) and window is None
+    current, window = watchdog_module._owner_ack_window(current, 10.5, 21_000_000)
+    assert window == {"basis": "consecutive_owner_acknowledgements", "wall_ms": 500.0,
+                      "cpu_ms": 20.0, "non_cpu_ms": 480.0}
+    assert watchdog_module._owner_ack_window(current, 11.0, None) == (None, None)
+    assert watchdog_module._owner_ack_window(current, 11.0, 1_000_000) == ((11.0, 1_000_000), None)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_owner_cpu_window_distinguishes_actual_loop_cpu_and_wait(monkeypatch) -> None:
+    loop = asyncio.get_running_loop()
+    pending_probe = threading.Event()
+    probes: list[dict] = []
+
+    class ProbedLoop:
+        def call_soon_threadsafe(self, callback):
+            pending_probe.set()
+
+            def on_owner():
+                pending_probe.clear()
+                callback()
+
+            loop.call_soon_threadsafe(on_owner)
+
+    monkeypatch.setattr(watchdog_module, "set_runtime_event_loop_watchdog_state", lambda **_kw: {})
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_watchdog_probe", lambda **kw: probes.append(kw))
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_watchdog_stall_evidence", lambda **_kw: {})
+    monkeypatch.setattr(watchdog_module, "record_runtime_event_loop_stall", lambda **_kw: {})
+    monkeypatch.setattr(watchdog_module, "latest_process_activity_sample", lambda: {})
+    monkeypatch.setattr(watchdog_module, "_stack_frames", lambda *_a: [{"filename": "fixture.py", "lineno": 1, "function": "owner"}])
+    monkeypatch.setattr(subscription_execution, "capture_active_skill_handlers_for_stack", lambda *_a: [])
+    monkeypatch.setattr(subscription_execution, "correlate_runtime_event_loop_stall", lambda **_kw: [])
+    watchdog = watchdog_module.RuntimeEventLoopWatchdog(
+        loop=ProbedLoop(), loop_thread_id=threading.get_ident(),  # type: ignore[arg-type]
+        config=watchdog_module.RuntimeEventLoopWatchdogConfig(interval_sec=.05, threshold_ms=10),
+    )
+
+    async def find_after(start, predicate):
+        deadline = loop.time() + 5
+        while loop.time() < deadline:
+            for index, row in enumerate(probes[start:], start):
+                if predicate(row):
+                    return index, row
+            await asyncio.sleep(.01)
+        pytest.fail("actual owner acknowledgement window not observed")
+
+    def normal(row):
+        return not row.get("completed_stall") and not row["stalled"] and row.get("owner_thread_window")
+
+    def completed(row):
+        return row.get("completed_stall") and row.get("owner_thread_window")
+
+    watchdog.start()
+    try:
+        await find_after(0, normal)
+        start = len(probes)
+        # Keep the actual event-loop thread waiting until the next probe is
+        # queued, then hold it in a non-CPU sleep. No guessed thread CPU.
+        assert pending_probe.wait(2)
+        time.sleep(.12)
+        index, waiting = await find_after(start, completed)
+        await find_after(index + 1, normal)
+        start = len(probes)
+        assert pending_probe.wait(2)
+        until_cpu = time.thread_time_ns() + 100_000_000
+        while time.thread_time_ns() < until_cpu:
+            pass
+        _, computing = await find_after(start, completed)
+        idle, busy = waiting["owner_thread_window"], computing["owner_thread_window"]
+        assert idle["basis"] == busy["basis"] == "consecutive_owner_acknowledgements"
+        assert idle["wall_ms"] >= 100 and idle["non_cpu_ms"] >= 80
+        assert busy["cpu_ms"] >= 80 and busy["cpu_ms"] > idle["cpu_ms"]
+        assert waiting["elapsed_ms"] <= idle["wall_ms"] + 1
+        assert computing["elapsed_ms"] <= busy["wall_ms"] + 1
+    finally:
+        watchdog.stop()
 
 
 def test_watchdog_preserves_skill_attribution_until_stall_completion(monkeypatch) -> None:
@@ -294,10 +377,13 @@ def test_watchdog_reliability_signal_tracks_stalls() -> None:
         threshold_ms=250.0,
     )
     reliability.record_runtime_event_loop_watchdog_probe(elapsed_ms=251.5, stalled=True)
+    window = {"basis": "consecutive_owner_acknowledgements", "wall_ms": 2500.0,
+              "cpu_ms": 50.0, "non_cpu_ms": 2450.0}
     reliability.record_runtime_event_loop_watchdog_probe(
         elapsed_ms=2104.25,
         stalled=False,
         completed_stall=True,
+        owner_thread_window=window,
     )
 
     snapshot = reliability.runtime_event_loop_watchdog_snapshot()
@@ -307,6 +393,11 @@ def test_watchdog_reliability_signal_tracks_stalls() -> None:
     assert snapshot["stall_total"] == 1
     assert snapshot["last_stall_ms"] == 2104.25
     assert snapshot["max_stall_ms"] == 2104.25
+    assert snapshot["last_completed_stall_owner_thread_window"] == window
+    reliability.record_runtime_event_loop_watchdog_probe(elapsed_ms=1, stalled=False)
+    after = reliability.runtime_event_loop_watchdog_snapshot()
+    assert after["last_owner_thread_window"] is None
+    assert after["last_completed_stall_owner_thread_window"] == window
 
 
 def test_watchdog_reliability_preserves_stall_stack_transitions() -> None:
@@ -314,6 +405,8 @@ def test_watchdog_reliability_preserves_stall_stack_transitions() -> None:
     initial = [{"filename": "skill_env.py", "lineno": 200, "function": "write_env"}]
     final = [{"filename": "sqlite.py", "lineno": 500, "function": "durable_state_write"}]
     candidate = [{"skill": "demo_skill", "topic": "state.changed", "handler": "handlers.on_state"}]
+    window = {"basis": "consecutive_owner_acknowledgements", "wall_ms": 1750.0,
+              "cpu_ms": 48.0, "non_cpu_ms": 1702.0}
 
     reliability.record_runtime_event_loop_watchdog_stall_evidence(
         phase="detected",
@@ -331,6 +424,7 @@ def test_watchdog_reliability_preserves_stall_stack_transitions() -> None:
         elapsed_ms=1250.0,
         stack_frames=final,
         skill_candidates=candidate,
+        owner_thread_window=window,
     )
 
     snapshot = reliability.runtime_event_loop_watchdog_snapshot()
@@ -345,6 +439,7 @@ def test_watchdog_reliability_preserves_stall_stack_transitions() -> None:
     recent = snapshot["recent_stalls"][-1]
     assert recent["initial_stack_signature"][-1]["function"] == "write_env"
     assert recent["last_stack_signature"][-1]["function"] == "durable_state_write"
+    assert completed["owner_thread_window"] == recent["owner_thread_window"] == window
 
 
 def test_stall_incident_completion_updates_duration_without_double_count(monkeypatch) -> None:
@@ -366,15 +461,19 @@ def test_stall_incident_completion_updates_duration_without_double_count(monkeyp
     }
 
     incident_registry.record_runtime_event_loop_stall(stall_ms=250.0, **kwargs)
+    window = {"basis": "consecutive_owner_acknowledgements", "wall_ms": 2700.0,
+              "cpu_ms": 80.0, "non_cpu_ms": 2620.0}
     completed = incident_registry.record_runtime_event_loop_stall(
         stall_ms=2200.0,
         increment_occurrence=False,
+        owner_thread_window=window,
         **kwargs,
     )
 
     assert completed["occurrence_count"] == 1
     assert completed["latest_evidence"]["stall_ms"] == 2200.0
     assert "2200.0 ms" in completed["summary"]
+    assert completed["latest_evidence"]["owner_thread_window"] == window
 
 
 def test_stall_incident_attributes_runtime_skill_stack(monkeypatch) -> None:

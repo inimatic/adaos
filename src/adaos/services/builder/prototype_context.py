@@ -433,6 +433,53 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
         context["interface_context"] = copy.deepcopy(
             dict(value["interface_context"])
         )
+        from .activity_design_proposal import core_owns_candidate_layout
+        if core_owns_candidate_layout(value):
+            context["candidate_layout_policy"] = (
+                "The exact admitted activity layout is bound by Core and omitted from the provider output schema. "
+                "Do not emit layout or recopy/refine its captions, geometry or membership. Fill the exact planned "
+                "functional surface IDs/ports and target existing activity/moment/group refs in evidence. "
+                "This is an unreviewed Prototype design proposal, not human approval.")
+            if value["interface_context"]["design_candidate"].get("required_guidance"):
+                from .activity_required_notice import verify_required_guidance_contract
+                verify_required_guidance_contract(value["interface_context"], value["task_contract"])
+                context["candidate_layout_policy"] += (
+                    " Here, design_candidate.required_guidance already addresses source-required visible text "
+                    "in the initial activity body's essential guidance. When the evidence grammar allows it, "
+                    "target the specified moment for those existing requirements. Do not copy the notice into "
+                    "a surface title, parameter value, optional tip or an invented view. This is not a new data port.")
+            if value["interface_context"]["design_candidate"].get("view_plan") is not None:
+                context["candidate_layout_policy"] += (
+                    " This is a resource-backed focus: preserve all and only the exact view_plan IDs, roles, inline/modal "
+                    "placements, region_role=result and section=null. Use ordinary resources and exact admitted source facts, "
+                    "requirements and commands. Commands (including source_transition_context) must target a planned editor; "
+                    "do not derive an additional technical editor from a collection/details context. "
+                    "The view plan is presentation only and does not add functional or Automation authority.")
+                from .semantic_record_copy import record_copy_profile
+                if record_copy_profile(value):
+                    context["candidate_layout_policy"] += (
+                        " For inline Details the new record_title slot is null unless contextual copy is useful. "
+                        "When used, keep the generic localized view.title; record_title.translations are templates "
+                        "with uniquely named {name} parameters referencing exact already visible same-resource short_text "
+                        "field IDs (simple path-safe identifiers, not a record value or a new query). Do not duplicate a "
+                        "sample record name in the template. The compiler resolves that exact selected record and owns the "
+                        "localized unobserved fallback. A source_transition_context may specify presentation_label: keep "
+                        "the exact source-locale command name, translate other admitted locales; source transition identity, "
+                        "field/effect/precondition remain Core-owned. Null keeps the original source label.")
+        from adaos.services.ui_component_contracts import component_context_for_workspace
+        workspace_context = component_context_for_workspace(value)
+        if workspace_context:
+            context["component_family_context"] = workspace_context["pin"]
+            if value["interface_context"].get("functional_only"):
+                context["functional_only_policy"] = (
+                    "This exact accepted profile consists of functional surfaces and local layout/state only. "
+                    "Keep resources, views, commands, relationships and resource representative_states empty. "
+                "Use the selected typed surface fixture/proof and group/mode references. "
+                "For each representative_state requirement bind exactly one distinct selected surface "
+                "with a checked operation_observation, inspection_selection or preview_availability proof; "
+                "a Markdown summary or a history/metric alone is not a state proof. "
+                "If no admitted typed proof represents the state, report an explicit capability gap; "
+                    "no fabricated CRUD entities or owner effects.")
     task_contract = value.get("task_contract")
     if isinstance(task_contract, Mapping):
         context["task_acceptance"] = {key: copy.deepcopy(task_contract[key])
@@ -469,9 +516,10 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
 
 
 def task_output_locales(brief, baseline=None):
-    """Close admitted language requirements over ABI-localized baseline slots.
+    """Close language requirements over ABI-localized baseline and reviewed design slots.
 
     Record JSON and incidental dictionary keys are not UI language declarations.
+    A reviewed composition's exact labels must not be lost in native generation.
     """
     from .semantic_prototype import semantic_prototype_contract
     schema = semantic_prototype_contract(version='v2')
@@ -479,7 +527,7 @@ def task_output_locales(brief, baseline=None):
     def visit(value, declaration):
         reference = declaration.get('$ref')
         if reference:
-            if reference == '#/$defs/localizedText':
+            if reference in {'#/$defs/localizedText', '#/$defs/workspaceText', '#/$defs/surfaceText'}:
                 if isinstance(value, Mapping):
                     existing.update(code for code in ('en','ru') if isinstance(value.get(code),str))
                 return
@@ -494,6 +542,9 @@ def task_output_locales(brief, baseline=None):
         elif isinstance(value,list) and isinstance(declaration.get('items'),Mapping):
             for child in value:visit(child,declaration['items'])
     visit(baseline or {},schema)
+    reviewed_layout = (brief.get('interface_context') or {}).get('layout')
+    if isinstance(reviewed_layout, Mapping):
+        visit(reviewed_layout, schema['$defs']['layout'])
     contract = brief['task_contract']
     requested = {code for row in contract['constraints'] if row['kind']=='locale' for code in row.get('locale_codes', [])}
     requested = requested or {contract['source']['locale'].split('-')[0]}

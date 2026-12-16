@@ -981,6 +981,19 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
                 f"must equal viewport width minus shell and both gutters ({calculated})"
             )
 
+    if "functional_surface_refs" in context:
+        from adaos.services.ui_component_contracts import load_workspace_component_contract,workspace_profile_version
+        declared = set(context["functional_surface_refs"])
+        version=workspace_profile_version(declared,activity=context["layout"].get("activity") or False)
+        if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract(version)["surface_mappings"]):
+            raise ValueError("Prototype functional surfaces require explicitly admitted capability contracts")
+    if context.get("functional_only"):
+        if not context.get("functional_surface_refs") or context.get("initial_selection") is not None:
+            raise ValueError("Functional-only workspaces require explicit surface refs and no resource selection")
+        composition = context["layout"].get("workspace") or {}
+        if any(not member["ref"].startswith("surface:") for group in composition.get("groups") or []
+               for member in group["members"]):
+            raise ValueError("Functional-only workspace groups cannot reference resource views")
     regions = context["layout"]["regions"]
     region_ids = [str(region["id"]) for region in regions]
     if len(region_ids) != len(set(region_ids)):
@@ -1002,6 +1015,19 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
             )
 
     region_by_id = {str(region["id"]): region for region in regions}
+    workspace = context["layout"].get("workspace")
+    from adaos.services.builder.semantic_workspace import workspace_layout_findings
+    from adaos.services.builder.semantic_activity import activity_layout_findings, moment_members
+    findings = workspace_layout_findings(context["layout"]) + activity_layout_findings(context["layout"])
+    if findings:
+        raise ValueError("Prototype interface composition is invalid: " + findings[0]["detail"])
+    if context.get("functional_only") and context["layout"].get("activity"):
+        if any(ref.startswith("view:") for moment in context["layout"]["activity"]["moments"]
+               for _, members in moment_members(moment) for ref in members):
+            raise ValueError("Functional-only activity cannot reference resource views")
+    if context.get("authority") == "admitted_prototype_design":
+        from adaos.services.builder.activity_design_proposal import validate_admitted_context
+        validate_admitted_context(context)
     budgets = context.get("region_content_budgets") or []
     budget_refs = [str(item["region_ref"]) for item in budgets]
     if len(budget_refs) != len(set(budget_refs)):
@@ -1031,15 +1057,21 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
 
     wide = viewports.get("wide")
     if wide is not None:
-        pane_regions = [region for region in regions if region["wide"] == "pane"]
-        required_width = sum(
-            int(
-                region.get("min_px")
-                if float(region.get("grow") or 0) > 0
-                else region.get("preferred_px") or region.get("min_px") or 0
-            )
-            for region in pane_regions
-        ) + max(0, len(pane_regions) - 1) * int(wide["region_gap_px"])
+        mode_sets = [set(region_ids)]
+        if workspace and workspace["mode_switcher"]:
+            mode_sets = [set(mode["region_refs"]) for mode in workspace["mode_switcher"]["modes"]]
+        required_width = 0
+        for active in mode_sets:
+            pane_regions = [region for region in regions if region["wide"] == "pane" and region["id"] in active
+                            and (workspace is None or region["role"] not in {"toolbar", "status", "commands"})]
+            required_width = max(required_width, sum(
+                int(
+                    region.get("min_px")
+                    if float(region.get("grow") or 0) > 0
+                    else region.get("preferred_px") or region.get("min_px") or 0
+                )
+                for region in pane_regions
+            ) + max(0, len(pane_regions) - 1) * int(wide["region_gap_px"]))
         if required_width > int(wide["usable_width_px"]):
             raise ValueError(
                 "Prototype interface region budget exceeds the wide viewport: "
@@ -1152,6 +1184,9 @@ def compile_prototype_brief(
         unsigned["interface_context"] = _validated_interface_context(
             interface_context
         )
+        if unsigned["interface_context"].get("authority") == "admitted_prototype_design":
+            from adaos.services.builder.activity_design_proposal import validate_design_source
+            validate_design_source(unsigned["interface_context"], captured)
     digest = _digest(unsigned)
     result = {
         **unsigned,

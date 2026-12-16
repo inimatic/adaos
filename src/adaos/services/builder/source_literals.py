@@ -25,6 +25,11 @@ _QUOTES = {'"': '"', "'": "'", "«": "»", "“": "”", "`": "`"}
 _ATTRIBUTE = re.compile(
     r"(?P<field>[\w.-]+)(?:\s*[:=—–]\s*|\s+)(?P<literal>.+)", re.UNICODE
 )
+_DISPLAY_LIST_HEAD = re.compile(
+    r"(?:\bexact\s+(?P<locale>English|Russian)\s+(?:names|labels|captions)"
+    r"|\bточн(?:ые|ыми)\s+(?P<ru_locale>английск(?:ие|ими)|русск(?:ие|ими))\s+"
+    r"(?:названия(?:ми)?|подписи|подписями))\s*$", re.I
+)
 
 
 def _context_failure(code, detail):
@@ -98,6 +103,37 @@ def _scalar(text):
     if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?\s*%?", text):
         return True
     return bool(re.fullmatch(r'[^\s,;"«»“”`]+', text))
+
+
+def _display_label_list(header, body, *, source_digest, clause, start, end, statement):
+    """An explicit, locale-qualified display list is not a record tuple.
+
+    Only the declared lexical constructor is recognized. Arbitrary names,
+    status clauses, field assignments and negative record heads continue to
+    use the existing literal/obligation gates. Retain the whole exact source
+    span so the UI interpretation cannot silently discard these literals.
+    """
+    match = _DISPLAY_LIST_HEAD.search(header)
+    if not match or record_head_operator(header, source_start=start):
+        return None
+    values = []
+    for left, right in _parts(body, ","):
+        value = body[left:right].strip()
+        if len(value) >= 2 and value[0] in _QUOTES and value[-1] == _QUOTES[value[0]]:
+            value = value[1:-1]
+        # The exact-label constructor is bounded to ordinary display strings,
+        # never field assignments, executable expressions or an empty member.
+        if (not value or len(value) > 160 or re.search(r"[:={}\r\n]", value)
+                or value[0] in _QUOTES or value[-1] in _QUOTES.values()):
+            return None
+        values.append(value)
+    if not 1 <= len(values) <= 32 or len(set(values)) != len(values):
+        return None
+    locale=(match["locale"] or match["ru_locale"]).casefold()
+    row = {"clause_id": clause["id"], "start":start, "end":end, "statement":statement,
+           "locale":"en" if locale=="english" or locale.startswith("английск") else "ru", "values":values}
+    row["id"] = "source-display:" + digest({"source":source_digest, **row})[7:31]
+    return row
 
 
 def scalar_literal_matches(raw, expected):
@@ -187,6 +223,7 @@ def _inventory(statement, source_digest, clause_view):
         )
     atoms = []
     unsupported = []
+    display_lists = []
     for clause in clauses:
         text = clause["text"]
         # One explicit ownership header may introduce comma-separated fields
@@ -221,6 +258,11 @@ def _inventory(statement, source_digest, clause_view):
             if colon < 0:
                 continue
             header = segment[:colon]
+            display_list = _display_label_list(header,segment[colon+1:],source_digest=source_digest,
+                clause=clause,start=clause["start"]+begin,end=clause["start"]+end,statement=segment)
+            if display_list is not None:
+                display_lists.append(display_list)
+                continue
             operator = record_head_operator(header, source_start=clause['start'] + begin)
             subject, ambiguous_subject = _record_subject(header)
             if not subject and not ambiguous_subject:
@@ -291,7 +333,7 @@ def _inventory(statement, source_digest, clause_view):
                         **attribute,
                     }
                 )
-    if len(atoms) > MAX_INVENTORY_ATOMS:
+    if len(atoms) + sum(len(row["values"]) for row in display_lists) > MAX_INVENTORY_ATOMS:
         _context_failure('capacity','Source literal inventory exceeds its declared atom capacity; nothing was truncated')
     if any(statement[row['start']:row['end']] != row['evidence'] for row in atoms):
         _context_failure('source_projection_invalid','Prose attribute offsets do not reproduce the exact source')
@@ -300,10 +342,11 @@ def _inventory(statement, source_digest, clause_view):
             "schema": "adaos.builder.source_literal_inventory.v1",
             "source_digest": source_digest,
             "offset_unit": "unicode_codepoint",
-            "grammar": "colon_and_qualified_semicolon_records_v3",
+            "grammar": "colon_qualified_records_and_locale_display_lists_v4" if display_lists else "colon_and_qualified_semicolon_records_v3",
             "authority": "lexical_evidence_not_added_product_requirements",
             "atoms": atoms,
             "unsupported_segments": unsupported,
+            **({"display_label_lists":display_lists} if display_lists else {}),
             "scope_limit": "Record-attribute syntax only. Neither role classification nor general prose completeness is certified.",
         },
         id_key="inventory_ref",
@@ -393,6 +436,32 @@ def _coverage(inventory, proposal, *, literal_matches):
         )
     findings.extend(source_operator_findings(inventory))
     findings.extend(source_subject_findings(inventory))
+    # A literal label list must remain exact UI/collection evidence, rather
+    # than becoming inferred fields of an imagined record named "names".
+    # For retained history, require the original source-scoped active owner.
+    current_source = inventory["source_digest"]
+    allowed_sources = {current_source, None}
+    if (proposal.get("derivation") or {}).get("kind") == "exact_source_replay":
+        allowed_sources.add(proposal["derivation"].get("meaning_source_digest"))
+    for display in inventory.get("display_label_lists") or ():
+        statement = display["statement"].strip()
+        clause_id = display["clause_id"]
+        represented = any(row.get("kind") in {"ui","collection","information"}
+            and row.get("status", "active") in {"active","amended"}
+            and row.get("source_digest") in allowed_sources and clause_id in row.get("clause_ids",())
+            and statement in row["statement"] for row in proposal["requirements"])
+        if not represented:
+            findings.append({"code":"task.source_display_label_unrepresented","gate":"G3","owner":"task_interpretation",
+                "source_atom_ref":display["id"],"source_clause_ids":[clause_id],
+                "detail":"An explicit locale-qualified display list needs exact UI/collection source evidence."})
+        for fact in proposal["facts"]:
+            field, record = fact.get("field_evidence"), fact.get("record_evidence")
+            if (fact.get("source_digest") in allowed_sources and clause_id in fact.get("clause_ids",())
+                    and isinstance(field,str) and field and field in statement
+                    and isinstance(record,str) and record and (record in statement or statement in record)):
+                findings.append({"code":"task.source_display_promoted_to_fact","gate":"G3","owner":"task_interpretation",
+                    "source_atom_ref":display["id"],"source_clause_ids":[clause_id],
+                    "detail":"A declared display label is not an initial field of a business record."})
     receipt = {
         "schema": "adaos.builder.source_literal_coverage.v1",
         "inventory_ref": inventory["inventory_ref"],
@@ -406,6 +475,7 @@ def _coverage(inventory, proposal, *, literal_matches):
         "complete_for_checked_atoms": bool(checked) and not missing_count,
         "recognized_atoms_accounted_for": not findings,
         "general_source_completeness_proven": False,
+        **({"display_label_lists":inventory["display_label_lists"]} if inventory.get("display_label_lists") else {}),
     }
     return findings, receipt
 

@@ -100,6 +100,30 @@ def builder_intake_thread(webspace_id: str, focus_ref: str | None = None) -> str
     return builder_topic_ref(webspace_id, project_id=project)["thread_id"]
 
 
+def resolve_builder_topic(
+    webspace_id: str | None = None,
+    *,
+    active_draft_id: str | None = None,
+    scenario_id: str | None = None,
+    dev_webspace_id: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Address Builder chat without creating threads or migrating history."""
+    topic = builder_topic_ref(
+        webspace_id,
+        active_draft_id=active_draft_id,
+        scenario_id=scenario_id,
+        dev_webspace_id=dev_webspace_id,
+        project_id=project_id,
+    )
+    return {
+        **topic,
+        "conversation_id": builder_conversation_id(topic["webspace_id"]),
+        "channel_id": BUILDER_CHANNEL_ID,
+        "owner": BUILDER_OWNER,
+    }
+
+
 def ensure_builder_topic(
     webspace_id: str | None = None,
     *,

@@ -449,7 +449,11 @@ def list_templates(kind: str) -> list[dict[str, Any]]:
 
     ordered_builtin = [default, *(name for name in builtin_names if name != default)]
     items = [item(name, "builtin") for name in ordered_builtin]
-    items.extend(item(name, "workspace") for name in user_names if name not in set(ordered_builtin))
+    builtin_set = set(ordered_builtin)
+    for name in user_names:
+        if name in builtin_set or _manifest_path(normalized_kind, workspace / name) is None:
+            continue
+        items.append(item(name, "workspace"))
     return items
 
 

@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
+import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
 
 from adaos.adapters.db import sqlite as sqlite_db
-from adaos.adapters.db.access_link_store import AccessLinkTransaction, access_link_transaction
+from adaos.adapters.db.access_link_store import (
+    MEMBER_LINK_CREDENTIAL_FIELD,
+    AccessLinkTransaction,
+    access_link_transaction,
+)
 
 LinkKind = Literal["browser", "member", "redevice"]
+MEMBER_LINK_BEARER_PREFIX = "adaos-member-1."
 
 _DEFAULT_BROWSER_SESSION_ONLINE_STALE_S = 300.0
 _UNSET = object()
@@ -751,14 +759,77 @@ def authorize_link(kind: LinkKind, entry_id: str) -> tuple[bool, str | None]:
         raw = registry.facts(kind, token)
     if raw is None:
         return True, None
-    entry = _normalize_entry(kind, token, raw)
+    denial = _link_admission_denial(_normalize_entry(kind, token, raw))
+    return denial is None, denial
+
+
+def _link_admission_denial(entry: Mapping[str, Any]) -> str | None:
     if str(entry.get("admission_policy") or "").strip().lower() == "deny":
-        return False, "denied"
+        return "denied"
     if bool(entry.get("revoked")):
-        return False, "revoked"
+        return "revoked"
     if _is_expired(entry):
-        return False, "expired"
-    return True, None
+        return "expired"
+    return None
+
+
+class MemberLinkPairingDenied(ValueError):
+    pass
+
+
+def issue_member_link_bearer(node_id: str, subnet_id: str) -> str:
+    """Bind a private credential after the Hub has consumed a targeted join code."""
+    if not node_id or not subnet_id:
+        raise MemberLinkPairingDenied("member_link_scope_required")
+    bearer = MEMBER_LINK_BEARER_PREFIX + secrets.token_urlsafe(32)
+    if member_departure(node_id):
+        raise MemberLinkPairingDenied("member_link_deleted")
+    with access_link_transaction(write=True) as registry:
+        previous = _get_entry(registry, "member", node_id)
+        entry = previous or _normalize_entry("member", node_id, {})
+        if denial := _link_admission_denial(entry):
+            raise MemberLinkPairingDenied(f"member_link_{denial}")
+        if previous is None:
+            entry = _put_entry(registry, "member", _updated(entry))
+        registry.set_member_link_credential(node_id, {"subnet_id": subnet_id, "sha256": _member_bearer_digest(bearer)})
+    if previous is None:
+        _emit_entity_registry_changed_if_needed("member", None, entry, reason="member_link.paired")
+    return bearer
+
+
+def _member_bearer_digest(bearer: str) -> str:
+    return hashlib.sha256(bearer.encode("utf-8")).hexdigest()
+
+
+def _admit_member_connection(
+    node_id: str, subnet_id: str, verifier: str | None,
+) -> tuple[str | None, str | None]:
+    if member_departure(node_id):
+        return "deleted", None
+    with access_link_transaction() as registry:
+        raw = registry.facts("member", node_id) or {}
+    credential = raw.get(MEMBER_LINK_CREDENTIAL_FIELD)
+    denial = _link_admission_denial(_normalize_entry("member", node_id, raw))
+    if denial:
+        return denial, None
+    if verifier is None:
+        return ("member_identity_required", None) if credential is not None else (None, None)
+    if not isinstance(credential, Mapping) or credential.get("subnet_id") != subnet_id:
+        return "invalid_member_credential", None
+    if not hmac.compare_digest(str(credential.get("sha256") or "").encode("utf-8"), verifier.encode("ascii")):
+        return "invalid_member_credential", None
+    return None, verifier
+
+
+def authorize_member_connection(node_id: str, subnet_id: str, bearer: str | None) -> tuple[str | None, str | None]:
+    """Return the admission denial or a private verifier bound to this live connection."""
+    verifier = _member_bearer_digest(bearer) if bearer is not None else None
+    return _admit_member_connection(node_id, subnet_id, verifier)
+
+
+def member_connection_identity_current(node_id: str, subnet_id: str, verifier: str) -> bool:
+    denial, current = _admit_member_connection(node_id, subnet_id, verifier)
+    return denial is None and current is not None
 
 
 def assign_browser_parent_device(entry_id: str, parent_device_ref: str | None) -> dict[str, Any] | None:
@@ -1647,6 +1718,10 @@ def deny_link(kind: LinkKind, entry_id: str) -> dict[str, Any]:
         entry["connection_state"] = "denied"
         entry = _updated(entry)
         saved = _put_entry(registry, kind, entry)
+        if kind == "member":
+            credential = (registry.facts(kind, token) or {}).get(MEMBER_LINK_CREDENTIAL_FIELD)
+            if isinstance(credential, Mapping):
+                registry.set_member_link_credential(token, {"subnet_id": str(credential.get("subnet_id") or ""), "sha256": ""})
     if kind == "browser":
         _request_browser_runtime_disconnect(token)
         session_id = str(saved.get("admission_session_id") or "").strip()

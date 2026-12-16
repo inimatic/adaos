@@ -661,7 +661,8 @@ def _text_subprocess_kwargs() -> dict[str, object]:
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, **_text_subprocess_kwargs())
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if _is_windows() else 0
+    return subprocess.run(cmd, capture_output=True, creationflags=flags, **_text_subprocess_kwargs())
 
 
 _WINDOWS_RECOVERY_TRIGGER_ID = "AdaOSSupervisorRecovery"
@@ -681,6 +682,39 @@ def _windows_recovery_trigger_script() -> str:
     )
 
 
+def _windows_legacy_task_arguments(wrapper: Path) -> str:
+    return f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"'
+
+
+def _windows_task_action(wrapper: Path) -> tuple[str, str]:
+    # Bind the task to the base interpreter, so updating a Core slot does not
+    # remove the task's launcher. The wrapper still selects each Core launch.
+    pythonw = Path(getattr(sys, "_base_executable", sys.executable)).with_name("pythonw.exe")
+    if not _is_windows() or not pythonw.is_file():
+        return "powershell.exe", _windows_legacy_task_arguments(wrapper)
+
+    launcher = wrapper.with_suffix(".pyw")
+    source = '''\
+import os
+from pathlib import Path
+import subprocess
+import time
+
+wrapper = Path(__file__).with_suffix('.ps1')
+powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+while True:
+    subprocess.run(
+        [str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+         '-File', str(wrapper), '-AdaosLaunchOnce'],
+        stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    time.sleep(2)
+'''
+    if not launcher.is_file() or launcher.read_text(encoding="utf-8") != source:
+        _write_executable_text_atomically(launcher, source)
+    return str(pythonw), f'-I -S "{launcher}"'
+
+
 def _register_windows_task(
     task_name: str, *, wrapper: Path, working_directory: Path, force: bool,
 ) -> dict[str, object]:
@@ -693,14 +727,14 @@ def _register_windows_task(
         return "'" + value.replace("'", "''") + "'"
 
     task_name_literal = quote(str(task_name))
-    action_arguments = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    executable, arguments = _windows_task_action(wrapper)
     directory_literal = quote(str(working_directory))
     replace = " -Force" if force else ""
     script = (
         "$ErrorActionPreference = 'Stop'; "
         "$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name; "
-        "$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
-        f"-Argument {action_arguments} -WorkingDirectory {directory_literal}; "
+        f"$action = New-ScheduledTaskAction -Execute {quote(executable)} "
+        f"-Argument {quote(arguments)} -WorkingDirectory {directory_literal}; "
         "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; "
         f"{_windows_recovery_trigger_script()}"
         "$principal = New-ScheduledTaskPrincipal -UserId $user "
@@ -760,15 +794,30 @@ def _ensure_windows_task_reliability(task_name: str, *, wrapper: Path) -> dict[s
         return "'" + value.replace("'", "''") + "'"
 
     name = quote(str(task_name))
-    expected = quote(f'-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{wrapper}"')
+    expected_legacy = quote(_windows_legacy_task_arguments(wrapper))
+    launcher = wrapper.with_suffix(".pyw")
+    expected_windowless = quote(f'-I -S "{launcher}"')
+    executable, arguments = _windows_task_action(wrapper)
+    expected_executable, expected_arguments = quote(executable), quote(arguments)
+    upgrade_action = ""
+    if executable != "powershell.exe":
+        upgrade_action = (
+            f"if ($t.Actions[0].Execute -ne {expected_executable} -or $t.Actions[0].Arguments -cne {expected_arguments}) {{ "
+            f"$changes.Action = New-ScheduledTaskAction -Execute {expected_executable} "
+            f"-Argument {expected_arguments} -WorkingDirectory $t.Actions[0].WorkingDirectory }}; "
+        )
     script = (
         "$ErrorActionPreference = 'Stop'; "
         f"$t = Get-ScheduledTask -TaskName {name} -TaskPath '\\' -ErrorAction SilentlyContinue; "
         "if (-not $t) { 'not_registered'; exit }; "
-        "if ($t.Actions.Count -ne 1 -or $t.Actions[0].Execute -ne 'powershell.exe' "
-        f"-or $t.Actions[0].Arguments -cne {expected}) {{ 'not_owned'; exit }}; "
+        "if ($t.Actions.Count -ne 1) { 'not_owned'; exit }; "
+        f"$legacy = $t.Actions[0].Execute -eq 'powershell.exe' -and $t.Actions[0].Arguments -ceq {expected_legacy}; "
+        "$windowless = (Split-Path -Leaf $t.Actions[0].Execute) -eq 'pythonw.exe' "
+        f"-and $t.Actions[0].Arguments -ceq {expected_windowless}; "
+        "if (-not ($legacy -or $windowless)) { 'not_owned'; exit }; "
         "if (-not $t.Settings.Enabled) { 'disabled'; exit }; "
         "$changes = @{}; "
+        f"{upgrade_action}"
         f"if ($t.Settings.Priority -ne {WINDOWS_TASK_PRIORITY}) {{ "
         f"$t.Settings.Priority = {WINDOWS_TASK_PRIORITY}; $changes.Settings = $t.Settings }}; "
         "if ($t.Settings.MultipleInstances.ToString() -ne 'IgnoreNew') { "
@@ -885,6 +934,11 @@ def _autostart_process_match_reason(proc: psutil.Process, *, base_dir: Path, wra
         _cmdline_references_path(cmdline, path)
         for path in (_windows_wrapper_path(base_dir), _legacy_windows_wrapper_path(base_dir))
         if path != wrapper
+    ):
+        return "wrapper"
+    if _is_windows() and cmdline and Path(cmdline[0]).name.lower() == "pythonw.exe" and any(
+        _cmdline_references_path(cmdline, path.with_suffix(".pyw"))
+        for path in (wrapper, _windows_wrapper_path(base_dir), _legacy_windows_wrapper_path(base_dir))
     ):
         return "wrapper"
     joined = " ".join(part.lower() for part in cmdline)
@@ -1707,6 +1761,9 @@ def _extract_task_wrapper_from_command(command: str | None) -> str | None:
     raw = str(command or "").strip()
     if not raw:
         return None
+    launcher = re.search(r'\bpythonw\.exe"?\s+-I\s+-S\s+"([^"]+\.pyw)"$', raw, flags=re.IGNORECASE)
+    if launcher:
+        return str(Path(launcher.group(1)).with_suffix(".ps1"))
     m = re.search(r'-File\s+"([^"]+)"', raw, flags=re.IGNORECASE)
     if m:
         return m.group(1).strip()
@@ -2335,7 +2392,8 @@ def disable(ctx: AgentContext) -> dict:
         wrapper = _windows_wrapper_path(base_dir)
         worker = _stop_live_autostart_worker(base_dir=base_dir, wrapper=wrapper)
         if ok:
-            for path in (wrapper, _legacy_windows_wrapper_path(base_dir)):
+            legacy = _legacy_windows_wrapper_path(base_dir)
+            for path in (wrapper, wrapper.with_suffix(".pyw"), legacy, legacy.with_suffix(".pyw")):
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
@@ -2402,7 +2460,7 @@ def disable(ctx: AgentContext) -> dict:
     raise RuntimeError(f"autostart is not supported on platform: {platform.platform()}")
 
 
-def status(ctx: AgentContext) -> dict:
+def status(ctx: AgentContext, *, probe_live: bool = True) -> dict:
     base_dir = ctx.paths.base_dir()
     bin_dir = (base_dir / "bin").resolve()
 
@@ -2426,7 +2484,10 @@ def status(ctx: AgentContext) -> dict:
         active = proc.returncode == 0 and run_state_raw in {"running"}
         host_port = _parse_wrapper_host_port(wrapper) if wrapper.exists() else None
         configured_host, configured_port = host_port or (DEFAULT_LOOPBACK_HOST, DEFAULT_RUNTIME_PORT)
-        live_host_port = _discover_live_control_bind(configured_host, configured_port) if proc.returncode == 0 else None
+        live_host_port = (
+            _discover_live_control_bind(configured_host, configured_port)
+            if probe_live and proc.returncode == 0 else None
+        )
         active_basis = "scheduled_task_status"
         if live_host_port is not None and not active:
             active = True
@@ -2476,7 +2537,8 @@ def status(ctx: AgentContext) -> dict:
             payload["task_state"] = run_state_raw or scheduled_state_raw
         if scheduled_state_raw:
             payload["scheduled_task_state"] = scheduled_state_raw
-        _attach_server_owner(payload)
+        if probe_live:
+            _attach_server_owner(payload)
         return payload
 
     if _is_linux():

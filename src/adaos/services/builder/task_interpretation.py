@@ -117,11 +117,13 @@ def _provider_schema_capacity(schema, *, stage='interpretation'):
 
 
 def interpretation_contract(*, provider=False, task=None, previous_brief=None, source_references=False,
-                            source_quotes=False):
+                            source_quotes=False, source_display_authority=False):
     if source_quotes and not source_references:
         raise ValueError('Source quotes require clause-reference delivery')
     if source_references and (not provider or not task):
         raise ValueError('Source-reference delivery requires a frozen provider task')
+    if source_display_authority and not source_quotes:
+        raise ValueError('Source-owned display projection requires the exact clause-quote wire')
     value = json.loads((Path(__file__).resolve().parents[2] / "abi" /
                         "builder.task_interpretation.v1.schema.json").read_text(encoding="utf-8"))
     if task:
@@ -211,6 +213,13 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
     value['$defs']['fact']['properties']['field_evidence']['description'] = (
         'Exact contained field/value phrase. An explicit SAME-subject head such as w1 has team_id T-A is also '
         'a grounded constructor; another subject, arbitrary prose prefix or an invented value is not.')
+    if source_display_authority:
+        from .interpretation_boundary import DISPLAY_AUTHORITY_KINDS, source_owned_display_kinds
+        retained = ((previous_brief or {}).get('task_contract') or {}).get('constraints', ())
+        allowed = source_owned_display_kinds(task['source']['statement'], retained_constraints=retained)
+        for branch in value['$defs']['constraint'].get('anyOf', [value['$defs']['constraint']]):
+            kinds = branch['properties']['kind']
+            kinds['enum'] = [kind for kind in kinds['enum'] if kind not in DISPLAY_AUTHORITY_KINDS or kind in allowed]
     for constraint in value['$defs']['constraint'].get('anyOf', [value['$defs']['constraint']]):
         constraint['properties']['subject']['description'] = ('For field_label use the exact source field identifier, never its requested new caption. '
             'For view_title use the exact source-owned collection/details/editor view identity; existing targets resolve to view:<id>. '
@@ -226,6 +235,9 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
         'UI labels belong to constraints, never to invented fixture attributes. policy means authoring/stage/authority constraints only. '
         'verification means instructions to check outcomes. viewport/layout is product+verification, not policy. '
         'formatting is only whitespace/list markers; design is an explicitly reversible choice, not a discarded requirement.')
+    if task and task.get("activity_design_profile"):
+        from .activity_design_proposal import project_interpretation_contract
+        project_interpretation_contract(value, task, provider=provider)
     if provider:
         def project(node):
             if isinstance(node, dict):
@@ -254,7 +266,8 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
     return value
 
 
-def interpretation_messages(task, *, previous_brief=None, source_references=False, source_quotes=False):
+def interpretation_messages(task, *, previous_brief=None, source_references=False, source_quotes=False,
+                            source_display_authority=False):
     verify_identity(task, id_key="task_spec_id", prefix="task:")
     from .source_literals import literal_inventory
     from .source_operators import clause_head_operators
@@ -276,6 +289,19 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             if key not in {'clause_ids', 'record_evidence', 'field_evidence'}},
         'source_digest': row['source_digest']}
         for row in prior_rows if row['status'] == 'active' and row['kind'] == 'assertion']
+    from .activity_design_proposal import PROFILES as ACTIVITY_DESIGN_PROFILES, design_guidance
+    activity_design_requested = task.get("activity_design_profile") in ACTIVITY_DESIGN_PROFILES
+    display_authority = {}
+    if source_display_authority:
+        from .interpretation_boundary import source_owned_display_kinds
+        display_authority = {
+            "source_owned_display_constraint_kinds": sorted(source_owned_display_kinds(
+                task['source']['statement'], retained_constraints=previous.get('constraints', ()))),
+            "source_owned_display_policy": "The strict wire offers binding view_title, field_label and field_order "
+                "categories only when source evidence permits them. An allowed category still needs an exact "
+                "directive/owner and literals. A reversible interface caption belongs to the design, not a binding "
+                "constraint, a new fixture field, a material question or an Automation obligation."
+        }
     return [
         {"role": "system", "content": (
             "Interpret the exact user evidence for an AdaOS local Prototype. Return only the typed proposal. "
@@ -298,6 +324,8 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             "A verification instruction is not a product operation; policy is not a widget or data-state proof. "
             "Use product_operation_contract consistently: search includes narrowing its own results and reset. "
             "A filter operation requests a SEPARATE structured/equality control, not merely the effect of a text search. "
+            "When the user asks to save a first or new record and to edit an existing record, preserve create and update as separate operations. "
+            "An example record is fixture evidence; it does not supply a record on first launch. "
             "Result/reset/idempotence/preservation examples are verification, not extra filter/list/other operations. "
             "Core source_clause_operators are lexical evidence: preserve negative heads and their scope. "
             "A negative-headed clause cannot certify a positive product operation without resolving its scope. "
@@ -374,6 +402,7 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
             "existing_target_context": task.get('reference_context'),
             "source_field_order_evidence": field_order_evidence(task['source']['statement']),
             "source_display_directives": display_directive_evidence(task['source']['statement']),
+            **display_authority,
             "product_operation_contract": operation_contract(),
             "source_clause_operators": clause_head_operators(task['source']['statement']),
             "source_relation_inventory": transition_inventory(task['source']['statement'],task['source']['digest']),
@@ -410,6 +439,7 @@ def interpretation_messages(task, *, previous_brief=None, source_references=Fals
                 'unchanged_or_unmentioned': 'Keep active. Never supersede an unrelated assertion or a whole collection merely to alter one field.'
             } if prior_assertions else None,
             "allowed_families": ["value", "transition", "preservation", "query", "layout", "locale", "policy", "runtime"],
+            **({"activity_design_guidance": design_guidance(task["activity_design_profile"])} if activity_design_requested else {}),
         }})},
     ]
 
@@ -454,7 +484,7 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
     verify_identity(task, id_key="task_spec_id", prefix="task:")
     verify_identity(intent, id_key="intent_id", prefix="intent:")
     try:
-        Draft202012Validator(interpretation_contract()).validate(proposal)
+        Draft202012Validator(interpretation_contract(task=task if task.get("activity_design_profile") else None)).validate(proposal)
     except Exception as exc:
         from jsonschema import ValidationError
         if not isinstance(exc, ValidationError):
@@ -640,7 +670,24 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                         normalized_proposal_digest=digest(proposal))
     if reaffirmations:
         contract['reaffirmations'] = reaffirmations
-    brief = compile_prototype_brief(intent)
+    design_context = task.get("reviewed_interface_context")
+    design_knowledge = {}
+    design_selection = None
+    if task.get("activity_design_profile"):
+        from .activity_design_proposal import resolve_design_selection
+        from jsonschema import ValidationError
+        try:
+            mutation = any(row["operation"] in {"create", "update", "assign", "transition", "delete", "archive", "other"}
+                           for row in requirements)
+            design_context, design_knowledge, design_selection = resolve_design_selection(
+                task, proposal["activity_design"], contract, mutation=mutation)
+            if design_selection is not None:
+                contract["activity_design_selection"] = design_selection
+        except (ValueError, TypeError, KeyError, ValidationError) as error:
+            raise TaskInterpretationRejected([{"code":"task.activity_design_rejected", "gate":"G3", "owner":"task_interpretation",
+                "detail":str(error.message if isinstance(error, ValidationError) else error)}]) from error
+    brief = compile_prototype_brief(intent, interface_context=design_context)
+    brief.update(design_knowledge)
     for group in ("principal_jobs", "residual_requirements", "information_requirements", "collection_requirements", "operations", "exclusions"):
         brief[group] = []
     brief["representative_states"] = _knowledge("unknown")
@@ -673,5 +720,9 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
                               key: copy.deepcopy(contract[key]) for key in ("facts", "transitions", "constraints")},
                           "interpretation_status": "admitted", "proposal_digest": raw_proposal_digest,
                           "clauses": [{**row, "classification": role_map[row["id"]]} for row in task["clauses"]],
-                          "design_freedom": proposal["design_freedom"]})
+                          "design_freedom": proposal["design_freedom"],
+                          **({"reviewed_interface_context": copy.deepcopy(design_context),
+                              "knowledge": {**task["knowledge"], **{key:{"state":"known","value":copy.deepcopy(value["value"])} for key,value in design_knowledge.items()}}}
+                             if task.get("activity_design_profile") and design_context is not None else {}),
+                          **({"activity_design_selection":copy.deepcopy(design_selection)} if design_selection is not None else {})})
     return admitted_task, brief

@@ -29,6 +29,9 @@ def desktop_catalog(tmp_path, monkeypatch):
     store = SimpleNamespace(
         list_installations=lambda: installations,
         list_runtime_selections=lambda: selections,
+        runtime_channel_catalog_snapshot=lambda **_: (
+            tuple(SimpleNamespace(placements=(item,), selected_edition=item) for item in selections), (),
+        ),
         get_application=lambda app: applications[app],
         get_verified_release_projection=release,
     )
@@ -37,7 +40,7 @@ def desktop_catalog(tmp_path, monkeypatch):
         list_development_projects=lambda **_: developments,
         navigation=SimpleNamespace(
             desktop_catalog_cut=lambda **_: None,
-            desktop_inventory=lambda: None,
+            desktop_inventory=lambda **_: None,
         ),
     )
     monkeypatch.setattr(application_store, "ApplicationStore", lambda _: store)
@@ -107,6 +110,7 @@ def test_project_publishes_only_its_declared_primary_entrypoint(desktop_catalog)
     catalog.projects.append(project())
     assert [entry[0] for entry in catalog.list()] == ["builder"]
     assert catalog.list()[0][4] == "builder"
+    assert len(catalog.list()[0]) == 5  # no immutable release witness
 
 
 def test_hidden_project_and_non_entrypoint_primary_cannot_publish(desktop_catalog):
@@ -131,7 +135,7 @@ def test_installation_publishes_one_application_without_workspace_copies(desktop
     catalog = desktop_catalog
     catalog.install()
     assert [entry[0] for entry in catalog.list()] == ["builder"]
-    catalog.list()
+    assert len(catalog.list()[0]) == 5  # explicit native compatibility, not the prepared addressed profile
     assert catalog.reads == [("builder", "installed")]
 
 
@@ -282,12 +286,36 @@ def test_resolver_rejects_scenario_contributions_and_stale_pins(monkeypatch):
         live_state={"catalog": {"apps": [rogue,
             {"id": "node:old:scenario:orphan", "scenario_id": "orphan"},
             {"id": "node:member:scenario:editor", "scenario_id": "editor", "application_id": "editor-app"}]}},
-        desktop_scenarios=[("builder", "Builder", "construct-outline", "", "builder")],
+        desktop_scenarios=[("builder", "Builder", "construct-outline", "", "builder", "sha256:" + "a"*64)],
     ))
     apps = {item["id"]: item for item in resolved.catalog["apps"]}
-    assert set(apps) == {"scenario:builder", "modal-app", "node:member:scenario:editor"}
-    assert apps["scenario:builder"]["title"] == "Builder"
-    assert apps["scenario:builder"]["application_id"] == "builder"
+    assert set(apps) == {"modal-app", "node:member:scenario:editor"}
+    assert resolved.catalog["applicationLaunchers"] == "principal"
+    assert "application_release_digest" not in apps["node:member:scenario:editor"]
+
+
+def test_shared_catalog_omits_local_trial_metadata_from_both_release_paths(monkeypatch):
+    monkeypatch.setattr(webspace_runtime, "_local_node_id", lambda: "local")
+    runtime = webspace_runtime.WebspaceScenarioRuntime(get_ctx())
+    earlier = "sha256:" + "a" * 64
+    current = "sha256:" + "b" * 64
+    trial = {"id": "scenario:builder", "scenario_id": "builder", "title": "Builder Trial",
+             "application_id": "builder", "runtime_selection": {"release_digest": earlier},
+             "version": "0.3.54", "release_stage": "beta",
+             "component_update": {"stage": "beta", "version": "0.3.54"}}
+
+    def resolve(entries):
+        result = runtime.resolve_webspace(webspace_runtime.WebspaceResolverInputs(
+            webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+            metadata={"trial_apps": [trial]}, desktop_scenarios=entries,
+        ))
+        return result.catalog
+
+    for entries in ([], [("builder", "Builder", "construct-outline", "", "builder", current)],
+                    [("builder", "Builder", "construct-outline", "", "builder", earlier)]):
+        catalog = resolve(entries)
+        assert catalog["applicationLaunchers"] == "principal"
+        assert all(item["id"] != "scenario:builder" for item in catalog["apps"])
 
 
 def test_trial_launcher_publishes_one_primary_and_omits_missing_release_member(desktop_catalog, monkeypatch):

@@ -30,25 +30,103 @@ def command(plans, action, revision, data, *, key=None, track="development"):
                          expected_revision=revision, idempotency_key=key or f"{action}.{revision}")
 
 
-def test_planning_application_pages_share_board_ownership_and_only_return_picker_fields(planning):
+@pytest.mark.parametrize("prepared", [False, True])
+def test_planning_application_pages_share_board_ownership_and_only_return_picker_fields(planning, monkeypatch, prepared):
     from dataclasses import replace
+
     plans, _ = planning
     original = plans.applications.get_application("app_recipes")
     for application_id, publisher in (("app_pasta", original.publisher_ref), ("app_foreign", "subnet:other")):
         plans.applications.save_application(replace(original, application_id=application_id, legacy_project_id=application_id,
                                                     slug=application_id, publisher_ref=publisher,
+                                                    visibility="private",
                                                     publisher={**original.publisher, "publisher_ref": publisher}),
                                             expected_revision=0)
+    if prepared:
+        plans.applications._navigation_projection().rebuild(plans.applications)
+        monkeypatch.setattr(plans.applications, "list_applications", lambda: pytest.fail("scanned unrelated definitions"))
     contract = next(item for item in contracts() if item.id == "applications.development.list_planning_applications")
-    first = plans.list_applications(limit=1)
-    second = plans.list_applications(offset=1, limit=1)
+    first = plans.list_applications(limit=1, require_addressed=prepared)
+    second = plans.list_applications(offset=1, limit=1, require_addressed=prepared)
     validate(first, contract.output_schema["properties"]["result"])
     validate(second, contract.output_schema["properties"]["result"])
     assert first["page"]["has_more"] and not second["page"]["has_more"]
     items = [page["applications"][0]["application"] for page in (first, second)]
-    assert {item["application_id"] for item in items} == {"app_recipes", "app_pasta"}
+    assert [item["application_id"] for item in items] == ["app_recipes", "app_pasta"]
+    assert [app.application_id for app in plans.publisher_applications()] == [item["application_id"] for item in items]
     assert all(set(item) == {"application_id", "legacy_project_id", "display"} for item in items)
     assert plans.list_applications(offset=2)["applications"] == []
+    assert plans.list_applications(offset=1 << 64)["applications"] == []
+
+
+def test_planning_page_fences_both_publishers_during_native_ownership_change(planning, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    plans, _ = planning
+    store = plans.applications
+    navigation = store._navigation_projection()
+    with pytest.raises(NavigationProjectionUnavailable, match="registry_profile_unprepared"):
+        plans.list_applications(require_addressed=True)
+    navigation.rebuild(store)
+    original = store.get_application("app_recipes")
+    moved = replace(original, revision=2, publisher_ref="subnet:other",
+                    publisher={**original.publisher, "publisher_ref": "subnet:other"})
+    other = BuilderWorkPlans(plans.state_dir, "subnet:other")
+    unrelated = BuilderWorkPlans(plans.state_dir, "subnet:unrelated")
+    pending = []
+    with monkeypatch.context() as patched:
+        patched.setattr(type(navigation), "finish_definition", lambda self, *commit: pending.append(commit))
+        store.save_application(moved, expected_revision=1)
+    assert store.get_application(moved.application_id) == moved
+    assert unrelated.list_applications(require_addressed=True)["applications"] == []
+    for affected in (plans, other):
+        with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
+            affected.list_applications(require_addressed=True)
+        with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
+            affected.publisher_applications()
+    navigation.finish_definition(*pending[0])
+    assert plans.list_applications(require_addressed=True)["applications"] == []
+    assert other.list_applications(require_addressed=True)["applications"][0]["application"]["application_id"] == moved.application_id
+
+    navigation._begin(moved.application_id, "definition")
+    with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
+        unrelated.list_applications(require_addressed=True)
+    retry = navigation.begin_definition(moved.application_id, moved)
+    with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
+        unrelated.list_applications(require_addressed=True)
+    navigation.finish_definition(retry, moved)
+    assert unrelated.list_applications(require_addressed=True)["applications"] == []
+
+
+def test_planning_page_rechecks_order_after_reading_native_definitions(planning, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    plans, _ = planning
+    store = plans.applications
+    store._navigation_projection().rebuild(store)
+    get_application = store.get_application
+    original = get_application("app_recipes")
+    writer = type(store)(store.state_dir)
+
+    def create_newer_application(application_id):
+        value = get_application(application_id)
+        newer = replace(original, application_id="app_zest", legacy_project_id="zest", slug="zest")
+        writer.save_application(newer, expected_revision=0)
+        return value
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store, "get_application", create_newer_application)
+        # A concurrent publisher addition sorts ahead of the page, while the
+        # native definition already read above remains unchanged.
+        with pytest.raises(NavigationProjectionUnavailable, match="publisher_definition_page_changed"):
+            plans.list_applications(limit=1, require_addressed=True)
+    current = plans.list_applications(limit=1, require_addressed=True)
+    assert current["page"]["has_more"]
+    assert current["applications"][0]["application"]["application_id"] == "app_zest"
 
 
 def test_publisher_can_bind_draft_revision_and_add_receipt_to_webui(planning):
@@ -236,8 +314,10 @@ def test_board_reads_exact_worker_phase_without_writing_the_repair(planning, oth
         worker["links"]["builder_package_id"] = "different.package"
     elif other:
         worker[other + "_id"] = "different.id"
-    path = plans.state_dir / "builder/automation" / (".".join(package["target"]) + ".summary.json")
-    atomic_write_json(path, {"automation": worker})
+    path = plans.state_dir / "builder/automation" / (".".join(package["target"]) + ".json")
+    atomic_write_json(path, {"object_type": package["target"][0], "object_id": package["target"][1],
+                            "session_id": worker["session_id"], "current_task_id": worker["task_id"],
+                            "status": worker["status"], "links": worker["links"], "updated_at": worker["updated_at"]})
     track = plans.board("app_recipes")["tracks"]["development"]
     card = next(row for row in track["cards"] if row["id"] == ids[0])
     assert card["lane"] == ("queued" if other else "in_verification")
@@ -275,9 +355,10 @@ def test_failed_plan_exposes_a_model_free_rerun_only_for_a_pure_packaged_test_ti
     from adaos.services.builder.automation import observe_planned_task
 
     link = {"session_id": "automation.skill.a", "task_id": "task.01"}
-    worker = {**link, "links": {"builder_package_id": "p"}, "status": "failed",
-              "failure_stage": "deterministic_validation"}
-    atomic_write_json(tmp_path / "builder/automation/skill.a.summary.json", {"automation": worker})
+    session = {"object_type": "skill", "object_id": "a", "session_id": link["session_id"],
+               "current_task_id": link["task_id"], "links": {"builder_package_id": "p"}, "status": "failed",
+               "last_failure": {"stage": "deterministic_validation"}}
+    atomic_write_json(tmp_path / "builder/automation/skill.a.json", session)
     observe = lambda: observe_planned_task(tmp_path, ("skill", "a"), "p", link)
     assert "validation_timeout_seconds" not in observe()
     report_path = tmp_path / "skill_factory/local_runs/task.01/output/test_report.json"
@@ -301,19 +382,19 @@ def test_board_follows_only_recorded_model_free_descendants_of_the_linked_task(t
                "current_task_id": "third", "status": "tests_running", "links": {"builder_package_id": "p"},
                "continuation_history": [{**row, "source_task_id": "first", "resumed_by_task_id": "second"},
                                         {**row, "source_task_id": "second", "resumed_by_task_id": "third"}]}
-    path = tmp_path / "builder/automation/skill.a.summary.json"
-    atomic_write_json(path, service._compact_status_payload(session))
+    path = tmp_path / "builder/automation/skill.a.json"
+    atomic_write_json(path, session)
     observed = observe_planned_task(tmp_path, ["skill", "a"], "p", link)
     assert observed["task_id"] == "third" and observed["model_free_recheck"] is True
     session.update(status="commit_ready", progress={"task_id": "third", "stage": "trial_projection"})
-    atomic_write_json(path, service._compact_status_payload(session))
+    atomic_write_json(path, session)
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link)["result_stage"] == "trial_projection"
     session["progress"]["task_id"] = "second"
-    atomic_write_json(path, service._compact_status_payload(session))
+    atomic_write_json(path, session)
     assert "result_stage" not in observe_planned_task(tmp_path, ["skill", "a"], "p", link)
     assert observe_planned_task(tmp_path, ["skill", "a"], "different", link) is None
     session["continuation_history"][-1]["model_policy"] = "allow"
-    atomic_write_json(path, service._compact_status_payload(session))
+    atomic_write_json(path, session)
     assert observe_planned_task(tmp_path, ["skill", "a"], "p", link) is None
 
 
@@ -329,10 +410,10 @@ def test_board_identifies_the_replaced_job_of_a_package_revalidated_from_another
     session = {"session_id": link["session_id"], "object_type": "skill", "object_id": "a",
                "current_task_id": "next", "task_history": ["retained", "first", "next"],
                "links": links, "status": "tests_running", "continuation_history": [point]}
-    path = tmp_path / "builder/automation/skill.a.summary.json"
+    path = tmp_path / "builder/automation/skill.a.json"
 
     def observe():
-        atomic_write_json(path, service._compact_status_payload(session))
+        atomic_write_json(path, session)
         return observe_planned_task(tmp_path, ("skill", "a"), "p", link)
 
     assert observe()["task_id"] == "next"
@@ -379,7 +460,7 @@ def test_board_exposes_only_the_owner_decision_for_this_worker_and_preserves_ver
                   "requires_user_decision": True, "decision_kind": "trial_permission", "task_id": "task.1",
                   "package_digest": DIGEST_A, "webspace_id": "desktop", "session_id": link["session_id"]}}
     monkeypatch.setattr(DevelopmentTicketService, "get_ticket", lambda _, ticket_id: ticket)
-    atomic_write_json(tmp_path / "builder/automation/skill.a.summary.json", service._compact_status_payload(session))
+    atomic_write_json(tmp_path / "builder/automation/skill.a.json", session)
     observed = observe_planned_task(tmp_path, ["skill", "a"], "p", link)
     assert (observed["permission_ticket_id"], observed["phase"], automation_work_status(observed)) == (
         "dticket.owner", "trial_permission", "validating")

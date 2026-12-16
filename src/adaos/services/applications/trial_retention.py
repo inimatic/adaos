@@ -136,9 +136,11 @@ class SupersededTrialRetention:
                             if metadata.st_mtime > cutoff:
                                 raise ValueError("Predecessor data changed after cutover")
 
-    def _protected(self) -> tuple[set[str], set[str]]:
-        selected, pending = ApplicationStore(self.state).runtime_selection_snapshot(include_pending=True)
-        refs = {item.runtime_root_ref for item in (*selected, *pending)}
+    def _protected(self, *, as_of=None) -> tuple[set[str], set[str]]:
+        as_of = as_of or datetime.now(timezone.utc)
+        channels, pending = ApplicationStore(self.state).runtime_channel_catalog_snapshot(include_pending=True)
+        refs = {snapshot.selected_edition.runtime_root_ref for snapshot in channels if snapshot.selected_edition is not None}
+        refs.update(item.runtime_root_ref for item in pending)
         digests = set()
         # A deliberately retained inactive Beta is not disposable merely
         # because another edition currently owns the execution channel.
@@ -149,7 +151,7 @@ class SupersededTrialRetention:
                 if item.get("status") != "active":
                     continue
                 expiry = item.get("expires_at")
-                if expiry and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                if expiry and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= as_of:
                     continue
                 if item.get("candidate_id"):
                     refs.add("trial:" + str(item["candidate_id"]))
@@ -169,7 +171,7 @@ class SupersededTrialRetention:
         for operation in ApplicationStore(self.state).list_operations(statuses={"planned", "applying", "unknown", "reconciling"}):
             expiry = operation.plan.get("expires_at")
             if (operation.status == "planned" and expiry
-                    and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= datetime.now(timezone.utc)):
+                    and datetime.fromisoformat(str(expiry).replace("Z", "+00:00")) <= as_of):
                 continue
             retain_references(operation.plan)
         return refs, digests
@@ -178,8 +180,9 @@ class SupersededTrialRetention:
         channel = ApplicationRuntimeChannel(self.state, application_id)
         channel._assert_available(connection)
         row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
-        selections = channel._decode(row[0]) if row else ()
-        if not selections:
+        snapshot = channel._decode_snapshot(row[0]) if row else None
+        edition = snapshot.selected_edition if snapshot is not None else None
+        if edition is None:
             return {"actions": [], "proofs": []}
         if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'").fetchone():
             return {"actions": [], "proofs": []}
@@ -190,10 +193,10 @@ class SupersededTrialRetention:
                 proofs.append(proof)
         # Walk back from the live channel, including chains of several beta
         # upgrades. A successful but abandoned fork cannot authorize deletion.
-        reached = {(item.runtime_root_ref, item.release_digest) for item in selections}
-        reached_releases = {item.release_digest for item in selections if item.runtime_root_ref == "workspace"}
+        reached = {(edition.runtime_root_ref, edition.release_digest)}
+        reached_releases = {edition.release_digest} if edition.runtime_root_ref == "workspace" else set()
         live_refs, held_digests = protected
-        live_refs = live_refs | {item.runtime_root_ref for item in selections}
+        live_refs = live_refs | {edition.runtime_root_ref}
         covered = {}
         remaining = list(proofs)
         while remaining:

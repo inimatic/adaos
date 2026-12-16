@@ -144,7 +144,10 @@ def test_scenario_switch_rebuild_skips_workflow_sync_by_default(monkeypatch) -> 
         workflow_calls.append((scenario_id, webspace_id))
 
     async def _fake_live_refresh(webspace_id: str, **_kwargs):
-        return {"ok": True, "webspace_id": webspace_id}
+        # This fixture isolates workflow scheduling. A successful transport
+        # refresh alone has not been an exact materialization commit since
+        # the navigation commit fence; acknowledge the mocked native apply.
+        return {"ok": True, "webspace_id": webspace_id, "materialized_payload_applied": True}
 
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)
     monkeypatch.setattr(
@@ -258,6 +261,7 @@ def test_scenario_switch_rebuild_uses_payload_only_when_live_refresh_inline(monk
         refresh_calls.append((webspace_id, dict(kwargs)))
         return {
             "ok": True,
+            "materialized_payload_applied": True,
             "materialized_payload": {
                 "apply_summary": {
                     "branch_count": 8,
@@ -373,6 +377,7 @@ def test_scenario_switch_rebuild_ignores_deprecated_live_refresh_skip_env(monkey
         refresh_calls.append((webspace_id, dict(kwargs)))
         return {
             "ok": True,
+            "materialized_payload_applied": True,
             "materialized_payload": {
                 "ready": True,
                 "apply_summary": {"changed_branches": 1},
@@ -449,7 +454,7 @@ def test_scenario_switch_rebuild_can_defer_workflow_sync(monkeypatch) -> None:
         workflow_calls.append((scenario_id, webspace_id))
 
     async def _fake_live_refresh(webspace_id: str, **_kwargs):
-        return {"ok": True, "webspace_id": webspace_id}
+        return {"ok": True, "webspace_id": webspace_id, "materialized_payload_applied": True}
 
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)
     monkeypatch.setattr(
@@ -552,7 +557,7 @@ def test_scenario_switch_rebuild_ignores_deprecated_live_room_defer_env(monkeypa
 
     async def _fake_live_refresh(webspace_id: str, *, reason: str, **_kwargs):
         refresh_calls.append((webspace_id, reason))
-        return {"ok": True}
+        return {"ok": True, "materialized_payload_applied": True}
 
     monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", _fake_refresh)
     monkeypatch.setattr(

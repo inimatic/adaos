@@ -32,6 +32,19 @@ def registry_read_profile_schema() -> dict[str, object]:
     """Optional discovery description; never an entitlement or wire request."""
     collection = {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH}
     names = {"type": "array", "items": {"type": "string"}, "uniqueItems": True}
+    def changes_schema(*, filtered: bool):
+        return schema_object(properties={
+            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
+            "filtered": {"const": filtered}, "semantics": {"const": "invalidation"},
+            "snapshot_query": schema_object(properties={
+                "view": {"type": "string"}, "aggregate_only": {"type": "boolean"},
+                "include_projects": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
+                "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+                "installed_only": {"type": "boolean"}, "catalog_only": {"type": "boolean"},
+            }, additional_properties=True),
+            "resume": {"const": "complete_snapshot_cut"},
+        }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"])
+
     properties = {
         "schema": {"const": "adaos.registry.read_profile.v1"},
         "stability": {"const": "provisional"},
@@ -44,29 +57,35 @@ def registry_read_profile_schema() -> dict[str, object]:
         "read_modes": {"type": "array", "items": {"enum": list(CURRENT_REGISTRY_READ_MODES)},
                        "minItems": 1, "maxItems": len(CURRENT_REGISTRY_READ_MODES), "uniqueItems": True},
         "exact": {"const": "current_cut_only"},
-        "at_least": {"const": "same_epoch_current_or_later"},
+        "at_least": {"enum": ["same_epoch_current_or_later", "unsupported"]},
         "retained_snapshots": {"const": False},
         "cut_binding": {"type": "string"},
-        "page": schema_object(properties={
+        "page": {"anyOf": [schema_object(properties={
             "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_PAGE_ITEMS},
             "cursor": {"const": "current_cut_opaque"},
-        }, required=["collection_ref", "maximum_items", "cursor"]),
-        "changes": schema_object(properties={
-            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
-            "filtered": {"const": False}, "semantics": {"const": "invalidation"},
-            "snapshot_query": schema_object(properties={
-                "view": {"type": "string"}, "aggregate_only": {"type": "boolean"},
-                "include_projects": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
-                "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
-            }, additional_properties=True),
-            "resume": {"const": "complete_snapshot_cut"},
-        }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"]),
+        }, required=["collection_ref", "maximum_items", "cursor"]), schema_object(properties={
+            "collection_ref": collection, "supported": {"const": False},
+            "reason_code": {"const": "registry_query_unsupported"},
+        }, required=["collection_ref", "supported", "reason_code"])]},
+        "changes": {"anyOf": [changes_schema(filtered=False),
+            schema_object(properties={
+                "supported": {"const": False},
+                "reason_code": {"const": "registry_changes_unsupported"},
+            }, required=["supported", "reason_code"])]},
+        "installed_changes": changes_schema(filtered=True),
+        "public_catalog_changes": changes_schema(filtered=True),
         "cut_covers": names,
         "cut_excludes": names,
         "policy": {"const": "verified_ingress_and_current_scope_recheck"},
         "entitlement": {"const": False},
+        "visibility": {"const": "filtered_before_owner_read"},
+        "maximum_observed_addresses": {"type": "integer", "minimum": 1},
     }
-    return schema_object(properties=properties, required=list(properties))
+    return schema_object(properties=properties, required=[
+        key for key in properties if key not in {
+            "visibility", "maximum_observed_addresses", "installed_changes", "public_catalog_changes",
+        }
+    ])
 
 
 def registry_cut_schema() -> dict[str, object]:
@@ -107,7 +126,9 @@ def registry_read_schema() -> dict[str, object]:
     )
 
 
-def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, object]:
+def registry_read_witness_properties(
+    *, addressed: bool = False, resource_revision_schema: Mapping[str, object] | None = None,
+) -> dict[str, object]:
     """Return the common owner-issued witness fields on a successful read."""
     properties: dict[str, object] = {
         "consistency": {"const": "current"},
@@ -121,7 +142,8 @@ def registry_read_witness_properties(*, addressed: bool = False) -> dict[str, ob
                 "minLength": 1,
                 "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
             },
-            "resource_revision": {"type": "integer", "minimum": 1},
+            "resource_revision": dict(resource_revision_schema) if resource_revision_schema is not None
+            else {"type": "integer", "minimum": 1},
             **properties,
         }
     return properties

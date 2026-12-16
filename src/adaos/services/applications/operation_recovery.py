@@ -49,4 +49,10 @@ def recover_core_operation(owner, operation_id: str, *, plan_digest: str,
     token = hashlib.sha256(op.application_id.encode()).hexdigest()
     with mutation_lock(operations.store.root / "operation-leases" / f"{token}.lock", timeout_s=.25):
         from .aggregate_removal import apply_reviewed_removal
-        return apply_reviewed_removal(operations.service, operations.store.get_operation(operation_id), recover=True).to_dict()
+        current = operations.store.get_operation(operation_id)
+        if current.status == "succeeded":
+            return current.to_dict()
+        if current.status not in {"applying", "unknown", "reconciling"}:
+            raise RuntimeChannelConflict("OnlyUnconfirmedOperationCanBeRecovered")
+        with operations.service.component_effect_lease(current, timeout_s=.25):
+            return apply_reviewed_removal(operations.service, current, recover=True).to_dict()

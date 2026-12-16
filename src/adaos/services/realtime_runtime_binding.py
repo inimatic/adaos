@@ -70,3 +70,23 @@ def read_active_binding(path: Path, *, now: float | None = None) -> dict[str, An
         "source", "runtime_instance_id", "transition_role", "runtime_port",
         "runtime_host", "observed_at",
     )}
+
+
+def confirmed_operator_stop(state: Path, node_id: str, subnet_id: str) -> bool:
+    """Verify a positive full-node stop for the selected local authority."""
+    try:
+        with (state / "supervisor" / "operator-stop.json").open("rb") as stream:
+            raw = stream.read(8193)
+        if len(raw) > 8192:
+            return False
+        stop = json.loads(raw)
+        return (
+            isinstance(stop, dict)
+            and stop.get("schema") == "adaos.supervisor.operator_stop.v1"
+            and stop.get("state") == "confirmed"
+            and stop.get("base_dir") == str(state.parent.resolve())
+            and stop.get("node_id") == node_id and stop.get("subnet_id") == subnet_id
+            and read_active_binding(state / "supervisor" / "realtime-binding.json") is None
+        )
+    except (OSError, ValueError):
+        return False

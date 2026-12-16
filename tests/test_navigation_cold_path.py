@@ -54,6 +54,50 @@ assert ApplicationDeploymentExecutor is direct
 """], check=True, timeout=30)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason,attempts", [
+    ("desktop_catalog_changed_during_read", 2), ("desktop_inventory_unprepared", 1),
+])
+async def test_bound_rebuild_reobserves_a_changed_desktop_cut_before_semantic_work(reason, attempts):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.scenario.webspace_components import rebuild
+    from adaos.services.yjs import projection_convergence
+
+    room, request_id = "rebuild-cut-" + reason, "nav:cut-" + reason
+    target = projection_convergence.NavigationTarget("editor",
+        release_expectation=ApplicationReleaseExpectation("app", "sha256:" + "a" * 64))
+    assert projection_convergence.claim_navigation(room, request_id, target=target)
+    resolve = Mock(side_effect=[NavigationProjectionUnavailable(reason), {"key_hash": "current"}])
+
+    class BeforeSemanticWork(Exception):
+        pass
+
+    async def read_identity(read):
+        return read()
+
+    def stop_after_observation(_webspace, **_fields):
+        raise BeforeSemanticWork
+
+    operations = SimpleNamespace(
+        describe_rebuild_state=lambda _: {},
+        copy_timing_map=lambda value: dict(value) if value else None,
+        pending_materialization_snapshot=lambda *args, **kwargs: {},
+        record_timing=lambda *args: None,
+        scenario_switch_materialization_identity=resolve,
+        run_materialization_identity=read_identity,
+        set_rebuild_status=stop_after_observation,
+        log=Mock(),
+    )
+    with pytest.raises(BeforeSemanticWork):
+        await rebuild.WebspaceRebuildService().rebuild(operations, room, action="scenario_switch_rebuild",
+            scenario_id="editor", scenario_resolution="explicit", request_id=request_id, skill_source_mode="workspace")
+    assert resolve.call_count == attempts
+
+
 def test_catalog_membership_observation_does_not_start_a_network_owner(monkeypatch):
     from types import SimpleNamespace
     from adaos.services.device_inventory import _hub_link_manager_snapshot

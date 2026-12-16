@@ -10,6 +10,7 @@ from adaos.services.ui_component_contracts import (
     component_registration_types, contract_impact, load_component_contract,
     project_component_contract, validate_component_contract, component_contract_scope, component_contract_findings,
     lowering_receipt,
+    project_workspace_component_contract, component_family_projections,
 )
 from adaos.services.builder.semantic_prototype import compile_semantic_prototype
 
@@ -24,9 +25,16 @@ def test_generated_client_registration_types_have_one_source():
 
 def test_list_metadata_abi_and_renderer_types_are_derived_from_the_owned_contract():
     from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+    from adaos.services.ui_component_contracts import runtime_list_metadata_shape, choice_value_label_texts_shape
     declaration=load_component_contract()
     schema=json.loads((ROOT/'src/adaos/abi/webui.v1.schema.json').read_text(encoding='utf8'))
-    assert schema['$defs']['listInputs']['properties']['meta']['items']==declaration['input_shapes']['ContractListMetadata']
+    runtime=runtime_list_metadata_shape()
+    assert schema['$defs']['listInputs']['properties']['meta']['items']==runtime
+    assert schema['$defs']['choiceValueLabelTexts']==choice_value_label_texts_shape()
+    # Runtime-only caption specs are typed, but cannot rebase the already
+    # qualified model-facing component family or add a semantic data port.
+    assert runtime['properties'].pop('valueLabelI18n')==choice_value_label_texts_shape()
+    assert runtime==declaration['input_shapes']['ContractListMetadata']
     projection=project_component_contract()
     assert projection['validation_index']['ui.list']['input_shapes']['meta']==declaration['input_shapes']['ContractListMetadata']
     assert 'ContractListMetadata' in component_registration_types()
@@ -98,11 +106,29 @@ def test_scoped_contract_evolution_rebuilds_real_compiler_catalog_and_descriptor
         assert rebuilt["semantic_document"] == baseline["semantic_document"]
         assert rebuilt["prototype_resources"] == baseline["prototype_resources"]
         catalog = ui_capability_catalog()
-        assert catalog["component_contracts"] == [snapshot["provenance"]]
+        assert catalog["component_contracts"] == [snapshot["provenance"], project_workspace_component_contract()["provenance"]]
         actual = get_descriptor_item(**snapshot["retrieval_units"][0]["locator"])
         assert actual["item"]["component_contract"] == snapshot["retrieval_units"][0]
         assert component_registration_types(current) != component_registration_types(previous)
     assert load_component_contract() == previous and compiler_digest() == fingerprint
+
+
+def test_workspace_family_projects_typed_surface_contracts_with_distinct_provenance():
+    from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+    from adaos.services.ui_capabilities import ui_capability_catalog
+    base, workspace = component_family_projections()
+    assert not set(base['validation_index']).intersection(workspace['validation_index'])
+    assert workspace['provenance']['semantic_surface_grammar_digest'].startswith('sha256:')
+    catalog = ui_capability_catalog()
+    assert catalog['component_contracts'] == [base['provenance'], workspace['provenance']]
+    for capability, surface in workspace['semantic_surfaces'].items():
+        receipt = get_descriptor_item(descriptor_id='ui_capability_catalog', item_id=capability,
+            expected_source_digest=workspace['provenance']['source_digest'])
+        contract = receipt['item']['semantic_surface_contract']
+        assert contract['grammar_digest'] == surface['grammar_digest']
+        assert contract['binding_modes'] == ['fixture']
+        assert contract['provenance'] == workspace['provenance']
+    assert 'ui.list' in base['validation_index']  # cross-family use, not a second owner
 
 
 @pytest.mark.parametrize("key,value", [("discovery_policy", {"known_locator": "Read directly with new authority"}), ("projection_version", "2")])

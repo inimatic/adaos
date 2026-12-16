@@ -32,7 +32,7 @@ workflow_project = _workflow_project
 
 
 def setup(service, folder, *, output=None, project_ref="scenario:recipes", candidate_transform=None, baseline=None,
-          statement="Покажи список.", job="primary-job", request="request-primary"):
+          statement="Покажи список.", job="primary-job", request="request-primary", revision_mode=None):
     planned(service)
     intent = capture_intent(
         statement,
@@ -109,6 +109,16 @@ def setup(service, folder, *, output=None, project_ref="scenario:recipes", candi
     schema = semantic_prototype_provider_contract(
         version="v2", locales=("en", "ru"), brief=brief
     )
+    scope = None
+    if revision_mode:
+        from adaos.sdk.builder.prototype import semantic_revision_context
+        from adaos.services.builder.revision_design import freeze_revision_design
+        from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+
+        authored = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref=project_ref)
+        baseline = semantic_revision_context(authored["semantic_document"], brief,
+                                             source_ref="semantic.webui.json", revision="002")
+        scope = freeze_revision_design(revision_mode, baseline)
     plan = compile_generation_plan(
         task,
         model="selected",
@@ -117,6 +127,7 @@ def setup(service, folder, *, output=None, project_ref="scenario:recipes", candi
         execution_run_required=True,
         output_schema_digest=digest(schema),
         baseline_digest=digest(baseline) if baseline is not None else None,
+        revision_design_scope=scope,
     )
     origin = from_run_binding(
         task, plan, InterpretationRuns(service).bind(task, plan["generation_plan_id"])
@@ -161,6 +172,27 @@ def test_compilation_consumes_exact_retained_text_and_admitted_inputs_without_he
     assert candidates.compile(**inputs) == result
     assert service.describe("scenario", "recipes") == before
     assert generation_rows(service)[0]["status"] == "running"
+
+
+@pytest.mark.parametrize("mode", ["requirements", "redesign"])
+def test_generation_admission_enforces_the_selected_revision_mode(workflow_project, tmp_path, mode):
+    from adaos.services.builder.semantic_prototype import SemanticPrototypeValidationError
+
+    service, _ = workflow_project
+    inputs = setup(service, tmp_path / "jobs", revision_mode=mode,
+                   candidate_transform=lambda value: {**value, "layout": "grid"})
+    candidates = GenerationCandidates(service.state_dir)
+    before = service.describe("scenario", "recipes")
+    if mode == "requirements":
+        with pytest.raises(SemanticPrototypeValidationError) as error:
+            candidates.compile(**inputs)
+        assert any(row["code"] == "semantic.revision_design_scope_exceeded" for row in error.value.findings)
+    else:
+        result = candidates.compile(**inputs)
+        assert result["semantic_document"]["layout"] == {"pattern": "grid"}
+        assert result["revision_design_scope"]["base_revision"] == "002"
+        assert result["revision_design_scope"]["mode"] == "redesign"
+    assert service.describe("scenario", "recipes") == before
 
 
 @pytest.mark.parametrize(

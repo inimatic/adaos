@@ -400,6 +400,32 @@ def test_trial_preview_resolves_exact_candidate_as_well_as_legacy_version(tmp_pa
     assert store.find_for_target(scenario_id="example", revision="candidate-1") is None
 
 
+def test_trial_preview_observes_only_its_addressed_candidate(tmp_path, monkeypatch):
+    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
+
+    store = TrialActivationStore(tmp_path)
+    record = store.save({"schema": TRIAL_ACTIVATION_SCHEMA, "candidate_ref": {"candidate_id": "candidate-1"},
+                         "status": "active", "target": {"scenario_id": "example", "webspace_id": "preview"},
+                         "release_ref": {"version": "1.0.0"}, "updated_at": "1"})
+    store.save({**record, "candidate_ref": {"candidate_id": "candidate-2"}, "updated_at": "2"})
+    original_glob = Path.glob
+
+    def reject_history_scan(path, *args, **kwargs):
+        if path == store.root:
+            pytest.fail("exactly addressed Trial must not enumerate history")
+        return original_glob(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", reject_history_scan)
+    assert store.find_for_target(scenario_id="example", candidate_id="candidate-1", webspace_id="preview") == record
+    assert store.find_for_target(scenario_id="example", candidate_id="1.0.0", revision="1.0.0") is None
+    assert store.find_for_target(scenario_id="other", candidate_id="candidate-1") is None
+    assert store.find_for_target(scenario_id="example", candidate_id="candidate-1", webspace_id="other") is None
+    assert store.find_for_target(scenario_id="example", candidate_id="candidate-1", revision="2.0.0") is None
+    store.update("candidate-1", status="rejected")
+    assert store.find_for_target(scenario_id="example", candidate_id="candidate-1") is None
+    assert store.find_for_target(scenario_id="example", candidate_id="../other") is None
+
+
 def test_trial_workspace_uses_workspace_shaped_sibling_root(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
 

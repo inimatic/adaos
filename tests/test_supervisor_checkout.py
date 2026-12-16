@@ -85,6 +85,46 @@ def test_checkout_launch_does_not_consult_historical_slots(monkeypatch, checkout
     assert error.value.status_code == 409
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_installed_supervisor_reads_the_running_packages_access_link_format(monkeypatch, tmp_path, indexed):
+    from adaos.adapters.db import access_link_store
+
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    package = tmp_path / "Lib" / "site-packages" / "adaos"
+    marker = package / "abi" / "access-link-store-format.v1.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"format":"indexed-v1"}', encoding="utf-8")
+    monkeypatch.setattr(supervisor, "__file__", str(package / "apps" / "supervisor.py"))
+    monkeypatch.setattr(access_link_store, "indexed_access_link_store_active", lambda _sql: indexed)
+    monkeypatch.setattr(access_link_store, "export_legacy_registry_for_offline_rollback",
+                        lambda _sql: pytest.fail("installed first boot must not export the access store"))
+
+    env = {access_link_store.ACCESS_LINK_FORMAT_ENV: "stale"}
+    manager._prepare_access_link_runtime_format(env, None, passive=False)
+    assert env[access_link_store.ACCESS_LINK_FORMAT_ENV] == access_link_store.ACCESS_LINK_FORMAT_INDEXED
+
+    marker.unlink()
+    with pytest.raises(RuntimeError, match="access_link_store_target_source_unverified"):
+        manager._prepare_access_link_runtime_format(env, None, passive=False)
+    assert access_link_store.ACCESS_LINK_FORMAT_ENV not in env
+
+
+def test_explicit_legacy_source_keeps_its_cold_rollback_format(monkeypatch, tmp_path):
+    from adaos.adapters.db import access_link_store
+
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    legacy = tmp_path / "legacy-checkout"
+    (legacy / "src" / "adaos").mkdir(parents=True)
+    monkeypatch.setattr(access_link_store, "indexed_access_link_store_active", lambda _sql: True)
+    exports = []
+    monkeypatch.setattr(access_link_store, "export_legacy_registry_for_offline_rollback", exports.append)
+
+    env = {access_link_store.ACCESS_LINK_FORMAT_ENV: "stale"}
+    manager._prepare_access_link_runtime_format(env, str(legacy), passive=False)
+    assert len(exports) == 1
+    assert access_link_store.ACCESS_LINK_FORMAT_ENV not in env
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("confirmed", [False, True])
 async def test_operator_stop_intent_survives_control_owner_recreation(monkeypatch, checkout, confirmed):
@@ -193,6 +233,90 @@ async def test_core_restarts_and_full_node_stop_share_lifecycle(monkeypatch, che
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recovered", [True, False])
+async def test_startup_timeout_rechecks_current_runtime_after_checkout_preflight(monkeypatch, checkout, recovered):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    manager._managed_runtime_instance_id = "rt-booting"
+    manager._desired_running = True
+    manager._last_error = "startup deadline elapsed"
+    prepared = AsyncMock(return_value={"commit": "test-commit"})
+    stopped = AsyncMock()
+    spawned = AsyncMock()
+
+    def confirmation(*, probe_timeout):
+        prepared.assert_awaited_once()
+        assert probe_timeout == 10.0
+        return None if recovered else {"reason": "supervisor.runtime.startup_timeout"}
+
+    monkeypatch.setattr(manager, "_transition_continuity_guard_decision_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    monkeypatch.setattr(manager, "_prepare_checkout_source", prepared)
+    monkeypatch.setattr(manager, "_runtime_self_heal_decision", confirmation)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", stopped)
+    monkeypatch.setattr(manager, "_spawn_runtime_locked", spawned)
+    monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
+    monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {"restart_count": manager._restart_count})
+
+    result = await manager.restart_runtime(reason="supervisor.runtime.startup_timeout",
+                                           expected_runtime_instance_id="rt-booting")
+
+    if recovered:
+        assert result["restart_count"] == 0
+        assert manager._last_error is None
+        stopped.assert_not_awaited()
+        spawned.assert_not_awaited()
+    else:
+        assert result["restart_count"] == 1
+        stopped.assert_awaited_once()
+        spawned.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responding_instance", ["rt-active", "rt-other", None])
+async def test_api_unready_restart_checks_current_owner_after_preflight(monkeypatch, checkout, responding_instance):
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="test", checkout_source=checkout)
+    manager._process_supervisor.track_active(SimpleNamespace(pid=112, poll=lambda: None))
+    manager._managed_runtime_instance_id = "rt-active"
+    manager._managed_checkout_receipt = {"commit": "test-commit"}
+    manager._desired_running = True
+    prepared = AsyncMock(return_value=manager._managed_checkout_receipt)
+    stopped = AsyncMock()
+    spawned = AsyncMock()
+
+    def probe(base_url, *, token, timeout):
+        prepared.assert_awaited_once()
+        assert base_url == "http://127.0.0.1:8877" and timeout == 10.0
+        return {"ready": responding_instance is not None, "runtime": {
+            "runtime_instance_id": responding_instance, "runtime_port": 8877,
+            "transition_role": "active", "shared_state_write_authorized": True,
+            "source": {"mode": "checkout", "commit": "test-commit"},
+        }}
+
+    monkeypatch.setattr(manager, "_transition_continuity_guard_decision_async", AsyncMock(return_value=None))
+    monkeypatch.setattr(supervisor, "_yjs_authority_handoff_guard_path", lambda: checkout.repo_root / "no-guard")
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", probe)
+    monkeypatch.setattr(manager, "_prepare_checkout_source", prepared)
+    monkeypatch.setattr(manager, "_terminate_proc_locked", stopped)
+    monkeypatch.setattr(manager, "_spawn_runtime_locked", spawned)
+    monkeypatch.setattr(manager, "_persist_runtime_state", Mock())
+    monkeypatch.setattr(manager, "_runtime_state_payload", lambda: {"restart_count": manager._restart_count})
+
+    result = await manager.restart_runtime(reason="supervisor.runtime.api_unready",
+                                           expected_runtime_instance_id="rt-active")
+
+    if responding_instance == "rt-active":
+        assert result["restart_count"] == 0
+        stopped.assert_not_awaited()
+        spawned.assert_not_awaited()
+    else:
+        assert result["restart_count"] == 1
+        stopped.assert_awaited_once()
+        spawned.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, checkout):
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
                                            token="test", checkout_source=checkout)
@@ -207,19 +331,157 @@ async def test_unknown_checkout_runtime_does_not_touch_sidecar(monkeypatch, chec
     spawn.assert_not_awaited()
 
 
-def test_checkout_identity_proves_exact_admitted_instance(monkeypatch, checkout):
+@pytest.mark.parametrize("boot_commit", ["commit-during-start", None])
+def test_checkout_health_uses_instance_identity_when_head_changes(monkeypatch, checkout, boot_commit):
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
                                            token="test", checkout_source=checkout)
-    manager._managed_checkout_receipt = {**checkout.identity(), "commit": "admitted"}
+    manager._process_supervisor.track_active(SimpleNamespace(pid=4242, poll=lambda: None))
+    manager._managed_checkout_receipt = {**checkout.identity(), "commit": "commit-before-start"}
     manager._managed_runtime_instance_id = "new-boot"
+    manager._managed_transition_role = "active"
+    manager._managed_runtime_boot_pending = True
+    manager._desired_running = True
     identity = {"runtime_instance_id": "new-boot", "slot": None, "transition_role": "active",
-                "shared_state_write_authorized": True, "source": {"mode": "checkout", "commit": "admitted"}}
-    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe={"runtime": identity}) is True
+                "shared_state_write_authorized": True, "runtime_port": 8877,
+                "source": {"mode": "checkout", "commit": boot_commit, "version": "test", "source_dirty": True}}
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_: True)
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: {"ready": True, "runtime": identity})
+
+    assert manager._runtime_self_heal_decision() is None
+    assert manager._managed_runtime_api_identity_verified is True
+    assert manager._managed_runtime_boot_pending is False
+    binding = supervisor._read_json(supervisor._supervisor_state_dir() / "realtime-binding.json")
+    assert binding["ready"] is True
+    assert binding["runtime_instance_id"] == "new-boot"
+    status = manager.status()
+    assert status["managed_matches_source"] is True
+    running_checkout = status["source_profile"]["running_checkout"]
+    assert running_checkout == {**checkout.identity(), "commit": boot_commit, "version": "test", "source_dirty": True}
+
     for changes in ({"slot": "B"}, {"runtime_instance_id": "old-boot"},
-                    {"source": {"mode": "checkout", "commit": "different"}},
+                    {"source": {"mode": "managed_slot", "commit": boot_commit}}, {"transition_role": "candidate"},
                     {"shared_state_write_authorized": False}):
         assert manager._refresh_managed_runtime_api_identity(
             current_slot=None, probe={"runtime": {**identity, **changes}}) is False
+    assert manager.source_profile()["running_checkout"] == running_checkout
+
+
+@pytest.mark.parametrize("invalid_proof, retained_commit", [
+    (None, "preflight"), (None, None), ("node", "preflight"), ("instance", "preflight"),
+])
+def test_checkout_adoption_uses_previous_owner_identity(monkeypatch, checkout, invalid_proof, retained_commit):
+    node = {"node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(supervisor, "load_config", lambda: SimpleNamespace(**node))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877,
+                                           token="fixture", checkout_source=checkout)
+    running_checkout = checkout.identity()
+    if retained_commit:
+        running_checkout["commit"] = retained_commit
+    profile = {**manager.source_profile(), "running_checkout": running_checkout}
+    persisted = {"source_profile": profile, "runtime_instance_id": "checkout-boot"}
+    proc = SimpleNamespace(pid=4242, cwd=str(checkout.repo_root), launch_instance_id="checkout-boot")
+    identity = {"runtime_instance_id": "other-boot" if invalid_proof == "instance" else "checkout-boot",
+                "transition_role": "active", "shared_state_write_authorized": True, "runtime_port": 8877,
+                "source": {"mode": "checkout", "commit": "boot-commit"}}
+    node_probe = {**node, "node_id": "other-node"} if invalid_proof == "node" else node
+
+    def get(url, **kwargs):
+        response = Mock()
+        response.json.return_value = node_probe if "/api/node/status" in url else {"runtime": identity}
+        return supervisor.contextlib.nullcontext(response)
+
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: proc.pid)
+    monkeypatch.setattr(supervisor, "_runtime_api_ready", lambda *a, **k: True)
+    monkeypatch.setattr(supervisor, "_AdoptedProcess", lambda _pid: proc)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: persisted)
+    monkeypatch.setattr(supervisor.requests, "get", get)
+    monkeypatch.setattr(manager, "_reset_memory_baseline_scope", lambda **kwargs: None)
+
+    if invalid_proof:
+        with pytest.raises(RuntimeError, match="checkout_runtime_listener_not_owned"):
+            manager._adopt_active_runtime_listener(reason="test")
+        assert manager._proc is None
+        return
+    assert manager._adopt_active_runtime_listener(reason="test") is True
+    assert manager._proc is proc
+    assert manager._managed_runtime_api_identity_verified is True
+    assert manager.source_profile()["running_checkout"]["commit"] == "boot-commit"
+
+
+def test_installed_package_identity_proves_current_writer_before_first_slot(monkeypatch, tmp_path):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    monkeypatch.setattr(manager, "active_runtime_slot", lambda: None)
+    monkeypatch.setattr(manager, "runtime_slot_manifest", lambda: None)
+    monkeypatch.setattr(supervisor, "read_core_update_status", lambda: {})
+    monkeypatch.setattr(supervisor, "_listener_running", lambda *_: True)
+    proc = SimpleNamespace(pid=4242, poll=lambda: None, args=[
+        supervisor.sys.executable, "-m", "adaos.apps.autostart_runner", "--host", "127.0.0.1", "--port", "8877",
+    ], _adaos_runtime_instance_id="installed-boot")
+    manager._process_supervisor.track_active(proc)
+    manager._managed_runtime_instance_id = "installed-boot"
+    manager._managed_transition_role = "active"
+    manager._managed_runtime_port = 8877
+    identity = {"runtime_instance_id": "installed-boot", "slot": None, "transition_role": "active",
+                "shared_state_write_authorized": True, "runtime_port": 8877, "source": {"mode": "package"}}
+    probe = {"ready": True, "runtime": identity}
+    monkeypatch.setattr(supervisor, "_runtime_api_probe", lambda *a, **k: probe)
+    binding_path = supervisor._supervisor_state_dir() / "realtime-binding.json"
+
+    manager._runtime_self_heal_decision()
+    binding = supervisor._read_json(binding_path)
+    assert binding["ready"] is True
+    assert binding["runtime_instance_id"] == "installed-boot"
+    assert binding["authority_state"] == "verified"
+
+    for changes in ({"slot": "B"}, {"runtime_instance_id": "old-boot"}, {"runtime_port": 8878},
+                    {"transition_role": "candidate"}, {"source": {"mode": "checkout"}},
+                    {"source": {"mode": "package", "slot": "B"}}, {"shared_state_write_authorized": False}):
+        assert manager._refresh_managed_runtime_api_identity(
+            current_slot=None, probe={"runtime": {**identity, **changes}}) is False
+    proc.args[2] = "unknown.runner"
+    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe=probe) is False
+    manager._process_supervisor.track_active(None)
+    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe=probe) is False
+
+
+@pytest.mark.parametrize("invalid_proof", [None, "launch", "receipt", "listener"])
+def test_installed_package_adoption_checks_previous_owner_and_listener_identity(monkeypatch, tmp_path, invalid_proof):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8877, token="fixture")
+    profile = {**manager.source_profile(), "node_id": "fixture-node", "subnet_id": "fixture-subnet"}
+    monkeypatch.setattr(manager, "source_profile", lambda: profile)
+    monkeypatch.setattr(manager, "active_runtime_slot", lambda: None)
+    monkeypatch.setattr(supervisor, "_listener_owner_pid", lambda *_: 4242)
+    monkeypatch.setattr(supervisor, "_runtime_api_ready", lambda *a, **k: True)
+    monkeypatch.setattr(manager, "_reset_memory_baseline_scope", lambda **kwargs: None)
+    proc = SimpleNamespace(pid=4242, poll=lambda: None, cwd=str(tmp_path), launch_instance_id="installed-boot", args=[
+        supervisor.sys.executable, "-m", "adaos.apps.autostart_runner", "--host", "127.0.0.1", "--port", "8877",
+    ])
+    receipt = {"source_profile": profile, "runtime_instance_id": "installed-boot", "transition_role": "active",
+               "managed_slot": None, "managed_runtime_port": 8877}
+    identity = {"runtime_instance_id": "installed-boot", "slot": None, "transition_role": "active",
+                "shared_state_write_authorized": True, "runtime_port": 8877, "source": {"mode": "package"}}
+    if invalid_proof == "launch":
+        proc.launch_instance_id = "other-boot"
+    if invalid_proof == "receipt":
+        receipt["managed_slot"] = "B"
+    if invalid_proof == "listener":
+        identity["source"] = {"mode": "checkout"}
+    monkeypatch.setattr(supervisor, "_AdoptedProcess", lambda _pid: proc)
+    monkeypatch.setattr(supervisor, "_read_json", lambda _path: receipt)
+    response = Mock()
+    response.json.return_value = {"runtime": identity}
+    monkeypatch.setattr(supervisor.requests, "get", lambda *a, **k: supervisor.contextlib.nullcontext(response))
+
+    if invalid_proof:
+        with pytest.raises(supervisor.RuntimeOwnershipConflict, match="installed_package_listener_owner_unverified"):
+            manager._adopt_active_runtime_listener(reason="test")
+        assert manager._proc is None
+        return
+    assert manager._adopt_active_runtime_listener(reason="test") is True
+    assert manager._proc is proc
+    assert manager._refresh_managed_runtime_api_identity(current_slot=None, probe={"runtime": identity}) is True
 
 
 def test_runtime_shutdown_checks_owned_listener_and_instance(monkeypatch, checkout):

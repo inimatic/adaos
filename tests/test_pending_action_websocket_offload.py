@@ -109,3 +109,36 @@ def test_canonical_response_binds_verified_ingress_and_ignores_payload_actor(mon
 
 def test_arbitrary_mapping_cannot_promote_transport_to_owner():
     assert gateway_ws._events_command_principal('device', {'kind': 'user', 'id': 'forged'})['kind'] == 'transport'
+
+
+def test_canonical_decision_ingress_resolves_active_bound_desktop_session_without_payload_identity(tmp_path, monkeypatch, admitted_desktop):
+    from adaos.domain.personalization_access import SessionKey
+    from adaos.services.desktop_access import DesktopPrincipal, DesktopAccessService
+    from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+    from adaos.services import personalization_runtime
+    from adaos.services.policy.caller import CallerAccessDenied
+    import time
+
+    owner=SubjectRef("user","verified-owner")
+    access=PersonalizationAccessService(PersonalizationAccessStore(tmp_path/"bound-access.json"),owner=owner)
+    access.put_session(SessionKey(session_id="owner-session",key_id="fixture",subject=owner,expires_at=time.time()+360))
+    monkeypatch.setattr(personalization_runtime,"personalization_access_service",lambda *_:access)
+    policy=DesktopAccessService(access,subnet_id="fixture")
+    raw=policy.issue_credential(DesktopPrincipal(SubjectRef("session","owner-session"),"owner-session"))["access_token"]
+    principal=policy.authenticate(raw)
+    assert principal is not None
+    assert gateway_ws._events_command_principal("device",SubjectRef("user","forged"),desktop_principal=principal)["actor_id"]==owner.ref()
+    seen=[]
+    monkeypatch.setattr(conversation_interactions,"submit_action_token",lambda token,**kw:seen.append((token,kw)) or {"ok":True})
+    monkeypatch.setattr(gateway_ws,"_make_publish_bus",lambda *_:lambda *_:None)
+    responses=[]
+    async def run():
+        async def send(v):responses.append(v)
+        await gateway_ws.process_events_command(kind="conversation.interaction.respond.request",cmd_id="bound-session",
+            payload={"action_token":"exact","actor_id":"user:forged"},device_id="fixture-device",webspace_id="desktop",
+            send_response=send,verified_owner=principal.actor,desktop_principal=principal)
+    asyncio.run(run())
+    assert responses[-1]["ok"] is True and seen[-1][1]["actor_id"]==owner.ref()
+    access.put_session(SessionKey(session_id="owner-session",key_id="fixture",subject=owner,expires_at=time.time()-1))
+    with pytest.raises(CallerAccessDenied):
+        gateway_ws._events_command_principal("device",owner,desktop_principal=principal)

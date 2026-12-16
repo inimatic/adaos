@@ -1,0 +1,1352 @@
+{
+  "source_core": "78361c90410ae51206f8c0150c3ca367b9ebea3c",
+  "project_ref": "project:cw_legacy_resource",
+  "component_contract": {
+    "owner": "adaos.core.ui",
+    "contract_id": "ui.collection_editor",
+    "version": "1.5.0",
+    "source_digest": "sha256:c3270e9cc96956c5abbf7ff933784084d877a24e68fb013388b960d2bde396bf",
+    "projection_version": "1",
+    "applicability": {
+      "stage": "prototype",
+      "mode": "local_reversible",
+      "environment": "web"
+    }
+  },
+  "document": {
+    "schema": "adaos.webui.semantic.v2",
+    "document_id": "semantic-label-workbench",
+    "brief_ref": "brief:000000000000000000000000",
+    "brief_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "title": {
+      "key": "app.title",
+      "en": "Semantic label workbench",
+      "ru": "Семантические изменения подписей"
+    },
+    "layout": {
+      "pattern": "split"
+    },
+    "resources": [
+      {
+        "id": "records",
+        "item_semantics": "One independently editable synthetic record.",
+        "item_label": {
+          "key": "record.item",
+          "en": "Record",
+          "ru": "Запись"
+        },
+        "records": [
+          {
+            "id": "record-1",
+            "name": "First task",
+            "state": "open",
+            "team_id": "team-1",
+            "review_note": ""
+          },
+          {
+            "id": "record-2",
+            "name": "Second task",
+            "state": "done",
+            "team_id": "team-2",
+            "review_note": "Reviewed"
+          }
+        ],
+        "identity_field_refs": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "name",
+            "label": {
+              "key": "record.name",
+              "en": "Name",
+              "ru": "Название"
+            },
+            "value_type": "short_text",
+            "required": true,
+            "editable": true
+          },
+          {
+            "id": "state",
+            "label": {
+              "key": "record.state",
+              "en": "State",
+              "ru": "Состояние"
+            },
+            "value_type": "choice",
+            "required": true,
+            "editable": true,
+            "options": [
+              {
+                "value": "open",
+                "label": {
+                  "key": "state.open",
+                  "en": "Open",
+                  "ru": "Открыто"
+                }
+              },
+              {
+                "value": "done",
+                "label": {
+                  "key": "state.done",
+                  "en": "Done",
+                  "ru": "Завершено"
+                }
+              }
+            ]
+          },
+          {
+            "id": "team_id",
+            "label": {
+              "key": "record.team",
+              "en": "Team",
+              "ru": "Команда"
+            },
+            "value_type": "choice",
+            "required": true,
+            "editable": true,
+            "options": [
+              {
+                "value": "team-1",
+                "label": {
+                  "key": "relationship.record_team.option.team_1",
+                  "en": "Alpha",
+                  "ru": "Alpha"
+                }
+              },
+              {
+                "value": "team-2",
+                "label": {
+                  "key": "relationship.record_team.option.team_2",
+                  "en": "Beta",
+                  "ru": "Beta"
+                }
+              }
+            ]
+          },
+          {
+            "id": "review_note",
+            "label": {
+              "key": "record.review_note",
+              "en": "Review note",
+              "ru": "Комментарий"
+            },
+            "value_type": "short_text",
+            "required": false,
+            "editable": true
+          }
+        ]
+      },
+      {
+        "id": "teams",
+        "item_semantics": "One synthetic team available for record selection.",
+        "item_label": {
+          "key": "team.item",
+          "en": "Team",
+          "ru": "Команда"
+        },
+        "records": [
+          {
+            "id": "team-1",
+            "team_name": "Alpha"
+          },
+          {
+            "id": "team-2",
+            "team_name": "Beta"
+          }
+        ],
+        "identity_field_refs": [
+          "id"
+        ],
+        "fields": [
+          {
+            "id": "team_name",
+            "label": {
+              "key": "team.name",
+              "en": "Team name",
+              "ru": "Название команды"
+            },
+            "value_type": "short_text",
+            "required": true,
+            "editable": false
+          }
+        ]
+      }
+    ],
+    "relationships": [
+      {
+        "id": "record_team",
+        "from_resource_ref": "records",
+        "from_field_ref": "team_id",
+        "to_resource_ref": "teams",
+        "to_field_ref": "id",
+        "cardinality": "many_to_one",
+        "label_field_refs": [
+          "team_name"
+        ]
+      }
+    ],
+    "views": [
+      {
+        "id": "records-list",
+        "resource_ref": "records",
+        "role": "collection",
+        "region_role": "primary",
+        "presentation": "table",
+        "title": {
+          "key": "records.list",
+          "en": "Records",
+          "ru": "Записи"
+        },
+        "field_refs": [
+          "name",
+          "state",
+          "team_id"
+        ],
+        "empty_state": {
+          "title": {
+            "key": "records.empty",
+            "en": "No records",
+            "ru": "Нет записей"
+          }
+        },
+        "query_controls": [
+          {
+            "id": "record-search",
+            "kind": "search",
+            "label": {
+              "key": "query.search",
+              "en": "Search records",
+              "ru": "Поиск записей"
+            }
+          },
+          {
+            "id": "record-state",
+            "kind": "filter",
+            "field_ref": "state",
+            "label": {
+              "key": "query.state",
+              "en": "State",
+              "ru": "Состояние"
+            }
+          }
+        ],
+        "scope_filters": [
+          {
+            "field_ref": "team_id",
+            "value": "team-1"
+          }
+        ]
+      },
+      {
+        "id": "record-details",
+        "resource_ref": "records",
+        "role": "details",
+        "region_role": "supporting",
+        "title": {
+          "key": "record.details",
+          "en": "Selected record",
+          "ru": "Выбранная запись"
+        },
+        "field_refs": [
+          "name",
+          "state",
+          "team_id"
+        ]
+      },
+      {
+        "id": "record-editor",
+        "resource_ref": "records",
+        "role": "editor",
+        "region_role": "supporting",
+        "surface": "modal",
+        "title": {
+          "key": "record.editor",
+          "en": "Edit record",
+          "ru": "Редактировать запись"
+        },
+        "field_refs": [
+          "name",
+          "state",
+          "team_id",
+          "review_note"
+        ]
+      },
+      {
+        "id": "teams-list",
+        "resource_ref": "teams",
+        "role": "collection",
+        "region_role": "supporting",
+        "presentation": "table",
+        "title": {
+          "key": "teams.list",
+          "en": "Teams",
+          "ru": "Команды"
+        },
+        "field_refs": [
+          "team_name"
+        ]
+      }
+    ],
+    "capability_surfaces": [],
+    "commands": [
+      {
+        "id": "create",
+        "kind": "create",
+        "view_ref": "record-editor",
+        "label": {
+          "key": "cmd.create",
+          "en": "Create",
+          "ru": "Создать"
+        },
+        "input_field_refs": [
+          "name",
+          "state",
+          "team_id",
+          "review_note"
+        ],
+        "fixed_values": {},
+        "exposure": {
+          "placement": "collection_header",
+          "presentation": "button"
+        }
+      },
+      {
+        "id": "edit",
+        "kind": "update",
+        "view_ref": "record-editor",
+        "label": {
+          "key": "cmd.edit",
+          "en": "Edit",
+          "ru": "Изменить"
+        },
+        "input_field_refs": [
+          "name",
+          "state",
+          "team_id",
+          "review_note"
+        ],
+        "fixed_values": {},
+        "exposure": {
+          "placement": "row_action",
+          "presentation": "icon"
+        }
+      },
+      {
+        "id": "save",
+        "kind": "update",
+        "view_ref": "record-editor",
+        "label": {
+          "key": "cmd.save",
+          "en": "Save",
+          "ru": "Сохранить"
+        },
+        "input_field_refs": [
+          "name",
+          "state",
+          "team_id",
+          "review_note"
+        ],
+        "fixed_values": {},
+        "exposure": {
+          "placement": "editor_primary",
+          "presentation": "button"
+        }
+      },
+      {
+        "id": "delete",
+        "kind": "delete",
+        "view_ref": "record-editor",
+        "label": {
+          "key": "cmd.delete",
+          "en": "Delete",
+          "ru": "Удалить"
+        },
+        "input_field_refs": [],
+        "fixed_values": {},
+        "exposure": {
+          "placement": "editor_danger",
+          "presentation": "button"
+        }
+      },
+      {
+        "id": "complete",
+        "kind": "transition",
+        "view_ref": "record-editor",
+        "label": {
+          "key": "cmd.complete",
+          "en": "Complete",
+          "ru": "Завершить"
+        },
+        "input_field_refs": [
+          "review_note"
+        ],
+        "fixed_values": {
+          "state": "done"
+        },
+        "guard": {
+          "when": {
+            "field_ref": "state",
+            "operator": "equals",
+            "value": "open"
+          },
+          "require_nonempty": [
+            "review_note"
+          ]
+        },
+        "exposure": {
+          "placement": "editor_primary",
+          "presentation": "button"
+        }
+      }
+    ],
+    "representative_states": [],
+    "requirement_bindings": [],
+    "capability_gaps": []
+  },
+  "webui": {
+    "schema": "adaos.webui.v1",
+    "generated_by": "builder.semantic_compiler.v2",
+    "ui": {
+      "application": {
+        "desktop": {
+          "pageSchema": {
+            "id": "semantic-label-workbench",
+            "title": "Semantic label workbench",
+            "title_i18n": {
+              "key": "app.title",
+              "fallback": "Semantic label workbench"
+            },
+            "layout": {
+              "version": 2,
+              "pattern": "collection-detail",
+              "density": "comfortable",
+              "contentWidth": "fluid",
+              "scroll": "regions",
+              "regions": [
+                {
+                  "id": "primary",
+                  "role": "collection",
+                  "priority": 100,
+                  "scroll": "page",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  }
+                },
+                {
+                  "id": "supporting",
+                  "role": "detail",
+                  "priority": 70,
+                  "scroll": "region",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "sheet"
+                  },
+                  "size": {
+                    "minPx": 220,
+                    "preferredPx": 360,
+                    "maxPx": 600
+                  }
+                }
+              ],
+              "interaction": {
+                "selection": "single",
+                "rowActivation": "select",
+                "detail": "inline",
+                "filters": "disclosure",
+                "actions": "adaptive"
+              }
+            },
+            "widgets": [
+              {
+                "id": "queries-records-list",
+                "type": "ui.queryToolbar",
+                "area": "primary",
+                "inputs": {
+                  "controls": [
+                    {
+                      "id": "query-record-search",
+                      "kind": "search",
+                      "label": "Search records",
+                      "label_i18n": {
+                        "key": "query.search",
+                        "fallback": "Search records"
+                      },
+                      "stateKey": "query_record_search",
+                      "inputType": "search"
+                    },
+                    {
+                      "id": "query-record-state",
+                      "kind": "filter",
+                      "label": "State",
+                      "label_i18n": {
+                        "key": "query.state",
+                        "fallback": "State"
+                      },
+                      "stateKey": "query_record_state",
+                      "inputType": "select",
+                      "options": [
+                        {
+                          "value": "",
+                          "label": "All",
+                          "label_i18n": {
+                            "key": "query.state.all",
+                            "fallback": "All"
+                          }
+                        },
+                        {
+                          "value": "open",
+                          "label": "Open",
+                          "label_i18n": {
+                            "key": "state.open",
+                            "fallback": "Open"
+                          }
+                        },
+                        {
+                          "value": "done",
+                          "label": "Done",
+                          "label_i18n": {
+                            "key": "state.done",
+                            "fallback": "Done"
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "records-list",
+                "area": "primary",
+                "title": "Records",
+                "title_i18n": {
+                  "key": "records.list",
+                  "fallback": "Records"
+                },
+                "dataSource": {
+                  "kind": "resourceQuery",
+                  "resourceType": "prototype.project.cw_legacy_resource.records",
+                  "query": {
+                    "search": "$state.query_record_search",
+                    "filters": {
+                      "state": "$state.query_record_state",
+                      "team_id": "team-1"
+                    }
+                  }
+                },
+                "type": "ui.table",
+                "inputs": {
+                  "columns": [
+                    {
+                      "key": "name",
+                      "label": "Name",
+                      "label_i18n": {
+                        "key": "record.name",
+                        "fallback": "Name"
+                      }
+                    },
+                    {
+                      "key": "state",
+                      "label": "State",
+                      "label_i18n": {
+                        "key": "record.state",
+                        "fallback": "State"
+                      },
+                      "valueI18nPrefix": "value.state.",
+                      "valueLabels": {
+                        "open": "Open",
+                        "done": "Done"
+                      }
+                    },
+                    {
+                      "key": "team_id",
+                      "label": "Team",
+                      "label_i18n": {
+                        "key": "record.team",
+                        "fallback": "Team"
+                      },
+                      "valueI18nPrefix": "value.team_id.",
+                      "valueLabels": {
+                        "team-1": "Alpha",
+                        "team-2": "Beta"
+                      },
+                      "optionsDataSource": {
+                        "kind": "resourceQuery",
+                        "resourceType": "prototype.project.cw_legacy_resource.teams",
+                        "query": {
+                          "limit": 100
+                        }
+                      },
+                      "optionValuePath": "id",
+                      "optionLabelPaths": [
+                        "team_name"
+                      ]
+                    }
+                  ],
+                  "emptyText": "No records",
+                  "emptyText_i18n": {
+                    "key": "records.empty",
+                    "fallback": "No records"
+                  },
+                  "headerActions": [
+                    {
+                      "id": "create",
+                      "label": "Create",
+                      "label_i18n": {
+                        "key": "cmd.create",
+                        "fallback": "Create"
+                      },
+                      "icon": "add-outline"
+                    }
+                  ],
+                  "buttons": [
+                    {
+                      "id": "edit",
+                      "label_i18n": {
+                        "key": "cmd.edit",
+                        "fallback": "Edit"
+                      },
+                      "icon": "create-outline",
+                      "title": "Edit"
+                    }
+                  ],
+                  "selectedStateKey": "selected_records_id",
+                  "selectionMode": "single",
+                  "selectionIndicator": "row_accent",
+                  "rowActivation": "select"
+                },
+                "actions": [
+                  {
+                    "id": "select-records-list",
+                    "on": "select",
+                    "type": "updateState",
+                    "params": {
+                      "selected_records_id": "$event.id"
+                    }
+                  },
+                  {
+                    "on": "click:create",
+                    "type": "updateState",
+                    "params": {
+                      "selected_records_id": ""
+                    }
+                  },
+                  {
+                    "on": "click:create",
+                    "type": "navigateModal",
+                    "params": {
+                      "modalId": "editor-record-editor"
+                    }
+                  },
+                  {
+                    "on": "click:edit",
+                    "type": "updateState",
+                    "params": {
+                      "selected_records_id": "$event.id"
+                    }
+                  },
+                  {
+                    "on": "click:edit",
+                    "type": "navigateModal",
+                    "params": {
+                      "modalId": "editor-record-editor"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "record-details",
+                "area": "supporting",
+                "title": "Selected record",
+                "title_i18n": {
+                  "key": "record.details",
+                  "fallback": "Selected record"
+                },
+                "dataSource": {
+                  "kind": "resourceQuery",
+                  "resourceType": "prototype.project.cw_legacy_resource.records",
+                  "query": {
+                    "filters": {
+                      "id": "$state.selected_records_id"
+                    }
+                  }
+                },
+                "type": "item.details",
+                "selectedStateKey": "selected_records_id",
+                "inputs": {
+                  "fields": [
+                    {
+                      "id": "name",
+                      "label": "Name",
+                      "label_i18n": {
+                        "key": "record.name",
+                        "fallback": "Name"
+                      }
+                    },
+                    {
+                      "id": "state",
+                      "label": "State",
+                      "label_i18n": {
+                        "key": "record.state",
+                        "fallback": "State"
+                      },
+                      "valueI18nPrefix": "value.state.",
+                      "valueLabels": {
+                        "open": "Open",
+                        "done": "Done"
+                      }
+                    },
+                    {
+                      "id": "team_id",
+                      "label": "Team",
+                      "label_i18n": {
+                        "key": "record.team",
+                        "fallback": "Team"
+                      },
+                      "valueI18nPrefix": "value.team_id.",
+                      "valueLabels": {
+                        "team-1": "Alpha",
+                        "team-2": "Beta"
+                      },
+                      "optionsDataSource": {
+                        "kind": "resourceQuery",
+                        "resourceType": "prototype.project.cw_legacy_resource.teams",
+                        "query": {
+                          "limit": 100
+                        }
+                      },
+                      "optionValuePath": "id",
+                      "optionLabelPaths": [
+                        "team_name"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "teams-list",
+                "area": "supporting",
+                "title": "Teams",
+                "title_i18n": {
+                  "key": "teams.list",
+                  "fallback": "Teams"
+                },
+                "dataSource": {
+                  "kind": "resourceQuery",
+                  "resourceType": "prototype.project.cw_legacy_resource.teams",
+                  "query": {}
+                },
+                "type": "ui.table",
+                "inputs": {
+                  "columns": [
+                    {
+                      "key": "team_name",
+                      "label": "Team name",
+                      "label_i18n": {
+                        "key": "team.name",
+                        "fallback": "Team name"
+                      }
+                    }
+                  ],
+                  "selectedStateKey": "selected_teams_id",
+                  "selectionMode": "single",
+                  "selectionIndicator": "row_accent",
+                  "rowActivation": "select"
+                },
+                "actions": [
+                  {
+                    "id": "select-teams-list",
+                    "on": "select",
+                    "type": "updateState",
+                    "params": {
+                      "selected_teams_id": "$event.id"
+                    }
+                  }
+                ]
+              }
+            ],
+            "initialState": {
+              "selected_records_id": "",
+              "query_record_search": "",
+              "query_record_state": "",
+              "selected_teams_id": ""
+            },
+            "meta": {
+              "builder": {
+                "semantic_source": "adaos.webui.semantic.v2",
+                "prototype_record_schemas": {
+                  "prototype.project.cw_legacy_resource.records": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "revision": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "state": {
+                        "enum": [
+                          "open",
+                          "done",
+                          null
+                        ]
+                      },
+                      "team_id": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "review_note": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "revision"
+                    ],
+                    "additionalProperties": false
+                  },
+                  "prototype.project.cw_legacy_resource.teams": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "revision": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "team_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "revision"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "prototype_resource_policies": {
+                  "prototype.project.cw_legacy_resource.records": {
+                    "commands": {
+                      "create": {
+                        "kind": "create",
+                        "input_field_refs": [
+                          "name",
+                          "state",
+                          "team_id",
+                          "review_note"
+                        ],
+                        "fixed_values": {},
+                        "guard_draft_field_refs": [
+                          "name",
+                          "review_note",
+                          "state",
+                          "team_id"
+                        ],
+                        "required_field_refs": [
+                          "name",
+                          "state",
+                          "team_id"
+                        ]
+                      },
+                      "edit": {
+                        "kind": "update",
+                        "input_field_refs": [
+                          "name",
+                          "state",
+                          "team_id",
+                          "review_note"
+                        ],
+                        "fixed_values": {},
+                        "guard_draft_field_refs": [
+                          "name",
+                          "review_note",
+                          "state",
+                          "team_id"
+                        ],
+                        "required_field_refs": [
+                          "name",
+                          "state",
+                          "team_id"
+                        ]
+                      },
+                      "save": {
+                        "kind": "update",
+                        "input_field_refs": [
+                          "name",
+                          "state",
+                          "team_id",
+                          "review_note"
+                        ],
+                        "fixed_values": {},
+                        "guard_draft_field_refs": [
+                          "name",
+                          "review_note",
+                          "state",
+                          "team_id"
+                        ],
+                        "required_field_refs": [
+                          "name",
+                          "state",
+                          "team_id"
+                        ]
+                      },
+                      "delete": {
+                        "kind": "delete",
+                        "input_field_refs": [],
+                        "fixed_values": {},
+                        "guard_draft_field_refs": [
+                          "name",
+                          "review_note",
+                          "state",
+                          "team_id"
+                        ],
+                        "required_field_refs": []
+                      },
+                      "complete": {
+                        "kind": "transition",
+                        "input_field_refs": [
+                          "review_note"
+                        ],
+                        "fixed_values": {
+                          "state": "done"
+                        },
+                        "guard": {
+                          "when": {
+                            "field_ref": "state",
+                            "operator": "equals",
+                            "value": "open"
+                          },
+                          "require_nonempty": [
+                            "review_note"
+                          ]
+                        },
+                        "guard_draft_field_refs": [
+                          "name",
+                          "review_note",
+                          "state",
+                          "team_id"
+                        ],
+                        "required_field_refs": []
+                      }
+                    },
+                    "relationships": [
+                      {
+                        "field_ref": "team_id",
+                        "target_resource_type": "prototype.project.cw_legacy_resource.teams",
+                        "target_field_ref": "id"
+                      }
+                    ]
+                  }
+                },
+                "component_contract": {
+                  "owner": "adaos.core.ui",
+                  "contract_id": "ui.collection_editor",
+                  "version": "1.5.0",
+                  "source_digest": "sha256:c3270e9cc96956c5abbf7ff933784084d877a24e68fb013388b960d2bde396bf",
+                  "projection_version": "1",
+                  "applicability": {
+                    "stage": "prototype",
+                    "mode": "local_reversible",
+                    "environment": "web"
+                  }
+                },
+                "interaction_contract": {
+                  "version": 1,
+                  "source_digest": "sha256:8988da83848ad2ea2c491cf8f1d2ea17b42bcccd394a952077ca78566ee4bfa9"
+                },
+                "semantic_digest": "sha256:32ac71c9f2ccf68cba74943ad69a43d9b7925ee25addc66361a9c06e695e0401",
+                "brief_ref": "brief:000000000000000000000000",
+                "relationships": [
+                  {
+                    "id": "record_team",
+                    "from_resource_ref": "records",
+                    "from_field_ref": "team_id",
+                    "to_resource_ref": "teams",
+                    "to_field_ref": "id",
+                    "cardinality": "many_to_one",
+                    "label_field_refs": [
+                      "team_name"
+                    ]
+                  }
+                ],
+                "capability_gaps": [],
+                "acceptance_stage": "prototype",
+                "automation_requirements": [],
+                "process_constraints": []
+              }
+            }
+          }
+        },
+        "modals": {
+          "editor-record-editor": {
+            "title": "Edit record",
+            "title_i18n": {
+              "key": "record.editor",
+              "fallback": "Edit record"
+            },
+            "presentation": {
+              "kind": "modal"
+            },
+            "schema": {
+              "id": "editor-record-editor",
+              "layout": {
+                "version": 2,
+                "pattern": "task-flow",
+                "density": "comfortable",
+                "contentWidth": "reading",
+                "scroll": "page",
+                "regions": [
+                  {
+                    "id": "main",
+                    "role": "main",
+                    "priority": 100,
+                    "scroll": "page",
+                    "presentation": {
+                      "wide": "pane",
+                      "compact": "stack"
+                    }
+                  }
+                ],
+                "interaction": {
+                  "actions": "adaptive"
+                }
+              },
+              "widgets": [
+                {
+                  "id": "record-editor",
+                  "area": "main",
+                  "title": "Edit record",
+                  "title_i18n": {
+                    "key": "record.editor",
+                    "fallback": "Edit record"
+                  },
+                  "dataSource": {
+                    "kind": "resourceQuery",
+                    "resourceType": "prototype.project.cw_legacy_resource.records",
+                    "query": {
+                      "filters": {
+                        "id": "$state.selected_records_id"
+                      }
+                    }
+                  },
+                  "type": "ui.form",
+                  "inputs": {
+                    "layout": "responsiveGrid",
+                    "fields": [
+                      {
+                        "id": "name",
+                        "title": "Name",
+                        "title_i18n": {
+                          "key": "record.name",
+                          "fallback": "Name"
+                        },
+                        "type": "shortText",
+                        "required": true
+                      },
+                      {
+                        "id": "state",
+                        "title": "State",
+                        "title_i18n": {
+                          "key": "record.state",
+                          "fallback": "State"
+                        },
+                        "type": "singleChoice",
+                        "required": true,
+                        "options": [
+                          {
+                            "value": "open",
+                            "label": "Open",
+                            "label_i18n": {
+                              "key": "state.open",
+                              "fallback": "Open"
+                            }
+                          },
+                          {
+                            "value": "done",
+                            "label": "Done",
+                            "label_i18n": {
+                              "key": "state.done",
+                              "fallback": "Done"
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "id": "team_id",
+                        "title": "Team",
+                        "title_i18n": {
+                          "key": "record.team",
+                          "fallback": "Team"
+                        },
+                        "type": "dropdown",
+                        "required": true,
+                        "optionsDataSource": {
+                          "kind": "resourceQuery",
+                          "resourceType": "prototype.project.cw_legacy_resource.teams",
+                          "query": {
+                            "limit": 100
+                          }
+                        },
+                        "optionValuePath": "id",
+                        "optionLabelPaths": [
+                          "team_name"
+                        ]
+                      },
+                      {
+                        "id": "review_note",
+                        "title": "Review note",
+                        "title_i18n": {
+                          "key": "record.review_note",
+                          "fallback": "Review note"
+                        },
+                        "type": "shortText",
+                        "required": false
+                      }
+                    ],
+                    "buttons": [
+                      {
+                        "id": "create",
+                        "label": "Create",
+                        "label_i18n": {
+                          "key": "cmd.create",
+                          "fallback": "Create"
+                        },
+                        "kind": "secondary",
+                        "enabledIf": "$state.selected_records_id === ''"
+                      },
+                      {
+                        "id": "save",
+                        "label": "Save",
+                        "label_i18n": {
+                          "key": "cmd.save",
+                          "fallback": "Save"
+                        },
+                        "kind": "primary",
+                        "enabledIf": "$state.selected_records_id !== ''"
+                      },
+                      {
+                        "id": "delete",
+                        "label": "Delete",
+                        "label_i18n": {
+                          "key": "cmd.delete",
+                          "fallback": "Delete"
+                        },
+                        "kind": "danger",
+                        "enabledIf": "$state.selected_records_id !== ''"
+                      },
+                      {
+                        "id": "complete",
+                        "label": "Complete",
+                        "label_i18n": {
+                          "key": "cmd.complete",
+                          "fallback": "Complete"
+                        },
+                        "kind": "primary",
+                        "enabledIf": "($state.selected_records_id !== '') && ($state.state !== \"open\" || ($state.state === \"open\" && $state.review_note != null && $state.review_note.length > 0))"
+                      }
+                    ],
+                    "selectedStateKey": "selected_records_id",
+                    "closeOnSuccess": true
+                  },
+                  "actions": [
+                    {
+                      "id": "create",
+                      "on": "submit",
+                      "type": "resourceOperation",
+                      "target": "prototype.project.cw_legacy_resource.records",
+                      "params": {
+                        "operation_id": "create",
+                        "context": {
+                          "prototype_command_id": "create"
+                        },
+                        "payload": {
+                          "name": "$event.values.name",
+                          "state": "$event.values.state",
+                          "team_id": "$event.values.team_id",
+                          "review_note": "$event.values.review_note"
+                        }
+                      },
+                      "enabledIf": "$state.selected_records_id === ''"
+                    },
+                    {
+                      "id": "save",
+                      "on": "submit",
+                      "type": "resourceOperation",
+                      "target": "prototype.project.cw_legacy_resource.records",
+                      "params": {
+                        "operation_id": "update",
+                        "context": {
+                          "prototype_command_id": "save"
+                        },
+                        "payload": {
+                          "name": "$event.values.name",
+                          "state": "$event.values.state",
+                          "team_id": "$event.values.team_id",
+                          "review_note": "$event.values.review_note"
+                        },
+                        "record_id": "$state.selected_records_id",
+                        "expected_revision": "$event.record.revision"
+                      },
+                      "enabledIf": "$state.selected_records_id !== ''"
+                    },
+                    {
+                      "id": "delete",
+                      "on": "submit",
+                      "type": "resourceOperation",
+                      "target": "prototype.project.cw_legacy_resource.records",
+                      "params": {
+                        "operation_id": "delete",
+                        "context": {
+                          "prototype_command_id": "delete"
+                        },
+                        "record_id": "$state.selected_records_id",
+                        "expected_revision": "$event.record.revision"
+                      },
+                      "confirmation": {
+                        "message": "Confirm Delete?",
+                        "message_i18n": {
+                          "key": "cmd.delete.confirmation",
+                          "fallback": "Confirm Delete?"
+                        },
+                        "confirmLabel": "Delete",
+                        "confirmLabel_i18n": {
+                          "key": "cmd.delete",
+                          "fallback": "Delete"
+                        }
+                      },
+                      "enabledIf": "$state.selected_records_id !== ''"
+                    },
+                    {
+                      "id": "complete",
+                      "on": "submit",
+                      "type": "resourceOperation",
+                      "target": "prototype.project.cw_legacy_resource.records",
+                      "params": {
+                        "operation_id": "update",
+                        "context": {
+                          "prototype_command_id": "complete",
+                          "guard_draft": "$event.values"
+                        },
+                        "payload": {
+                          "review_note": "$event.values.review_note",
+                          "state": "done"
+                        },
+                        "record_id": "$state.selected_records_id",
+                        "expected_revision": "$event.record.revision"
+                      },
+                      "confirmation": {
+                        "message": "Confirm Complete?",
+                        "message_i18n": {
+                          "key": "cmd.complete.confirmation",
+                          "fallback": "Confirm Complete?"
+                        },
+                        "confirmLabel": "Complete",
+                        "confirmLabel_i18n": {
+                          "key": "cmd.complete",
+                          "fallback": "Complete"
+                        }
+                      },
+                      "enabledIf": "($state.selected_records_id !== '') && ($state.state !== \"open\" || ($state.state === \"open\" && $state.review_note != null && $state.review_note.length > 0))"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "locale_dictionaries": {
+    "en": {
+      "app.title": "Semantic label workbench",
+      "record.item": "Record",
+      "records.list": "Records",
+      "query.search": "Search records",
+      "query.state": "State",
+      "query.state.all": "All",
+      "state.open": "Open",
+      "state.done": "Done",
+      "record.name": "Name",
+      "record.state": "State",
+      "value.state.open": "Open",
+      "value.state.done": "Done",
+      "record.team": "Team",
+      "value.team_id.team-1": "Alpha",
+      "value.team_id.team-2": "Beta",
+      "records.empty": "No records",
+      "record.details": "Selected record",
+      "record.editor": "Edit record",
+      "relationship.record_team.option.team_1": "Alpha",
+      "relationship.record_team.option.team_2": "Beta",
+      "record.review_note": "Review note",
+      "cmd.create": "Create",
+      "cmd.edit": "Edit",
+      "cmd.save": "Save",
+      "cmd.delete": "Delete",
+      "cmd.delete.confirmation": "Confirm Delete?",
+      "cmd.complete": "Complete",
+      "cmd.complete.confirmation": "Confirm Complete?",
+      "team.item": "Team",
+      "teams.list": "Teams",
+      "team.name": "Team name",
+      "prototype.action_preview.notice": "Prototype preview. No operation was executed. The external integration is deferred to Automation.",
+      "prototype.action_preview.more": "More"
+    },
+    "ru": {
+      "app.title": "Семантические изменения подписей",
+      "record.item": "Запись",
+      "records.list": "Записи",
+      "query.search": "Поиск записей",
+      "query.state": "Состояние",
+      "query.state.all": "Все",
+      "state.open": "Открыто",
+      "state.done": "Завершено",
+      "record.name": "Название",
+      "record.state": "Состояние",
+      "value.state.open": "Открыто",
+      "value.state.done": "Завершено",
+      "record.team": "Команда",
+      "value.team_id.team-1": "Alpha",
+      "value.team_id.team-2": "Beta",
+      "records.empty": "Нет записей",
+      "record.details": "Выбранная запись",
+      "record.editor": "Редактировать запись",
+      "relationship.record_team.option.team_1": "Alpha",
+      "relationship.record_team.option.team_2": "Beta",
+      "record.review_note": "Комментарий",
+      "cmd.create": "Создать",
+      "cmd.edit": "Изменить",
+      "cmd.save": "Сохранить",
+      "cmd.delete": "Удалить",
+      "cmd.delete.confirmation": "Подтвердить «Удалить»?",
+      "cmd.complete": "Завершить",
+      "cmd.complete.confirmation": "Подтвердить «Завершить»?",
+      "team.item": "Команда",
+      "teams.list": "Команды",
+      "team.name": "Название команды",
+      "prototype.action_preview.notice": "Демонстрация. Операция не выполнена. Подключение внешнего действия предусмотрено при Automation.",
+      "prototype.action_preview.more": "Ещё"
+    }
+  }
+}

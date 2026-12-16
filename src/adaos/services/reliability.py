@@ -447,6 +447,7 @@ def _new_event_loop_lag_runtime() -> dict[str, Any]:
         "schema": "adaos.runtime.event_loop_lag.v1",
         "monitor_started_at": None,
         "last_sample_at": None,
+        "last_sample_monotonic": None,
         "last_lag_ms": None,
         "max_lag_ms": 0.0,
         "interval_sec": None,
@@ -481,6 +482,8 @@ def _new_event_loop_watchdog_runtime() -> dict[str, Any]:
         "last_probe_ms": None,
         "last_observer_delay_ms": None,
         "max_observer_delay_ms": 0.0,
+        "last_owner_thread_window": None,
+        "last_completed_stall_owner_thread_window": None,
         "probe_total": 0,
         "stall_total": 0,
         "last_stall_at": None,
@@ -1488,6 +1491,7 @@ def record_runtime_event_loop_lag_sample(
     diagnostic_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
+    observed_monotonic = time.monotonic()
     try:
         normalized_lag_ms = round(max(0.0, float(lag_ms)), 3)
     except Exception:
@@ -1506,6 +1510,7 @@ def record_runtime_event_loop_lag_sample(
         if monitor_started_at is not None and not state.get("monitor_started_at"):
             state["monitor_started_at"] = float(monitor_started_at)
         state["last_sample_at"] = now
+        state["last_sample_monotonic"] = observed_monotonic
         state["last_lag_ms"] = normalized_lag_ms
         state["max_lag_ms"] = max(float(state.get("max_lag_ms") or 0.0), normalized_lag_ms)
         state["interval_sec"] = normalized_interval_sec
@@ -1568,6 +1573,7 @@ def record_runtime_event_loop_watchdog_probe(
     completed_stall: bool = False,
     observer_delay_ms: float | None = None,
     diagnostic_work: dict[str, Any] | None = None,
+    owner_thread_window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     normalized_elapsed_ms = round(max(0.0, float(elapsed_ms)), 3)
@@ -1590,9 +1596,11 @@ def record_runtime_event_loop_watchdog_probe(
             state["status"] = "stalled"
         else:
             state["last_ack_at"] = now
+            state["last_owner_thread_window"] = dict(owner_thread_window) if owner_thread_window is not None else None
             if completed_stall:
                 state["last_stall_ms"] = normalized_elapsed_ms
                 state["max_stall_ms"] = max(float(state.get("max_stall_ms") or 0.0), normalized_elapsed_ms)
+                state["last_completed_stall_owner_thread_window"] = state["last_owner_thread_window"]
             state["status"] = "watching" if state.get("running") else "stopped"
         return dict(state)
 
@@ -1603,6 +1611,7 @@ def record_runtime_event_loop_watchdog_stall_evidence(
     elapsed_ms: float,
     stack_frames: list[dict[str, Any]] | None = None,
     skill_candidates: list[dict[str, Any]] | None = None,
+    owner_thread_window: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     now = time.time()
     normalized_phase = str(phase or "sample").strip().lower()
@@ -1660,6 +1669,7 @@ def record_runtime_event_loop_watchdog_stall_evidence(
             current["completed_at"] = now
             current["duration_ms"] = normalized_elapsed_ms
             current["aborted"] = normalized_phase == "aborted"
+            current["owner_thread_window"] = dict(owner_thread_window) if owner_thread_window is not None else None
             state["last_completed_stall"] = dict(current)
             recent = [dict(item) for item in state.get("recent_stalls") or [] if isinstance(item, dict)]
             recent.append(
@@ -1685,6 +1695,7 @@ def record_runtime_event_loop_watchdog_stall_evidence(
                     ),
                     "skill_candidates": list(current.get("skill_candidates") or []),
                     "sample_total": len(samples),
+                    "owner_thread_window": current["owner_thread_window"],
                 }
             )
             state["recent_stalls"] = recent[-8:]
@@ -1716,6 +1727,9 @@ def runtime_event_loop_watchdog_snapshot() -> dict[str, Any]:
     now = time.time()
     with _EVENT_LOOP_TELEMETRY_LOCK:
         state = dict(_EVENT_LOOP_WATCHDOG_RUNTIME)
+        for key in ("last_owner_thread_window", "last_completed_stall_owner_thread_window"):
+            if isinstance(state.get(key), dict):
+                state[key] = dict(state[key])
     state["last_probe_ago_s"] = _round_age(now, state.get("last_probe_at"))
     state["last_ack_ago_s"] = _round_age(now, state.get("last_ack_at"))
     state["last_stall_ago_s"] = _round_age(now, state.get("last_stall_at"))

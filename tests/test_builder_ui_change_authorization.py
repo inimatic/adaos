@@ -1,6 +1,6 @@
 from copy import deepcopy
 import pytest
-from adaos.services.builder.ui_change_authorization import admit_ui_change, authorized_ui_change
+from adaos.services.builder.ui_change_authorization import admit_ui_change, authorized_ui_change, webui_source_revision
 
 
 @pytest.mark.parametrize('revision',['008','UI 008','ui 008'])
@@ -25,7 +25,23 @@ def test_incomplete_or_forged_ui_authorization_is_not_admitted(value):
         admit_ui_change(value, project_id='retouch', prototype_revision='008')
 
 
-def test_authorized_redesign_changes_topology_without_authorizing_other_manifests(tmp_path):
+def test_scenario_with_only_a_source_version_admits_ui_change_against_actual_webui(tmp_path):
+    from types import SimpleNamespace
+    from adaos.services.builder.automation import BuilderAutomationService
+
+    scenario = tmp_path / 'retouch'
+    scenario.mkdir()
+    current_source = '{"schema":"adaos.webui.v1","ui":{}}'
+    (scenario / 'webui.json').write_text(current_source, encoding='utf-8')
+    session = {'object_type': 'scenario', 'object_id': 'retouch', 'source_prototype_version': '0.2.3'}
+    intent = {'reason': 'Organize the deployed editor', 'source_message_ids': ['message:editor-request']}
+    service = SimpleNamespace(dev_scenarios_root=tmp_path)
+    authorized = BuilderAutomationService._admit_followup_ui_change(service, session, intent)
+    assert authorized['base_prototype_revision'] == webui_source_revision(current_source)
+
+
+@pytest.mark.parametrize("accepted_prototype", [True, False])
+def test_authorized_redesign_changes_topology_without_authorizing_other_manifests(tmp_path, accepted_prototype):
     import json
     import subprocess
     from adaos.services.skill_factory_worker import LocalSkillFactoryWorker
@@ -39,7 +55,8 @@ def test_authorized_redesign_changes_topology_without_authorizing_other_manifest
             'id':'retouch','widgets':[{'id':prefix+str(i),'type':'ui.actions',
                 'inputs':{'buttons':[{'id':prefix+str(i),'label':prefix+str(i)}]}}
                 for i in range(80)]}}}}}
-    path.write_text(json.dumps(document('old-'),indent=4),encoding='utf-8')
+    baseline_source = json.dumps(document('old-'), indent=4)
+    path.write_text(baseline_source,encoding='utf-8')
     manifest = scenario / 'scenario.json'
     manifest.write_text(json.dumps({'name':'retouch','metadata':{str(i):'old' for i in range(200)}},indent=4),encoding='utf-8')
     def git(*args):
@@ -47,15 +64,18 @@ def test_authorized_redesign_changes_topology_without_authorizing_other_manifest
     git('init'); git('config','user.name','test'); git('config','user.email','test@example.invalid')
     git('add','-A'); git('commit','-m','baseline')
     path.write_text(json.dumps(document('new-'),indent=2),encoding='utf-8')
+    artifacts = {'execution_budget': {'max_wall_seconds': 300}}
+    if accepted_prototype:
+        artifacts['prototype_acceptance'] = {'revision': '008'}
     assignment={'target':{'type':'scenario','id':'retouch'},'constraints':{},
-        'realize_request':{'artifacts':{'prototype_acceptance':{'revision':'008'},
-            'execution_budget':{'max_wall_seconds':300}}}}
+        'realize_request':{'artifacts':artifacts}}
     worker=LocalSkillFactoryWorker
     changed=['scenarios/retouch/webui.json']
     with pytest.raises(ValueError,match='large declarative manifest rewrite'):
         worker._validate_manifest_rewrite_bounds(assignment,changed,workspace=workspace)
+    revision = '008' if accepted_prototype else webui_source_revision(baseline_source)
     authorization=admit_ui_change({'reason':'User approved a replacement layout and commands',
-        'source_message_ids':['canonical-user-turn']},project_id='retouch',prototype_revision='008')
+        'source_message_ids':['canonical-user-turn']},project_id='retouch',prototype_revision=revision)
     assignment['constraints']['ui_change_authorization']=authorization
     worker._validate_manifest_rewrite_bounds(assignment,changed,workspace=workspace)
     for fault in ('revision','project','path'):
@@ -65,6 +85,12 @@ def test_authorized_redesign_changes_topology_without_authorizing_other_manifest
         else:invalid['constraints']['ui_change_authorization']['allowed_paths'].append('scenarios/retouch/scenario.json')
         with pytest.raises(ValueError,match='large declarative manifest rewrite'):
             worker._validate_manifest_rewrite_bounds(invalid,changed,workspace=workspace)
+    if not accepted_prototype:
+        stale = admit_ui_change({'reason': 'User approved a different baseline', 'source_message_ids': ['canonical-user-turn']},
+            project_id='retouch', prototype_revision=webui_source_revision(json.dumps(document('different-'))))
+        with pytest.raises(ValueError, match='large declarative manifest rewrite'):
+            worker._validate_manifest_rewrite_bounds({**assignment, 'constraints': {'ui_change_authorization': stale}},
+                                                     changed, workspace=workspace)
     manifest.write_text('{"name":"retouch"}',encoding='utf-8')
     with pytest.raises(ValueError,match='large declarative manifest rewrite'):
         worker._validate_manifest_rewrite_bounds(assignment,['scenarios/retouch/scenario.json'],workspace=workspace)

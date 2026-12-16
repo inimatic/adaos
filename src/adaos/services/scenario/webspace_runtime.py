@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 import atexit
 import asyncio
 import base64
@@ -15,9 +16,16 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 
 import y_py as Y
+
+if TYPE_CHECKING:
+    from adaos.services.applications.registry_navigation import ComponentCandidates, MaterializationReadCut
+    from adaos.services.applications.runtime_selection import RuntimeAuthorityObservation
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.yjs.projection_convergence import InvocationPublicationCut
 
 from adaos.domain.project_events import (
     BUILDER_CONTEXT_SELECTED,
@@ -25,7 +33,7 @@ from adaos.domain.project_events import (
     ProjectEventIdentity,
     legacy_project_event_topic,
 )
-from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
+from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection, SelectedRuntimeEdition
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.capacity import get_local_skill_capacity
 from adaos.services.node_config import load_config
@@ -59,7 +67,7 @@ from adaos.services.webui_contract import (
     validate_application_ui_contract,
 )
 from adaos.sdk.core.decorators import subscribe
-from .node_data_scope import local_unscoped_data_path, node_scope_data_path
+from .node_data_scope import local_unscoped_data_path, node_scope_data_path, workspace_default_data_path
 from .webspace_components import (
     BuilderPublicationOperations,
     WebspaceMaterializationOperations,
@@ -88,6 +96,7 @@ def _is_control_flow_base_exception(exc: BaseException) -> bool:
     return isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit, GeneratorExit))
 _RESOLVED_WEBSPACE_CACHE_LIMIT = 16
 _MATERIALIZED_WEBSPACE_CACHE_LIMIT = 8
+_RESOLVER_POLICY_PROFILE = "resolver:4"
 _LOCAL_NODE_DISPLAY_CACHE_TTL_S = 2.0
 _LOCAL_NODE_DISPLAY_CONFIG_ID = 0
 
@@ -120,9 +129,12 @@ def _builder_publication_operations() -> BuilderPublicationOperations:
     )
 
 
-def _selected_preview_inputs(webspace_id: str, scenario_id: str | None) -> dict[str, Any]:
+def _selected_preview_inputs(
+    webspace_id: str, scenario_id: str | None, *, include_trial: bool = True,
+) -> dict[str, Any]:
     return _RUNTIME.builder_publication.selected_preview_inputs(
         webspace_id, scenario_id=scenario_id, operations=_builder_publication_operations(),
+        include_trial=include_trial,
     )
 
 
@@ -358,6 +370,7 @@ def canonical_materialization_identity(
     dependencies_fingerprint: str | None = None,
     application_id: str | None = None,
     application_release_digest: str | None = None,
+    runtime_authority_digest: str | None = None,
     data_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
@@ -388,6 +401,7 @@ def canonical_materialization_identity(
     dependencies_token = _normalize_materialization_token(dependencies_fingerprint, fallback="")
     application_token = str(application_id or "").strip()
     application_release_token = str(application_release_digest or "").strip()
+    authority_token = str(runtime_authority_digest or "").strip()
     binding = dict(data_binding) if isinstance(data_binding, Mapping) else {}
     binding_profile = str(binding.get("profile_id") or "").strip()
     binding_mode = str(binding.get("mode") or "").strip()
@@ -402,6 +416,10 @@ def canonical_materialization_identity(
         raise ValueError(
             "Application materialization identity requires both id and release digest"
         )
+    if authority_token and (not application_token or not authority_token.startswith("sha256:")
+                            or len(authority_token) != 71
+                            or any(char not in "0123456789abcdef" for char in authority_token[7:])):
+        raise ValueError("Application runtime authority requires an exact observation digest")
     key = f"{webspace_token}:{scenario_token}:{version_token}:{user_token}:roles-{roles_hash}"
     if policy_token:
         policy_hash = hashlib.sha256(policy_token.encode("utf-8")).hexdigest()[:16]
@@ -413,6 +431,8 @@ def canonical_materialization_identity(
             f"{application_token}:{application_release_token}".encode("utf-8")
         ).hexdigest()[:12]
         key = f"{key}:application-{application_hash}"
+    if authority_token:
+        key = f"{key}:runtime-{authority_token[7:23]}"
     if binding_fingerprint:
         binding_hash = hashlib.sha1(
             f"{binding_profile}:{binding_mode}:{binding_fingerprint}".encode("utf-8")
@@ -452,6 +472,7 @@ def canonical_materialization_identity(
             if application_token
             else {}
         ),
+        **({"runtime_authority_digest": authority_token} if authority_token else {}),
     }
 
 
@@ -1267,6 +1288,9 @@ class WebspaceResolverInputs:
     # Fresh bound-Open delivery witness; not serialized into the semantic
     # identity, resolver metadata, or reusable materialized payload.
     shared_projection_context: Dict[str, Any] | None = None
+    # Explicit immutable scenario defaults selected from its canonical UI,
+    # never mutable room data or an inferred provider state address.
+    scenario_ydoc_defaults: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -1291,6 +1315,7 @@ class WebspaceResolverOutputs:
     # Private resolver-origin receipts, never a Yjs branch or user token.
     # None distinguishes legacy/persisted materializations without proof.
     launch_surfaces: List[Dict[str, str]] | None = None
+    scenario_ydoc_defaults: Dict[str, Any] = field(default_factory=dict)
 
     def to_registry_entry(self) -> "WebUIRegistryEntry":
         return WebUIRegistryEntry(
@@ -1304,6 +1329,15 @@ class WebspaceResolverOutputs:
                 "widgets": list(self.installed.get("widgets") or []),
             },
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedMaterializedProjection:
+    """An ephemeral encoding of this exact private resolver payload."""
+    payload: Mapping[str, Any]
+    resolved: WebspaceResolverOutputs
+    branch_fingerprints: Mapping[str, str]
+    wire_branches: Mapping[str, Any]
 
 
 def _mark_entry(entry: Dict[str, Any], *, source: str, dev: bool) -> Dict[str, Any]:
@@ -2543,6 +2577,27 @@ def _nested_json_path_exists(existing: Any, segments: List[str]) -> bool:
     return True
 
 
+def _new_default_subtree(segments: tuple[str, ...], value: Any) -> Any:
+    result = _clone_json_like(value)
+    for segment in reversed(segments):
+        result = {segment: result}
+    return result
+
+
+def _fill_missing_json_default(existing: Mapping[str, Any], segments: tuple[str, ...], value: Any) -> Dict[str, Any] | None:
+    """Copy only on a missing path; an existing null/scalar/array is state."""
+    key, tail = segments[0], segments[1:]
+    if key not in existing:
+        child = _new_default_subtree(tail, value)
+    elif tail and isinstance(existing[key], Mapping):
+        child = _fill_missing_json_default(existing[key], tail, value)
+        if child is None:
+            return None
+    else:
+        return None
+    return dict(existing) | {key: child}
+
+
 def _is_y_map_value(value: Any) -> bool:
     y_map_type = getattr(Y, "YMap", None)
     return bool(y_map_type) and isinstance(value, y_map_type)
@@ -2837,6 +2892,7 @@ def _resolver_cache_keys(inputs: WebspaceResolverInputs) -> Dict[str, str]:
         "scenario_application": inputs.scenario_application,
         "scenario_catalog": inputs.scenario_catalog,
         "scenario_registry": inputs.scenario_registry,
+        "scenario_ydoc_defaults": inputs.scenario_ydoc_defaults,
         "trial_apps": inputs.metadata.get("trial_apps", []),
         "trial_icon_resources": inputs.metadata.get("trial_icon_resources", {}),
         "scenario_component_updates": inputs.scenario_component_updates or {},
@@ -2881,6 +2937,7 @@ def _resolver_core_fingerprint(inputs: WebspaceResolverInputs) -> str:
         "application_release_digest": str(
             identity.get("application_release_digest") or ""
         ),
+        "runtime_authority_digest": str(identity.get("runtime_authority_digest") or ""),
     }
     return _fingerprint_json_like(
         {
@@ -2954,6 +3011,7 @@ def _resolved_outputs_to_cache_payload(resolved: WebspaceResolverOutputs) -> Dic
         "webio": _clone_json_like(resolved.webio),
         "routing": _clone_json_like(resolved.routing),
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "scenario_ydoc_defaults": _clone_json_like(resolved.scenario_ydoc_defaults),
         "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     # This cache reconstructs resolver outputs only; its reader discards branch
@@ -2981,6 +3039,7 @@ def _resolved_outputs_to_materialized_payload(
         "webio": resolved.webio,
         "routing": resolved.routing,
         "skill_decls": _materialized_ydoc_default_decls(resolved.skill_decls),
+        "scenario_ydoc_defaults": resolved.scenario_ydoc_defaults,
         "launch_surfaces": _clone_json_like(resolved.launch_surfaces),
     }
     _materialized_payload_branch_fingerprints(payload)
@@ -3019,6 +3078,31 @@ def _resolved_outputs_from_cache_payload(payload: Mapping[str, Any]) -> Webspace
         ],
         launch_surfaces=_clone_json_like(payload.get("launch_surfaces"))
         if isinstance(payload.get("launch_surfaces"), list) else None,
+        scenario_ydoc_defaults=_coerce_dict(_clone_json_like(payload.get("scenario_ydoc_defaults") or {})),
+    )
+
+
+def _prepare_materialized_projection(
+    payload: Mapping[str, Any], resident_encodings: Mapping[str, str],
+) -> _PreparedMaterializedProjection:
+    from adaos.services.yjs.scenario_projection import prepare_projection_branch_values
+
+    # The materialization resolver hands off private plain-Python branch
+    # values which its cache and the owner treat as immutable. Do not borrow
+    # any YDoc/YMap across the executor boundary, or change its raw payload.
+    resolved = _resolved_outputs_from_cache_payload(payload)
+    branches = {
+        "ui.application": resolved.application,
+        "data.catalog": resolved.catalog,
+        "data.installed": resolved.installed,
+        "data.desktop": resolved.desktop,
+        "data.webio": resolved.webio,
+        "data.routing": resolved.routing,
+        "registry.merged": resolved.registry,
+    }
+    return _PreparedMaterializedProjection(
+        payload, resolved, _materialized_payload_branch_fingerprints(dict(payload)),
+        prepare_projection_branch_values(branches, resident_encodings),
     )
 
 
@@ -3044,6 +3128,7 @@ def _materialized_payload_inputs(
         metadata=metadata,
         compatibility_cache_presence={str(key): bool(value) for key, value in compatibility.items()},
         skill_decls=[dict(item) for item in (resolved.skill_decls or []) if isinstance(item, Mapping)],
+        scenario_ydoc_defaults=resolved.scenario_ydoc_defaults,
         skill_decls_fingerprint=str(payload.get("skill_decls_fingerprint") or ""),
         scenario_source=str(payload.get("scenario_source") or metadata.get("scenario_source") or "materialized_payload"),
         legacy_scenario_fallback=bool(payload.get("legacy_scenario_fallback")),
@@ -3059,7 +3144,7 @@ def _get_cached_resolved_outputs(fingerprint: str) -> WebspaceResolverOutputs | 
     if not token:
         return None
     cached = _RUNTIME.cache.get_resolved_webspace(token)
-    if not isinstance(cached, Mapping):
+    if not isinstance(cached, Mapping) or not isinstance(cached.get("scenario_ydoc_defaults"), Mapping):
         return None
     return _resolved_outputs_from_cache_payload(cached)
 
@@ -3176,7 +3261,7 @@ def _materialized_webspace_cache_key(
     # Workspace modals or a published-channel badge on a Prototype projection.
     # Version the resolver contract, not the source package or user's data.
     return hashlib.sha1(
-        f"shared-ui-authority-v1:builder-stage-authority-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
+        f"shared-ui-authority-v1:builder-stage-authority-v1:scenario-defaults-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
     ).hexdigest()[:16]
 
 
@@ -3202,7 +3287,7 @@ def _clone_materialized_worker_result(
     require_snapshot: bool = True,
 ) -> Dict[str, Any] | None:
     payload = value.get("materialized_payload") if isinstance(value.get("materialized_payload"), Mapping) else None
-    if payload is None:
+    if payload is None or not isinstance(payload.get("scenario_ydoc_defaults"), Mapping):
         return None
     payload = _clone_json_like(payload)
     if not isinstance(payload, dict):
@@ -3411,7 +3496,8 @@ def _remember_materialized_worker_result(
     snapshot_update = bytes(worker_result.get("snapshot_update") or b"")
     from .webspace_components.cache import materialized_payload_release_matches
 
-    if (not key or not payload or (require_snapshot and not snapshot_update)
+    if (not key or not payload or not isinstance(payload.get("scenario_ydoc_defaults"), Mapping)
+            or (require_snapshot and not snapshot_update)
             or not materialized_payload_release_matches(identity, payload)):
         return
     value = {
@@ -3695,6 +3781,7 @@ def _apply_webspace_overlay_to_resolved(
         routing=_coerce_dict(_clone_json_like(core.routing)),
         skill_decls=[dict(item) for item in core.skill_decls if isinstance(item, Mapping)],
         launch_surfaces=_clone_json_like(core.launch_surfaces),
+        scenario_ydoc_defaults=_clone_json_like(core.scenario_ydoc_defaults),
     )
 
 
@@ -3730,26 +3817,35 @@ def _load_scenario_switch_content(scenario_id: str, *, space: str) -> Dict[str, 
 
 
 def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: str | None = None,
-                                require_admission: bool = False, workspace_is_dev: bool | None = None) -> bool:
+                                require_admission: bool = False, workspace_is_dev: bool | None = None,
+                                bound_trial: RuntimeAuthorityObservation | None = None) -> bool:
     # The switch transaction has already classified the manifest. DEV uses
     # mutable development sources and need not rediscover production channels.
-    if webspace_id and workspace_is_dev is not True:
+    if bound_trial is not None or (webspace_id and workspace_is_dev is not True):
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
         from adaos.services.applications.runtime_selection import (
             selected_application,
             selected_trial,
+            verify_bound_trial_scenario_source,
         )
 
         try:
             ctx = get_ctx()
-            classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
-            application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
-            runtime_root_ref = str(
-                getattr(application, "runtime_root_ref", "") or ""
-            ).strip()
-            if application is not None and runtime_root_ref == "workspace":
-                return True
+            trial_selection = bound_trial.authority if bound_trial is not None else None
+            if bound_trial is None:
+                classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
+                application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
+                if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
+                    return True
+            else:
+                if webspace_id is None or not isinstance(trial_selection, RuntimeSelection) or workspace_is_dev is True:
+                    raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
+                if verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, bound_trial):
+                    return True
             selected = selected_trial(ctx, webspace_id, "scenario", scenario_id)
+            if trial_selection is not None and (selected is None or selected.release_digest != trial_selection.release_digest
+                    or f"trial:{selected.candidate_id}" != trial_selection.runtime_root_ref):
+                raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
             if selected is not None:
                 selected.verified_source(selected.component("scenario", scenario_id))
                 return True
@@ -3759,7 +3855,9 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
             # An unavailable selected Trial is a degraded desktop, not a failed
             # catalog. Do not fall back to a same-named development source.
             return False
-        except AttributeError:
+        except AttributeError as exc:
+            if bound_trial is not None:
+                raise TrialRuntimeUnavailable("Trial scenario source is unavailable") from exc
             # Recovery/diagnostic callers may provide a deliberately minimal
             # context without Application paths. The scenario loader remains
             # the authoritative compatibility fallback in that environment.
@@ -3907,23 +4005,31 @@ def _materialization_content_stamp(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
+def _skill_sources_fingerprint_for_materialization(
+    source_mode: str, *, timing_sink: dict[str, float] | None = None,
+) -> str:
+    started = time.perf_counter()
     mode = _scenario_loader_space(source_mode)
     cache_key = mode
     now = time.monotonic()
     cached = _RUNTIME.cache.get_skill_source_fingerprint(cache_key)
     if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
+        if timing_sink is not None:
+            timing_sink["cache_hit"] = _elapsed_ms(started)
         return str(cached[1] or "")
     try:
         paths = get_ctx().paths
     except Exception:
         return ""
+    phase_started = time.perf_counter()
     try:
         skills = get_local_skill_capacity()
     except Exception:
         skills = []
     if not isinstance(skills, list):
         skills = []
+    if timing_sink is not None:
+        timing_sink["capacity"] = _elapsed_ms(phase_started)
 
     selected: list[dict[str, Any]] = []
     for rec in skills:
@@ -3956,6 +4062,7 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
     except Exception:
         fallback_root = None
 
+    phase_started = time.perf_counter()
     stamps: list[dict[str, Any]] = []
     for item in selected:
         skill_name = item["name"]
@@ -3971,6 +4078,9 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
                     stamp["skill"] = skill_name
                     stamp["space"] = space
                     stamps.append(stamp)
+    if timing_sink is not None:
+        timing_sink["source_content"] = _elapsed_ms(phase_started)
+    phase_started = time.perf_counter()
     fingerprint = _fingerprint_json_like(
         {
             "mode": mode,
@@ -3979,6 +4089,8 @@ def _skill_sources_fingerprint_for_materialization(source_mode: str) -> str:
         }
     )
     _RUNTIME.cache.put_skill_source_fingerprint(cache_key, now, fingerprint)
+    if timing_sink is not None:
+        timing_sink["fingerprint"] = _elapsed_ms(phase_started)
     return fingerprint
 
 
@@ -4005,10 +4117,14 @@ class ScenarioSwitchIdentityBasis:
 
     webspace_id: str
     source_mode: str
-    registry_generation: int
+    registry_cut: MaterializationReadCut
     skill_fingerprint: str
     desktop_scenarios: tuple[tuple[str, ...], ...]
     desktop_overlay: dict[str, Any]
+
+    @property
+    def registry_generation(self) -> int:
+        return self.registry_cut.generation
 
 
 def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any = None) -> dict[str, Any]:
@@ -4022,12 +4138,22 @@ def _scenario_identity_desktop_overlay(webspace_id: str, *, workspace_row: Any =
     return {key: value for key, value in overlay.items() if key != "has_overlay"}
 
 
+def _observe_current_identity_desktop_overlay(
+    webspace_id: str, *, workspace_row: Any = None,
+) -> dict[str, Any] | None:
+    """Bound Open/observation cannot initialize or normalize a native Workspace."""
+    row = workspace_row if workspace_row is not None else workspace_index.observe_workspace_manifest(webspace_id)
+    if row is None or row.is_dev or row.effective_source_mode != "workspace":
+        return None
+    return _scenario_identity_desktop_overlay(webspace_id, workspace_row=row)
+
+
 def _shared_desktop_projection_context(
-    navigation: Any, initial_cut: str | None, runtime: Any,
+    initial_cut: str | None, runtime: Any,
     desktop_scenarios: Iterable[tuple[str, ...]], desktop_overlay: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     admission = runtime._last_desktop_catalog_admission
-    if not initial_cut or admission is None or _shared_render_cut(navigation) != initial_cut:
+    if not initial_cut or admission is None:
         return None
     fingerprint, valid_until = admission
     if valid_until is not None and time.time() >= valid_until:
@@ -4043,40 +4169,51 @@ def _shared_desktop_projection_context(
     }
 
 
-def _shared_render_cut(navigation: Any) -> str | None:
-    # Optional retention qualification must never become a new requirement for
-    # an otherwise admitted target. The absence of proof uses the old exact
-    # per-target scope, not a shared context or a stale allow.
-    try:
-        return navigation.shared_render_cut()
-    except (OSError, RuntimeError, ValueError, AttributeError):
-        return None
-
-
 def prepare_scenario_switch_identity_basis(
     webspace_id: str, source_mode: str, *, workspace_row: Any = None,
+    timing_sink: dict[str, float] | None = None,
 ) -> ScenarioSwitchIdentityBasis | None:
+    """Capture the preliminary shared inputs of one passive aggregate read.
+
+    This is not a current or independently publishable observation. The
+    consumer qualifies its bounded candidate batch under this exact cut
+    before candidate expansion, and rechecks the cut before disclosure
+    (including an empty batch). A separate immediate cut read here would
+    only repeat the next owner check.
+    """
     if _scenario_loader_space(source_mode) == "dev":
         return None
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
+    timings = timing_sink if timing_sink is not None else {}
+    phase_started = time.perf_counter()
     ctx = get_ctx()
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    generation = navigation.current_generation()
-    if generation is None:
+    registry_cut = navigation.materialization_cut(space=source_mode, webspace_id=webspace_id)
+    timings["shared_basis.registry_cut"] = _elapsed_ms(phase_started)
+    if registry_cut is None:
         return None
-    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode)
-    rows = WebspaceScenarioRuntime(ctx)._list_desktop_scenarios(
+    phase_started = time.perf_counter()
+    skill_timings: dict[str, float] = {}
+    skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode, timing_sink=skill_timings)
+    timings["shared_basis.skill_sources"] = _elapsed_ms(phase_started)
+    timings.update({f"shared_basis.skill_sources.{key}": value for key, value in skill_timings.items()})
+    phase_started = time.perf_counter()
+    desktop_runtime = WebspaceScenarioRuntime(ctx)
+    rows = desktop_runtime._list_desktop_scenarios(
         space=source_mode, webspace_id=webspace_id, require_addressed=True,
+        observed_cut=registry_cut.desktop_cut,
     )
-    overlay = (
-        _scenario_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
-        if workspace_row is not None else _scenario_identity_desktop_overlay(webspace_id)
-    )
-    if not navigation.catalog_cut_current(generation):
+    timings["shared_basis.desktop_catalog"] = _elapsed_ms(phase_started)
+    timings.update({f"shared_basis.desktop_catalog.{key}": value
+                    for key, value in desktop_runtime._last_desktop_catalog_timings_ms.items()})
+    phase_started = time.perf_counter()
+    overlay = _observe_current_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
+    timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
+    if overlay is None:
         return None
     return ScenarioSwitchIdentityBasis(
-        webspace_id, source_mode, generation, skill_fingerprint, tuple(rows), overlay,
+        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
     )
 
 
@@ -4090,6 +4227,7 @@ def _scenario_switch_materialization_identity(
     basis: ScenarioSwitchIdentityBasis | None = None,
     authority_sink: dict[str, Any] | None = None,
     retention_sink: dict[str, Any] | None = None,
+    candidate_observation: ComponentCandidates | None = None,
 ) -> dict[str, Any] | None:
     started = time.perf_counter()
     phases_ms = timing_sink if timing_sink is not None else {}
@@ -4102,6 +4240,12 @@ def _scenario_switch_materialization_identity(
         return None
     if basis is not None and (basis.webspace_id != target_webspace or basis.source_mode != source_mode):
         raise ValueError("scenario identity basis scope mismatch")
+    if candidate_observation is not None:
+        if not require_addressed or basis is None or authority_sink is None:
+            raise ValueError("candidate observation requires the current shared owner basis")
+        if (candidate_observation.generation, candidate_observation.epoch_id) != (
+                basis.registry_cut.generation, basis.registry_cut.epoch_id):
+            return None
     phase_started = time.perf_counter()
     skill_fingerprint = basis.skill_fingerprint if basis is not None else _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
@@ -4127,6 +4271,7 @@ def _scenario_switch_materialization_identity(
     trial_authority = None
     shared_projection_context = None
     open_observations: list[Any] = []
+    owner_observations: list[Any] = []
     if is_dev_source:
         runtime_authority_source = "dev_source"
         selected = None
@@ -4142,16 +4287,18 @@ def _scenario_switch_materialization_identity(
         # Basis consumers share one relevant owner cut and recheck it before
         # returning the aggregate observation. Individual exact file reads
         # do not need their own redundant global generation snapshots.
-        current_generation = basis.registry_generation if basis is not None else navigation.current_generation()
-        addressed = current_generation is not None
+        phase_started = time.perf_counter()
+        want_shared = retention_sink is not None and basis is None and str(source_mode).lower() == "workspace"
+        registry_cut = (basis.registry_cut if basis is not None else
+                        navigation.materialization_cut(space=source_mode, include_shared=want_shared,
+                                                       webspace_id=target_webspace))
+        phases_ms["registry_cut"] = _elapsed_ms(phase_started) if basis is None else 0.0
+        addressed = registry_cut is not None
+        current_generation = registry_cut.generation if addressed else None
         if require_addressed and not addressed:
             return None
         phase_started = time.perf_counter()
-        shared_cut = (
-            _shared_render_cut(navigation)
-            if retention_sink is not None and addressed and basis is None and str(source_mode).lower() == "workspace"
-            else None
-        )
+        shared_cut = registry_cut.shared_render_cut if want_shared and addressed else None
         desktop_runtime = None
         if basis is not None:
             desktop_scenarios = list(basis.desktop_scenarios)
@@ -4160,11 +4307,19 @@ def _scenario_switch_materialization_identity(
             desktop_scenarios = desktop_runtime._list_desktop_scenarios(
                 space=source_mode, webspace_id=target_webspace,
                 **({"require_addressed": True} if require_addressed else {}),
+                **({"observed_cut": registry_cut.desktop_cut} if addressed else {}),
             )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
-        desktop_overlay = basis.desktop_overlay if basis is not None else _scenario_identity_desktop_overlay(target_webspace)
+        if basis is not None:
+            desktop_overlay = basis.desktop_overlay
+        elif require_addressed:
+            desktop_overlay = _observe_current_identity_desktop_overlay(target_webspace)
+        else:
+            desktop_overlay = _scenario_identity_desktop_overlay(target_webspace)
         phases_ms["desktop_overlay"] = _elapsed_ms(phase_started)
+        if desktop_overlay is None:
+            return None
         phase_started = time.perf_counter()
         application = selected_application(
             ctx,
@@ -4174,8 +4329,11 @@ def _scenario_switch_materialization_identity(
             workspace_is_dev=False,
             **({"require_addressed": True} if require_addressed else {}),
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
+            **({"authority_observation": owner_observations} if addressed else {}),
+            **({"candidate_observation": candidate_observation} if candidate_observation is not None else {}),
         )
-        if open_observations and open_observations[0].generation != current_generation:
+        if open_observations and (open_observations[0].generation, open_observations[0].epoch_id) != (
+                current_generation, registry_cut.epoch_id if addressed else None):
             return None
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4197,6 +4355,7 @@ def _scenario_switch_materialization_identity(
             else:
                 indexed_trial = indexed_trial_resolution(
                     ctx, target_webspace, "scenario", target_scenario,
+                    authority_observation=owner_observations,
                 ) if addressed else None
                 if indexed_trial is not None:
                     selected, trial_authority = indexed_trial
@@ -4210,7 +4369,8 @@ def _scenario_switch_materialization_identity(
         phase_started = time.perf_counter()
         runtime_authority = addressed_runtime_authority_fingerprint(
             state_dir, application, selected, trial_authority=trial_authority,
-            prepared_generation=current_generation if require_addressed else None,
+            prepared_generation=current_generation,
+            observation=owner_observations[0] if owner_observations else None,
         ) if addressed else None
         if runtime_authority is None:
             if require_addressed:
@@ -4243,7 +4403,7 @@ def _scenario_switch_materialization_identity(
                 if workspace_release_kind(ApplicationStore(state_dir), application.application_id,
                                           application.release_digest) == "stable":
                     shared_projection_context = _shared_desktop_projection_context(
-                        navigation, shared_cut, desktop_runtime, desktop_scenarios, desktop_overlay,
+                        shared_cut, desktop_runtime, desktop_scenarios, desktop_overlay,
                     )
             except (OSError, RuntimeError, ValueError):
                 # A release-stage observation is required only to qualify
@@ -4281,13 +4441,14 @@ def _scenario_switch_materialization_identity(
         scenario_id=target_scenario,
         source_fingerprint=source_fingerprint,
         # Resolver output changed without a package-byte change: retain old
-        # disk snapshots for recovery, but compile the new launcher resource
-        # projection under a different policy identity.
-        policy_fingerprint=f"resolver:3:skills:{skill_fingerprint or ''}",
+        # disk snapshots for recovery, but prepare the explicit workspace
+        # data defaults under a different current policy identity.
+        policy_fingerprint=f"{_RESOLVER_POLICY_PROFILE}:skills:{skill_fingerprint or ''}",
         dependencies_fingerprint=dependencies_fingerprint,
         revision=selected.candidate_id if selected is not None else None,
         application_id=application_id,
         application_release_digest=application_release_digest,
+        runtime_authority_digest=owner_observations[0].digest if owner_observations else None,
     )
     phases_ms["canonical_identity"] = _elapsed_ms(phase_started)
     effective_authority = trial_authority or application
@@ -4295,17 +4456,35 @@ def _scenario_switch_materialization_identity(
         isinstance(effective_authority, RuntimeSelection) and effective_authority.webspace_id == target_webspace
     )
     intended_authority = None
+    intended_observations = list(owner_observations)
     if authority_sink is not None and require_addressed and not is_dev_source and not selected_placement:
         open_started = time.perf_counter()
         # The explicit Open owner starts with the selected application, not
         # a global Trial inferred from a component dependency. Keep the same
         # destination resolution as addressed_scenario_release_authority.
         intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application,
-            indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None)
+            indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None,
+            authority_observation=intended_observations)
         phases_ms["open_authority"] = _elapsed_ms(open_started)
     cut_started = time.perf_counter()
-    if require_addressed and (is_dev_source or (basis is None and not navigation.catalog_cut_current(current_generation))):
+    if require_addressed and is_dev_source:
         return None
+    if not is_dev_source and basis is None and addressed and (require_addressed or shared_projection_context):
+        # The final membership/desktop/optional access observation is one
+        # read transaction. An access-cut change discards only shared
+        # retention; an identity-cut change cannot certify exact Open.
+        try:
+            current_cut = navigation.materialization_cut(
+                space=source_mode, include_shared=shared_projection_context is not None, webspace_id=target_webspace,
+            )
+        except (OSError, RuntimeError, ValueError):
+            current_cut = None
+        if current_cut is None or not registry_cut.same_identity(current_cut):
+            if require_addressed:
+                return None
+            shared_projection_context = None
+        elif shared_projection_context and current_cut.shared_render_cut != shared_cut:
+            shared_projection_context = None
     phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
     if retention_sink is not None and shared_projection_context:
         # This is a fresh, navigation-local retention witness, not semantic
@@ -4322,6 +4501,10 @@ def _scenario_switch_materialization_identity(
             runtime_root_ref=getattr(effective_authority, "runtime_root_ref", None),
             selected_placement=selected_placement,
             open_authority=intended_authority,
+            authority_observation=owner_observations[0] if owner_observations else None,
+            open_authority_observation=(intended_observations[0] if intended_authority is not None
+                                       and intended_observations and intended_observations[0].authority == intended_authority
+                                       else None),
             runtime_authority_source=runtime_authority_source,
         )
     total_ms = _elapsed_ms(started)
@@ -4588,6 +4771,21 @@ async def _run_observed_materialization_cpu(timings, stage, function, /, *args, 
         return await _run_materialization_cpu(function, *args, **kwargs)
 
 
+async def prepare_live_materialized_projection(
+    ydoc: Y.YDoc, payload: Mapping[str, Any], timings: dict[str, float],
+) -> _PreparedMaterializedProjection:
+    """Keep canonical JSON/gzip preparation off a live room's owner loop."""
+    from adaos.services.yjs.scenario_projection import observe_resident_projection_encodings
+
+    started = time.perf_counter()
+    resident = observe_resident_projection_encodings(ydoc, str(payload.get("scenario_id") or ""))
+    _record_timing(timings, "projection_encoding_capture", started)
+    # This is interactive delivery of an admitted request, not opportunistic
+    # background warming. Reuse the existing bounded materialization lane.
+    with capture_cpu_timings(timings, "projection_encoding", interactive=True):
+        return await _run_materialization_cpu(_prepare_materialized_projection, payload, resident)
+
+
 def _materialization_worker_timeout_s() -> float:
     raw = os.getenv("ADAOS_MATERIALIZATION_WORKER_TIMEOUT_S")
     try:
@@ -4664,12 +4862,12 @@ def _scenario_switch_mode() -> str:
     return _RUNTIME.scenario_switching.mode()
 
 
-def _extract_scenario_sections_from_content(content: Mapping[str, Any] | None) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+def _extract_scenario_sections_from_content(content: Mapping[str, Any] | None) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     payload = _coerce_dict(content or {})
     ui_section = _coerce_dict(_coerce_dict(payload.get("ui") or {}).get("application") or {})
     registry_section = _coerce_dict(payload.get("registry") or {})
     catalog_section = _coerce_dict(payload.get("catalog") or {})
-    return ui_section, catalog_section, registry_section
+    return ui_section, catalog_section, registry_section, scenarios_loader.scenario_workspace_ydoc_defaults(payload)
 
 
 def _read_legacy_materialized_scenario_sections(
@@ -4697,7 +4895,7 @@ def _resolve_scenario_sections_in_doc(
     webspace_id: str,
     scenario_id: str,
     source_mode: str,
-) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], str, bool]:
+) -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], str, bool]:
     ui_map = ydoc.get_map("ui")
     data_map = ydoc.get_map("data")
     registry_map = ydoc.get_map("registry")
@@ -4705,8 +4903,8 @@ def _resolve_scenario_sections_in_doc(
     loader_space = _scenario_loader_space(source_mode)
     content = _load_scenario_switch_content(scenario_id, space=loader_space)
     if isinstance(content, Mapping) and content:
-        ui_section, catalog_section, registry_section = _extract_scenario_sections_from_content(content)
-        return ui_section, catalog_section, registry_section, f"loader:{loader_space}", False
+        ui_section, catalog_section, registry_section, defaults = _extract_scenario_sections_from_content(content)
+        return ui_section, catalog_section, registry_section, defaults, f"loader:{loader_space}", False
 
     scenario_app_ui, base_catalog, registry_entry = _read_legacy_materialized_scenario_sections(
         ui_map,
@@ -4721,7 +4919,7 @@ def _resolve_scenario_sections_in_doc(
             scenario_id,
             source_mode,
         )
-        return scenario_app_ui, base_catalog, registry_entry, "legacy_yjs", True
+        return scenario_app_ui, base_catalog, registry_entry, {}, "legacy_yjs", True
 
     _log.warning(
         "resolver found no canonical or legacy scenario payload webspace=%s scenario=%s source_mode=%s",
@@ -4729,7 +4927,7 @@ def _resolve_scenario_sections_in_doc(
         scenario_id,
         source_mode,
     )
-    return {}, {}, {}, "missing", True
+    return {}, {}, {}, {}, "missing", True
 
 
 def _scenario_supports_catalog_controls(
@@ -5136,6 +5334,9 @@ def _set_webspace_rebuild_status(webspace_id: str, **fields: Any) -> dict[str, A
     current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
     if "request_id" in fields and fields["request_id"] != current.get("request_id"):
         current.pop("payload_preparation", None)
+    if fields.get("action") and fields["action"] != "runtime_selection_refresh":
+        current.pop("refresh_navigation_fence", None)
+        current.pop("refresh_generation", None)
     current.update(fields)
     if str(current.get("status") or "").strip() == "ready" and "invalidation_reason" not in fields:
         current.pop("invalidation_reason", None)
@@ -5489,6 +5690,29 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
             fields.get("status") in {"scheduled", "running", "ready"}
             or (isinstance(materialization, Mapping) and materialization.get("ready") is True)
         )
+        if request_token.startswith("refresh:"):
+            from adaos.services.yjs.projection_convergence import runtime_refresh_status_write
+
+            if (current.get("request_id") != request_token
+                    or current.get("action") != "runtime_selection_refresh"
+                    or "refresh_navigation_fence" not in current):
+                return current
+            fence = current["refresh_navigation_fence"]
+            with runtime_refresh_status_write(target, fence) as fence_current:
+                current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
+                if (current.get("request_id") != request_token
+                        or current.get("action") != "runtime_selection_refresh"
+                        or current.get("refresh_navigation_fence") != fence):
+                    return current
+                if establishing_readiness and not fence_current:
+                    return _set_webspace_rebuild_status(
+                        target, status="cancelled", pending=False, finished_at=time.time(),
+                        error="navigation_superseded",
+                    )
+                if establishing_readiness and current.get("status") in {"failed", "cancelled"}:
+                    return current
+                fields.setdefault("request_id", request_token)
+                return _set_webspace_rebuild_status(target, **fields)
         if navigation:
             with navigation_status_write(target, request_token) as is_current:
                 current = dict(_RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, target) or {})
@@ -5503,6 +5727,16 @@ def _set_webspace_rebuild_status_if_current(webspace_id: str, request_id: str | 
     if request_token and "request_id" not in fields:
         fields["request_id"] = request_token
     return _set_webspace_rebuild_status(target, **fields)
+
+
+async def _set_webspace_rebuild_status_if_current_async(
+    webspace_id: str, request_id: str | None, **fields: Any,
+) -> dict[str, Any]:
+    from adaos.services.yjs.projection_convergence import navigation_fenced_call
+
+    return await navigation_fenced_call(
+        webspace_id, _set_webspace_rebuild_status_if_current, webspace_id, request_id, **fields,
+    )
 
 
 class _StaleRebuildRequestError(RuntimeError):
@@ -5524,6 +5758,16 @@ def _raise_if_rebuild_request_superseded(webspace_id: str, request_id: str | Non
 
     state = describe_webspace_rebuild_state(webspace_id)
     current_request = str(state.get("request_id") or "").strip()
+    if request_token.startswith("refresh:"):
+        from adaos.services.yjs.projection_convergence import current_navigation_fence
+
+        if (
+            current_request != request_token or state.get("action") != "runtime_selection_refresh"
+            or state.get("status") != "running" or "refresh_navigation_fence" not in state
+            or current_navigation_fence(webspace_id) != state["refresh_navigation_fence"]
+        ):
+            raise _StaleRebuildRequestError(webspace_id, request_token, current_request or "newer_navigation")
+        return
     navigation = (
         request_token.startswith("nav:") or navigation_request_known(webspace_id, request_token)
         or (state.get("action") == "scenario_switch_rebuild" and current_request == request_token)
@@ -5557,48 +5801,191 @@ def validate_materialization_publication(
     return publication
 
 
+_UNBOUND_RUNTIME_AUTHORITY = object()
+
+
 def _verify_expected_scenario_release(
     webspace_id: str, scenario_id: str, expectation: ApplicationReleaseExpectation,
-) -> bool:
-    from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.services.applications.runtime_selection import addressed_scenario_release_authority
+    runtime_authority_digest: Any = _UNBOUND_RUNTIME_AUTHORITY,
+    return_observation: bool = False,
+    *,
+    component_cut: tuple[int, str] | None = None,
+    verified_component_cut: list[tuple[int, str]] | None = None,
+    workspace_is_dev: bool | None = None,
+) -> bool | RuntimeAuthorityObservation:
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import (
+        addressed_scenario_release_observation, recheck_bound_placed_scenario_release,
+    )
+    from adaos.services.applications.store import ApplicationStoreError
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
     ctx = get_ctx()
+    workspace_classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
     try:
-        authority = addressed_scenario_release_authority(ctx, webspace_id, scenario_id)
-        if authority is None or not expectation.matches(authority.application_id, authority.release_digest):
+        if (component_cut is not None and not return_observation
+                and isinstance(runtime_authority_digest, str)):
+            current = recheck_bound_placed_scenario_release(
+                ctx, webspace_id, scenario_id, expectation.application_id,
+                expectation.release_digest, runtime_authority_digest, component_cut, **workspace_classification,
+            )
+            if current is not None:
+                if current and verified_component_cut is not None:
+                    verified_component_cut.append(component_cut)
+                return current
+        observed = addressed_scenario_release_observation(
+            ctx, webspace_id, scenario_id, observe_admission=True, **workspace_classification,
+        )
+        if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
-        if isinstance(authority, RuntimeSelection):
-            return trial_launcher_blocker(observe_runtime_admission(Path(ctx.paths.state_dir()), authority)) is None
-        return True
-    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable, OSError, ValueError):
+        # A preflight before placement attachment binds the requested
+        # release. Publication of an actual materialization additionally
+        # requires the exact native/installation/source witness used by its
+        # resolver; a missing witness is not the current-format proof.
+        if runtime_authority_digest is not _UNBOUND_RUNTIME_AUTHORITY and observed.digest != runtime_authority_digest:
+            return False
+        if observed.admission_fact is None or trial_launcher_blocker(observed.admission_fact) is not None:
+            return False
+        if verified_component_cut is not None and observed.component_cut is not None:
+            verified_component_cut.append(observed.component_cut)
+        return observed if return_observation else True
+    except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
+            ApplicationStoreError, OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def _prepare_current_navigation_release_check(
+    webspace_id: str, request_id: str, scenario_id: str, identity: Any,
+    *,
+    launch_surfaces: list[dict[str, str]] | None = None,
+    launch_profile_state: Path | None = None,
+    transport_only: bool = False,
+) -> Callable[[], dict[str, Any] | None] | None:
+    """Capture one request's exact current check, not a reusable admission.
+
+    The returned synchronous operation reads the same current owners. Keeping
+    it separate from dispatch lets the confirmed post-append continuation use
+    one worker handoff without removing its current access/release checks.
+    """
+    from adaos.services.yjs.projection_convergence import (
+        navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
+        navigation_request_projected,
+    )
+
+    target = navigation_target(webspace_id, request_id)
+    if transport_only and not navigation_request_projected(webspace_id, request_id):
+        raise ApplicationReleaseChanged()
+    expectation = target.release_expectation if target is not None else None
+    # A transport-only republication has no new navigation/selector effect.
+    # Its independently admitted repairing peer must not inherit (or depend
+    # on) the historical navigator's credential. The exact release fence
+    # remains mandatory; all effect paths use the default origin recheck.
+    desktop_access = target.desktop_access if target is not None and not transport_only else None
+    prepare_launch_profile = (launch_profile_state is not None and isinstance(launch_surfaces, list)
+                              and isinstance(identity, Mapping)
+                              and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest"))))
+    if expectation is None and not prepare_launch_profile and desktop_access is None:
+        return None
+    if expectation is not None:
+        require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
+    component_cut = navigation_runtime_authority_component_cut(webspace_id, request_id)
+
+    def verify_options(workspace_is_dev: bool | None) -> dict[str, Any]:
+        options: dict[str, Any] = {}
+        if component_cut is not None:
+            options["component_cut"] = component_cut
+        if workspace_is_dev is not None:
+            options["workspace_is_dev"] = workspace_is_dev
+        return options
+
+    def verify_desktop_access() -> bool | None:
+        if desktop_access is None:
+            return None
+        from adaos.services.desktop_applications import require_desktop_navigation_access
+
+        actual_identity = identity if isinstance(identity, Mapping) else {}
+        workspace_kinds: list[str | None] = []
+        require_desktop_navigation_access(
+            webspace_id, desktop_access.principal, bound=desktop_access,
+            administer=target.set_home,
+            application_id=actual_identity.get("application_id"),
+            release_digest=actual_identity.get("application_release_digest"),
+            **({"workspace_kind_sink": workspace_kinds} if expectation is not None else {}),
+        )
+        observed_kind = workspace_kinds[0] if workspace_kinds else None
+        return observed_kind == workspace_index.KIND_DEV if observed_kind is not None else None
+
+    if not prepare_launch_profile:
+        def verify_current():
+            workspace_is_dev = verify_desktop_access()
+            if expectation is not None and not _verify_expected_scenario_release(
+                webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
+                **verify_options(workspace_is_dev),
+            ):
+                raise ApplicationReleaseChanged()
+            return None
+        return verify_current
+
+    def observe_and_verify():
+        # The profile is an optional non-authorizing hint. Do not issue a
+        # second synchronous APREG read on the YDoc owner. A bound Open
+        # discloses it only if the exact following native admission observes
+        # the same prepared discovery cut.
+        workspace_is_dev = verify_desktop_access()
+        profile, cut = None, None
+        try:
+            from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+            profile, cut = ApplicationRegistryProjection(launch_profile_state).navigation.observe_invocation_launch_profile(
+                webspace_id, scenario_id, identity, launch_surfaces,
+            )
+        except (OSError, RuntimeError, ValueError, KeyError, AttributeError):
+            pass
+        if expectation is None:
+            return profile
+        verified_cut: list[tuple[int, str]] = []
+        allowed = _verify_expected_scenario_release(
+            webspace_id, scenario_id, expectation, identity.get("runtime_authority_digest"),
+            **verify_options(workspace_is_dev), **({"verified_component_cut": verified_cut} if cut is not None else {}),
+        )
+        if not allowed:
+            raise ApplicationReleaseChanged()
+        return profile if cut is not None and verified_cut == [cut] else None
+
+    return observe_and_verify
 
 
 async def require_current_navigation_release(
     webspace_id: str, request_id: str, scenario_id: str, identity: Any,
-) -> None:
-    """Recheck the exact intended release at the asynchronous owner boundary."""
-    from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
-
-    target = navigation_target(webspace_id, request_id)
-    if target is None or target.release_expectation is None:
-        return
-    require_navigation_release_identity(webspace_id, request_id, scenario_id, identity)
-    if not await run_runtime_interactive(_verify_expected_scenario_release, webspace_id, scenario_id, target.release_expectation):
-        raise ApplicationReleaseChanged()
+    *,
+    launch_surfaces: list[dict[str, str]] | None = None,
+    launch_profile_state: Path | None = None,
+    transport_only: bool = False,
+) -> dict[str, Any] | None:
+    """Recheck the current intended release and external access at the owner boundary."""
+    check = _prepare_current_navigation_release_check(
+        webspace_id, request_id, scenario_id, identity, launch_surfaces=launch_surfaces,
+        launch_profile_state=launch_profile_state, transport_only=transport_only,
+    )
+    if check is None:
+        return None
+    launch_profile = await run_runtime_interactive(check)
     _raise_if_rebuild_request_superseded(webspace_id, request_id)
+    return launch_profile
 
 
 async def persist_confirmed_navigation_selector(
     webspace_id: str, request_id: str, scenario_id: str,
+    *, identity: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    from adaos.services.yjs.projection_convergence import confirm_navigation_selection
+    from adaos.services.yjs.projection_convergence import confirm_navigation_selection, navigation_fenced_call
 
-    receipt = confirm_navigation_selection(webspace_id, request_id, scenario_id)
+    receipt = await navigation_fenced_call(
+        webspace_id, confirm_navigation_selection, webspace_id, request_id, scenario_id,
+        **({"identity": identity} if identity is not None else {}),
+    )
     if receipt is None:
         return None
     # The writer owns both the fast transaction and its deferred retry. A
@@ -5622,23 +6009,80 @@ async def commit_materialization_publication(
         publication, request_id=request_id, scenario_id=scenario_id,
     )
     observed("publication_validate", started)
-    started = time.perf_counter()
-    try:
-        await require_current_navigation_release(webspace_id, request_id, scenario_id, publication.contract.get("identity"))
-    finally:
+    identity = publication.contract.get("identity")
+    check = _prepare_current_navigation_release_check(webspace_id, request_id, scenario_id, identity)
+    if check is None:
+        # Unbound/internal compatibility commands keep their original path.
+        started = time.perf_counter()
         observed("post_append_release_check", started)
-    started = time.perf_counter()
-    try:
-        overlay = await persist_confirmed_navigation_selector(webspace_id, request_id, scenario_id)
-    finally:
-        observed("navigation_selector_receipt", started)
+        started = time.perf_counter()
+        try:
+            overlay = await persist_confirmed_navigation_selector(
+                webspace_id, request_id, scenario_id, identity=identity,
+            )
+        finally:
+            observed("navigation_selector_receipt", started)
+    else:
+        from adaos.services.yjs.projection_convergence import (
+            NavigationSuperseded, confirm_navigation_selection, navigation_commit,
+        )
+
+        cancelled = threading.Event()
+        worker_phases: dict[str, float] = {}
+        dispatched_at = time.perf_counter()
+
+        def settle_confirmed_owner_append():
+            worker_started = time.perf_counter()
+            worker_phases["selector_worker_queue_wait"] = round((worker_started - dispatched_at) * 1000, 3)
+            try:
+                started = time.perf_counter()
+                try:
+                    if cancelled.is_set():
+                        raise NavigationSuperseded()
+                    check()
+                    _raise_if_rebuild_request_superseded(webspace_id, request_id)
+                finally:
+                    worker_phases["post_append_release_check"] = round((time.perf_counter() - started) * 1000, 3)
+                started = time.perf_counter()
+                try:
+                    # The actual owner append has already been confirmed by
+                    # the caller. A cancelled waiter cannot mint a selector
+                    # from a later detached check. Once this exact receipt is
+                    # committed, its native writer owns completion/retry.
+                    with navigation_commit(webspace_id, request_id):
+                        # This claim under the existing gate is the boundary:
+                        # cancellation after it cannot undo the actual owner
+                        # append/confirmed selector, just as before dispatch.
+                        if cancelled.is_set():
+                            raise NavigationSuperseded()
+                        receipt = confirm_navigation_selection(
+                            webspace_id, request_id, scenario_id, identity=identity,
+                        )
+                    return (workspace_index.apply_navigation_selector_receipt(receipt)
+                            if receipt is not None else None)
+                finally:
+                    worker_phases["navigation_selector_receipt"] = round((time.perf_counter() - started) * 1000, 3)
+            finally:
+                worker_phases["selector_worker_execution"] = round((time.perf_counter() - worker_started) * 1000, 3)
+
+        try:
+            # Reuse the same interactive lane, native owner and current
+            # policy checks. Remove only a worker -> owner -> worker roundtrip.
+            overlay = await run_runtime_interactive(settle_confirmed_owner_append)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            if not cancelled.is_set() and phase_timings_ms is not None:
+                phase_timings_ms.update(worker_phases)
+                phase_timings_ms["selector_worker_dispatch_wall"] = round((time.perf_counter() - dispatched_at) * 1000, 3)
     if overlay is not None and overlay.get("state") == "failed":
         raise RuntimeError("navigation_selector_persistence_failed")
-    from adaos.services.yjs.projection_convergence import navigation_commit
+    from adaos.services.yjs.projection_convergence import navigation_commit_async
 
     started = time.perf_counter()
     try:
-        with navigation_commit(webspace_id, request_id):
+        async with navigation_commit_async(webspace_id, request_id):
             publish_materialization_observation(_resolution_operations(), webspace_id, publication)
     finally:
         observed("publication_observation", started)
@@ -5660,8 +6104,11 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
 
     error_detail = str(current.get("error_detail") or "").strip()
     overlay_persistence = None
+    bound_runtime_authority = None
     if current.get("action") == "scenario_switch_rebuild" and current.get("request_id"):
-        from adaos.services.yjs.projection_convergence import navigation_selector_persistence
+        from adaos.services.yjs.projection_convergence import navigation_selector_persistence, navigation_runtime_authority_digest
+
+        bound_runtime_authority = navigation_runtime_authority_digest(target, str(current["request_id"]))
 
         overlay_persistence = navigation_selector_persistence(target, str(current["request_id"])) or {
             "request_id": str(current["request_id"]),
@@ -5676,6 +6123,11 @@ def describe_webspace_rebuild_state(webspace_id: str) -> dict[str, Any]:
         "background": bool(current.get("background")),
         "action": str(current.get("action") or "") or None,
         "request_id": str(current.get("request_id") or "") or None,
+        **({
+            "refresh_navigation_fence": current["refresh_navigation_fence"],
+            "refresh_generation": current.get("refresh_generation"),
+        } if current.get("action") == "runtime_selection_refresh" and "refresh_navigation_fence" in current else {}),
+        **({"runtime_authority_digest": bound_runtime_authority} if bound_runtime_authority else {}),
         "request_source": str(current.get("request_source") or "") or None,
         "request_client": str(current.get("request_client") or "") or None,
         "source_of_truth": str(current.get("source_of_truth") or "") or None,
@@ -5754,6 +6206,7 @@ def get_webspace_rebuild_materialized_payload(webspace_id: str) -> dict[str, Any
 def observe_invocation_materialization(
     webspace_id: str, generation: str, scenario_id: str, *,
     modal_id: str | None = None, launcher_id: str | None = None,
+    expected_publication: InvocationPublicationCut | None = None,
 ):
     """Address the ready resolver receipt without cloning the UI payload."""
     from adaos.domain.invocation import InvocationAdmissionError
@@ -5761,6 +6214,7 @@ def observe_invocation_materialization(
 
     current = _RUNTIME.tasks.get_record(_RUNTIME.tasks.WEBSPACE_REBUILD_STATUS, webspace_id)
     committed_navigation_id = None
+    superseded_rebuild_id = None
     if isinstance(current, Mapping) and (
         current.get("pending") or current.get("status") not in {None, "ready"}
     ):
@@ -5769,19 +6223,20 @@ def observe_invocation_materialization(
         # Those trailing phases must not reject the new page's first reads.
         # Invalidation, reseed, failure and uncommitted navigation still fence
         # invocations. The projection owner checks this request under its lock.
-        if (
-            current.get("status") == "running"
-            and current.get("action") == "scenario_switch_rebuild"
-            and current.get("scenario_id") == scenario_id
-            and isinstance(current.get("request_id"), str)
-            and current["request_id"]
-        ):
-            committed_navigation_id = current["request_id"]
-        else:
+        request_id = current.get("request_id")
+        status = current.get("status")
+        if current.get("action") == "scenario_switch_rebuild" and isinstance(request_id, str) and request_id:
+            if status == "running" and current.get("scenario_id") == scenario_id:
+                committed_navigation_id = request_id
+            elif status in {"running", "failed", "cancelled"}:
+                superseded_rebuild_id = request_id
+        if committed_navigation_id is None and superseded_rebuild_id is None:
             raise InvocationAdmissionError("context_stale", "materialization_rebuilding")
     return invocation_surface(
         webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
         committed_navigation_id=committed_navigation_id,
+        expected_publication=expected_publication,
+        **({"superseded_rebuild_id": superseded_rebuild_id} if superseded_rebuild_id is not None else {}),
     )
 
 
@@ -5843,7 +6298,7 @@ async def commit_cached_startup_materializations_after_promotion() -> dict[str, 
                 }
             )
             committed = bool(refresh_result.get("materialized_payload_applied"))
-            _set_webspace_rebuild_status_if_current(
+            await _set_webspace_rebuild_status_if_current_async(
                 webspace_id,
                 request_id,
                 live_room_refresh=refresh_result,
@@ -5861,7 +6316,7 @@ async def commit_cached_startup_materializations_after_promotion() -> dict[str, 
             if _is_control_flow_base_exception(exc):
                 raise
             failure = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            _set_webspace_rebuild_status_if_current(
+            await _set_webspace_rebuild_status_if_current_async(
                 webspace_id,
                 request_id,
                 live_room_refresh=failure,
@@ -5920,6 +6375,7 @@ class WebspaceScenarioRuntime:
         # Cached snapshot of desktop scenarios discovered on disk.
         self._desktop_scenarios: Optional[List[Tuple[str, ...]]] = None
         self._last_desktop_catalog_admission: tuple[str, float | None] | None = None
+        self._last_desktop_catalog_timings_ms: dict[str, float] = {}
         self._last_rebuild_timings_ms: Dict[str, float] | None = None
         self._last_rebuild_ydoc_timings_ms: Dict[str, float] | None = None
         self._last_resolver_debug: Dict[str, Any] | None = None
@@ -5937,6 +6393,7 @@ class WebspaceScenarioRuntime:
 
     def _desktop_catalog_source_stamp(
         self, root: Path, state: Path, *, space: str, require_addressed: bool = False,
+        observed_cut: str | None = None, webspace_id: str = "",
     ) -> tuple[tuple[str, int, int], ...]:
         """Discovery inputs from which a new current launcher can appear.
 
@@ -5972,7 +6429,8 @@ class WebspaceScenarioRuntime:
         from adaos.services.workspace_registry import workspace_registry_path
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-        catalog_cut = ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space)
+        catalog_cut = (observed_cut if observed_cut is not None else
+                       ApplicationRegistryProjection(state).navigation.desktop_catalog_cut(space=space, webspace_id=webspace_id))
         if require_addressed and catalog_cut is None:
             from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
             raise NavigationProjectionUnavailable("desktop_catalog_unprepared")
@@ -6027,6 +6485,7 @@ class WebspaceScenarioRuntime:
         *,
         webspace_id: str | None = None,
         require_addressed: bool = False,
+        observed_cut: str | None = None,
     ) -> List[Tuple[str, ...]]:
         """
         Publish only the primary scenario of a declared Application.
@@ -6044,6 +6503,9 @@ class WebspaceScenarioRuntime:
 
         entries: List[Tuple[str, ...]] = []
         self._last_desktop_catalog_admission = None
+        timings: dict[str, float] = {}
+        self._last_desktop_catalog_timings_ms = timings
+        phase_started = time.perf_counter()
         try:
             root = Path(self.ctx.paths.scenarios_dir())
             state_dir = Path(self.ctx.paths.state_dir())
@@ -6057,8 +6519,12 @@ class WebspaceScenarioRuntime:
             catalog_generation = _RUNTIME.cache.desktop_scenarios_generation()
             cached = _RUNTIME.cache.get_desktop_scenarios(cache_key)
             stamp = self._desktop_catalog_source_stamp(
-                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+                root, state_dir, space=space, webspace_id=target_webspace,
+                **({"require_addressed": True} if require_addressed else {}),
+                **({"observed_cut": observed_cut} if observed_cut is not None else {}),
             )
+            timings["discovery_cut"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             current_cut = next((row[0] for row in stamp if row[0].startswith("apreg:desktop:")), None)
             if (
                 cached is not None
@@ -6068,11 +6534,14 @@ class WebspaceScenarioRuntime:
                         for row in cached.dependencies)
                 and catalog_generation == _RUNTIME.cache.desktop_scenarios_generation()
             ):
+                timings["cache_validation"] = _elapsed_ms(phase_started)
                 if cached.admission_fingerprint is not None:
                     self._last_desktop_catalog_admission = (
                         cached.admission_fingerprint, cached.admission_expires_at,
                     )
                 return list(cached.entries)
+            timings["cache_validation"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             children = (
                 [child for child in root.iterdir() if child.is_dir()]
                 if current_cut is None and root.is_dir() else []
@@ -6098,6 +6567,7 @@ class WebspaceScenarioRuntime:
             immutable_scenarios: set[str] = set()
             authoritative_applications: set[str] = set()
             application_records: dict[str, Any] = {}
+            indexed_inventory = None
             # Stable Applications and selected local Trials may live only in
             # immutable archives. Their ApplicationRelease is the launcher
             # authority; materializing Home must not require copying Beta code
@@ -6109,24 +6579,26 @@ class WebspaceScenarioRuntime:
                 )
 
                 application_store = ApplicationStore(state_dir)
-                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory()
+                indexed_inventory = ApplicationRegistryProjection(state_dir).navigation.desktop_inventory(
+                    space=space, webspace_id=target_webspace)
                 if indexed_inventory is None:
                     if require_addressed:
                         raise NavigationProjectionUnavailable("desktop_inventory_unprepared")
                     installations = application_store.list_installations()
-                    runtime_selections = application_store.list_runtime_selections()
+                    snapshots, _ = application_store.runtime_channel_catalog_snapshot(include_pending=False)
+                    runtime_selections = tuple(item for snapshot in snapshots for item in snapshot.placements)
+                    selected_editions = tuple(snapshot.selected_edition for snapshot in snapshots
+                                              if snapshot.selected_edition is not None)
                     shared_admission_qualified = False
                 else:
+                    if current_cut != "apreg:desktop:" + indexed_inventory.cut:
+                        raise NavigationProjectionUnavailable("desktop_catalog_changed_during_read")
                     installations = indexed_inventory.installations
                     runtime_selections = indexed_inventory.selections
-                    # Pending transition fences are still channel-authority
-                    # facts, not selection revisions. Retain exact matching
-                    # channel dependencies until their own projection lands.
-                    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
-                    for application_id in {item.application_id for item in runtime_selections}:
-                        channel_path = ApplicationRuntimeChannel(state_dir, application_id).path
-                        observe_dependency(channel_path)
-                        observe_dependency(channel_path.with_name(channel_path.name + "-wal"))
+                    selected_editions = indexed_inventory.selected_editions
+                    # The native channel commit publishes the selection and
+                    # pending-transition fence under this same launcher cut.
+                    # Execution still takes its exact native channel lease.
             except NavigationProjectionUnavailable:
                 raise
             except Exception:
@@ -6134,12 +6606,14 @@ class WebspaceScenarioRuntime:
                     raise NavigationProjectionUnavailable("desktop_inventory_unavailable")
                 installations = ()
                 runtime_selections = ()
+                selected_editions = ()
                 application_store = None
                 cacheable = False
                 _log.debug(
                     "failed to list selected Application desktop metadata",
                     exc_info=True,
                 )
+            timings["inventory"] = _elapsed_ms(phase_started)
 
             def reserve_application(application_id: str) -> None:
                 nonlocal cacheable
@@ -6147,12 +6621,15 @@ class WebspaceScenarioRuntime:
                 if application_id in application_records or application_store is None:
                     return
                 try:
-                    # Definition and immutable release metadata participate
-                    # in the owner's committed desktop checkpoint. Keep the
-                    # construction witness, but do not re-stat every installed
-                    # definition/release on a prepared current read.
-                    observe_dependency(application_definition_record_path(state_dir, application_id), owner_prepared=True)
-                    application = application_store.get_application(application_id)
+                    application = indexed_inventory.definitions.get(application_id) if indexed_inventory else None
+                    if application is None:
+                        # An old/unresolved exact metadata projection may
+                        # still be observed from its single native address.
+                        # Unlike prepared facts, retain the actual source
+                        # witness for this explicit compatibility read.
+                        observe_dependency(application_definition_record_path(state_dir, application_id),
+                                           owner_prepared=indexed_inventory is None)
+                        application = application_store.get_application(application_id)
                     application_records[application_id] = application
                     authoritative_applications.add(str(getattr(application, "legacy_project_id", "")))
                 except (OSError, ValueError, RuntimeError):
@@ -6170,14 +6647,21 @@ class WebspaceScenarioRuntime:
                     return
                 try:
                     application = application_records.get(application_id)
-                    if application is None or application.lifecycle != "active":
+                    if application is None:
+                        if require_addressed and indexed_inventory is not None:
+                            raise NavigationProjectionUnavailable("desktop_definition_metadata_unavailable")
+                        return
+                    if application.lifecycle != "active":
                         return
                     from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
 
-                    observe_dependency(application_release_record_path(state_dir, application_id, release_digest), owner_prepared=True)
-                    release = application_store.get_verified_release_projection(
-                        application_id, release_digest, include_components=True
-                    )
+                    release = indexed_inventory.releases.get((application_id, release_digest)) if indexed_inventory else None
+                    if release is None:
+                        observe_dependency(application_release_record_path(state_dir, application_id, release_digest),
+                                           owner_prepared=indexed_inventory is None)
+                        release = application_store.get_verified_release_projection(
+                            application_id, release_digest, include_components=True
+                        )
                     primary = primary_scenario_entrypoint(effective_release_entrypoints(
                         application.entrypoints, status=release.get("entrypoint_status", "legacy"),
                         release_entrypoints=release.get("entrypoints", ()),
@@ -6196,6 +6680,7 @@ class WebspaceScenarioRuntime:
                             {
                                 "id": application_id,
                                 "primary_ref": f"scenario:{component_id}",
+                                "application_release_digest": release_digest,
                                 "title": str(catalog.get("title") or application_id),
                                 "icon": declared_icon,
                                 "icon_defined": bool(declared_icon),
@@ -6203,7 +6688,11 @@ class WebspaceScenarioRuntime:
                             },
                         )
                     )
-                except Exception:
+                except NavigationProjectionUnavailable:
+                    raise
+                except Exception as exc:
+                    if require_addressed and indexed_inventory is not None:
+                        raise NavigationProjectionUnavailable("desktop_release_metadata_unavailable") from exc
                     cacheable = False
                     _log.debug(
                         "failed to resolve Application release desktop metadata "
@@ -6214,9 +6703,10 @@ class WebspaceScenarioRuntime:
                     )
 
             trials_by_application = {
-                item.application_id: item for item in runtime_selections
+                item.application_id: item for item in selected_editions
                 if item.source == "local_trial"
             } if space != "dev" else {}
+            phase_started = time.perf_counter()
             for application_id, selection in trials_by_application.items():
                 reserve_application(application_id)
                 from adaos.services.applications.lifecycle import observe_runtime_admission, timestamp, trial_launcher_blocker
@@ -6233,6 +6723,10 @@ class WebspaceScenarioRuntime:
                         observe_dependency(CandidateStore(state_dir / "artifact_pipeline/candidates").path(candidate_id))
                     admission = observe_runtime_admission(
                         state_dir, selection, store=application_store,
+                        transition_pending=(
+                            application_id in indexed_inventory.pending_application_ids
+                            if indexed_inventory is not None else None
+                        ),
                     )
                 except (OSError, ValueError, RuntimeError):
                     cacheable = False
@@ -6265,14 +6759,16 @@ class WebspaceScenarioRuntime:
                                 )
                         except (TypeError, ValueError, OSError, OverflowError):
                             shared_admission_qualified = False
+            timings["trial_admission"] = _elapsed_ms(phase_started)
 
+            phase_started = time.perf_counter()
             for installation in installations:
                 reserve_application(installation.application_id)
                 if installation.status != "active":
                     continue
                 if installation.application_id not in trials_by_application:
                     selected_releases.append((installation.application_id, installation.installed_release_digest, 2))
-            for selection in runtime_selections:
+            for selection in (runtime_selections if target_webspace else selected_editions):
                 if target_webspace and selection.webspace_id != target_webspace:
                     continue
                 if selection.source not in {"local_trial", "stable_installation"}:
@@ -6282,25 +6778,35 @@ class WebspaceScenarioRuntime:
                 reserve_application(selection.application_id)
                 selected_releases.append((selection.application_id, selection.release_digest,
                     3 if selection.source == "local_trial" else 2))
+            timings["installed_selection"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             try:
-                from adaos.services.application_registry_projection import ApplicationRegistryProjection
-
-                projection = ApplicationRegistryProjection(state_dir)
+                if indexed_inventory is not None:
+                    workspace_projects = indexed_inventory.workspace_projects
+                    development_projects = indexed_inventory.development_projects
+                else:
+                    projection = ApplicationRegistryProjection(state_dir)
+                    workspace_projects = projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    development_projects = projection.list_development_projects(limit=5000) if space == "dev" else ()
                 project_rows.extend(
                     (0, project)
-                    for project in projection.list_workspace_projects(include_hidden=False, limit=5000)
+                    for project in workspace_projects
                     if str(project.get("id") or "") not in authoritative_applications
                 )
                 if space == "dev":
                     project_rows.extend(
                         (1, project)
-                        for project in projection.list_development_projects(limit=5000)
+                        for project in development_projects
                     )
             except Exception:
                 cacheable = False
                 _log.debug("failed to resolve desktop Application metadata", exc_info=True)
+            timings["compatibility_projects"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             for application_id, release_digest, priority in dict.fromkeys(selected_releases):
                 append_release(application_id, release_digest, source_priority=priority)
+            timings["release_metadata"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             application_by_scenario: dict[str, tuple[tuple[int, int, int], dict[str, Any]]] = {}
             for source_priority, project in project_rows:
                 if project.get("visibility") == "hidden":
@@ -6372,15 +6878,26 @@ class WebspaceScenarioRuntime:
                     or scenario_id
                 )
                 icon = str(project.get("icon") or "apps-outline").strip() or "apps-outline"
+                # Only the selected immutable Application release on the
+                # prepared addressed profile advertises the caller precondition.
+                # Standalone compatibility and Workspace/DEV projects do not
+                # claim support for the addressed launcher observation.
+                release_digest = (str(project.get("application_release_digest") or "")
+                                  if indexed_inventory is not None and selected_project[0][0] >= 2
+                                  and space != "dev" else "")
                 if not project.get("icon_defined", bool(project.get("icon"))):
                     from adaos.services.applications.presentation import icon_fallback
-                    entries.append((scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"])))
+                    entry = (scenario_id, title, icon, icon_fallback(title)["iconText"], str(project["id"]))
                 else:
-                    entries.append((scenario_id, title, icon, "", str(project["id"])))
+                    entry = (scenario_id, title, icon, "", str(project["id"]))
+                entries.append((*entry, release_digest) if release_digest else entry)
+            timings["launcher_merge"] = _elapsed_ms(phase_started)
+            phase_started = time.perf_counter()
             # A concurrent installation or Trial change invalidates the read as
             # a reusable snapshot even if this request completed successfully.
             final_stamp = self._desktop_catalog_source_stamp(
-                root, state_dir, space=space, **({"require_addressed": True} if require_addressed else {}),
+                root, state_dir, space=space, webspace_id=target_webspace,
+                **({"require_addressed": True} if require_addressed else {}),
             ) if (
                 cacheable or current_cut is not None) else ()
             if current_cut is not None and current_cut not in {row[0] for row in final_stamp}:
@@ -6407,6 +6924,7 @@ class WebspaceScenarioRuntime:
                 )
                 if stored and admission_fingerprint is not None:
                     self._last_desktop_catalog_admission = (admission_fingerprint, shared_admission_expiry)
+            timings["final_witness"] = _elapsed_ms(phase_started)
         except NavigationProjectionUnavailable:
             # A dirty current catalog is not an authoritative empty desktop.
             raise
@@ -6520,6 +7038,45 @@ class WebspaceScenarioRuntime:
             if changed:
                 _set_map_value_if_changed(root, txn, key, merged)
                 current_top_cache[cache_key] = root.get(key)
+
+    def _apply_scenario_ydoc_defaults_in_txn(self, ydoc: Y.YDoc, txn: Any, defaults: Mapping[str, Any]) -> None:
+        """Initialize explicit scenario workspace data under the same owner cut.
+
+        Do not re-seed the room, overwrite an existing value (including null),
+        or replace an attached map. Skill defaults retain their existing owner
+        order. A scenario never creates data under a remote/node address.
+        """
+        if not defaults:
+            return
+        root = ydoc.get_map("data")
+        missing = object()
+        for path, value in defaults.items():
+            parts = workspace_default_data_path(path)
+            if parts is None:
+                continue
+            cursor = root
+            for index, key in enumerate(parts[1:], start=1):
+                tail = parts[index + 1:]
+                current = cursor.get(key, missing)
+                if current is missing:
+                    next_value = _new_default_subtree(tail, value)
+                    if next_value is None:
+                        cursor.set(txn, key, None)
+                    else:
+                        _set_map_value_if_changed(cursor, txn, key, next_value)
+                    break
+                if not tail:
+                    break
+                if _is_y_map_value(current):
+                    cursor = current
+                    continue
+                if isinstance(current, Mapping):
+                    updated = _fill_missing_json_default(current, tail, value)
+                    if updated is not None:
+                        # Keep the encoding of an existing atomic JSON branch;
+                        # attached YMaps above are updated in-place instead.
+                        cursor.set(txn, key, updated)
+                break
 
     def _collect_resolver_inputs_in_doc(
         self,
@@ -6639,6 +7196,9 @@ class WebspaceScenarioRuntime:
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
         defer_publication: bool = False,
+        prepared_projection_branches: Mapping[str, Any] | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> None:
         _RUNTIME.resolution.apply(
             self,
@@ -6651,6 +7211,9 @@ class WebspaceScenarioRuntime:
             expected_request_id=expected_request_id,
             force_selector_write=force_selector_write,
             defer_publication=defer_publication,
+            prepared_projection_branches=prepared_projection_branches,
+            invocation_profile_prepared=invocation_profile_prepared,
+            prepared_invocation_profile=prepared_invocation_profile,
         )
 
     def apply_materialized_payload_to_doc(
@@ -6662,6 +7225,9 @@ class WebspaceScenarioRuntime:
         expected_request_id: str | None = None,
         materialization_identity: Mapping[str, Any] | None = None,
         defer_publication: bool = False,
+        prepared_projection: _PreparedMaterializedProjection | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> WebUIRegistryEntry:
         apply_started = time.perf_counter()
         timings: Dict[str, float] = {}
@@ -6670,6 +7236,21 @@ class WebspaceScenarioRuntime:
         self._last_apply_phase_timings_ms = None
         self._last_materialized_payload = None
         self._last_projection_publication = None
+
+        # Canonical identity tokens normalize punctuation (including ':').
+        policy_prefix = _normalize_materialization_token(_RESOLVER_POLICY_PROFILE) + "_"
+        payload_metadata = payload.get("metadata")
+        payload_contract = payload_metadata.get("materialization") if isinstance(payload_metadata, Mapping) else None
+        payload_identity = payload_contract.get("identity") if isinstance(payload_contract, Mapping) else None
+        current_profile = any(
+            isinstance(identity, Mapping) and str(identity.get("policy_fingerprint") or "").startswith(policy_prefix)
+            for identity in (materialization_identity, payload_identity)
+        )
+        if (current_profile
+                and not isinstance(payload.get("scenario_ydoc_defaults"), Mapping)):
+            # An old or incomplete worker payload cannot be relabelled as the
+            # current resolver contract. The recovery path must prepare again.
+            raise RuntimeError("materialized_payload_defaults_missing")
 
         if expected_request_id:
             from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
@@ -6686,8 +7267,18 @@ class WebspaceScenarioRuntime:
                     raise ApplicationReleaseChanged()
 
         stage_started = time.perf_counter()
-        payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
-        resolved = _resolved_outputs_from_cache_payload(payload)
+        if prepared_projection is None:
+            payload_branch_fingerprints = _materialized_payload_branch_fingerprints(payload)
+            resolved = _resolved_outputs_from_cache_payload(payload)
+            wire_branches = None
+        else:
+            if prepared_projection.payload is not payload:
+                raise RuntimeError("materialized_payload_preparation_mismatch")
+            payload_branch_fingerprints = prepared_projection.branch_fingerprints
+            resolved = prepared_projection.resolved
+            wire_branches = prepared_projection.wire_branches
+            if isinstance(payload, dict) and payload_branch_fingerprints:
+                payload[_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY] = dict(payload_branch_fingerprints)
         inputs = _materialized_payload_inputs(
             webspace_id,
             payload,
@@ -6707,6 +7298,9 @@ class WebspaceScenarioRuntime:
             expected_request_id=expected_request_id,
             force_selector_write=True,
             defer_publication=defer_publication,
+            **({"prepared_projection_branches": wire_branches} if wire_branches is not None else {}),
+            **({"invocation_profile_prepared": True, "prepared_invocation_profile": prepared_invocation_profile}
+               if invocation_profile_prepared else {}),
         )
         _record_timing(timings, "apply", stage_started)
         apply_phase_timings = _copy_timing_map(self._last_apply_phase_timings_ms) or {}
@@ -6839,7 +7433,18 @@ class WebspaceScenarioRuntime:
         )
         # Unsolicited lifecycle/reload work has no navigation request to fence.
         # It must not publish the old page after a newer projection has landed.
-        projection_basis = _projection_basis_in_doc(ydoc) if not expected_request_id else None
+        projection_basis = (
+            _projection_basis_in_doc(ydoc)
+            if not expected_request_id or expected_request_id.startswith("refresh:") else None
+        )
+        if expected_request_id and expected_request_id.startswith("refresh:"):
+            state = describe_webspace_rebuild_state(webspace_id)
+            if (
+                state.get("scenario_id") != scenario_id
+                or state.get("refresh_generation") and projection_basis[1]
+                and projection_basis[1] != state["refresh_generation"]
+            ):
+                raise _StaleRebuildRequestError(webspace_id, expected_request_id, "projection_basis_changed")
 
         def _check_background_projection_basis() -> None:
             if projection_basis is not None and _projection_basis_in_doc(ydoc) != projection_basis:
@@ -6886,13 +7491,18 @@ class WebspaceScenarioRuntime:
         _check_background_projection_basis()
         _raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
         stage_started = time.perf_counter()
-        self._apply_resolved_state_in_doc(
-            ydoc,
-            webspace_id,
-            resolved,
-            inputs=inputs,
-            expected_request_id=expected_request_id,
-        )
+        from adaos.services.yjs.projection_convergence import navigation_gate_async
+
+        async with navigation_gate_async(
+            webspace_id, required=str(expected_request_id or "").startswith(("nav:", "refresh:")),
+        ):
+            self._apply_resolved_state_in_doc(
+                ydoc,
+                webspace_id,
+                resolved,
+                inputs=inputs,
+                expected_request_id=expected_request_id,
+            )
         _record_timing(timings, "apply", stage_started)
         timings.update(_copy_timing_map(self._last_apply_phase_timings_ms) or {})
 
@@ -7833,25 +8443,35 @@ async def describe_webspace_validation_state(webspace_id: str) -> dict[str, Any]
     }
 
 
-def _workspace_overlay_observation(target_webspace_id: str, row: Any) -> dict[str, Any]:
-    """Pure projection of the already observed Workspace authority row."""
+def _workspace_overlay_observation(target_webspace_id: str, row: workspace_index.WebspaceManifest) -> dict[str, Any]:
+    """Project one normalized native overlay; do not reparse it for each field."""
+    # The native manifest's ui_overlay property already performs the complete
+    # persisted legacy/canonical normalization and returns a fresh JSON tree.
+    # Its individual derived properties repeat that entire decode (and
+    # normalization), once or twice for each field. The aggregate consumer
+    # needs one cut of the same normalized owner data, not those repeated
+    # projections. Keep independent copies for the duplicate public fields.
+    overlay = row.ui_overlay
+    desktop = dict(overlay.get("desktop") or {})
     return {
         "webspace_id": target_webspace_id,
         "source": "workspace_manifest_overlay",
-        "has_overlay": bool(getattr(row, "has_ui_overlay", False)),
-        "has_installed": bool(getattr(row, "has_installed_overlay", False)),
-        "has_pinned_widgets": bool(getattr(row, "has_pinned_widgets_overlay", False)),
-        "has_topbar": bool(getattr(row, "has_topbar_overlay", False)),
-        "has_page_schema": bool(getattr(row, "has_page_schema_overlay", False)),
-        "has_icon_order": bool(getattr(row, "has_icon_order_overlay", False)),
-        "has_widget_order": bool(getattr(row, "has_widget_order_overlay", False)),
-        "desktop": dict(getattr(row, "desktop_overlay", {}) or {}),
-        "installed": _coerce_dict(getattr(row, "installed_overlay", {}) or {}),
-        "pinned_widgets": _normalize_overlay_widget_entries(getattr(row, "pinned_widgets_overlay", []) or []),
-        "topbar": list(getattr(row, "topbar_overlay", []) or []),
-        "page_schema": _coerce_dict(getattr(row, "page_schema_overlay", {}) or {}),
-        "icon_order": list(getattr(row, "icon_order_overlay", []) or []),
-        "widget_order": list(getattr(row, "widget_order_overlay", []) or []),
+        "has_overlay": bool(overlay),
+        "has_installed": "installed" in desktop,
+        "has_pinned_widgets": "pinnedWidgets" in desktop,
+        "has_topbar": "topbar" in desktop,
+        "has_page_schema": "pageSchema" in desktop,
+        "has_icon_order": "iconOrder" in desktop,
+        "has_widget_order": "widgetOrder" in desktop,
+        "desktop": desktop,
+        "installed": deepcopy(desktop.get("installed", {
+            "apps": [], "widgets": [], "removedApps": [], "removedWidgets": [],
+        })),
+        "pinned_widgets": _normalize_overlay_widget_entries(deepcopy(desktop.get("pinnedWidgets", []))),
+        "topbar": deepcopy(desktop.get("topbar", [])),
+        "page_schema": deepcopy(desktop.get("pageSchema", {})),
+        "icon_order": list(desktop.get("iconOrder", [])),
+        "widget_order": list(desktop.get("widgetOrder", [])),
     }
 
 
@@ -8333,7 +8953,7 @@ class WebspaceService:
           - \"dev\"       — only dev webspaces,
           - \"mixed\"     — all (default).
         """
-        rows = workspace_index.list_workspaces()
+        rows = workspace_index.list_workspaces() if validate else workspace_index.observe_catalog_manifests()
         infos: List[WebspaceInfo] = []
         local_display = _local_node_display()
         for row in rows:
@@ -8344,6 +8964,16 @@ class WebspaceService:
                 continue
             infos.append(_webspace_info_from_row(row, local_display=local_display, validate=validate))
         return infos
+
+    def observe_desktop_catalog(
+        self, *, workspace_ids: tuple[str, ...] | None = None, include_owner_version: bool = False,
+    ) -> tuple[List[WebspaceInfo], int | None]:
+        """Read the existing discoverable inventory without effects."""
+        observed = workspace_index.observe_catalog(workspace_ids, discoverable=True,
+                                                    owner_version=include_owner_version)
+        local_display = _local_node_display()
+        return ([_webspace_info_from_row(row, local_display=local_display, validate=False)
+                 for row in observed.manifests], observed.owner_version)
 
     async def _sync_listing(self, webspace_id: str | None = None) -> None:
         if webspace_id:
@@ -8986,9 +9616,12 @@ async def _schedule_member_snapshot_rebuild_from_event(
     now = time.monotonic()
     interval_s = _member_snapshot_rebuild_min_interval_s()
     targets = _member_snapshot_rebuild_targets()
+    if only_when_catalog_missing:
+        targets = [webspace_id for webspace_id in targets
+                   if await _member_catalog_projection_missing(webspace_id=webspace_id, node_id=node_id)]
+    if targets:
+        _RUNTIME.cache.clear_member_skill_declarations()
     for webspace_id in targets:
-        if only_when_catalog_missing and not await _member_catalog_projection_missing(webspace_id=webspace_id, node_id=node_id):
-            continue
         key = f"{node_id}\0{webspace_id}"
         stats = _member_snapshot_rebuild_stats(key)
         request_id = _member_snapshot_rebuild_request_id(webspace_id=webspace_id, node_id=node_id)
@@ -9272,25 +9905,108 @@ async def rebuild_webspace_from_sources(
     skill_source_mode: str | None = None,
     skill_decls_snapshot: Iterable[Mapping[str, Any]] | None = None,
     skill_decls_fingerprint: str | None = None,
+    refresh_basis: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return await _RUNTIME.rebuild.rebuild(
-        _rebuild_operations(),
-        webspace_id,
-        action=action,
-        scenario_id=scenario_id,
-        scenario_resolution=scenario_resolution,
-        source_of_truth=source_of_truth,
-        reseed_from_scenario=reseed_from_scenario,
-        event_payload=event_payload,
-        request_id=request_id,
-        switch_mode=switch_mode,
-        switch_timings_ms=switch_timings_ms,
-        materialization_identity=materialization_identity,
-        scenario_content_override=scenario_content_override,
-        skill_source_mode=skill_source_mode,
-        skill_decls_snapshot=skill_decls_snapshot,
-        skill_decls_fingerprint=skill_decls_fingerprint,
-    )
+    requested_action = str(action).strip().lower()
+    is_refresh = requested_action == "runtime_selection_refresh"
+    if (requested_action.startswith("skill_") and source_of_truth == "skill_runtime"
+            and request_id is None and refresh_basis is None and materialization_identity is None
+            and scenario_content_override is None and not reseed_from_scenario):
+        from adaos.services.yjs.projection_convergence import observed_room_projection, runtime_refresh_basis
+
+        current = runtime_refresh_basis(webspace_id)
+        current_scenario = current["scenario_id"]
+        projection = observed_room_projection(webspace_id, current_scenario) if current_scenario else None
+        active_application = (projection or {}).get("identity", {}).get("application_id")
+        pending_navigation = not current["ready"] and current["navigation_fence"] is not None
+        if (active_application or pending_navigation) and (not scenario_id or scenario_id == current_scenario):
+            # A skill activation can refresh the current Application view
+            # using the same owner fence as a release lifecycle refresh.
+            is_refresh = True
+            action = "runtime_selection_refresh"
+            refresh_basis = current
+            scenario_id = current_scenario
+            scenario_resolution = scenario_resolution or "active_projection"
+    if is_refresh:
+        from uuid import uuid4
+        from adaos.services.yjs.projection_convergence import retained_projection_contract, runtime_refresh_basis
+
+        current = runtime_refresh_basis(webspace_id)
+        if (not current["ready"] or refresh_basis is not None and dict(refresh_basis) != current
+                or scenario_id and current["scenario_id"] and scenario_id != current["scenario_id"]):
+            return {"ok": False, "accepted": False, "error": "refresh_basis_changed",
+                    "webspace_id": webspace_id, "scenario_id": scenario_id}
+        # A refresh is a distinct attempt. A persisted/retained navigation is
+        # a projection fence, not a request that can be executed again.
+        request_id = request_id if str(request_id or "").startswith("refresh:") else "refresh:" + uuid4().hex
+        refresh_basis = current
+        previous_scenario = current["scenario_id"]
+        restoration_scenario = (
+            previous_scenario if (previous_scenario and current["generation"]
+                                 and retained_projection_contract(webspace_id, previous_scenario) is None) else None
+        )
+    elif refresh_basis is not None:
+        raise ValueError("refresh basis requires runtime_selection_refresh")
+    try:
+        result = await _RUNTIME.rebuild.rebuild(
+            _rebuild_operations(),
+            webspace_id,
+            action=action,
+            scenario_id=scenario_id,
+            scenario_resolution=scenario_resolution,
+            source_of_truth=source_of_truth,
+            reseed_from_scenario=reseed_from_scenario,
+            event_payload=event_payload,
+            request_id=request_id,
+            switch_mode=switch_mode,
+            switch_timings_ms=switch_timings_ms,
+            materialization_identity=materialization_identity,
+            scenario_content_override=scenario_content_override,
+            skill_source_mode=skill_source_mode,
+            skill_decls_snapshot=skill_decls_snapshot,
+            skill_decls_fingerprint=skill_decls_fingerprint,
+            **({"refresh_basis": refresh_basis} if is_refresh else {}),
+        )
+    except (asyncio.CancelledError, Exception) as exc:
+        if is_refresh:
+            current = describe_webspace_rebuild_state(webspace_id)
+            if current.get("request_id") == request_id and current.get("pending"):
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                await _set_webspace_rebuild_status_if_current_async(
+                    webspace_id, request_id, status="cancelled" if cancelled else "failed",
+                    pending=False, finished_at=time.time(),
+                    error="runtime_refresh_cancelled" if cancelled else "runtime_refresh_failed",
+                )
+        raise
+    if is_refresh:
+        current = describe_webspace_rebuild_state(webspace_id)
+        if result.get("ok") and (
+            current.get("request_id") != request_id or current.get("status") != "ready"
+        ):
+            result = {**result, "ok": False, "accepted": False, "error": "runtime_refresh_superseded"}
+        if not result.get("ok") and current.get("request_id") == request_id and current.get("pending"):
+            await _set_webspace_rebuild_status_if_current_async(
+                webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
+                error=str(result.get("error") or "runtime_refresh_failed")[:120],
+            )
+        if result.get("ok") and restoration_scenario:
+            from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+            observed = runtime_refresh_basis(webspace_id)
+            if (runtime_shared_state_write_authorized() and observed["ready"]
+                    and observed["scenario_id"] == restoration_scenario
+                    and observed["navigation_fence"] == refresh_basis["navigation_fence"]):
+                restored = retained_projection_contract(webspace_id, restoration_scenario)
+                if restored and restored.get("generation") == observed["generation"]:
+                    from adaos.services.yjs.gateway_ws import _publish_runtime_event
+
+                    # The committing refresh owns the advisory, including a
+                    # lifecycle refresh that wins over the room's attempt.
+                    _publish_runtime_event("desktop.materialization.restored", {
+                        "webspace_id": webspace_id, "request_id": request_id,
+                        "generation": restored["generation"],
+                    }, source="scenario.webspace_runtime")
+    return result
 
 
 async def _complete_scenario_switch_rebuild(
@@ -9303,9 +10019,17 @@ async def _complete_scenario_switch_rebuild(
     switch_mode: str | None = None,
     switch_timings_ms: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    from adaos.services.yjs.projection_convergence import fail_navigation_commit
+    from adaos.services.yjs.projection_convergence import fail_navigation_commit, navigation_fenced_call
 
     try:
+        # A browser can reopen the same DEV scenario without a revision in its
+        # URL. The paired workbench still owns any exact Preview selected there.
+        # Rebuild that selection if needed, just as on room bootstrap.
+        preview_inputs = (
+            await run_runtime_interactive(_selected_preview_inputs, webspace_id, scenario_id, include_trial=False)
+            if skill_source_mode == "dev" else {}
+        )
+        preview_inputs.pop("scenario_id", None)
         result = await rebuild_webspace_from_sources(
             webspace_id,
             action="scenario_switch_rebuild",
@@ -9317,13 +10041,14 @@ async def _complete_scenario_switch_rebuild(
             switch_mode=switch_mode,
             switch_timings_ms=switch_timings_ms,
             skill_source_mode=skill_source_mode,
+            **preview_inputs,
         )
     except (asyncio.CancelledError, Exception):
         if request_id:
-            fail_navigation_commit(webspace_id, request_id)
+            await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
         raise
     if request_id and (result.get("ok") is False or result.get("accepted") is not True):
-        fail_navigation_commit(webspace_id, request_id)
+        await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
     return result
 
 
@@ -9623,21 +10348,22 @@ def _scenario_switch_operations(
         copy_timing_map=_copy_timing_map,
         derive_phase_timings=_derive_phase_timings,
         finalize_timing_map=_finalize_timing_map,
-        scenario_exists_for_switch=lambda scenario_id, *, space: _scenario_exists_in_webspace(
+        scenario_exists_for_switch=lambda scenario_id, *, space, bound_trial=None: _scenario_exists_in_webspace(
             scenario_id, space=space, webspace_id=webspace_id, require_admission=True,
-            workspace_is_dev=(space == "dev")),
+            workspace_is_dev=(space == "dev"), bound_trial=bound_trial),
         set_rebuild_status=_set_webspace_rebuild_status,
         set_rebuild_status_if_current=_set_webspace_rebuild_status_if_current,
         sync_webspace_listing_target=_sync_webspace_listing_target,
         schedule_scenario_switch_rebuild=_schedule_scenario_switch_rebuild,
         complete_scenario_switch_rebuild=_complete_scenario_switch_rebuild,
-        prepare_scenario_runtime=lambda target, scenario, *, workspace, release_expectation=None: attach_scenario_runtime(
-            get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace,
-            **({"release_expectation": release_expectation} if release_expectation is not None else {}),
+        prepare_scenario_runtime=lambda target, scenario, *, workspace, **authority: attach_scenario_runtime(
+            get_ctx(), target, scenario, home_navigation=home_navigation, workspace=workspace, **authority,
         ),
         read_switch_snapshot=_read_webspace_switch_snapshot,
         home_navigation=home_navigation,
-        verify_scenario_release=_verify_expected_scenario_release,
+        verify_scenario_release=lambda target, scenario, expectation: _verify_expected_scenario_release(
+            target, scenario, expectation, _UNBOUND_RUNTIME_AUTHORITY, True,
+        ),
     )
 
 
@@ -9653,6 +10379,8 @@ async def switch_webspace_scenario(
     home_navigation: bool = False,
     expected_application_id: str | None = None,
     expected_release_digest: str | None = None,
+    expected_runtime_authority_digest: str | None = None,
+    desktop_principal: DesktopPrincipal | None = None,
 ) -> dict[str, Any]:
     return await _RUNTIME.scenario_switching.switch(
         _scenario_switch_operations(webspace_id, home_navigation=home_navigation),
@@ -9665,6 +10393,8 @@ async def switch_webspace_scenario(
         request_client=request_client,
         expected_application_id=expected_application_id,
         expected_release_digest=expected_release_digest,
+        expected_runtime_authority_digest=expected_runtime_authority_digest,
+        **({"desktop_principal": desktop_principal} if desktop_principal is not None else {}),
     )
 
 
@@ -9674,11 +10404,13 @@ async def go_home_webspace(
     wait_for_rebuild: bool = False,
     request_id: str | None = None,
     request_source: str | None = None,
+    desktop_principal: DesktopPrincipal | None = None,
 ) -> dict[str, Any]:
     from uuid import uuid4
 
     from adaos.services.yjs.projection_convergence import (
-        NavigationSuperseded, claim_navigation, fail_navigation_commit, navigation_can_commit, navigation_commit,
+        NavigationSuperseded, claim_navigation, fail_navigation_commit, navigation_can_commit, navigation_commit_async,
+        navigation_fenced_call,
         reject_navigation_before_materialization,
     )
 
@@ -9686,7 +10418,7 @@ async def go_home_webspace(
     if not webspace_id:
         raise ValueError("webspace_id is required")
     request_id = str(request_id or "").strip() or f"nav:core:{uuid4().hex}"
-    if not claim_navigation(webspace_id, request_id):
+    if not await navigation_fenced_call(webspace_id, claim_navigation, webspace_id, request_id):
         raise NavigationSuperseded()
     try:
         state = await _describe_webspace_switch_state(webspace_id)
@@ -9697,7 +10429,7 @@ async def go_home_webspace(
             resolution="manifest_home",
         )
     except (asyncio.CancelledError, Exception):
-        fail_navigation_commit(webspace_id, request_id)
+        await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
         raise
     if not navigation_can_commit(webspace_id, request_id):
         raise NavigationSuperseded()
@@ -9706,7 +10438,7 @@ async def go_home_webspace(
         if (previous_scenario == state.effective_home_scenario
                 or describe_webspace_rebuild_state(webspace_id).get("pending")):
             previous_scenario = None
-        with navigation_commit(webspace_id, request_id):
+        async with navigation_commit_async(webspace_id, request_id):
             reject_navigation_before_materialization(
                 webspace_id, request_id, previous_scenario=previous_scenario,
             )
@@ -9730,6 +10462,7 @@ async def go_home_webspace(
         request_id=request_id,
         request_source=request_source,
         home_navigation=True,
+        **({"desktop_principal": desktop_principal} if desktop_principal is not None else {}),
     )
     overlay = result.get("overlay_persistence")
     if isinstance(overlay, Mapping):

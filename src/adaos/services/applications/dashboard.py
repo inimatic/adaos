@@ -9,9 +9,12 @@ from collections.abc import Mapping
 from typing import Any
 from packaging.version import InvalidVersion, Version
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_operation_projection import DASHBOARD_OPERATION_KINDS
 from .release_contract import installation_plan_kind
 from .release_links import share_candidate
-from .transition_observation import operation_task, operation_task_action, runtime_transition_task
+from .transition_observation import (
+    install_access_review_reason, operation_task, operation_task_action_fields, runtime_transition_task,
+)
 
 
 def _release(value: Any) -> dict:
@@ -40,6 +43,19 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     lifecycle = model.get("lifecycle") or {}
     runtime = lifecycle.get("runtime") or {}
     revisions = model.get("runtime_revisions") or {}
+    operation_observation = lifecycle.get("operation_observation") or {}
+    operations_preparing = (operation_observation.get("status"), operation_observation.get("reason")) == (
+        "preparing", "operation_profile_unprepared",
+    )
+    if operations_preparing and not runtime:
+        # The independent current edition observation still identifies the
+        # selected release while its operation index is preparing.
+        edition = revisions.get("selected_edition") or {}
+        digest = edition.get("release_digest")
+        if digest and edition.get("application_id") == application.get("application_id"):
+            observed = next((row for row in (revisions.get("stable"), *(revisions.get("beta") or ()))
+                             if row and row.get("release_digest") == digest), {})
+            runtime = {"release_digest": digest, "source": edition.get("source"), "version": observed.get("version")}
     local = model.get("local_development") or {}
     channels = model.get("channels") or {}
     publisher = bool(local_subnet_ref and application.get("publisher_ref") == local_subnet_ref)
@@ -54,10 +70,11 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     operation = lifecycle.get("operation") or {}
     transition = lifecycle.get("transition") or {}
     operation_pending = operation.get("status") in {"applying", "unknown", "reconciling"}
-    busy = bool(transition or operation_pending)
+    busy = bool(transition or operation_pending or operations_preparing)
+    busy_reason = "ApplicationRegistryPreparing" if operations_preparing else "RuntimeOperationPending"
 
     def action(eligible, *, reason="ExactReviewedOperationRequired", capability="applications.plan", tool=None, arguments=None):
-        return {"eligible": bool(eligible and not busy), "reason": "RuntimeOperationPending" if busy else reason,
+        return {"eligible": bool(eligible and not busy), "reason": busy_reason if busy else reason,
                 "required_capability": capability, "requires_authorization": True,
                 "requires_review": capability != "applications.read", "tool_id": tool,
                 "arguments": arguments or {}}
@@ -229,7 +246,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 row["actions"]["share_release"]["host_target"] = "applications.release_link.share"
         if row["id"] == "private_beta":
             publication_reason = (
-                "RuntimeOperationPending" if busy else
+                busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known or not beta_known else
                 "PublicStableRequired" if not public_stable else
                 "PublicVisibilityRequired" if application.get("visibility") != "public" else
@@ -247,7 +264,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 tool="applications.development.publish_prerelease", arguments={"candidate_id": row.get("candidate_id"),
                     "expected_prerelease_digest": prerelease_digest})
         if row["id"] == "private_stable":
-            row["publication_reason"] = ("RuntimeOperationPending" if busy else
+            row["publication_reason"] = (busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known else
                 str((exact_stable.get("publication_blocker") or {}).get("error")) if exact_stable.get("publication_blocker") else
                 "ExactStableCandidateRequired" if not publishable else None)
@@ -302,7 +319,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         if busy:
             for name in ("remove_beta", "restore_stable", "renew_beta", "finalize", "update"):
                 if name in row["actions"]:
-                    row["actions"][name].update(eligible=False, reason="RuntimeOperationPending")
+                    row["actions"][name].update(eligible=False, reason=busy_reason)
         finalize = row["actions"].get("finalize")
         if finalize and not finalize.get("eligible"):
             row["finalization_blocker"] = finalize.get("reason")
@@ -342,6 +359,9 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     historical_terminal = (operation.get('status') in {'succeeded', 'failed', 'cancelled'}
         and operation.get('release_digest') and selected and operation['release_digest'] != selected and not transition)
     transition_id = transition.get("operation_id")
+    operation_id = operation.get("operation_id")
+    removing = operation.get("kind") == "remove"
+    removal_transition = removing and bool(operation_id) and transition_id == f"application-remove:{operation_id}"
     review_operation_id = transition.get("review_operation_id")
     matches_transition = not transition_id or (
         review_operation_id == display_operation.get("operation_id") if review_operation_id else
@@ -358,14 +378,45 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                     "phase": task.get("stage_id") or display_operation.get("execution_status") or display_operation.get("status"),
                     "target_version": display_operation.get("target_version") or runtime.get("version"),
                     "task": task}
-        if next_action := operation_task_action(display_operation):
-            progress["next_action"] = next_action
-    elif transition_id:
+        # The compact lifecycle projection deliberately omits the full plan
+        # and actor binding. Forward actions derived by Core from the exact
+        # operation rather than trying to reconstruct recovery authority.
+        for key in ("next_action", "next_actions"):
+            if key in display_operation:
+                progress[key] = display_operation[key]
+        if "next_action" not in progress:
+            progress.update(operation_task_action_fields(display_operation))
+    elif transition_id and not removal_transition:
         progress = {"operation_id": transition_id, "action": "finalize"
                     if transition_id.startswith("application-stable:") else "prepare_beta"
                     if transition_id.startswith("application-beta:") else "select_runtime",
                     "status": transition.get("status"), "target_version": transition.get("target_version"),
                     "phase": transition.get("phase"), "task": runtime_transition_task(transition)}
+    elif operation.get("kind") in DASHBOARD_OPERATION_KINDS and operation_id:
+        status = operation.get("status")
+        target = operation.get("release_digest")
+        effect_is_current = (not (usage["installed_release_digest"] or selected) if removing
+                             else bool(target and target == usage["installed_release_digest"]))
+        if (status in {"applying", "reconciling", "unknown", "failed", "cancelled", "succeeded"}
+                and not operation.get("superseded_by_runtime")
+                and (status != "succeeded" or effect_is_current)):
+            task = operation_task(operation, transition if removal_transition else None)
+            error = operation.get("error") or {}
+            reason_code = install_access_review_reason(operation)
+            if status == "unknown":
+                reason_code = "operation_outcome_unknown"
+            elif status == "failed":
+                reason_code = {"review": error.get("code"), "admission": "release_admission_failed"}.get(
+                    error.get("phase")) or "operation_failed"
+            phase = transition.get("phase") if removal_transition else operation.get("phase")
+            if removing and phase == "committed_refresh_pending":
+                phase = "desktop_refresh_pending"
+            progress = {
+                "operation_id": operation_id, "action": operation["kind"], "status": status,
+                "release_digest": target, "source_version": operation.get("source_version"),
+                "target_version": operation.get("target_version"),
+                "phase": phase if phase != status else None, "reason_code": reason_code, "task": task,
+            }
     result = {"schema": "adaos.application.dashboard.v1", "application_id": application.get("application_id"),
             "lifecycle_revision": lifecycle.get("revision"), "observed_at": lifecycle.get("observed_at"),
             "freshness": lifecycle.get("freshness", "observed"),
@@ -380,10 +431,12 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             "plan_review": operation.get("review") if operation.get("status") == "planned" else None,
             "groups": [{"id": scope, "position_ids": [p["id"] for p in positions if p["scope"] == scope]}
                        for scope in ("private", "public") if any(p["scope"] == scope for p in positions)],
-            "operation": {**progress, "source_version": transition.get("source_version") or runtime.get("version"),
-                          "stable_version": stable.get("version")} if progress else None,
+            "operation": {"source_version": transition.get("source_version") or runtime.get("version"),
+                          "stable_version": stable.get("version"), **progress} if progress else None,
             "read_only": True}
     if public_channels is not None:
         result["public_channel_status"] = {name: observation["state"] for name, observation in public_channels.items()}
+    if operations_preparing:
+        result["operation_observation"] = {"status": "preparing", "reason": "operation_profile_unprepared"}
     result["revision"] = canonical_payload_digest({key: value for key, value in result.items() if key != "observed_at"})
     return result

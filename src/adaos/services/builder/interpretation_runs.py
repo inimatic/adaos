@@ -80,7 +80,10 @@ class InterpretationRuns:
             or not context["capabilities"]["can_edit_prototype"]
         ):
             raise InterpretationRunRejected()
-        if task["scope"].get("change_ref") not in {None, change_id}:
+        # SDK/dialogue ingress uses a canonical change:<id> reference;
+        # older direct TaskSpec producers used the bare Change identity.
+        # Admit only these exact aliases of the currently owned Change.
+        if task["scope"].get("change_ref") not in {None, change_id, "change:" + change_id}:
             raise InterpretationRunRejected()
         source = task["source"]
         return seal(

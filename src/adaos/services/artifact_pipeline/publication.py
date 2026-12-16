@@ -1057,6 +1057,29 @@ class ArtifactPublicationService:
                     self.package_store.restore_quarantined(package.digest)
             self._admit_candidate_workspace(candidate, plan)
 
+    def publish_candidate_package(self, candidate_id: str, *, release_digest: str) -> str:
+        """Publish the exact immutable package to the release store for testing."""
+        with mutation_lock(self.promotion_lock_path(candidate_id)):
+            candidate = self.candidate_store.load(candidate_id)
+            if candidate.status not in {"trial", "accepted"} or candidate.release_digest != release_digest:
+                raise PublicationError("Package publication requires the exact admitted Trial or accepted Candidate")
+            self._publish_exact_release(self.get_candidate_release(candidate_id))
+            return release_digest
+
+    def _publish_exact_release(self, plan: ReleasePlan) -> None:
+        project_id = plan.release.project_id
+        release_digest = str(plan.release.release_digest)
+        try:
+            remote_plan = self.remote.get_release(project_id, release_digest)
+        except Exception as exc:
+            if not isinstance(exc, FileNotFoundError) and getattr(exc, "status_code", None) != 404:
+                raise
+            archives = {package.digest: self.package_store.read(package.digest) for package in plan.packages}
+            self.remote.put_release(plan, archives)
+            remote_plan = self.remote.get_release(project_id, release_digest)
+        if remote_plan != plan:
+            raise PublicationError("remote release differs from the Candidate")
+
     def prepare_candidate_distribution(self, candidate_id: str) -> None:
         """Prepare an accepted Beta for distribution without accepting it as Stable."""
         with mutation_lock(self.promotion_lock_path(candidate_id)):
@@ -1071,15 +1094,7 @@ class ArtifactPublicationService:
             self._verify_candidate_public_source(candidate, plan)
             if self.attestation_publisher is None or self.attestation_admission is None:
                 raise PublicationError("distribution requires the configured artifact signer and trust policy")
-            try:
-                remote_plan = self.remote.get_release(candidate.project_id, candidate.release_digest)
-            except Exception as exc:
-                if not isinstance(exc, FileNotFoundError) and getattr(exc, "status_code", None) != 404:
-                    raise
-                self.remote.put_release(plan, {package.digest: self.package_store.read(package.digest) for package in plan.packages})
-                remote_plan = self.remote.get_release(candidate.project_id, candidate.release_digest)
-            if remote_plan != plan:
-                raise PublicationError("remote release differs from the accepted Candidate")
+            self._publish_exact_release(plan)
             try:
                 self.attestation_publisher.publish_bound(plan,
                     idempotency_key=f"stable-attestations:{candidate.release_digest}", release_sets=self.remote)

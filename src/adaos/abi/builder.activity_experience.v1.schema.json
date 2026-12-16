@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.builder.activity_experience.v1",
+  "title": "Read-only decision content in one Builder change's owner snapshot",
+  "description": "Data only, with localized UI messages separated from owner values. No navigation, command, acceptance or access authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "subject_ref", "generation", "state"],
+  "properties": {
+    "schema": {"const": "adaos.builder.activity_experience.v1"},
+    "subject_ref": {"type": "string"},
+    "generation": {"type": ["integer", "null"], "minimum": 0},
+    "state": {"enum": ["ready", "unavailable"]},
+    "idea": {
+      "type": "object", "additionalProperties": false,
+      "required": ["title", "request", "audience", "outcome", "brief_ref"],
+      "properties": {
+        "title": {"type": "string"}, "request": {"type": "string"},
+        "audience": {"type": "string"}, "outcome": {"type": "string"},
+        "brief_ref": {"$ref": "#/$defs/optionalText"},
+        "request_i18n": {"$ref": "#/$defs/message"}, "audience_i18n": {"$ref": "#/$defs/message"}
+      }
+    },
+    "first_result": {"$ref": "#/$defs/rows"},
+    "materials": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_message_count", "clarification_count", "clarifications", "dependency_count", "declared_dependencies", "summary", "summary_i18n"],
+      "properties": {
+        "source_message_count": {"type": "integer", "minimum": 0},
+        "clarification_count": {"type": "integer", "minimum": 0},
+        "clarifications": {"type": "array", "items": {"type": "string"}},
+        "dependency_count": {"type": "integer", "minimum": 0},
+        "declared_dependencies": {"$ref": "#/$defs/rows"},
+        "summary": {"type": "string"}, "summary_i18n": {"$ref": "#/$defs/message"}
+      }
+    },
+    "build_plan": {"$ref": "#/$defs/rows"},
+    "implementation_plan_state": {"enum": ["observed", "unavailable"]},
+    "implementation_items": {"$ref": "#/$defs/rows"},
+    "review_items": {"$ref": "#/$defs/rows"},
+    "trial": {
+      "type": "object", "additionalProperties": false,
+      "required": ["candidate_id", "package_digest", "status", "version", "status_label", "status_label_i18n"],
+      "properties": {
+        "candidate_id": {"$ref": "#/$defs/optionalText"}, "package_digest": {"$ref": "#/$defs/optionalText"},
+        "status": {"$ref": "#/$defs/optionalText"}, "version": {"$ref": "#/$defs/optionalText"},
+        "status_label": {"type": "string"}, "status_label_i18n": {"$ref": "#/$defs/message"}
+      }
+    },
+    "release": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "version", "status_label", "status_label_i18n"],
+      "properties": {"status": {"$ref": "#/$defs/optionalText"}, "version": {"$ref": "#/$defs/optionalText"},
+        "status_label": {"type": "string"}, "status_label_i18n": {"$ref": "#/$defs/message"}}
+    }
+  },
+  "if": {"properties": {"state": {"const": "ready"}}},
+  "then": {"properties": {"generation": {"type": "integer"}},
+    "required": ["idea", "first_result", "materials", "build_plan", "implementation_plan_state", "implementation_items", "review_items", "trial", "release"]},
+  "else": {"properties": {"generation": {"type": "null"}}, "maxProperties": 4},
+  "$defs": {
+    "optionalText": {"type": ["string", "null"]},
+    "message": {
+      "type": "object", "additionalProperties": false, "required": ["translations"],
+      "properties": {
+        "translations": {"type": "object", "additionalProperties": false, "required": ["en", "ru"],
+          "properties": {"en": {"type": "string"}, "ru": {"type": "string"}}},
+        "dataParams": {"type": "object", "maxProperties": 8,
+          "additionalProperties": {"oneOf": [
+            {"type": "object", "additionalProperties": false, "required": ["source", "value"],
+              "properties": {"source": {"const": "literal"}, "value": {"type": ["string", "number", "boolean"]}}},
+            {"type": "object", "additionalProperties": false, "required": ["source", "path", "fallback"],
+              "properties": {"source": {"const": "record"}, "path": {"type": "string"}, "fallback": {"type": ["string", "number", "boolean"]}}}
+          ]}}
+      }
+    },
+    "rows": {"type": "array", "items": {"$ref": "#/$defs/row"}},
+    "row": {
+      "type": "object", "additionalProperties": false, "required": ["id", "title"],
+      "properties": {
+        "id": {"type": "string"}, "title": {"type": "string"}, "title_i18n": {"$ref": "#/$defs/message"},
+        "subtitle": {"type": "string"}, "subtitle_i18n": {"$ref": "#/$defs/message"},
+        "criteria": {"type": "array", "items": {"type": "string"}},
+        "status": {"type": "string"}, "status_label": {"type": "string"}, "status_label_i18n": {"$ref": "#/$defs/message"},
+        "lane": {"$ref": "#/$defs/optionalText"}, "source_ref": {"type": "string"},
+        "source": {"enum": ["composition", "context"]}, "revision": {"$ref": "#/$defs/optionalText"}
+      }
+    }
+  }
+}

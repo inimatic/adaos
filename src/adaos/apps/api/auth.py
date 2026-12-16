@@ -66,8 +66,15 @@ async def require_token(
             raise HTTPException(status_code=401, detail="desktop_credential_invalid") from exc
         # Desktop credentials are purpose-bound. A forwarded node token must
         # never silently elevate them on an unrelated administrative API.
-        allowed_reads = {"/api/node/status", "/api/node/summary", "/api/node/runtime-status", "/api/ping"}
-        if request.method not in {"GET", "HEAD"} or request.url.path not in allowed_reads:
+        allowed_reads = {"/api/node/status", "/api/node/summary", "/api/node/runtime-status", "/api/ping",
+                         # The compact beacon verifies the current owner session and exact Workspace.
+                         "/api/node/reliability/runtime",
+                         # This exact read performs its own source and target
+                         # Desktop owner checks in the Preview endpoint.
+                         "/api/builder/workbench/review-preview"}
+        prototype_views = (request.url.path == "/api/builder/workbench/prototype-views"
+                           and request.method in {"GET", "POST"})
+        if not prototype_views and (request.method not in {"GET", "HEAD"} or request.url.path not in allowed_reads):
             raise HTTPException(status_code=403, detail="desktop_credential_scope_denied")
         request.state.adaos_verified_caller = principal.actor
         request.state.adaos_desktop_principal = principal

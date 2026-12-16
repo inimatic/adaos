@@ -50,6 +50,9 @@ from .webspace import (
     webspace_go_home,
     webspace_ensure_dev,
 )
+from .workspace_registry import webspace_registry_get, webspace_registry_query
+from .application_launcher import webspace_application_launcher_observe
+from .invocations import webspace_invocation_observe
 from .yjs import webspace_ydoc, webspace_read_ydoc, webspace_ydoc_sync
 from .ui_contract import (
     diagnostic_catalog,
@@ -94,6 +97,10 @@ __all__ = [
     "desktop_set_page_schema",
     "desktop_set_snapshot",
     "webspace_list",
+    "webspace_registry_query",
+    "webspace_registry_get",
+    "webspace_application_launcher_observe",
+    "webspace_invocation_observe",
     "webspace_describe",
     "webspace_validate",
     "webspace_create",

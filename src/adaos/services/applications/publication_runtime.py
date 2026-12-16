@@ -11,6 +11,7 @@ from adaos.services.runtime_lifecycle import admit_runtime_work
 from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
 from .development import ApplicationDevelopmentCoordinator, ApplicationDevelopmentOutcomeUnknown
+from .registry_navigation import NavigationProjectionUnavailable
 
 
 _LOG = logging.getLogger(__name__)
@@ -23,8 +24,18 @@ def reconcile_queued_publication(owner, coordinator=None) -> None:
     from adaos.sdk.builder.applications import _replay_development_operation
 
     if coordinator is None:
-        coordinator = ApplicationDevelopmentCoordinator(Path(owner.paths.state_dir()))
-    for item in coordinator.queued_publications():
+        coordinator = ApplicationDevelopmentCoordinator(
+            Path(owner.paths.state_dir()),
+            require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+        )
+    try:
+        queued = coordinator.queued_publications()
+    except NavigationProjectionUnavailable as exc:
+        # The reconciliation owner prepares/repairs this cut. Do not scan
+        # the journal again or infer an empty queue during that interval.
+        _LOG.debug("Application publication observation deferred reason=%s", exc.reason_code)
+        return
+    for item in queued:
         try:
             with admit_runtime_work("applications.publication", item["operation_id"]) as admitted, use_ctx(owner):
                 if not admitted:
@@ -42,7 +53,9 @@ def reconcile_queued_publication(owner, coordinator=None) -> None:
 
 
 async def _run(owner, key: Path) -> None:
-    coordinator = ApplicationDevelopmentCoordinator(key)
+    coordinator = ApplicationDevelopmentCoordinator(
+        key, require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+    )
     try:
         while True:
             try:

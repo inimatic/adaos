@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json
+from .recovery_budget import reserve_recovery
+from .recovery_storage import ApplicationRecoveryStorage
 
 _HEX = re.compile(r"[0-9a-f]{64}")
 _SERVICES = ("content-generation", "image-generation")
@@ -55,7 +57,8 @@ def _inventory(root: Path, private: Path) -> dict[str, dict]:
 def preserve_generation_drafts(*, source_runtime: Path, target_runtime: Path,
                                recovery: Path, private: Path, operation_key: str) -> dict:
     """Snapshot and install only existing jobs; run under the Application fence."""
-    receipt_path = recovery / "generation-drafts.json"
+    storage = ApplicationRecoveryStorage(private)
+    receipt_path = storage.path(recovery / "generation-drafts.json")
     source = source_runtime / ".runtime/state"
     target = target_runtime / ".runtime/state"
     entries = {name: _inventory(source / name, private) for name in _SERVICES}
@@ -65,10 +68,16 @@ def preserve_generation_drafts(*, source_runtime: Path, target_runtime: Path,
         if saved != identity:
             raise ValueError("Generation draft upgrade source changed during recovery")
     else:
-        for name, files in entries.items():
-            for relative in files:
-                atomic_write_bytes(recovery / name / relative, (source / name / relative).read_bytes())
-        atomic_write_json(receipt_path, identity)
+        size = sum(item["bytes"] + 4096 for files in entries.values() for item in files.values())
+        with reserve_recovery(storage, receipt_path, size + len(json.dumps(identity).encode()) + 65536):
+            for name, files in entries.items():
+                for relative, metadata in files.items():
+                    with (source / name / relative).open("rb") as stream:
+                        payload = stream.read(metadata["bytes"] + 1)
+                    if hashlib.sha256(payload).hexdigest() != metadata["sha256"]:
+                        raise ValueError("Generation draft changed after its recovery reservation")
+                    atomic_write_bytes(storage.path(recovery / name / relative), payload)
+            atomic_write_json(receipt_path, identity)
     for name, files in entries.items():
         existing = _inventory(target / name, private)
         if any(relative not in files or files[relative] != metadata for relative, metadata in existing.items()):

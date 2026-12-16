@@ -13,6 +13,7 @@ from adaos.domain.capability_binding_state import (
     CapabilityContract,
     EnvironmentProfile,
     LocalRevisionObservation,
+    StateAccessRelation,
     StateContract,
     StateLifecycleOperation,
     StateSpace,
@@ -90,7 +91,7 @@ def _bundle() -> dict:
     }
 
 
-def _contracts(*, profile_serializable: bool = True):
+def _contracts(*, profile_serializable: bool = True, access_modes: tuple[str, ...] = ("reads", "writes")):
     schema_digest = canonical_payload_digest(_record_schema())
     state = StateContract.create(
         state_contract_ref="state-contract:flowboard.work-items",
@@ -137,7 +138,7 @@ def _contracts(*, profile_serializable: bool = True):
         state_support=({
             "state_contract_ref": state.state_contract_ref,
             "contract_range": "^1.0.0",
-            "access_modes": ["reads", "writes"],
+            "access_modes": list(access_modes),
             "guarantees": {
                 "consistency": ["snapshot", "serializable"],
                 "durability": ["persistent"],
@@ -174,11 +175,13 @@ def _delivery(definition: BindingDefinition, *, package_digest: str = DIGEST_A) 
     )
 
 
-def _projection(tmp_path: Path, *, profile_serializable: bool = True):
+def _projection(
+    tmp_path: Path, *, profile_serializable: bool = True, access_modes: tuple[str, ...] = ("reads", "writes"),
+):
     resource = LocalCrudResourceService(state_dir=tmp_path / "runtime")
     resource.materialize(_bundle())
     store = LocalIdentityStore(tmp_path / "identities")
-    capability, state, definition, profile = _contracts(profile_serializable=profile_serializable)
+    capability, state, definition, profile = _contracts(profile_serializable=profile_serializable, access_modes=access_modes)
     projector = LegacyCrudProjector(resource, store)
     projected = projector.project(
         RESOURCE_TYPE,
@@ -308,6 +311,71 @@ def test_effective_guarantees_admit_and_reject_state_ports(tmp_path: Path) -> No
             state_space=projected.state_space,
             environment_profile=weak_profile,
             relation=relation,
+        )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("binding_instance_ref", "binding-instance:other/records"),
+    ("state_space_ref", "state-space:other/records"),
+    ("port_id", "unrelated"),
+])
+def test_state_attachment_requires_the_exact_relation_endpoints(tmp_path: Path, field: str, value: str) -> None:
+    _resource, _store, _projector, projected, capability, state, definition, profile = _projection(tmp_path)
+    relation_values = projected.relations[0].to_dict()
+    relation_values.pop("schema")
+    relation_values.pop("relation_digest")
+    relation = StateAccessRelation.create(**{**relation_values, field: value})
+    with pytest.raises(StateAttachmentError, match="state relation"):
+        validate_state_attachment(
+            capability_contract=capability, port_id="records", state_contract=state,
+            binding_definition=definition, binding_instance=projected.binding_instance,
+            state_space=projected.state_space, environment_profile=profile, relation=relation,
+        )
+
+
+def test_state_attachment_requires_binding_support_for_port_access(tmp_path: Path) -> None:
+    _resource, _store, _projector, projected, capability, state, definition, profile = _projection(
+        tmp_path, access_modes=("reads",),
+    )
+    with pytest.raises(StateAttachmentError, match="access mode"):
+        validate_state_attachment(
+            capability_contract=capability, port_id="records", state_contract=state,
+            binding_definition=definition, binding_instance=projected.binding_instance,
+            state_space=projected.state_space, environment_profile=profile, relation=projected.relations[0],
+        )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("binding_definition_ref", "binding-definition:other.provider"),
+    ("environment_profile_ref", "profile:other"),
+    ("state_contract_ref", "state-contract:other.records"),
+    ("state_contract_version", "9.0.0"),
+])
+def test_state_attachment_checks_address_as_well_as_digest(tmp_path: Path, field: str, value: str) -> None:
+    _resource, _store, _projector, projected, capability, state, definition, profile = _projection(tmp_path)
+    instance, space = projected.binding_instance, projected.state_space
+    record = instance if field in {"binding_definition_ref", "environment_profile_ref"} else space
+    body = record.to_dict()
+    body.pop("schema")
+    body.pop("revision_digest")
+    body.setdefault("predecessor_digest", None)
+    body.setdefault("tenant_ref", None)
+    invalid = type(record).create(**{**body, field: value})
+    if isinstance(invalid, BindingInstance):
+        instance = invalid
+    else:
+        space = invalid
+    relation = StateAccessRelation.create(
+        relation_ref=projected.relations[0].stable_ref, binding_instance_ref=instance.stable_ref,
+        binding_instance_revision_digest=instance.digest, state_space_ref=space.stable_ref,
+        state_space_revision_digest=space.digest, port_id="records", access="writes",
+    )
+
+    with pytest.raises(StateAttachmentError, match="identity"):
+        validate_state_attachment(
+            capability_contract=capability, port_id="records", state_contract=state,
+            binding_definition=definition, binding_instance=instance, state_space=space,
+            environment_profile=profile, relation=relation,
         )
 
 

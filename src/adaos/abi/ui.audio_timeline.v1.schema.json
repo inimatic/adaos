@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.ui.audio_timeline.v1",
+  "title": "Audio timeline for one playable interval",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["start_ms", "end_ms", "peaks"],
+  "properties": {
+    "start_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+    "end_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+    "peaks": {
+      "description": "Normalized absolute amplitude in successive equal subdivisions of this source interval.",
+      "type": "array", "minItems": 1, "maxItems": 2048,
+      "items": { "type": "number", "minimum": 0, "maximum": 1 }
+    },
+    "markers": {
+      "description": "Marked ranges in the same absolute clock as start_ms and end_ms.",
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+        "properties": {
+          "start_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+          "end_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 }
+        }
+      }
+    }
+  }
+}

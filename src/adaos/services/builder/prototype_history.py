@@ -6,14 +6,17 @@ Only an explicit authoring/maintenance write retains a verified UI snapshot.
 """
 from __future__ import annotations
 
+import copy
+
 import json
 import hashlib
 import re
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services.resources.prototype import prototype_webui_digest
 
 _REVISION = re.compile(r"^[0-9]{3,6}$")
@@ -49,6 +52,52 @@ class PrototypeHistoryService:
             if candidate.is_symlink() or candidate.resolve() != candidate.absolute():
                 raise ValueError('Prototype history must not traverse symlinks')
         return scenario_id, source, store
+
+    def initialize_canvas(self, scenario_id: str, *, change_id: str, actor: str) -> str | None:
+        """Retain the exact empty DEV template for an admitted first authoring decision."""
+        from adaos.services.development_source_admission import source_write_admission
+        from .prototype_stage import is_initial_canvas
+        from .workflow import _LOCK
+
+        _, root, _ = self._scope('scenario', scenario_id)
+        if root.parent != Path(self.workflow.dev_scenarios_root).absolute():
+            return None
+        with source_write_admission(Path(self.workflow.dev_projects_root)), _LOCK:
+            state = self.workflow.lifecycle_state('scenario', scenario_id)
+            if (state['archived'] or state['active_phase'] != 'prototype' or state['prototype']['head_revision']
+                    or (state.get('change') or {}).get('change_id') != change_id
+                    or (state.get('governed') or {}).get('state') != 'prototype_editing'):
+                return None
+            manifest = root / 'webui.json'
+            history = root / 'ui_revisions'
+            revision = '001'
+            snapshot = history / f'{revision}.json'
+            current = history / 'current.txt'
+            if any(path.resolve() != path.absolute() for path in (manifest, history, snapshot, current)):
+                return None
+            if not manifest.is_file() or manifest.stat().st_size > 32 * 1024 * 1024:
+                return None
+            webui = json.loads(manifest.read_text(encoding='utf-8-sig'))
+            if not isinstance(webui, dict) or not is_initial_canvas(webui):
+                return None
+            if (any(path != snapshot for path in history.glob('*.json'))
+                    or (current.is_file() and (not snapshot.is_file() or current.read_text(encoding='utf-8').strip() != revision))):
+                return None
+            record = {'schema': 'adaos.builder.ui_revision.v1', 'scenario_id': scenario_id, 'revision': revision,
+                      'change_id': change_id, 'after_webui': webui, 'before_webui': {},
+                      'patch': {'operation': 'initialize_empty_canvas'}}
+            if snapshot.is_file():
+                saved = json.loads(snapshot.read_text(encoding='utf-8'))
+                if not isinstance(saved, dict) or any(saved.get(key) != value for key, value in record.items()):
+                    return None
+            else:
+                atomic_write_json(snapshot, {**record, 'created_at': datetime.now(timezone.utc).isoformat()})
+            atomic_write_bytes(current, b'001\n')
+            self.workflow.transition('scenario', scenario_id, 'prototype_revision_recorded', actor=actor,
+                reason='Retained the empty canvas for first Prototype authoring', expected_generation=state['generation'],
+                metadata={'revision': revision, 'change_id': change_id, 'prototype_acceptance_required': True,
+                          'output_refs': [f'ui_revision:{revision}']})
+            return revision
 
     def retain(self, object_type: str, object_id: str, revision: str) -> dict[str, Any]:
         """Retain an existing exact revision; never manufacture a missing one."""
@@ -316,7 +365,8 @@ class PrototypeHistoryService:
                     'revision': revision, 'after_webui': value['compiled']['webui'],
                     'created_at': publication['created_at'],
                     'publication_ref': publication['publication_ref'],
-                    'webui_digest': value['webui_digest'], 'availability': 'retained'}
+                    'webui_digest': value['webui_digest'], 'availability': 'retained',
+                    'locale_dictionaries': copy.deepcopy(value['compiled'].get('locale_dictionaries') or {})}
         if publications and int(revision) > min(int(row['seed']['base_revision'] or 0) for row in publications.values()):
             raise FileNotFoundError('Prototype revision is not in the committed publication lineage')
         retained = store / 'snapshots' / f'{revision}.json'

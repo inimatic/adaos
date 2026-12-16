@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import jsonschema
 import pytest
@@ -26,6 +30,7 @@ from adaos.domain.artifact_release import (
     ResolvedDependency,
     canonical_payload_digest,
 )
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import (
     ApplicationPlanConflict,
     ApplicationRevisionConflict,
@@ -122,6 +127,7 @@ def _release(
     permissions: tuple[str, ...] = ("workspace.read", "workspace.write"),
     with_worker: bool = False,
     with_shared_dependency: bool = False,
+    scenario_id: str = "recipes",
 ) -> ApplicationRelease:
     source = ArtifactSourceRef(
         forge="github",
@@ -131,7 +137,7 @@ def _release(
     )
     package = ArtifactPackageRef(
         kind="scenario",
-        artifact_id="recipes",
+        artifact_id=scenario_id,
         version=version,
         digest=package_digest,
         manifest_digest=DIGEST_C,
@@ -251,7 +257,10 @@ def test_same_release_restoration_does_not_rebind_other_applications_or_read_unr
     _, _, installed = _admission_rejected_update(service)
     release = service.store.get_release('app_recipes', installed.installed_release_digest)
     monkeypatch.setattr(service, '_release_package_refs', lambda *_: pytest.fail('No provider release changed'))
-    assert service._shared_dependency_rebindings('app_recipes', release, service._release_components(release)) == ()
+    review = service.plan_operation('app_recipes', 'update', release_digest=release.release_digest,
+        expected_revision=installed.revision, actor_ref='user:owner', subnet_ref='subnet:sn_home',
+        capability='applications.plan', idempotency_key='same-release-restore')
+    assert review.plan['shared_dependency_rebindings'] == []
 
 
 def test_historical_snapshot_error_with_retained_admission_rejection_can_reconcile(service):
@@ -467,7 +476,7 @@ def test_catalog_failure_tracks_the_selected_release(service, monkeypatch, same_
     from adaos.services.applications.conditions import application_condition_projection
 
     monkeypatch.setattr(service, '_runtime_admission',
-        lambda *_: {'admission': 'admitted', 'reason': 'TrialActive'})
+        lambda *_, **__: {'admission': 'admitted', 'reason': 'TrialActive'})
     old = service.register_release(_release())
     newer = service.register_release(_release(version='1.1.0', package_digest=DIGEST_B))
     operation = service.plan_operation('app_recipes', 'install', release_digest=old.release_digest,
@@ -727,8 +736,92 @@ def test_component_placement_changes_are_reviewed_and_revision_guarded(
     ]
 
 
+@pytest.mark.parametrize(
+    ("kind", "reviewed_address"),
+    (("install", "target"), ("update", "target"), ("update", "installed")),
+)
+@pytest.mark.parametrize("change", ("missing", "profile", "roles"))
+def test_install_and_update_recheck_exact_access_declarations_before_effects(
+    service, monkeypatch, kind, reviewed_address, change,
+):
+    def review(release, operation, revision):
+        return service.plan_operation(
+            "app_recipes", operation, release_digest=release.release_digest, expected_revision=revision,
+            actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+            idempotency_key=f"access-declarations-{operation}",
+        )
+
+    if kind == "update":
+        base = service.register_release(_release())
+        assert _apply_reviewed(service, review(base, "install", 0)).status == "succeeded"
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    operation = review(target, kind, int(kind == "update"))
+    grants = service.store.list_application_access_grants("app_recipes")
+    installations = service.store.list_installations()
+    reviewed = base if reviewed_address == "installed" else target
+    path = service.store._release_path(reviewed.application_id, reviewed.release_digest)
+    if change == "missing":
+        path.unlink()
+    else:
+        if change == "profile":
+            profile = reviewed.permission_profile.to_dict()
+            profile["required"][0]["purpose"] = "A different purpose for the same declared permission"
+            changed = replace(reviewed, permission_profile=profile)
+        else:
+            changed = replace(reviewed, application_roles=(
+                {"id": "reader", "title": "Reader", "assignable_to": ["owner"], "grants": ["app.view"]},
+            ))
+        assert changed.release_digest == reviewed.release_digest
+        path.write_text(json.dumps(changed.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(service, "executor", lambda _plan: pytest.fail("an invalid reviewed release reached the executor"))
+    blocked = _apply_reviewed(service, operation)
+    reason = "application_release_access_unavailable" if change == "missing" else "application_permission_review_changed"
+    assert blocked.status == "failed" and blocked.recovery_reason == reason
+    assert blocked.result["effects_started"] is False
+    assert service.store.get_operation(operation.operation_id) == blocked
+    assert service.store.list_application_access_grants("app_recipes") == grants
+    assert service.store.list_installations() == installations
+
+
+@pytest.mark.parametrize("kind", ("install", "update"))
+def test_older_review_accepts_declarations_bound_to_the_project_release(service, monkeypatch, kind):
+    if kind == "update":
+        original = service.register_release(_release())
+        initial = service.plan_operation(
+            original.application_id, "install", release_digest=original.release_digest, expected_revision=0,
+            actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+            idempotency_key="legacy-review-initial-install",
+        )
+        assert _apply_reviewed(service, initial).status == "succeeded"
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    permission_review = service._permission_review
+
+    def legacy_review(release, **options):
+        value = permission_review(release, **options)
+        value.pop("role_model_digest")
+        value.pop("previous", None)
+        return value
+
+    monkeypatch.setattr(service, "_permission_review", legacy_review)
+    reviewed = service.plan_operation(
+        target.application_id, kind, release_digest=target.release_digest, expected_revision=int(kind == "update"),
+        actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+        idempotency_key=f"legacy-{kind}-review-declarations",
+    )
+    if kind == "update":
+        service.executor = lambda _plan: {
+            "ok": True,
+            "status": "succeeded",
+            "snapshot_receipt": {"snapshot_ref": "snapshot:older-review:1",
+                                 "source_release_digest": original.release_digest,
+                                 "consistency_boundary": "artifact_activation_transaction"},
+        }
+    assert _apply_reviewed(service, reviewed).status == "succeeded"
+    assert service.store.get_installation(target.application_id).installed_release_digest == target.release_digest
+
+
 def test_update_permission_review_requires_only_added_or_elevated_permissions(
-    service: ApplicationService,
+    service: ApplicationService, monkeypatch,
 ) -> None:
     first = service.register_release(_release())
     install = service.plan_operation(
@@ -760,6 +853,15 @@ def test_update_permission_review_requires_only_added_or_elevated_permissions(
         )
     )
 
+    full_reads = []
+    get_release = service.store.get_release
+
+    def observe_full_release(application_id, release_digest):
+        full_reads.append(release_digest)
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(service.store, "get_release", observe_full_release)
+
     unchanged_plan = service.plan_operation(
         "app_recipes",
         "update",
@@ -785,6 +887,65 @@ def test_update_permission_review_requires_only_added_or_elevated_permissions(
     assert expanded_plan.plan["permission_review"]["approval_permissions"] == [
         "network.fetch"
     ]
+    assert unchanged_plan.plan["source_version"] == expanded_plan.plan["source_version"] == first.project_release.version
+    assert first.release_digest not in full_reads
+
+
+def test_update_permission_review_agrees_with_access_management_on_role_changes(service):
+    from adaos.services.applications.access import ApplicationAccessService
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+
+    baseline = _release()
+    declarations = (
+        {"id": "owner", "title": "Owner", "grants": ["recipes.read"],
+         "assignable_to": ["owner"], "default_for": {"owner": "owner"}},
+        {"id": "editor", "title": "Editor", "grants": ["recipes.read"], "assignable_to": ["member"]},
+    )
+    roles = normalize_application_roles(declarations, known_permissions=baseline.permission_profile.flat_permissions)
+    base = service.register_release(replace(baseline, application_roles=roles))
+    actor = {"actor_ref": "user:owner", "subnet_ref": "subnet:sn_home"}
+    install = service.plan_operation(base.application_id, "install", release_digest=base.release_digest,
+        expected_revision=0, capability="applications.plan", idempotency_key="install-role-base", **actor)
+    service.apply_operation(install.operation_id, plan_digest=install.plan_digest,
+        idempotency_key=install.idempotency_key, capability="applications.apply", **actor)
+
+    expanded_roles = normalize_application_roles((declarations[0], {
+        **declarations[1], "grants": ["recipes.read", "recipes.edit"],
+    }), known_permissions=baseline.permission_profile.flat_permissions)
+    expanded = service.register_release(replace(_release(version="1.1.0", package_digest=DIGEST_B),
+                                                application_roles=expanded_roles))
+    owner_roles = tuple(role for role in roles if role.role_id == "owner")
+    removed = service.register_release(replace(_release(version="1.2.0", package_digest=DIGEST_C), application_roles=owner_roles))
+    assert base.permission_profile.digest == expanded.permission_profile.digest == removed.permission_profile.digest
+    access = ApplicationAccessManagementService(service)
+
+    def review(release, identity):
+        result = service.plan_operation(base.application_id, "update", release_digest=release.release_digest,
+            expected_revision=1, capability="applications.plan", idempotency_key=identity, **actor)
+        registry_review = access.update_review(base.application_id, old_release_digest=base.release_digest,
+                                               new_release_digest=release.release_digest)
+        assert result.plan["permission_review"]["approval_required"] == registry_review["review_required"]
+        assert result.plan["permission_review"]["approval_permissions"] == []
+        return result
+
+    expanded_review = review(expanded, "expand-role")
+    assert expanded_review.plan["permission_review"]["diff"]["role_changes"]["elevated"] == ["editor"]
+    before_assignment = review(removed, "remove-unused-role")
+    assert before_assignment.plan["permission_review"]["approval_required"] is False
+
+    grant = ApplicationAccessService(service).grant_access(base.application_id, release_digest=base.release_digest,
+        subject_ref="user:member", application_roles=("editor",), permission_ceiling=("workspace.read",),
+        issuer_ref=actor["actor_ref"], idempotency_key="editor-assignment", constraints={"platform_role": "member"})
+    blocked = service.apply_operation(before_assignment.operation_id, plan_digest=before_assignment.plan_digest,
+        idempotency_key=before_assignment.idempotency_key, capability="applications.apply", **actor)
+    assert blocked.status == "failed" and blocked.recovery_reason == "application_role_review_changed"
+    assert blocked.result["effects_started"] is False
+    assert service.store.get_installation(base.application_id).installed_release_digest == base.release_digest
+    assert service.store.get_application_access_grant(grant.grant_id) == grant
+
+    after_assignment = review(removed, "remove-assigned-role").plan["permission_review"]
+    assert after_assignment["diff"]["role_changes"]["remap_required"] == ["editor"]
+    assert after_assignment["diff"]["role_changes"]["affected_users"] == {}
 
 
 def test_local_builder_beta_updates_display_flag_without_joining_public_testing(
@@ -1703,10 +1864,56 @@ def test_reviewed_install_materializes_exact_approved_access_for_user(
     assert system_result["grant"]["permission_ceiling"] == ["workspace.read"]
 
 
+def test_local_automation_install_access_uses_owner_and_respects_revocation(tmp_path):
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.applications.access import ApplicationAccessService
+
+    service = ApplicationService(ApplicationStore(tmp_path))
+    service.register(_application())
+    profile = ApplicationPermissionProfile.from_mapping({
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [{"id": "workspace.read", "purpose": "Display the current data"}],
+        "optional": [{"id": "workspace.write", "purpose": "Edit data"},
+                     {"id": "workspace.inspect", "purpose": "Inspect data", "approval_policy": "explicit"}],
+    })
+    def reviewed_release(version):
+        candidate = _release(version=version)
+        project = replace(candidate.project_release, permissions=profile.flat_permissions, release_digest=None).seal()
+        return service.register_release(replace(candidate, project_release=project, permission_profile=profile))
+
+    first = reviewed_release("1.0.0")
+    updated = reviewed_release("2.0.0")
+    actor = "mcp_access_token:reviewer"
+    local = SimpleNamespace(settings=SimpleNamespace(owner_id="desktop-owner", subnet_id="sn_home"),
+                            paths=SimpleNamespace(state_dir=lambda: tmp_path))
+
+    with use_ctx(local):
+        installed = service.ensure_install_access(first.application_id, release_digest=first.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor, reviewed_permissions=profile.flat_permissions)
+        assert installed["permissions"] == ["workspace.read"]
+        assert installed["grant"]["subject_ref"] == "user:desktop-owner"
+        assert installed["grant"]["issuer_ref"] == actor
+        prior = service.ensure_install_access(updated.application_id, release_digest=updated.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor)
+        assert prior["grant"] == installed["grant"] and prior["created"] is False
+
+        grant = installed["grant"]
+        revoked = ApplicationAccessService(service).revoke_access(grant["grant_id"],
+            issuer_ref="user:desktop-owner", expected_revision=grant["revision"])
+        again = service.ensure_install_access(updated.application_id, release_digest=updated.release_digest,
+            subnet_ref="subnet:sn_home", issuer_ref=actor)
+        assert again["status"] == "review_required"
+        assert service.store.list_application_access_grants(first.application_id) == (revoked,)
+
+
 def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
-    service: ApplicationService,
+    service: ApplicationService, monkeypatch,
 ) -> None:
     publisher_release = service.register_release(_release(with_shared_dependency=True))
+    navigation = ApplicationRegistryProjection(service.store.state_dir).navigation
+    navigation.rebuild(service.store)
+    monkeypatch.setattr(service.store, "list_installations",
+                        lambda: pytest.fail("a prepared install plan must address its component owners"))
     publisher_plan = service.plan_operation(
         "app_recipes",
         "install",
@@ -1765,9 +1972,21 @@ def test_install_plans_exact_shared_dependencies_and_reuses_active_reference(
     assert consumer_dependency["materialization"] == "reuse"
     assert consumer_dependency["reused_from_application_ids"] == ["app_recipes"]
 
+    remove_provider = service.plan_operation("app_recipes", "remove", actor_ref="user:owner",
+        subnet_ref="subnet:sn_home", capability="applications.plan", idempotency_key="retire-shared-provider",
+        expected_revision=1)
+    service.executor = lambda _plan: {"ok": True, "status": "removed"}
+    assert _apply_reviewed(service, remove_provider).status == "succeeded"
+    service.executor = lambda _plan: pytest.fail("a removed provider cannot be reused")
+    blocked = _apply_reviewed(service, consumer_plan)
+    assert blocked.status == "failed"
+    assert blocked.recovery_reason == "component_reuse_review_changed"
+    assert blocked.result["effects_started"] is False
+    assert [item["component_ref"] for item in blocked.result["components"]] == ["skill:shared-mail-provider"]
+
 
 def test_provider_update_rebinds_compatible_shared_project_consumers(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     service = ApplicationService(
         ApplicationStore(tmp_path),
@@ -1947,6 +2166,10 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
     )
 
     provider_v11 = service.register_release(provider_release("1.1.0", DIGEST_B))
+    navigation = ApplicationRegistryProjection(service.store.state_dir).navigation
+    navigation.rebuild(service.store)
+    monkeypatch.setattr(service.store, "list_installations",
+                        lambda: pytest.fail("a prepared update plan must address its component owners"))
     update = service.plan_operation(
         "provider_app",
         "update",
@@ -2002,6 +2225,11 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
     assert applied.result["shared_dependency_rebindings"][0]["application_id"] == (
         "consumer_app"
     )
+    changes = navigation.catalog_changes(after=0, limit=10)
+    assert [(item.application_id, item.kind) for item in changes.changes] == [
+        ("consumer_app", "upsert"), ("provider_app", "upsert"),
+    ]
+    assert navigation.diagnostics()["pending_intents"] == 0
 
     provider_v12 = service.register_release(provider_release("1.2.0", DIGEST_D))
     second_update = service.plan_operation(
@@ -2076,6 +2304,20 @@ def test_provider_update_rebinds_compatible_shared_project_consumers(
             "reason": "side_by_side_component_versions_not_supported",
         }
     ]
+
+    provider_v13 = service.register_release(provider_release("1.3.0", DIGEST_C))
+    stale = service.plan_operation("provider_app", "update", actor_ref="user:owner", subnet_ref="subnet:sn_home",
+        capability="applications.plan", idempotency_key="update-provider-v13", expected_revision=3,
+        release_digest=provider_v13.release_digest)
+    assert stale.plan["shared_dependency_rebindings"][0]["expected_consumer_revision"] == 3
+    service.store.save_installation(replace(rebound_again, revision=4), expected_revision=3)
+    service.executor = lambda _plan: pytest.fail("a changed consumer must not dispatch the provider update")
+    result = _apply_reviewed(service, stale)
+    assert result.status == "failed"
+    assert result.recovery_reason == "shared_dependency_rebinding_review_changed"
+    assert result.result["effects_started"] is False
+    assert result.result["consumer_application_ids"] == ["consumer_app"]
+    assert service.store.get_installation("provider_app").installed_release_digest == provider_v12.release_digest
 
 
 def test_provider_update_rebinds_compatible_direct_component_consumers(
@@ -2672,6 +2914,218 @@ def test_shared_component_conflict_is_reported_before_apply(tmp_path: Path) -> N
             subnet_ref="subnet:sn_home",
             capability="applications.apply",
         )
+
+
+def test_install_rechecks_component_conflicts_after_review(service, monkeypatch):
+    from adaos.sdk import applications as sdk
+
+    service.register(_application("app_other", "other"))
+    first = service.register_release(_release())
+    conflicting = service.register_release(
+        _release(application_id="app_other", project_id="other", package_digest=DIGEST_B)
+    )
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    stale = service.plan_operation("app_other", "install", release_digest=conflicting.release_digest,
+        expected_revision=0, idempotency_key="reviewed-before-conflict", **authority)
+    assert stale.plan["can_apply"]
+    current = service.plan_operation("app_recipes", "install", release_digest=first.release_digest,
+        expected_revision=0, idempotency_key="competing-owner", **authority)
+    assert _apply_reviewed(service, current).status == "succeeded"
+
+    dispatched = []
+
+    def execute(plan):
+        dispatched.append(plan["application_id"])
+        return {"ok": True, "status": "succeeded"}
+
+    service.executor = execute
+    result = _apply_reviewed(service, stale)
+
+    assert result.status == "failed"
+    assert result.recovery_reason == "component_conflicts_review_changed"
+    assert result.result["effects_started"] is False
+    assert result.result["conflicts"] == [{
+        "component_ref": "scenario:recipes", "requested_digest": DIGEST_B,
+        "active_digest": DIGEST_A, "active_application_id": "app_recipes",
+        "reason": "side_by_side_component_versions_not_supported",
+    }]
+    assert dispatched == []
+    with pytest.raises(FileNotFoundError):
+        service.store.get_installation("app_other")
+    assert service.store.list_application_access_grants("app_other") == ()
+    monkeypatch.setattr(sdk, "_service", lambda: service)
+    explained = sdk.explain_plan(result.operation_id)
+    assert explained["conflicts"] == []
+    assert explained["current_blocker"]["code"] == result.recovery_reason
+    assert explained["current_blocker"]["conflicts"] == result.result["conflicts"]
+    retained = sdk.get_operation(result.operation_id)
+    assert retained["task"]["error"] == explained["current_blocker"]["message"]
+    assert retained["task"]["status"] == "failed"
+
+
+@pytest.mark.parametrize("recovery", ["none", "interrupted_preflight", "interrupted_abort"])
+def test_remove_refuses_to_delete_a_package_acquired_by_another_application_after_review(service, monkeypatch, recovery):
+    from adaos.services.applications import aggregate_removal
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+
+    service.register(_application("app_other", "other"))
+    provider = service.register_release(_release(with_shared_dependency=True))
+    consumer = service.register_release(_release(application_id="app_other", project_id="other", with_shared_dependency=True))
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    install = service.plan_operation("app_recipes", "install", release_digest=provider.release_digest,
+        expected_revision=0, idempotency_key="install-original-provider", **authority)
+    assert _apply_reviewed(service, install).status == "succeeded"
+    stale = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="reviewed-last-owner", **authority)
+    assert all(item["remove_package"] for item in stale.plan["removal"]["components"])
+    if recovery != "none":
+        def preflight_interrupted(*_):
+            raise RuntimeChannelConflict("interrupted before removing packages")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(aggregate_removal, "assert_idle_jobs", preflight_interrupted)
+            with pytest.raises(RuntimeChannelConflict, match="interrupted before removing packages"):
+                _apply_reviewed(service, stale)
+        stale = service.store.get_operation(stale.operation_id)
+        assert stale.status == "unknown"
+        channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+        assert channel.pending_transitions()
+    attach = service.plan_operation("app_other", "install", release_digest=consumer.release_digest,
+        expected_revision=0, idempotency_key="attach-new-consumer", **authority)
+    assert _apply_reviewed(service, attach).status == "succeeded"
+    consumer_before = service.store.get_installation("app_other")
+
+    dispatched = []
+
+    def execute(plan):
+        dispatched.append(plan["removal"])
+        return {"ok": True, "status": "removed"}
+
+    service.executor = execute
+    if recovery == "interrupted_abort":
+        def lose_status(*_args, **_kwargs):
+            raise RuntimeError("failed status was interrupted after the verified abort")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "_reject_review_change", lose_status)
+            with service.component_effect_lease(stale), pytest.raises(RuntimeError, match="after the verified abort"):
+                aggregate_removal.apply_reviewed_removal(service, stale, recover=True)
+        assert not channel.pending_transitions()
+        assert service.store.get_operation(stale.operation_id) == stale
+    if recovery != "none":
+        with service.component_effect_lease(stale):
+            blocked = aggregate_removal.apply_reviewed_removal(service, stale, recover=True)
+        assert not channel.pending_transitions()
+    else:
+        blocked = _apply_reviewed(service, stale)
+    assert blocked.status == "failed"
+    assert blocked.recovery_reason == "component_removal_review_changed"
+    assert blocked.result["effects_started"] is False
+    if recovery == "interrupted_abort":
+        assert blocked.result["component_count"] == 2
+        assert blocked.result["blocker_digest"].startswith("sha256:")
+    else:
+        assert all(item["retained_by_applications"] == ["app_other"] for item in blocked.result["components"])
+    assert dispatched == []
+    assert service.store.get_installation("app_recipes").status == "active"
+    assert service.store.get_installation("app_other") == consumer_before
+
+    retained = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="review-with-shared-consumers", **authority)
+    assert _apply_reviewed(service, retained).status == "succeeded"
+    assert all(not item["remove_package"] for item in dispatched[0]["components"])
+    assert service.store.get_installation("app_other") == consumer_before
+
+
+def test_remove_recovers_workspace_retirement_without_redelivering_removal(service, monkeypatch):
+    from adaos.services.applications.aggregate_removal import apply_reviewed_removal
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    authority = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan")
+    release = service.register_release(_release())
+    install = service.plan_operation("app_recipes", "install", release_digest=release.release_digest,
+        expected_revision=0, idempotency_key="retirement-install", **authority)
+    assert _apply_reviewed(service, install).status == "succeeded"
+    planned = service.plan_operation("app_recipes", "remove", expected_revision=1,
+        idempotency_key="retirement-remove", **authority)
+    dispatched, workspace = [], []
+
+    def remove(plan):
+        dispatched.append(plan["idempotency_key"])
+        return {"ok": True, "status": "removed"}
+
+    def retire(plan, installed):
+        assert plan["legacy_project_id"] == "recipes" and installed.installed_release_digest == release.release_digest
+        status = "slot_absent" if workspace else "retired"
+        workspace.append(status)
+        return {"status": status, "workspace_lock_revision": 2}
+
+    remove.retire_workspace_release = retire
+    service.executor = remove
+    with monkeypatch.context() as guard:
+        def lose_installation_write(*args, **kwargs):
+            raise OSError("interrupted after Workspace retirement")
+
+        guard.setattr(service.store, "save_installation", lose_installation_write)
+        with pytest.raises(OSError, match="interrupted after Workspace retirement"):
+            _apply_reviewed(service, planned)
+    interrupted = service.store.get_operation(planned.operation_id)
+    assert interrupted.status == "unknown"
+    assert interrupted.result["removal_executor_receipt"]["status"] == "removed"
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    assert channel.pending_transitions()
+
+    with service.component_effect_lease(interrupted):
+        recovered = apply_reviewed_removal(service, interrupted, recover=True)
+    assert recovered.status == "succeeded"
+    assert recovered.result["workspace_retirement"] == {"status": "slot_absent", "workspace_lock_revision": 2}
+    assert recovered.result["installation"]["status"] == "removed"
+    assert not channel.pending_transitions()
+    assert dispatched == [planned.idempotency_key]
+    assert workspace == ["retired", "slot_absent"]
+
+
+def test_overlapping_operations_recheck_after_the_first_effect_and_disjoint_work_can_continue(service):
+    service.register(_application("app_other", "other"))
+    service.register(replace(_application("app_unrelated", "unrelated"),
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:unrelated"},)))
+    releases = [
+        service.register_release(_release()),
+        service.register_release(_release(application_id="app_other", project_id="other", package_digest=DIGEST_B)),
+        service.register_release(_release(application_id="app_unrelated", project_id="unrelated", scenario_id="unrelated")),
+    ]
+    ApplicationRegistryProjection(service.store.state_dir).navigation.rebuild(service.store)
+    plans = [service.plan_operation(edition.application_id, "install", release_digest=edition.release_digest,
+        expected_revision=0, idempotency_key=f"parallel-{edition.application_id}", actor_ref="user:owner",
+        subnet_ref="subnet:sn_home", capability="applications.plan") for edition in releases]
+    assert all(plan.plan["can_apply"] for plan in plans)
+
+    provider_dispatched, release_provider, overlapping_dispatched = Event(), Event(), Event()
+
+    def execute(plan):
+        if plan["application_id"] == "app_recipes":
+            provider_dispatched.set()
+            assert release_provider.wait(timeout=15), "test did not release the provider effect"
+        if plan["application_id"] == "app_other":
+            overlapping_dispatched.set()
+        return {"ok": True, "status": "succeeded"}
+
+    service.executor = execute
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = pool.submit(_apply_reviewed, service, plans[0])
+        try:
+            assert provider_dispatched.wait(timeout=10)
+            overlapping = pool.submit(_apply_reviewed, service, plans[1])
+            disjoint = pool.submit(_apply_reviewed, service, plans[2])
+            assert disjoint.result(timeout=10).status == "succeeded"
+            assert not overlapping_dispatched.is_set()
+        finally:
+            release_provider.set()
+        assert first.result(timeout=10).status == "succeeded"
+        assert overlapping.result(timeout=10).recovery_reason == "component_conflicts_review_changed"
+    assert not overlapping_dispatched.is_set()
 
 
 def test_apply_accepts_reviewed_operation_identity_from_existing_clients(
@@ -3482,9 +3936,11 @@ def test_legacy_scenario_admission_keeps_compatibility_runtime(
         service.store.get_runtime_selection("desktop", "app_recipes")
 
 
+@pytest.mark.parametrize("placement_state", ["desktop", "other_room", "unplaced"])
 def test_native_cbs_update_advances_reviewed_stable_runtime(
-    service: ApplicationService,
+    service: ApplicationService, placement_state: str,
 ) -> None:
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     first = service.register_release(_release())
     second = service.register_release(
         _release(version="1.1.0", package_digest=DIGEST_B)
@@ -3518,6 +3974,17 @@ def test_native_cbs_update_advances_reviewed_stable_runtime(
         idempotency_key="native-install-before-update",
     )
     assert _apply_reviewed(service, install).status == "succeeded"
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    current = channel.read_snapshot()
+    if placement_state == "other_room":
+        channel.select(current.selected_edition.place("office"), expected_revision=0, join_existing=True,
+                       expected_edition_revision=current.edition_revision)
+        current = channel.read_snapshot()
+        assert channel.detach_redundant_placement(current.placement("desktop"),
+            expected_channel=current.review_payload()) == "detached"
+    elif placement_state == "unplaced":
+        assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    reviewed = channel.read_snapshot()
     update = service.plan_operation(
         "app_recipes",
         "update",
@@ -3528,13 +3995,121 @@ def test_native_cbs_update_advances_reviewed_stable_runtime(
         capability="applications.plan",
         idempotency_key="native-update",
     )
+    assert update.plan["expected_channel"] == reviewed.review_payload()
+    assert update.plan["runtime_target"]["kind"] == "edition"
+    assert update.plan["runtime_target"]["webspace_id"] is None
 
     applied = _apply_reviewed(service, update)
 
     assert applied.status == "succeeded"
-    selection = service.store.get_runtime_selection("desktop", "app_recipes")
-    assert selection.release_digest == second.release_digest
-    assert selection.revision == 2
+    after = channel.read_snapshot()
+    assert after.selected_edition.release_digest == second.release_digest
+    assert after.edition_revision == reviewed.edition_revision + 1
+    assert {s.webspace_id for s in after.placements} == {s.webspace_id for s in reviewed.placements}
+    assert after.placements_revision == reviewed.placements_revision + bool(reviewed.placements)
+    assert all(s.release_digest == second.release_digest and
+               s.revision == reviewed.placement(s.webspace_id).revision + 1 for s in after.placements)
+    assert applied.result["native_cbs_activation"]["selected_edition"] == after.selected_edition.to_dict()
+
+
+def test_unplaced_beta_blocks_workspace_upgrade_but_retains_reviewed_baseline_restore(service):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    first = service.register_release(_release())
+    beta = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    service.store.save_installation(ApplicationInstallation(
+        installation_id="installation:app_recipes", application_id="app_recipes",
+        installed_release_digest=first.release_digest, component_refs=({"component_ref": "scenario:recipes",
+            "package_digest": DIGEST_A, "lifecycle": "bound"},), status="active", data_policy="retain",
+        revision=1), expected_revision=0)
+    common = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home")
+    service.select_runtime(webspace_id="desktop", application_id="app_recipes", source="local_trial",
+        release_digest=beta.release_digest, runtime_root_ref="trial:candidate", expected_revision=0,
+        capability="applications.apply", **common)
+    channel = ApplicationRuntimeChannel(service.store.state_dir, "app_recipes")
+    selected = channel.read_snapshot()
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    with pytest.raises(ApplicationServiceError, match="reviewed lifecycle"):
+        service.plan_operation("app_recipes", "update", release_digest=beta.release_digest, expected_revision=1,
+            capability="applications.plan", idempotency_key="no-implicit-beta-replacement", **common)
+    restore = service.plan_operation("app_recipes", "update", release_digest=first.release_digest, expected_revision=1,
+        capability="applications.plan", idempotency_key="restore-baseline-retain-beta", **common)
+    assert restore.plan["runtime_target"]["kind"] == "preserve_edition"
+    assert restore.plan["expected_channel"] == cut.review_payload()
+    service.executor = lambda _: {"ok": True, "status": "succeeded",
+        "cbs_admission": _native_admission("app_recipes", first.release_digest),
+        "snapshot_receipt": {"snapshot_ref": "snapshot:restore-baseline",
+            "source_release_digest": first.release_digest, "consistency_boundary": "artifact_activation_transaction"}}
+    applied = _apply_reviewed(service, restore)
+    assert applied.status == "succeeded"
+    assert applied.result["native_cbs_activation"]["status"] == "selected_edition_preserved"
+    assert channel.read_snapshot() == cut
+
+
+def test_aggregate_removal_checks_unplaced_trial_jobs_before_retiring_edition(service, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications import aggregate_removal
+    stable = service.register_release(_release())
+    beta = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    app_id = "app_recipes"
+    service.store.save_installation(ApplicationInstallation(installation_id=f"installation:{app_id}",
+        application_id=app_id, installed_release_digest=stable.release_digest,
+        component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_A, "lifecycle": "bound"},),
+        status="active", data_policy="retain", revision=1), expected_revision=0)
+    common = dict(actor_ref="user:owner", subnet_ref="subnet:sn_home")
+    service.select_runtime(webspace_id="desktop", application_id=app_id, source="local_trial",
+        release_digest=beta.release_digest, runtime_root_ref="trial:candidate", expected_revision=0,
+        capability="applications.apply", **common)
+    channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
+    selected = channel.read_snapshot()
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    reviewed = service.plan_operation(app_id, "remove", expected_revision=1, data_policy="retain",
+        capability="applications.plan", idempotency_key="unplaced-aggregate-removal", **common)
+    assert reviewed.plan["expected_runtime_selections"] == []
+    assert reviewed.plan["expected_channel"] == cut.review_payload()
+    observed = []
+    monkeypatch.setattr(aggregate_removal, "assert_idle_jobs", lambda state, app, root: observed.append(root) or {})
+    def execute(_plan):
+        assert len(observed) == 2
+        assert observed[1].name == "candidate"
+        assert channel.pending_transitions()
+        return {"ok": True, "status": "removed"}
+    service.executor = execute
+    removed = _apply_reviewed(service, reviewed)
+    assert removed.status == "succeeded"
+    after = channel.read_snapshot()
+    assert after.selected_edition is None and after.placements == ()
+    assert after.edition_revision == cut.edition_revision + 1
+    assert service.store.get_installation(app_id).status == "removed"
+
+
+def test_auto_reconciliation_uses_unplaced_installed_edition_without_placement_scan(service, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.auto_update import ApplicationAutoUpdateService
+    old = service.register_release(_release())
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
+    app_id = "app_recipes"
+    service.store.save_installation(ApplicationInstallation(installation_id=f"installation:{app_id}",
+        application_id=app_id, installed_release_digest=target.release_digest,
+        component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_B, "lifecycle": "bound"},),
+        status="active", data_policy="retain", revision=1), expected_revision=0)
+    service.select_runtime(webspace_id="desktop", application_id=app_id, source="stable_installation",
+        release_digest=old.release_digest, runtime_root_ref="workspace", expected_revision=0,
+        actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.apply")
+    channel = ApplicationRuntimeChannel(service.store.state_dir, app_id)
+    selected = channel.read_snapshot()
+    assert channel.detach_placement(selected.placements[0], expected_channel=selected.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    monkeypatch.setattr(service.store, "list_runtime_selections",
+        lambda: pytest.fail("Logical reconciliation must not scan placements"))
+    result = ApplicationAutoUpdateService(service.store.state_dir, service)._reconcile_stable_runtime(
+        application_id=app_id, project_id="recipes", release_digest=target.release_digest,
+        webspace_id="desktop", actor_ref="service:application-auto-update", subnet_ref="subnet:sn_home")
+    assert result["status"] == "reconciled" and result["selection_count"] == 0
+    after = channel.read_snapshot()
+    assert after.selected_edition.release_digest == target.release_digest and after.placements == ()
+    assert after.edition_revision == cut.edition_revision + 1
 
 
 def test_release_notes_read_existing_publication_journal_without_drafts(service):
@@ -3593,7 +4168,8 @@ def test_legacy_local_workspace_update_advances_only_exact_reviewed_runtime(serv
     receipt = {"status": "completed", "release_digest": second.release_digest, "workspace_lock": lock.to_dict()}
     if receipt_kind == "incomplete": receipt["status"] = "preparing"
     if receipt_kind == "wrong_release": receipt["release_digest"] = first.release_digest
-    service.executor = lambda _plan: {"ok": True, "status": "succeeded", "workspace_activation": receipt,
+    calls = []
+    service.executor = lambda _plan: calls.append(_plan["kind"]) or {"ok": True, "status": "succeeded", "workspace_activation": receipt,
         "snapshot_receipt": {"snapshot_ref": "snapshot:legacy-update", "source_release_digest": first.release_digest,
                              "consistency_boundary": "artifact_activation_transaction"}}
     planned = service.plan_operation("app_recipes", "update", release_digest=second.release_digest,
@@ -3604,7 +4180,11 @@ def test_legacy_local_workspace_update_advances_only_exact_reviewed_runtime(serv
             release_digest=first.release_digest, runtime_root_ref="trial:new-selection", expected_revision=1,
             actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.apply")
     applied = _apply_reviewed(service, planned)
-    assert applied.status == ("succeeded" if receipt_kind == "exact" else "unknown")
+    assert applied.status == ("succeeded" if receipt_kind == "exact" else
+                              "failed" if receipt_kind == "changed_runtime" else "unknown")
+    if receipt_kind == "changed_runtime":
+        assert not calls
+        assert applied.result["effects_started"] is False
     selected = service.store.get_runtime_selection("desktop", "app_recipes")
     assert selected.release_digest == (second.release_digest if receipt_kind == "exact" else first.release_digest)
 
@@ -3644,9 +4224,9 @@ def test_native_cbs_activation_fails_closed_when_runtime_changed_after_review(
 
     applied = _apply_reviewed(service, planned)
 
-    assert applied.status == "unknown"
-    assert applied.recovery_reason is not None
-    assert applied.recovery_reason.startswith("native_cbs_runtime_activation_failed:")
+    assert applied.status == "failed"
+    assert applied.recovery_reason == "runtime_channel_review_changed"
+    assert applied.result["effects_started"] is False
     assert (
         service.store.get_runtime_selection("desktop", "app_recipes").source
         == "local_trial"

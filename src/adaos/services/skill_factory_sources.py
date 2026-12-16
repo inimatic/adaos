@@ -486,6 +486,30 @@ def verify_source_snapshot(
     return dict(stored)
 
 
+def read_source_snapshot_files(
+    *, state_dir: Path, reference: Mapping[str, Any], paths: Iterable[str],
+) -> dict[str, bytes]:
+    """Read exact retained input files, not the mutable Worker candidate."""
+    manifest = verify_source_snapshot(state_dir=state_dir, reference=reference)
+    root = _snapshot_root(Path(state_dir)) / str(manifest["snapshot_id"])
+    requested = {_safe_relative(path) for path in paths}
+    admitted = []
+    for row in manifest.get("artifacts") or []:
+        prefix = _safe_relative(row["path"])
+        for relative in requested:
+            if relative.startswith(prefix + "/") and not _ignored(
+                PurePosixPath(relative[len(prefix) + 1:]),
+                excluded_dirs=source_projection_excluded_dirs(row),
+            ):
+                admitted.append(relative)
+    archive_descriptor = manifest.get("archive")
+    if isinstance(archive_descriptor, Mapping):
+        entries = _read_snapshot_archive(root, archive_descriptor)
+        return {relative: entries[relative] for relative in admitted if relative in entries}
+    return {relative: (root / relative).read_bytes() for relative in admitted
+            if (root / relative).is_file()}
+
+
 def materialize_source_snapshot(
     *,
     state_dir: Path,
@@ -529,6 +553,7 @@ __all__ = [
     "SourceSnapshotError",
     "capture_source_snapshot",
     "materialize_source_snapshot",
+    "read_source_snapshot_files",
     "source_projection_excluded_dirs",
     "source_tree_digest",
     "verify_source_snapshot",

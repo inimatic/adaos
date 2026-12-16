@@ -28,6 +28,8 @@ def test_expiry_control_is_hidden_from_public_sdk_surface() -> None:
 def test_canonical_interaction_query_is_public() -> None:
     assert "get_pending_interaction" in pending_actions.__all__
     assert "get_pending_interaction" in data.__all__
+    assert "get_task_review_reference" in pending_actions.__all__
+    assert data.get_task_review_reference is pending_actions.get_task_review_reference
     assert "list_pending_interactions" in pending_actions.__all__
     assert "list_pending_interactions" in data.__all__
 
@@ -136,3 +138,18 @@ def test_canonical_projection_derives_acl_principal_from_verified_ingress(monkey
             },
         }
     ]
+
+
+def test_task_review_reference_reuses_exact_authorized_projection(monkeypatch):
+    from adaos.sdk.data import pending_actions
+
+    calls = []
+    monkeypatch.setattr(pending_actions, "get_pending_interaction", lambda identity: calls.append(identity) or {"projection":"authorized"})
+    monkeypatch.setattr("adaos.services.pending_action_projection.task_review_reference", lambda projection: {"address":projection})
+    assert pending_actions.get_task_review_reference("interaction.1") == {"address":{"projection":"authorized"}}
+    assert calls == ["interaction.1"]
+    def deny(_identity):
+        raise PermissionError("caller_access_denied")
+    monkeypatch.setattr(pending_actions, "get_pending_interaction", deny)
+    with pytest.raises(PermissionError, match="caller_access_denied"):
+        pending_actions.get_task_review_reference("interaction.1")

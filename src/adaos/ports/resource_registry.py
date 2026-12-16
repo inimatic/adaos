@@ -55,9 +55,11 @@ _REGISTRY_REASON_CODE = re.compile(REGISTRY_REASON_CODE_PATTERN)
 
 def describe_current_registry_profile(
     *, provider: str, resource_kind: str, capability: str,
-    collection: str, change_collection: str, snapshot_query: Mapping[str, Any],
+    collection: str, change_collection: str | None, snapshot_query: Mapping[str, Any] | None,
     explicit_subnet_scope: bool, cut_binding: str,
     covers: tuple[str, ...], excludes: tuple[str, ...],
+    supports_at_least: bool = True, filtered_visibility: bool = False,
+    maximum_observed_addresses: int | None = None, supports_query: bool = True,
 ) -> dict[str, Any]:
     """Describe an implemented local read profile, not a capability grant.
 
@@ -65,7 +67,12 @@ def describe_current_registry_profile(
     descriptive shape is projected into discovery; it neither creates a new
     reader nor claims that every RegistryReadPort supports these guarantees.
     """
-    return {
+    if ((change_collection is None) != (snapshot_query is None)
+            or change_collection is not None and (not change_collection.strip() or not supports_query)):
+        raise ValueError("a change profile requires its collection and snapshot query")
+    if filtered_visibility and (type(maximum_observed_addresses) is not int or maximum_observed_addresses < 1):
+        raise ValueError("a filtered observation profile requires an explicit owner-work bound")
+    profile = {
         "schema": "adaos.registry.read_profile.v1",
         "stability": "provisional",
         "provider": provider,
@@ -74,21 +81,27 @@ def describe_current_registry_profile(
         "scope_kind": "subnet",
         "authority_routing": "local_only",
         "explicit_subnet_scope": explicit_subnet_scope,
-        "read_modes": list(CURRENT_REGISTRY_READ_MODES),
+        "read_modes": list(CURRENT_REGISTRY_READ_MODES if supports_at_least else ("current", "exact")),
         "exact": "current_cut_only",
-        "at_least": "same_epoch_current_or_later",
+        "at_least": "same_epoch_current_or_later" if supports_at_least else "unsupported",
         "retained_snapshots": False,
         "cut_binding": cut_binding,
-        "page": {"collection_ref": collection, "maximum_items": MAX_REGISTRY_PAGE_ITEMS,
-                 "cursor": "current_cut_opaque"},
-        "changes": {"collection_ref": change_collection, "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS,
-                    "filtered": False, "semantics": "invalidation", "snapshot_query": dict(snapshot_query),
-                    "resume": "complete_snapshot_cut"},
+        "page": ({"collection_ref": collection, "maximum_items": MAX_REGISTRY_PAGE_ITEMS,
+                  "cursor": "current_cut_opaque"} if supports_query
+                 else {"collection_ref": collection, "supported": False, "reason_code": "registry_query_unsupported"}),
+        "changes": ({"collection_ref": change_collection, "maximum_items": MAX_REGISTRY_CHANGE_BATCH_ITEMS,
+                     "filtered": False, "semantics": "invalidation", "snapshot_query": dict(snapshot_query),
+                     "resume": "complete_snapshot_cut"} if change_collection is not None
+                    else {"supported": False, "reason_code": "registry_changes_unsupported"}),
         "cut_covers": list(covers),
         "cut_excludes": list(excludes),
         "policy": "verified_ingress_and_current_scope_recheck",
         "entitlement": False,
     }
+    if filtered_visibility:
+        profile.update(visibility="filtered_before_owner_read",
+                       maximum_observed_addresses=maximum_observed_addresses)
+    return profile
 
 
 def _valid_resource_revision(value: Any) -> bool:
@@ -129,12 +142,21 @@ class RegistryPolicyObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class RegistryCursorPosition:
+    """The offset, anchor and source digest verified by the ingress codec."""
+
+    offset: int
+    anchor: str
+    content_digest: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RegistryCursorCodec:
     """Opaque cursor operations owned by trusted ingress infrastructure."""
 
     encode: Callable[..., str]
     decode: Callable[..., int]
-    decode_position: Callable[..., Any] | None = None
+    decode_position: Callable[..., RegistryCursorPosition] | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.encode) or not callable(self.decode):
@@ -245,6 +267,9 @@ class RegistryPage(Generic[T_co]):
     # Optional display position for existing offset-based consumers. This
     # is not a continuation token, resource revision or authority witness.
     position: int | None = None
+    # A reader can track invalidations of a visible page before traversing
+    # the complete collection. A replica still needs its complete snapshot.
+    observation_cut: RegistryCut | None = None
 
     def __post_init__(self) -> None:
         if self.status not in (
@@ -280,6 +305,11 @@ class RegistryPage(Generic[T_co]):
             raise ValueError("page continuation requires a collection cut")
         if self.status == "ready" and self.cut is None:
             raise ValueError("ready registry page requires a collection cut")
+        if self.observation_cut is not None and (
+            self.status != "ready" or not isinstance(self.observation_cut, RegistryCut)
+            or self.cut is None or self.observation_cut.authority_ref != self.cut.authority_ref
+        ):
+            raise ValueError("registry page observation requires a ready cut from the same authority")
         if self.position is not None and (
             type(self.position) is not int or self.position < 0 or self.status not in ("ready", "stale", "partial")
         ):

@@ -1,0 +1,317 @@
+{
+  "schema": "adaos.builder.prototype_brief.v1",
+  "intent_ref": "intent:eef55c8f0fe33ea9e817710d",
+  "intent_digest": "sha256:eef55c8f0fe33ea9e817710d5315afdd96452bee207bf0c2b64d7f72f880cc03",
+  "problem": {
+    "state": "known",
+    "evidence": [
+      "intent.statement"
+    ],
+    "value": "Product Manager demonstration workspace.",
+    "confidence": 1.0
+  },
+  "outcome": {
+    "state": "unknown",
+    "evidence": []
+  },
+  "actors": {
+    "state": "unknown",
+    "evidence": []
+  },
+  "principal_jobs": [],
+  "residual_requirements": [
+    {
+      "id": "residual:01",
+      "statement": "Product Manager demonstration workspace",
+      "evidence": [
+        "intent.statement#char=0:39"
+      ],
+      "confidence": 1.0
+    }
+  ],
+  "exclusions": [],
+  "entities": {
+    "state": "unknown",
+    "evidence": []
+  },
+  "information_requirements": [],
+  "collection_requirements": [],
+  "operations": [],
+  "representative_states": {
+    "state": "unknown",
+    "evidence": []
+  },
+  "boundaries": {
+    "data_effects": {
+      "state": "known",
+      "evidence": [
+        "intent.authority.runtime_scope"
+      ],
+      "value": "prototype_only",
+      "confidence": 1.0
+    },
+    "external_effects": {
+      "state": "known",
+      "evidence": [
+        "intent.authority.external_effects"
+      ],
+      "value": "unknown",
+      "confidence": 1.0
+    },
+    "destructive_effects": {
+      "state": "known",
+      "evidence": [
+        "intent.authority.destructive_effects"
+      ],
+      "value": "unknown",
+      "confidence": 1.0
+    }
+  },
+  "constraints": {
+    "locale": {
+      "state": "known",
+      "evidence": [
+        "intent.locale"
+      ],
+      "value": "en",
+      "confidence": 1.0
+    },
+    "responsive": {
+      "state": "unknown",
+      "evidence": []
+    },
+    "accessibility": {
+      "state": "unknown",
+      "evidence": []
+    },
+    "content_volume": {
+      "state": "unknown",
+      "evidence": []
+    }
+  },
+  "assumptions": [],
+  "open_questions": [],
+  "capability_gaps": [],
+  "interpretation": {
+    "mode": "deterministic_explicit",
+    "confidence": 0.5,
+    "unresolved_fields": [
+      "accessibility",
+      "actors",
+      "content_volume",
+      "entities",
+      "operations",
+      "outcome",
+      "responsive"
+    ]
+  },
+  "interface_context": {
+    "schema": "adaos.builder.interface_context.v1",
+    "authority": "accepted_design_contract",
+    "surface": "workspace",
+    "viewports": [
+      {
+        "id": "wide",
+        "viewport_width_px": 1440,
+        "shell_reserved_px": 0,
+        "page_gutter_px": 16,
+        "usable_width_px": 1408,
+        "region_gap_px": 8
+      },
+      {
+        "id": "compact",
+        "viewport_width_px": 390,
+        "shell_reserved_px": 0,
+        "page_gutter_px": 12,
+        "usable_width_px": 366,
+        "region_gap_px": 6
+      }
+    ],
+    "layout": {
+      "pattern": "workbench",
+      "density": "comfortable",
+      "content_width": "fluid",
+      "scroll": "regions",
+      "regions": [
+        {
+          "id": "toolbar",
+          "role": "toolbar",
+          "priority": 60,
+          "scroll": "none",
+          "wide": "pane",
+          "compact": "stack",
+          "min_px": null,
+          "preferred_px": null,
+          "max_px": null,
+          "grow": 0
+        },
+        {
+          "id": "result",
+          "role": "main",
+          "priority": 100,
+          "scroll": "region",
+          "wide": "pane",
+          "compact": "stack",
+          "min_px": 300,
+          "preferred_px": 760,
+          "max_px": null,
+          "grow": 1
+        },
+        {
+          "id": "dialogue",
+          "role": "detail",
+          "priority": 60,
+          "scroll": "region",
+          "wide": "pane",
+          "compact": "stack",
+          "min_px": 280,
+          "preferred_px": 340,
+          "max_px": null,
+          "grow": 0
+        },
+        {
+          "id": "goal",
+          "role": "detail",
+          "priority": 60,
+          "scroll": "region",
+          "wide": "pane",
+          "compact": "stack",
+          "min_px": 280,
+          "preferred_px": 340,
+          "max_px": null,
+          "grow": 0
+        },
+        {
+          "id": "commands",
+          "role": "commands",
+          "priority": 60,
+          "scroll": "none",
+          "wide": "pane",
+          "compact": "stack",
+          "min_px": null,
+          "preferred_px": null,
+          "max_px": null,
+          "grow": 0
+        }
+      ],
+      "workspace": {
+        "mode_switcher": {
+          "region_ref": "toolbar",
+          "initial_mode": "work",
+          "modes": [
+            {
+              "id": "work",
+              "label": {
+                "en": "Work",
+                "ru": "Работа"
+              },
+              "region_refs": [
+                "toolbar",
+                "result",
+                "dialogue",
+                "commands"
+              ]
+            },
+            {
+              "id": "presentation",
+              "label": {
+                "en": "Presentation",
+                "ru": "Презентация"
+              },
+              "region_refs": [
+                "toolbar",
+                "result",
+                "goal",
+                "commands"
+              ]
+            }
+          ]
+        },
+        "groups": [
+          {
+            "id": "results",
+            "region_ref": "result",
+            "title": {
+              "en": "Result review",
+              "ru": "Проверка результата"
+            },
+            "layout": "section",
+            "gap": "sm",
+            "columns": null,
+            "expanded": null,
+            "members": [
+              {
+                "ref": "surface:executors",
+                "slot": "body"
+              },
+              {
+                "ref": "surface:pm-operation",
+                "slot": "body"
+              },
+              {
+                "ref": "surface:pm-site-operation",
+                "slot": "body"
+              },
+              {
+                "ref": "surface:pm-metric",
+                "slot": "body"
+              }
+            ]
+          }
+        ],
+        "compact_peers": {
+          "id": "work-area",
+          "default_region_ref": "result",
+          "members": [
+            {
+              "region_ref": "result",
+              "label": {
+                "en": "Result",
+                "ru": "Результат"
+              }
+            },
+            {
+              "region_ref": "dialogue",
+              "label": {
+                "en": "Dialogue",
+                "ru": "Диалог"
+              }
+            },
+            {
+              "region_ref": "goal",
+              "label": {
+                "en": "Goal",
+                "ru": "Цель"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "initial_selection": null,
+    "capability_refs": [
+      "feedback.taskProgress",
+      "static.markdown",
+      "ui.chat",
+      "ui.list",
+      "visual.metricTile"
+    ],
+    "acceptance": [
+      {
+        "id": "fixture-observation",
+        "kind": "interaction",
+        "statement": "Inspect exact retained fixture identities without any external owner effect."
+      }
+    ],
+    "functional_surface_refs": [
+      "feedback.taskProgress",
+      "static.markdown",
+      "ui.chat",
+      "ui.list",
+      "visual.metricTile"
+    ],
+    "functional_only": true
+  },
+  "brief_id": "brief:15fe7530ce3f56a8a8c1d707",
+  "digest": "sha256:15fe7530ce3f56a8a8c1d7077535dc69c8bcd79c3f7445218c80d71f1f36ddda"
+}

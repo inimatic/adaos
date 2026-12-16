@@ -8,10 +8,8 @@ storage.
 
 from __future__ import annotations
 
-import io
 import json
 import re
-import zipfile
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -47,10 +45,6 @@ from adaos.services.applications.service import (
     ApplicationServiceError,
 )
 from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
-from adaos.services.artifact_pipeline.cbs_authoring import (
-    BINDING_OUTPUT_PATH,
-    CAPABILITY_OUTPUT_PATH,
-)
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.channels import ReleaseRepository
 from adaos.services.artifact_pipeline.releases import ReleasePlan
@@ -126,19 +120,6 @@ def _canonical_record(value: Mapping[str, Any]) -> CanonicalRecord:
                 "only explicitly portable EvidenceClaims may enter the shared registry"
             )
     return record
-
-
-def _json_archive_member(archive_bytes: bytes, name: str) -> Mapping[str, Any]:
-    try:
-        with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as archive:
-            value = json.loads(archive.read(name).decode("utf-8"))
-    except (KeyError, UnicodeError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
-        raise SemanticRegistryProjectionError(
-            f"verified provider package has no valid {name}"
-        ) from exc
-    if not isinstance(value, Mapping):
-        raise SemanticRegistryProjectionError(f"{name} must contain an object")
-    return value
 
 
 def _empty_index() -> dict[str, Any]:
@@ -564,21 +545,19 @@ class SemanticRegistryProjection:
     ) -> dict[str, CanonicalRecord]:
         records: dict[str, CanonicalRecord] = {}
         for package in plan.packages:
-            archive_bytes, verified = package_store.read_verified(package.digest)
+            _, verified = package_store.read_verified(package.digest)
             if verified.ref != package:
                 raise SemanticRegistryProjectionError(
                     f"verified package identity changed: {package.key}"
                 )
             if not verified.binding_deliveries:
                 continue
-            capability = CapabilityContract.from_mapping(
-                _json_archive_member(archive_bytes, CAPABILITY_OUTPUT_PATH)
-            )
-            binding = BindingDefinition.from_mapping(
-                _json_archive_member(archive_bytes, BINDING_OUTPUT_PATH)
-            )
+            if verified.cbs_provider_contracts is None:
+                raise SemanticRegistryProjectionError(f"verified provider contracts are unavailable: {package.key}")
+            capability, binding = verified.cbs_provider_contracts
             records[capability.digest] = capability
             records[binding.digest] = binding
+            records.update((contract.digest, contract) for contract in verified.cbs_state_contracts)
             for delivery in verified.binding_deliveries:
                 if (
                     delivery.binding_definition_digest != binding.digest
@@ -703,13 +682,6 @@ class SemanticRegistryProjection:
             records[claim.digest] = claim
             portable_evidence_digests.append(claim.digest)
 
-        artifacts_by_schema: dict[str, list[str]] = {}
-        for record in records.values():
-            artifacts_by_schema.setdefault(record.SCHEMA, []).append(record.digest)
-        artifacts_by_schema = {
-            schema: sorted(set(digests))
-            for schema, digests in sorted(artifacts_by_schema.items())
-        }
         packages = [
             item.to_dict() for item in sorted(plan.packages, key=lambda p: p.key)
         ]
@@ -728,7 +700,6 @@ class SemanticRegistryProjection:
             "compilation_digest": compilation_digest,
             "semantic_revision_digest": str(compilation["semantic_revision_digest"]),
             "requirements": requirements,
-            "portable_artifacts": artifacts_by_schema,
             "distribution": {
                 "thin": {
                     "requirements_only": True,
@@ -737,19 +708,39 @@ class SemanticRegistryProjection:
                 "resolved": {
                     "project_release_digest": release_digest,
                     "package_closure": packages,
-                    "portable_artifact_digests": sorted(records),
                 },
             },
         }
-        application_release["projection_digest"] = canonical_payload_digest(
-            application_release
-        )
 
         with mutation_lock(self.lock_path, timeout_s=30.0):
             index = self._read_index()
             identities = index["identities"]
             record_index = index["records"]
             app_index = index["application_releases"]
+            app_path = self._application_path(release.project_id, release_digest)
+            existing_release = None
+            if app_path.is_file():
+                existing_release = json.loads(app_path.read_text(encoding="utf-8"))
+                artifacts = existing_release.get("portable_artifacts") if isinstance(existing_release, dict) else None
+                state_refs = artifacts.get(STATE_CONTRACT_SCHEMA, []) if isinstance(artifacts, dict) else None
+                if not isinstance(state_refs, list) or not all(isinstance(digest, str) for digest in state_refs):
+                    raise SemanticRegistryProjectionError("application semantic release is immutable")
+                # Previously prepared releases keep their exact portable
+                # closure. A new release may include more package contracts.
+                retained_state_digests = selected_digests.union(state_refs)
+                records = {digest: record for digest, record in records.items()
+                           if digest in retained_state_digests or not isinstance(record, StateContract)}
+
+            artifacts_by_schema: dict[str, list[str]] = {}
+            for record in records.values():
+                artifacts_by_schema.setdefault(record.SCHEMA, []).append(record.digest)
+            application_release["portable_artifacts"] = {
+                schema: sorted(digests) for schema, digests in sorted(artifacts_by_schema.items())
+            }
+            application_release["distribution"]["resolved"]["portable_artifact_digests"] = sorted(records)
+            application_release["projection_digest"] = canonical_payload_digest(application_release)
+            if existing_release is not None and existing_release != application_release:
+                raise SemanticRegistryProjectionError("application semantic release is immutable")
 
             pending_records: list[tuple[Path, dict[str, Any]]] = []
             for digest, record in sorted(records.items()):
@@ -787,13 +778,6 @@ class SemanticRegistryProjection:
                     "published_by_release_digests": sorted(publishers),
                 }
 
-            app_path = self._application_path(release.project_id, release_digest)
-            if app_path.is_file():
-                existing = json.loads(app_path.read_text(encoding="utf-8"))
-                if existing != application_release:
-                    raise SemanticRegistryProjectionError(
-                        "application semantic release is immutable"
-                    )
             app_key = f"project:{release.project_id}@{release_digest}"
             app_index[app_key] = {
                 "project_id": release.project_id,
@@ -813,7 +797,7 @@ class SemanticRegistryProjection:
 
             for path, payload in pending_records:
                 atomic_write_json(path, payload)
-            if not app_path.is_file():
+            if existing_release is None:
                 atomic_write_json(app_path, application_release)
             atomic_write_json(self.index_path, index)
 

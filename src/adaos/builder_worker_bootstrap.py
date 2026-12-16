@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
-import json
 import os
 from pathlib import Path
 import runpy
@@ -33,21 +31,11 @@ def main(argv=None):
     io_priority = _apply_io_priority()
     base = os.environ.get('ADAOS_BASE_DIR')
     if base:
-        from adaos.services.builder.worker_identity import worker_core_identity, worker_runtime_identity
-        identity = worker_core_identity()
-        expected = os.environ.get('ADAOS_BUILDER_WORKER_CORE_IDENTITY')
-        if expected and json.loads(expected) != identity:
-            raise RuntimeError('automation worker Core identity mismatch before importing worker')
+        from adaos.services.builder.worker_identity import write_worker_handshake
+
         token = ''.join(c if c.isalnum() or c in '-_.' else '_' for c in args.session_id).strip('._') or 'automation'
         root = Path(base).resolve() / 'state/builder/automation_workers' / token
-        root.mkdir(parents=True, exist_ok=True)
-        (root / 'ready.json').write_text(json.dumps({
-            'schema': 'adaos.builder.automation_worker_ready.v1',
-            'session_id': args.session_id, 'status': 'booting', 'pid': os.getpid(),
-            'core_identity': identity, 'runtime_identity': worker_runtime_identity(),
-            'io_priority': io_priority,
-            'recorded_at': datetime.now(timezone.utc).isoformat(),
-        }) + '\n', encoding='utf-8')
+        write_worker_handshake(root, args.session_id, status='booting', io_priority=io_priority)
     previous = sys.argv
     try:
         sys.argv = ['adaos.services.builder.automation_worker', *arguments]

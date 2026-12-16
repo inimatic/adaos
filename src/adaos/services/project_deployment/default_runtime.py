@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import platform
 import shutil
 import time
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock, Thread
@@ -23,6 +25,11 @@ from adaos.services.artifact_pipeline.channels import ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.distributed_runtime.bootstrap import configure_distributed_runtime
+from adaos.services.distributed_runtime.executor_observation import (
+    EXECUTOR_OBSERVATION_METHOD,
+    EXECUTOR_OBSERVATION_PROTOCOL,
+    EXECUTOR_OBSERVATION_PROTOCOL_VERSION,
+)
 from adaos.services.eventbus import emit as bus_emit
 from adaos.services.distributed_runtime import (
     MemberLinkServiceInvocationTransport,
@@ -63,6 +70,20 @@ def _monotonic() -> float:
 
 def _sleep(seconds: float) -> None:
     time.sleep(seconds)
+
+
+def _call_member_runtime(
+    node_id: str, *, method: str, params: dict[str, Any], timeout: float | None,
+) -> Any:
+    from adaos.services.subnet.link_manager import get_hub_link_manager
+
+    executor_observation = method == EXECUTOR_OBSERVATION_METHOD
+    return get_hub_link_manager().rpc_call_sync(
+        node_id, method=method, params=params, timeout=timeout,
+        end_to_end_timeout=executor_observation,
+        reported_protocol=(EXECUTOR_OBSERVATION_PROTOCOL, EXECUTOR_OBSERVATION_PROTOCOL_VERSION)
+        if executor_observation else None,
+    )
 
 
 def _node_config(ctx: AgentContext) -> Any:
@@ -156,6 +177,7 @@ def deployment_runtime_inventory_payload(ctx: AgentContext | None = None) -> dic
             "project_activation": "1",
             "distributed_runtime": "1",
             "distributed_topology": "1",
+            EXECUTOR_OBSERVATION_PROTOCOL: EXECUTOR_OBSERVATION_PROTOCOL_VERSION,
         },
         "labels": labels,
         "capacity": {
@@ -689,6 +711,21 @@ def _snapshot() -> Mapping[str, Any]:
         return {}
 
 
+def _addressed_member_snapshot(ctx: AgentContext, node_id: str) -> Mapping[str, Any] | None:
+    from adaos.services.access_links import authorize_link
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.subnet.link_manager import peek_member_deployment_snapshot
+
+    # Reuse actual current link admission (including departure, explicit
+    # denial, revocation and expiry). An already connected transport cannot
+    # turn the previous handshake's allow into current route eligibility.
+    with use_ctx(ctx):
+        allowed, _reason = authorize_link("member", node_id)
+        if not allowed:
+            return None
+    return peek_member_deployment_snapshot(node_id)
+
+
 def _publisher(ctx: AgentContext, topic: str):
     def publish(payload: Mapping[str, Any]) -> None:
         try:
@@ -701,6 +738,24 @@ def _publisher(ctx: AgentContext, topic: str):
                 asyncio.run(result)
         except Exception:
             return
+
+    return publish
+
+
+def _application_operation_publisher(ctx: AgentContext):
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC, DASHBOARD_OPERATION_KINDS
+
+    def publish(payload: Mapping[str, Any]) -> None:
+        operation = payload["operation"]
+        try:
+            bus_emit(ctx.bus, "application.operation.changed", dict(payload), "distributed.runtime", actor="system")
+            if operation["kind"] in DASHBOARD_OPERATION_KINDS and operation["status"] != "planned":
+                # The browser needs the address of the current read. The new
+                # context prevents inheriting the invocation's private fields.
+                Context().run(bus_emit, ctx.bus, APPLICATION_DASHBOARD_CHANGED_TOPIC,
+                              {"application_id": operation["application_id"]}, "distributed.runtime")
+        except Exception:
+            logging.getLogger(__name__).warning("Application operation notification failed", exc_info=True)
 
     return publish
 
@@ -744,6 +799,8 @@ def configure_default_distributed_runtimes(
         inventory = SnapshotNodeInventoryProvider(
             _snapshot,
             local_records=lambda: (local_node_inventory_record(current),),
+            local_node_id=str(conf.node_id),
+            member_provider=lambda node_id: _addressed_member_snapshot(current, node_id),
         )
         local_adapter = LocalComponentDeploymentAdapter(
             local_node_id=str(conf.node_id),
@@ -754,24 +811,8 @@ def configure_default_distributed_runtimes(
             hooks=AdaOSComponentLifecycleHooks(current),
         )
 
-        def member_rpc(
-            node_id: str,
-            *,
-            method: str,
-            params: dict[str, Any],
-            timeout: float | None,
-        ) -> Any:
-            from adaos.services.subnet.link_manager import get_hub_link_manager
-
-            return get_hub_link_manager().rpc_call_sync(
-                node_id,
-                method=method,
-                params=params,
-                timeout=timeout,
-            )
-
         remote = MemberLinkNodeDeploymentTransport(
-            rpc_call=member_rpc,
+            rpc_call=_call_member_runtime,
             package_reader=releases.read_package,
             source_node_id=str(conf.node_id),
         )
@@ -791,12 +832,18 @@ def configure_default_distributed_runtimes(
             deployment if authoritative else None,
             client_only=not authoritative,
         )
+        from adaos.services.applications.cbs_activation import NativeApplicationCBSActivationService
+        binding_owner = (NativeApplicationCBSActivationService(
+            state_dir=state_dir, workspace_root=Path(current.paths.workspace_dir()), package_store=package_store)
+            if authoritative else None)
         distributed = configure_distributed_runtime(
             releases=releases,
             inventory=inventory,
             state_dir=state_dir,
             deployment_store=deployment.store,
             projection_publisher=_publisher(ctx=current, topic="distributed.topology.projection"),
+            local_node_id=str(conf.node_id),
+            logical_binding_observer=binding_owner.observe_current_binding if binding_owner is not None else None,
         )
         deployment.admission_policy = lambda desired, release_plan: (
             distributed.project_release_admission_warnings(
@@ -876,7 +923,7 @@ def configure_default_distributed_runtimes(
             local_node_id=str(conf.node_id),
             local_executor=execute_topology_tool,
             remote=MemberLinkTopologyPhaseTransport(
-                rpc_call=member_rpc,
+                rpc_call=_call_member_runtime,
             ),
         )
 
@@ -919,14 +966,29 @@ def configure_default_distributed_runtimes(
                     "service_invocation_skill_timeout"
                 ) from exc
 
+        remote_service = MemberLinkServiceInvocationTransport(
+            rpc_call=_call_member_runtime, source_node_id=str(conf.node_id),
+        )
         distributed.service_invoker = RoutingServiceInvocationAdapter(
             local_node_id=str(conf.node_id),
             local_executor=execute_service_tool,
-            remote=MemberLinkServiceInvocationTransport(
-                rpc_call=member_rpc,
-                source_node_id=str(conf.node_id),
-            ),
+            remote=remote_service,
         )
+        from adaos.services.distributed_runtime.executor_observation import observe_local_executor
+
+        def observe_executor(request, authenticated_issuer_node_id):
+            return observe_local_executor(
+                request, local_node_id=str(conf.node_id),
+                authenticated_issuer_node_id=authenticated_issuer_node_id,
+                store=deployment.store, manager=AdaOSComponentLifecycleHooks(current)._skill_manager(),
+            )
+
+        def observe_selected_executor(request):
+            if request.target_node_id == str(conf.node_id):
+                return observe_executor(request, str(conf.node_id))
+            return remote_service.observe_executor(request)
+
+        distributed.logical_executor_observer = observe_selected_executor
         register_local_deployment_receiver(local_adapter, node_id=str(conf.node_id))
         register_topology_phase_receiver(
             execute_topology_tool,
@@ -935,6 +997,7 @@ def configure_default_distributed_runtimes(
         register_service_invocation_receiver(
             execute_service_tool,
             node_id=str(conf.node_id),
+            observer=observe_executor,
         )
         from adaos.services.applications import (
             GitStableSourcePublisher,
@@ -958,9 +1021,7 @@ def configure_default_distributed_runtimes(
                 workspace_root=Path(current.paths.workspace_dir()),
             )
         )
-        register_application_operation_publisher(
-            _publisher(ctx=current, topic="application.operation.changed")
-        )
+        register_application_operation_publisher(_application_operation_publisher(current))
         subnet_id = str(conf.subnet_id)
         subnet_ref = subnet_id if subnet_id.startswith("subnet:") else f"subnet:{subnet_id}"
         zone_id = str(getattr(conf, "zone_id", None) or "local")

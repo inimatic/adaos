@@ -72,6 +72,41 @@ def test_runtime_source_staging_cannot_bypass_compiler_owned_contract_parity(tmp
     assert prior.read_text(encoding="utf-8") == "previous prepared candidate"
 
 
+def _declare_state_contract(skill: Path):
+    import yaml
+    from test_capability_binding_state_contracts import _capability, _definition, _state_contract
+
+    authoring = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor = yaml.safe_load(authoring.read_text(encoding="utf-8"))
+    contract = _state_contract()
+    member = "contracts/state/records.json"
+    descriptor["state_contracts"] = [member]
+    descriptor["capability"]["state_ports"] = _capability().to_dict()["state_ports"]
+    descriptor["binding"]["state_support"] = _definition().to_dict()["state_support"]
+    authoring.write_text(yaml.safe_dump(descriptor), encoding="utf-8")
+    path = skill / member
+    path.parent.mkdir()
+    path.write_bytes(canonical_json_bytes(contract.to_dict()))
+    return contract
+
+
+def test_verified_provider_exposes_its_declared_portable_state_contract(tmp_path):
+    import yaml
+
+    skill = _skill(tmp_path, name="mail_skill", physical_member="handlers/main.py")
+    contract = _declare_state_contract(skill)
+    package = build_artifact_package(skill, kind="skill", source_ref=_source())
+    verified = verify_artifact_package(package.archive_bytes, expected_digest=package.ref.digest)
+    assert verified.cbs_state_contracts == (contract,)
+
+    authoring = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor = yaml.safe_load(authoring.read_text(encoding="utf-8"))
+    descriptor["capability"].pop("state_ports")
+    authoring.write_text(yaml.safe_dump(descriptor), encoding="utf-8")
+    with pytest.raises(PackageBuildError, match="StateContract has no matching provider state port"):
+        build_artifact_package(skill, kind="skill", source_ref=_source())
+
+
 def _descriptor(*, physical_member: str) -> str:
     return f"""\
 schema: adaos.cbs.provider_authoring.v1
@@ -193,6 +228,16 @@ def test_compact_provider_compiles_canonical_contracts_and_exact_delivery(
     )
 
     assert built.binding_deliveries == verified.binding_deliveries
+    assert verified.cbs_operation_bindings == (
+        ("list_messages", "list_messages"), ("send_message", "send_message"),
+    )
+    policies = dict(verified.cbs_operation_policies)
+    assert set(policies) == {"list_messages", "send_message"}
+    assert policies["list_messages"].to_dict() == {
+        "side_effects": "", "approval_scope": {}, "permissions": ["providers.google.gmail"],
+        "application_access": {}, "permissions_source": "resolved_manifest",
+    }
+    assert policies["list_messages"].digest == sha256_digest(policies["list_messages"].encoded)
     assert len(built.binding_deliveries) == 1
     delivery = built.binding_deliveries[0]
     assert delivery.package_digest == built.ref.digest
@@ -220,6 +265,32 @@ def test_compact_provider_compiles_canonical_contracts_and_exact_delivery(
             },
         }
     ]
+
+
+def test_verified_operation_alias_comes_from_package_not_portable_tool_name(tmp_path):
+    skill = _skill(tmp_path, name="mail_alias_provider", physical_member="handlers/main.py")
+    descriptor = skill / CBS_PROVIDER_AUTHORING_PATH
+    descriptor.write_text(
+        descriptor.read_text(encoding="utf-8").replace(
+            "operation_id: list_messages", "operation_id: messages.list",
+        ),
+        encoding="utf-8",
+    )
+    built = build_artifact_package(skill, kind="skill", source_ref=_source())
+    verified = verify_artifact_package(built.archive_bytes, expected_digest=built.ref.digest)
+    assert verified.cbs_operation_bindings == (
+        ("messages.list", "list_messages"), ("send_message", "send_message"),
+    )
+    assert verified.ref == built.ref
+    assert verified.binding_deliveries == built.binding_deliveries
+    # The archive format, generated portable records and delivery templates
+    # remain the original format: the verifier derives the operation map.
+    assert "operation_bindings" not in json.dumps(verified.package_manifest)
+    with zipfile.ZipFile(io.BytesIO(built.archive_bytes)) as archive:
+        capability = CapabilityContract.from_mapping(json.loads(archive.read(CAPABILITY_OUTPUT_PATH)))
+    assert {item["operation_id"] for item in capability.to_dict()["operations"]} == {
+        "messages.list", "send_message",
+    }
 
 
 def test_compilation_is_deterministic_and_package_relocation_preserves_definition(

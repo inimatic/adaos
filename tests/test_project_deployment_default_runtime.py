@@ -32,6 +32,27 @@ from adaos.services.project_deployment.default_runtime import (
 )
 
 
+@pytest.mark.parametrize("reason", ["deleted", "revoked", "denied", "expired"])
+def test_addressed_member_inventory_observes_existing_link_access_owner(monkeypatch, reason):
+    from adaos.services import access_links
+    from adaos.services.subnet import link_manager
+
+    ctx = get_ctx()
+    calls = []
+    def denied(kind, node_id):
+        calls.append((kind, node_id))
+        return False, reason
+    monkeypatch.setattr(access_links, "authorize_link", denied)
+    monkeypatch.setattr(link_manager, "peek_member_deployment_snapshot",
+        lambda *_: pytest.fail("departed member must not be a route candidate"))
+    assert default_runtime._addressed_member_snapshot(ctx, "departed-node") is None
+    assert calls == [("member", "departed-node")]
+    witness = {"node_id": "current-node", "node_snapshot": {}}
+    monkeypatch.setattr(access_links, "authorize_link", lambda kind, node_id: (True, None))
+    monkeypatch.setattr(link_manager, "peek_member_deployment_snapshot", lambda _: witness)
+    assert default_runtime._addressed_member_snapshot(ctx, "current-node") is witness
+
+
 def test_cached_release_provider_fetches_and_verifies_missing_packages() -> None:
     package = SimpleNamespace(digest="sha256:" + "a" * 64, key="skill:demo")
     plan = SimpleNamespace(packages=(package,))

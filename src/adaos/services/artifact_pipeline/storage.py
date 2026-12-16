@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -80,19 +81,36 @@ def replace_with_retry(source: Path, target: Path, *, attempts: int = 8) -> None
             time.sleep(min(0.01 * (2**attempt), 0.25))
 
 
-def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: Mapping[str, Any], *, content_digest: bool = False) -> str | None:
+    """Publish the JSON file and optionally return the digest of its UTF-8 bytes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(descriptor, "w+" if content_digest else "w", encoding="utf-8", newline="\n") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
+            digest = None
+            if content_digest:
+                handle.seek(0)
+                digest = "sha256:" + hashlib.sha256(handle.read().encode("utf-8")).hexdigest()
         replace_with_retry(temporary, path)
+        return digest
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def atomic_json_file_identity(path: Path) -> tuple[int, int, int, int, int]:
+    """Observe a local atomic owner commit, including a same-size/time replacement.
+
+    This identifies the actual file instance, not a domain revision, access
+    grant or proof of the contents of an externally modified file.
+    """
+    stat = path.stat()
+    return (int(stat.st_dev), int(stat.st_ino), int(stat.st_mtime_ns),
+            int(stat.st_ctime_ns), int(stat.st_size))
 
 
 def read_atomic_json(path: Path, *, attempts: int = 8) -> Any:
@@ -131,6 +149,7 @@ __all__ = [
     "MutationLockTimeout",
     "atomic_write_bytes",
     "atomic_write_json",
+    "atomic_json_file_identity",
     "mutation_lock",
     "replace_with_retry",
     "read_atomic_json",

@@ -198,6 +198,14 @@ class GenerationCandidates:
         compiled = compile_semantic_candidate(
             candidate, brief=brief, project_ref=origin["project_ref"], previous=baseline
         )
+        revision_design = primary_plan.get("revision_design_scope")
+        if revision_design is not None:
+            from .revision_design import revision_design_findings
+            from .semantic_prototype import SemanticPrototypeValidationError
+
+            findings = revision_design_findings(revision_design, baseline, compiled["semantic_document"])
+            if findings:
+                raise SemanticPrototypeValidationError(findings)
         receipt = seal(
             {
                 "schema": "adaos.builder.generation_candidate.v1",
@@ -217,6 +225,7 @@ class GenerationCandidates:
                 "normalizations": compiled.get("normalizations", []),
                 "task_acceptance": compiled.get("task_acceptance"),
                 "preservation_receipt": compiled.get("preservation_receipt"),
+                **({"revision_design_scope": revision_design} if revision_design is not None else {}),
                 "head_advanced": False,
                 "runtime_accepted": False,
             },

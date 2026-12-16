@@ -257,6 +257,40 @@ def test_workspace_dependency_conflict_is_checked_before_effects(
     assert ops.observer.snapshot("example")["actions"]["deactivate_beta"]["eligible"]
 
 
+@pytest.mark.parametrize("retained_retry", [False, True])
+def test_missing_local_candidate_release_plan_stops_before_publication_effects(
+    verified_operations, monkeypatch, retained_retry,
+):
+    from adaos.services.applications.transition_observation import operation_task
+    from adaos.services.artifact_pipeline.channels import ReleaseRepository
+
+    ops, subnet, _, candidate = verified_operations
+    repository = ReleaseRepository(ops.state / "artifact_pipeline/release-cache")
+    assert not repository.release_path(candidate.project_id, candidate.release_digest).exists()
+    admitted = confirm(ops, subnet, candidate)
+    if retained_retry:
+        retained = ops.store.get_operation(admitted["operation_id"])
+        execution = {"status": "retrying", "attempts": 1, "effects_started": False,
+                     "failure": {"code": "FinalizationInterrupted", "stage": "preflight"},
+                     "retry_at": "2000-01-01T00:00:00Z"}
+        ops.store.save_operation(replace(retained, status="unknown", revision=retained.revision + 1,
+                                         result={**retained.result, "execution": execution}),
+                                 expected_revision=retained.revision)
+    monkeypatch.setattr(ApplicationLifecycleOperations, "_verify_workspace_admission", _WORKSPACE_ADMISSION)
+    monkeypatch.setattr(ApplicationLifecycleOperations, "_effect", lambda *_: pytest.fail("Publication effects started"))
+
+    assert reconcile_finalizations(ops.owner) == [{"operation_id": admitted["operation_id"], "status": "failed"}]
+    failed = ops.store.get_operation(admitted["operation_id"])
+    execution = failed.result["execution"]
+    assert execution["effects_started"] is False
+    assert execution["failure"] == {"code": "CandidateReleasePlanUnavailable", "stage": "preflight"}
+    assert "retry_at" not in execution
+    task = operation_task(failed.to_dict())
+    assert task["status"] == "failed" and "exact Candidate release plan is missing" in task["error"]
+    assert reconcile_finalizations(ops.owner) == []
+    assert ops.store.get_operation(failed.operation_id) == failed
+
+
 def test_typed_conflict_after_effect_start_cannot_clear_uncertainty(
     verified_operations, monkeypatch
 ):

@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Optional
 
 import yaml
 from packaging.requirements import InvalidRequirement, Requirement
@@ -51,6 +51,7 @@ from adaos.services.skill.declarations import (
     runtime_skill_declarations_snapshot,
 )
 from adaos.services.skill.runtime_env import SkillRuntimeEnvironment, SkillSlotPaths, runtime_mutation_lock_path
+from adaos.services.skill.runtime_slot_observation import observe_runtime, observe_slot, runtime_activation_blocker
 from adaos.services.runtime_activation_observations import emit_runtime_activation_failure
 from adaos.services.skill.tests_runner import TestResult, run_tests as run_skill_tests
 from adaos.services.models.artifacts import (
@@ -62,6 +63,7 @@ from adaos.services.models.artifacts import (
 from adaos.services.mutation_lock import mutation_lock
 from adaos.services.root.client import RootHttpClient, RootHttpError
 from adaos.skills.runtime_runner import execute_tool, isolated_skill_import_state
+from adaos.services.execution.python_runtime import bind_python_runtime
 from adaos.services.skill.validation import SkillValidationService, ValidationReport
 from adaos.services.crypto.secrets_service import SecretsService
 from adaos.services.skill.secrets_backend import SkillSecretsBackend
@@ -76,6 +78,9 @@ from adaos.services.workspace_release_guard import (
     assert_workspace_component_mutable,
 )
 import ast
+
+if TYPE_CHECKING:
+    from adaos.services.artifact_pipeline.packages import VerifiedArtifactPackage
 
 _name_re = re.compile(r"^[a-zA-Z0-9_\-\/]+$")
 _log = logging.getLogger("adaos.skill.manager")
@@ -2763,6 +2768,8 @@ class SkillManager:
             if actual_version != str(target_version):
                 raise RuntimeError('exact_runtime_source_version_incompatible')
         selected_package = str(slot_meta.get('package_digest') or '')
+        prepared_package_manifest_digest = str(slot_meta.get("package_manifest_digest") or "").strip()
+        verified_resource_package = None
         if selected_package:
             from adaos.services.artifact_pipeline.packages import (
                 ContentAddressedPackageStore,
@@ -2783,12 +2790,20 @@ class SkillManager:
                 if (
                     verified.ref.artifact_id != name
                     or verified.ref.version != str(target_version)
+                    or (prepared_package_manifest_digest
+                        and verified.ref.manifest_digest != prepared_package_manifest_digest)
                     or (
                         rebuilt.ref.digest != selected_package
                         and not (policy_changed and payload_matches)
                     )
                 ):
                     raise RuntimeError('exact_runtime_package_source_incompatible')
+                # Only this already verified immutable package may prepare
+                # the resolved local resource declaration binding.
+                if prepared_package_manifest_digest == verified.ref.manifest_digest:
+                    if manifest_path.resolve() != slot_paths.resolved_manifest.resolve():
+                        raise RuntimeError('exact_runtime_resolved_manifest_incompatible')
+                    verified_resource_package = verified
         assert_managed_skill_activation(self.ctx, name, selected_package or None)
         target_manifest = self._read_json_dict(manifest_path)
         self._ensure_core_compatible(target_manifest, skill_name=name, stage="activate")
@@ -2800,11 +2815,20 @@ class SkillManager:
             metadata=metadata,
         )
         lifecycle["persist"] = persist_state
-        self._load_runtime_declarations(
+        loaded_declarations = self._load_runtime_declarations(
             name,
             target_manifest,
             artifact_root=slot_source_root,
-        )
+            **({"verified_package": verified_resource_package} if verified_resource_package is not None else {}),
+        ) or {}
+        resource_binding = loaded_declarations.get("resource_declaration_binding")
+        if (resource_binding != target_manifest.get("resource_declaration_binding")
+                or resource_binding is None and "resource_declaration_binding" in target_manifest):
+            if resource_binding is not None:
+                target_manifest["resource_declaration_binding"] = resource_binding
+            else:
+                target_manifest.pop("resource_declaration_binding", None)
+            self._write_resolved_manifest(slot_paths, target_manifest)
         self._smoke_import(env=env, name=name, version=target_version, slot=target_slot)
         lifecycle["previous_dispose"] = self._invoke_dispose_before_switch(
             env=env,
@@ -2820,6 +2844,8 @@ class SkillManager:
             marker_path=slot_paths.legacy_state_adoption_marker,
             refresh=True,
         )
+        previous_healthcheck = lifecycle.get("healthcheck", {})
+        self._mark_slot_activation_pending(env, target_version, target_slot, metadata, lifecycle)
         env.set_active_slot(target_version, target_slot)
         env.active_version_marker().write_text(target_version, encoding="utf-8")
         env.record_active_selection(
@@ -2888,6 +2914,7 @@ class SkillManager:
                 previous_deactivation=previous_deactivation,
                 reason="activation_rehydrate_failed",
             )
+            self._retain_restored_slot_healthcheck(lifecycle, previous_healthcheck, target_version, target_slot)
             metadata.setdefault("slots", {}).setdefault(target_slot, {})["lifecycle"] = dict(lifecycle)
             history = metadata.setdefault("history", {})
             history["last_activation_error"] = str(exc)
@@ -3373,169 +3400,57 @@ class SkillManager:
                 transient=transient,
             )
 
-    def runtime_status(self, name: str) -> Dict[str, Any]:
-        env = self._runtime_env(name)
-        version = env.resolve_active_version()
-        if not version:
-            raise RuntimeError("no versions installed")
-        version_root = env.version_root(version)
-        active_marker = version_root / "active"
-        active_slot = "A"
-        if active_marker.exists():
-            value = active_marker.read_text(encoding="utf-8").strip().upper()
-            if value in {"A", "B"}:
-                active_slot = value
-        metadata_path = version_root / "meta.json"
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-        except json.JSONDecodeError:
-            metadata = {}
-        slot_root = version_root / "slots" / active_slot
-        slot_meta = metadata.get("slots", {}).get(active_slot, {})
-        resolved_path = Path(slot_meta.get("resolved_manifest") or (slot_root / "resolved.manifest.json"))
-        slot_source_root = slot_root / "src" / "skills" / name
-        ready = resolved_path.exists() and slot_source_root.exists() and any(slot_source_root.iterdir())
-        active_selection = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_slot = "B" if active_slot == "A" else "A"
-        alternate = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=alternate_slot,
-        )
-        history = metadata.get("history", {})
-        deactivation = env.read_deactivation()
+    def _runtime_status_and_manifest(
+        self, name: str, env: SkillRuntimeEnvironment, *, current_only: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        native = observe_runtime(env, name, current_only=current_only)
+        version, active_slot = native.version, native.active_slot
+        slot_meta = native.metadata.get("slots", {}).get(active_slot, {})
+        history = native.metadata.get("history", {})
+        deactivation = native.deactivation
         deactivation_applies = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_quarantined = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=alternate_slot,
+            deactivation, version=version, slot=active_slot,
         )
         deactivated = bool(deactivation.get("deactivated")) and deactivation_applies
-        state: Dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "runtime_bucket": env.runtime_bucket(version),
-            "active_slot": active_slot,
-            "resolved_manifest": str(resolved_path),
+        alternate_slot = "B" if active_slot == "A" else "A"
+        recoverable_slot = (
+            alternate_slot if native.alternate is not None and native.alternate.evidence["valid"]
+            and not _deactivation_applies_to_runtime(deactivation, version=version, slot=alternate_slot)
+            else None
+        )
+        state: dict[str, Any] = {
+            "name": name, "version": version, "runtime_bucket": env.runtime_bucket(version),
+            "active_slot": active_slot, "resolved_manifest": native.active.evidence["resolved_manifest"],
             "source_manifest_digest": slot_meta.get("source_manifest_digest"),
             "package_digest": slot_meta.get("package_digest"),
             "package_manifest_digest": slot_meta.get("package_manifest_digest"),
-            "ready": ready,
-            "active_selection_valid": bool(active_selection["valid"]),
-            "active_selection_reason": active_selection["reason"],
-            "recoverable_slot": alternate_slot if alternate["valid"] and not alternate_quarantined else None,
-            "active": not deactivated,
-            "deactivated": deactivated,
+            "ready": native.active.ready,
+            "active_selection_valid": native.active.evidence["valid"],
+            "active_selection_reason": native.active.evidence["reason"],
+            "recoverable_slot": recoverable_slot,
+            "active": not deactivated, "deactivated": deactivated,
             "deactivation_applies_to_active": deactivation_applies,
-            "deactivation": deactivation,
-            "tests": slot_meta.get("tests", {}),
-            "history": history,
-            "data_migration": slot_meta.get("data_migration", {}),
+            "deactivation": deactivation, "tests": slot_meta.get("tests", {}),
+            "history": history, "data_migration": slot_meta.get("data_migration", {}),
             "lifecycle": slot_meta.get("lifecycle", {}),
         }
-        if not ready:
+        if not native.active.ready:
             state["pending_slot"] = history.get("last_install_slot")
             state["pending_version"] = history.get("last_install_version")
             state["default_tool"] = history.get("last_default_tool")
         else:
-            try:
-                manifest = json.loads(resolved_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                manifest = {}
-            state["default_tool"] = manifest.get("default_tool")
-        return state
+            state["default_tool"] = native.active.manifest.get("default_tool")
+        return state, native.active.manifest
+
+    def runtime_status(self, name: str) -> Dict[str, Any]:
+        return self._runtime_status_and_manifest(name, self._runtime_env(name))[0]
 
     def dev_runtime_status(self, name: str) -> Dict[str, Any]:
-        env = self._runtime_env_dev(name)
-        version = env.resolve_active_version()
-        if not version:
-            raise RuntimeError("no versions installed")
-        version_root = env.version_root(version)
-        active_marker = version_root / "active"
-        active_slot = "A"
-        if active_marker.exists():
-            value = active_marker.read_text(encoding="utf-8").strip().upper()
-            if value in {"A", "B"}:
-                active_slot = value
-        metadata_path = version_root / "meta.json"
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
-        except json.JSONDecodeError:
-            metadata = {}
-        slot_root = version_root / "slots" / active_slot
-        slot_meta = metadata.get("slots", {}).get(active_slot, {})
-        resolved_path = Path(slot_meta.get("resolved_manifest") or (slot_root / "resolved.manifest.json"))
-        slot_source_root = slot_root / "src" / "skills" / name
-        ready = resolved_path.exists() and slot_source_root.exists() and any(slot_source_root.iterdir())
-        active_selection = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_slot = "B" if active_slot == "A" else "A"
-        alternate = self._runtime_selection_evidence(
-            env=env,
-            name=name,
-            version=version,
-            slot=alternate_slot,
-        )
-        history = metadata.get("history", {})
-        deactivation = env.read_deactivation()
-        deactivation_applies = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=active_slot,
-        )
-        alternate_quarantined = _deactivation_applies_to_runtime(
-            deactivation,
-            version=version,
-            slot=alternate_slot,
-        )
-        deactivated = bool(deactivation.get("deactivated")) and deactivation_applies
-        state: Dict[str, Any] = {
-            "name": name,
-            "version": version,
-            "runtime_bucket": env.runtime_bucket(version),
-            "active_slot": active_slot,
-            "resolved_manifest": str(resolved_path),
-            "source_manifest_digest": slot_meta.get("source_manifest_digest"),
-            "package_digest": slot_meta.get("package_digest"),
-            "package_manifest_digest": slot_meta.get("package_manifest_digest"),
-            "ready": ready,
-            "active_selection_valid": bool(active_selection["valid"]),
-            "active_selection_reason": active_selection["reason"],
-            "recoverable_slot": alternate_slot if alternate["valid"] and not alternate_quarantined else None,
-            "active": not deactivated,
-            "deactivated": deactivated,
-            "deactivation_applies_to_active": deactivation_applies,
-            "deactivation": deactivation,
-            "tests": slot_meta.get("tests", {}),
-            "history": history,
-            "data_migration": slot_meta.get("data_migration", {}),
-            "lifecycle": slot_meta.get("lifecycle", {}),
-        }
-        if not ready:
-            state["pending_slot"] = history.get("last_install_slot")
-            state["pending_version"] = history.get("last_install_version")
-            state["default_tool"] = history.get("last_default_tool")
-        else:
-            try:
-                manifest = json.loads(resolved_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                manifest = {}
-            state["default_tool"] = manifest.get("default_tool")
-        return state
+        return self._runtime_status_and_manifest(name, self._runtime_env_dev(name))[0]
+
+    def observe_active_runtime(self, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Core-private fresh execution cut; no alternate/history fallback."""
+        return self._runtime_status_and_manifest(name, self._runtime_env(name), current_only=True)
 
     @_serialize_runtime_mutation(dev=True)
     def deactivate_dev_runtime(
@@ -3763,12 +3678,19 @@ class SkillManager:
         allow_inactive: bool = False,
         slot: str | None = None,
         bypass_yjs_guard: bool = False,
+        on_read_execution_deadline: Callable[[float], None] | None = None,
     ) -> Any:
         from adaos.services.policy.invocation import (
-            current_envelope, invocation_execution_scope, invocation_is_executing, mark_invocation_accepted,
+            bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
+            invocation_is_executing, mark_invocation_accepted,
         )
 
         envelope = current_envelope()
+        if on_read_execution_deadline is not None:
+            from adaos.services.skill.tool_contract import side_effects_are_read_only
+
+            if envelope is None or not side_effects_are_read_only(envelope.effect):
+                raise ValueError("a caller-owned execution deadline requires an admitted read")
         if envelope is not None:
             from adaos.domain.artifact_release import canonical_payload_digest
             from adaos.domain.invocation import InvocationAdmissionError
@@ -3809,7 +3731,12 @@ class SkillManager:
             if envelope is None and immutable_authority and slot is None and not allow_inactive
             else None
         )
-        if isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
+        observed_manifest = None
+        if envelope is not None:
+            from adaos.services.applications.invocation_execution import _active_manifest
+
+            status, observed_manifest = _active_manifest(self, name)
+        elif isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
             status = cached_runtime[0]
         else:
             status = self.runtime_status(name)
@@ -3854,7 +3781,9 @@ class SkillManager:
             reason = str((status.get("deactivation") or {}).get("reason") or "deactivated").strip()
             raise RuntimeError(f"skill '{name}' is deactivated: {reason}")
 
-        if isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
+        if observed_manifest is not None:
+            data = observed_manifest
+        elif isinstance(cached_runtime, tuple) and len(cached_runtime) == 2:
             data = cached_runtime[1]
         else:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -3900,7 +3829,7 @@ class SkillManager:
         extra_paths = [Path(p) for p in runtime_info.get("python_paths", []) if p]
         skill_env_path = Path(runtime_info.get("skill_env") or slot.skill_env_path)
         skill_memory_path = Path(runtime_info.get("skill_memory") or skill_env_path)
-        slot_data_root = Path(getattr(slot, "data_root", env.data_root()))
+        slot_data_root = slot.data_root
 
         ctx = self.ctx
         previous = ctx.skill_ctx.get()
@@ -3972,6 +3901,11 @@ class SkillManager:
         call_timings: dict[str, float] = {}
         call_meta = payload.get("_meta") if isinstance(payload.get("_meta"), Mapping) else {}
         execution_submitted_at = 0.0
+        read_execution_deadline = None
+
+        def check_read_execution_deadline() -> None:
+            if read_execution_deadline is not None and time.monotonic() >= read_execution_deadline:
+                raise TimeoutError(f"tool '{target_tool}' timed out after {execution_timeout} seconds")
 
         def _call_tool() -> Any:
             from adaos.services.applications.runtime_selection import application_execution
@@ -3994,34 +3928,48 @@ class SkillManager:
                 if envelope is not None:
                     # This runs in the actual executing worker under both
                     # Application leases (also after an HTTP timeout).
-                    verify_component_binding(self, envelope.binding)
-                    verify_current_invocation_access(ctx, envelope)
+                    resource_binding_sink = []
+                    execution_contract = verify_component_binding(
+                        self, envelope.binding, resource_binding_sink=resource_binding_sink,
+                    )
+                    execution_grant = verify_current_invocation_access(ctx, envelope)
                     self._load_runtime_data_projections(data, skill_name=name)
+                    check_read_execution_deadline()
                     durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
                         # The journal's fsync may have waited behind another
                         # writer. Recheck current policy at the actual effect
                         # boundary rather than treat durable acceptance as
                         # a reusable allow decision.
-                        verify_current_invocation_access(ctx, envelope)
+                        execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
+                    check_read_execution_deadline()
+                    bind_accepted_executor_facts(
+                        execution_contract, execution_grant,
+                        resource_declaration_binding=resource_binding_sink[0],
+                    )
                 step_started = time.perf_counter()
-                result = execute_tool(
-                    skill_dir,
-                    module=module,
-                    attr=attr,
-                    payload=payload,
-                    extra_paths=extra_paths,
-                    source_revision=source_revision,
-                )
-                call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
-                step_started = time.perf_counter()
-                result = _resolve_sync_tool_result(result)
+                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                    result = execute_tool(
+                        skill_dir,
+                        module=module,
+                        attr=attr,
+                        payload=payload,
+                        extra_paths=extra_paths,
+                        source_revision=source_revision,
+                    )
+                    call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
+                    step_started = time.perf_counter()
+                    result = _resolve_sync_tool_result(result)
                 call_timings["resolve_result_ms"] = (time.perf_counter() - step_started) * 1000.0
                 step_started = time.perf_counter()
                 self._persist_skill_env(env, slot)
                 call_timings["persist_env_ms"] = (time.perf_counter() - step_started) * 1000.0
+                if envelope is not None and envelope.executor_node_ref != envelope.admitted_by:
+                    from adaos.services.applications.invocation_execution import validate_member_worker_output
+
+                    result = validate_member_worker_output(data, target_tool, result)
                 release_started = time.perf_counter()
             call_timings["application_exit_ms"] = (time.perf_counter() - release_started) * 1000.0
             return result
@@ -4038,7 +3986,13 @@ class SkillManager:
             )
             execution_submitted_at = time.perf_counter()
 
-            if execution_timeout:
+            if on_read_execution_deadline is not None:
+                if execution_timeout:
+                    read_execution_deadline = time.monotonic() + execution_timeout
+                    on_read_execution_deadline(read_execution_deadline)
+                result = _call_tool()
+                check_read_execution_deadline()
+            elif execution_timeout:
                 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
                 from contextvars import copy_context
 
@@ -4089,7 +4043,10 @@ class SkillManager:
                     "application_entry_cpu_ms=%.1f application_entry_off_cpu_ms=%.1f "
                     "application_selections_ms=%.1f application_pending_selections_ms=%.1f "
                     "application_component_membership_ms=%.1f application_channel_fence_ms=%.1f "
-                    "runner_admission_ms=%.1f module_lock_ms=%.1f module_load_ms=%.1f trace_id=%s source_message_id=%s",
+                    "application_channel_lease_ms=%.1f application_release_authority_ms=%.1f "
+                    "runner_admission_ms=%.1f module_lock_ms=%.1f module_load_ms=%.1f "
+                    "handler_setup_ms=%.1f handler_invoke_ms=%.1f handler_invoke_cpu_ms=%.1f "
+                    "handler_invoke_off_cpu_ms=%.1f invocation_id=%s trace_id=%s source_message_id=%s",
                     name,
                     target_tool,
                     total_ms,
@@ -4111,9 +4068,16 @@ class SkillManager:
                     float(call_timings.get("application_pending_selections_ms") or 0.0),
                     float(call_timings.get("application_component_membership_ms") or 0.0),
                     float(call_timings.get("application_channel_fence_ms") or 0.0),
+                    float(call_timings.get("application_channel_lease_ms") or 0.0),
+                    float(call_timings.get("application_release_authority_ms") or 0.0),
                     float(call_timings.get("runner_admission_ms") or 0.0),
                     float(call_timings.get("module_lock_ms") or 0.0),
                     float(call_timings.get("module_load_ms") or 0.0),
+                    float(call_timings.get("handler_setup_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_cpu_ms") or 0.0),
+                    float(call_timings.get("handler_invoke_off_cpu_ms") or 0.0),
+                    envelope.invocation_id if envelope is not None else "",
                     str(call_meta.get("turn_trace_id") or "")[:240],
                     str(call_meta.get("source_message_id") or "")[:240],
                 )
@@ -4196,7 +4160,7 @@ class SkillManager:
         extra_paths = [Path(p) for p in runtime_info.get("python_paths", []) if p]
         skill_env_path = Path(runtime_info.get("skill_env") or slot.skill_env_path)
         skill_memory_path = Path(runtime_info.get("skill_memory") or skill_env_path)
-        slot_data_root = Path(getattr(slot, "data_root", env.data_root()))
+        slot_data_root = slot.data_root
 
         ctx = self.ctx
         previous = ctx.skill_ctx.get()
@@ -4253,15 +4217,16 @@ class SkillManager:
 
         def _call_tool() -> Any:
             with use_ctx(ctx):
-                result = execute_tool(
-                    skill_dir,
-                    module=module,
-                    attr=attr,
-                    payload=payload,
-                    extra_paths=extra_paths,
-                    source_revision=source_revision,
-                )
-                return _resolve_sync_tool_result(result)
+                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                    result = execute_tool(
+                        skill_dir,
+                        module=module,
+                        attr=attr,
+                        payload=payload,
+                        extra_paths=extra_paths,
+                        source_revision=source_revision,
+                    )
+                    return _resolve_sync_tool_result(result)
 
         try:
             if not ctx.skill_ctx.set(name, skill_dir):
@@ -4374,6 +4339,7 @@ class SkillManager:
         manifest: Mapping[str, Any],
         *,
         artifact_root: Path,
+        verified_package: VerifiedArtifactPackage | None = None,
     ) -> dict[str, Any]:
         projection_total = self._load_runtime_data_projections(manifest, skill_name=name)
         loaded = load_runtime_skill_declarations(
@@ -4387,6 +4353,7 @@ class SkillManager:
             name,
             manifest,
             artifact_root=artifact_root,
+            **({"verified_package": verified_package} if verified_package is not None else {}),
         )
         loaded.update(resource_runtime)
         loaded["loaded_projection_total"] = projection_total
@@ -5190,6 +5157,33 @@ class SkillManager:
                     return state
         return self._prepared_lifecycle_state()
 
+    def _mark_slot_activation_pending(
+        self, env: SkillRuntimeEnvironment, version: str, slot: str,
+        metadata: dict[str, Any], lifecycle: dict[str, Any],
+    ) -> None:
+        # Fresh preparation already blocks execution. A previously activated
+        # target needs a durable phase before the current selection changes.
+        if runtime_activation_blocker({"lifecycle": lifecycle}) == "runtime_activation_pending":
+            return
+        target = metadata.setdefault("slots", {}).setdefault(slot, {})
+        target["lifecycle"] = {**lifecycle, "healthcheck": {"ok": False, "stage": "activate", "pending": True}}
+        env.write_version_metadata(version, metadata)
+
+    @staticmethod
+    def _retain_restored_slot_healthcheck(
+        lifecycle: dict[str, Any], previous: Any, version: str, slot: str,
+    ) -> None:
+        rollback = lifecycle["rollback"]
+        if (
+            rollback.get("ok") is True
+            and rollback.get("restored_active_version") == version
+            and rollback.get("restored_active_slot") == slot
+            and isinstance(previous, Mapping)
+            and runtime_activation_blocker({"lifecycle": {"healthcheck": previous}}) is None
+        ):
+            rollback["failed_activation_healthcheck"] = lifecycle["healthcheck"]
+            lifecycle["healthcheck"] = dict(previous)
+
     def _read_json_dict(self, path: Path) -> dict[str, Any]:
         if not path.exists():
             return {}
@@ -5936,36 +5930,9 @@ class SkillManager:
                 "slot": selected_slot,
             }
 
-        paths = env.build_slot_paths(selected_version, selected_slot)
-        metadata = env.read_version_metadata(selected_version)
-        slot_meta = metadata.get("slots", {}).get(selected_slot, {})
-        manifest_path = Path(slot_meta.get("resolved_manifest") or paths.resolved_manifest)
-        source_root = paths.src_dir / "skills" / name
-        quarantine = _mapping_or_empty(slot_meta.get("quarantine"))
-        if bool(quarantine.get("quarantined")):
-            reason = "quarantined_runtime"
-        elif not manifest_path.is_file():
-            reason = "resolved_manifest_missing"
-        elif not source_root.is_dir() or not any(source_root.iterdir()):
-            reason = "skill_source_missing"
-        else:
-            manifest = self._read_json_dict(manifest_path)
-            manifest_name = str(manifest.get("name") or "").strip()
-            manifest_version = str(manifest.get("version") or "").strip()
-            if manifest_name and manifest_name != name:
-                reason = "manifest_skill_mismatch"
-            elif manifest_version and manifest_version != selected_version:
-                reason = "manifest_version_mismatch"
-            else:
-                reason = "ready"
-        return {
-            "valid": reason == "ready",
-            "reason": reason,
-            "version": selected_version,
-            "slot": selected_slot,
-            "resolved_manifest": str(manifest_path),
-            "skill_source_root": str(source_root),
-        }
+        return observe_slot(
+            env, name, selected_version, selected_slot, env.read_version_metadata(selected_version),
+        ).evidence
 
     def _record_slot_quarantine(
         self,
@@ -6386,6 +6353,8 @@ class SkillManager:
         policy_overrides: Mapping[str, Any],
         skill_dir: Path,
     ) -> Dict[str, Any]:
+        from adaos.services.skill.tool_contract import authored_tool_policy_fields
+
         runtime_manifest = manifest.get("runtime") if isinstance(manifest.get("runtime"), Mapping) else {}
         service_manifest = manifest.get("service") if isinstance(manifest.get("service"), Mapping) else None
         tools: Dict[str, Dict[str, Any]] = {}
@@ -6396,6 +6365,7 @@ class SkillManager:
             if not tool_name:
                 continue
             module_path, attr = self._resolve_tool_entry(tool_name, item, manifest)
+            policy_fields = authored_tool_policy_fields(manifest, item)
             tools[tool_name] = {
                 "name": tool_name,
                 "module": module_path,
@@ -6406,24 +6376,10 @@ class SkillManager:
                     "input": item.get("input_schema"),
                     "output": item.get("output_schema"),
                 },
-                "permissions": (
-                    item.get("permissions")
-                    or manifest.get("permissions")
-                    or manifest.get("capabilities")
-                ),
+                "permissions": policy_fields.pop("permissions"),
                 "secrets": self._preserve_secret_placeholders(item.get("secrets", [])),
             }
-            for meta_key in (
-                "side_effects",
-                "durable_replay",
-                "continuation_max_ttl_seconds",
-                "read_only",
-                "yjs_governance",
-                "approval_scope",
-                "application_access",
-            ):
-                if meta_key in item:
-                    tools[tool_name][meta_key] = item.get(meta_key)
+            tools[tool_name].update(policy_fields)
 
         if not default_tool and len(tools) == 1:
             default_tool = next(iter(tools))
@@ -6945,6 +6901,8 @@ class SkillManager:
             previous_active_version=previous_active_version,
             previous_active_slot=previous_active_slot,
         )
+        previous_healthcheck = lifecycle.get("healthcheck", {})
+        self._mark_slot_activation_pending(env, target_version, target_slot, metadata, lifecycle)
         env.set_active_slot(target_version, target_slot)
         env.active_version_marker().write_text(target_version, encoding="utf-8")
         env.record_active_selection(
@@ -6999,6 +6957,7 @@ class SkillManager:
                 previous_deactivation=previous_deactivation,
                 reason="activation_rehydrate_failed",
             )
+            self._retain_restored_slot_healthcheck(lifecycle, previous_healthcheck, target_version, target_slot)
             metadata.setdefault("slots", {}).setdefault(target_slot, {})["lifecycle"] = dict(lifecycle)
             env.write_version_metadata(target_version, metadata)
             raise RuntimeError(f"activation rehydrate failed: {exc}") from exc

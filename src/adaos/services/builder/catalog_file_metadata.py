@@ -19,6 +19,10 @@ def file_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
+def prompt_source_signature(observed: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns, observed.st_size)
+
+
 def compact_summary(payload: Mapping[str, Any]) -> dict[str, Any]:
     return {"archived": bool(payload.get("archived")),
             "updated_at": str(payload.get("updated_at") or "").strip() or None,
@@ -43,17 +47,36 @@ class CatalogFileMetadata:
                 scope TEXT NOT NULL, path TEXT NOT NULL, summary_json TEXT NOT NULL,
                 signature_json TEXT, observed_at REAL NOT NULL,
                 PRIMARY KEY(scope,path));
+            CREATE INDEX IF NOT EXISTS files_path_scope ON files(path,scope);
             """)
             with connection:
                 yield connection
         finally:
             connection.close()
 
-    def read(self, scope: str) -> tuple[dict[str, dict], float | None]:
+    @contextmanager
+    def _snapshot(self, scope: str):
         with self._connect() as connection:
+            connection.execute("BEGIN")
             stamp = connection.execute("SELECT validated_at FROM scopes WHERE scope=? AND schema_version=1", (scope,)).fetchone()
+            yield connection, stamp[0] if stamp else None
+
+    def read(self, scope: str) -> tuple[dict[str, dict], float | None]:
+        with self._snapshot(scope) as (connection, stamp):
             records = connection.execute("SELECT path,summary_json FROM files WHERE scope=?", (scope,)).fetchall()
-        return {path: json.loads(value) for path, value in records}, stamp[0] if stamp else None
+        return {path: json.loads(value) for path, value in records}, stamp
+
+    @contextmanager
+    def read_entries(self, scope: str):
+        """Keep the scope stamp and addressed file observations on one SQLite cut."""
+        with self._snapshot(scope) as (connection, stamp):
+            def lookup(path: str) -> dict[str, Any] | None:
+                row = connection.execute(
+                    "SELECT summary_json FROM files WHERE scope=? AND path=?", (scope, path),
+                ).fetchone()
+                return json.loads(row[0]) if row else None
+
+            yield lookup, stamp
 
     def register_scope(self, scope: str, roots: list[Path]) -> None:
         # Register roots before preparing a cold snapshot so a concurrent SDK
@@ -92,14 +115,12 @@ class CatalogFileMetadata:
                       if scope in known or parent in json.loads(roots)]
             if not scopes:
                 return 0
-            stat = path.stat()
+            signature = prompt_source_signature(path.stat())
             payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            after = path.stat()
-            if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+            if signature != prompt_source_signature(path.stat()):
                 return 0
             if not isinstance(payload, Mapping):
                 raise ValueError("catalog metadata source must be an object")
-            signature = [stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size]
             connection.executemany("""INSERT INTO files VALUES(?,?,?,?,?) ON CONFLICT(scope,path) DO UPDATE SET
                 summary_json=excluded.summary_json, signature_json=excluded.signature_json,
                 observed_at=excluded.observed_at WHERE files.observed_at<=excluded.observed_at""",

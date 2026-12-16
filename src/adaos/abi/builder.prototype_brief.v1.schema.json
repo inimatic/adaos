@@ -114,6 +114,23 @@
         "constraints": {"type": "array", "items": {"type": "object"}},
         "clause_roles": {"type": "array", "items": {"type": "object"}},
         "design_freedom": {"type": "array", "items": {"type": "string"}},
+        "activity_design_selection": {
+          "type": "object", "additionalProperties": false,
+          "description": "The exact source interpretation's presentation branch. It conveys no additional functional authority.",
+          "required": ["profile", "kind", "selected_profile", "selection_digest", "design_proposal_digest"],
+          "properties": {
+            "profile": {"const": "activity-auto-v1"},
+            "kind": {"enum": ["observation", "resource", "ordinary"]},
+            "selected_profile": {"enum": ["activity-observation-v3", "activity-resource-focus-v2", null]},
+            "selection_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+            "design_proposal_digest": {"anyOf": [{"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}, {"type": "null"}]}
+          },
+          "oneOf": [
+            {"properties": {"kind": {"const": "observation"}, "selected_profile": {"const": "activity-observation-v3"}, "design_proposal_digest": {"type": "string"}}},
+            {"properties": {"kind": {"const": "resource"}, "selected_profile": {"const": "activity-resource-focus-v2"}, "design_proposal_digest": {"type": "string"}}},
+            {"properties": {"kind": {"const": "ordinary"}, "selected_profile": {"type": "null"}, "design_proposal_digest": {"type": "null"}}}
+          ]
+        },
         "reaffirmations": {
           "type": "array", "maxItems": 128,
           "items": {
@@ -240,7 +257,7 @@
       "required": ["schema", "authority", "surface", "viewports", "layout", "initial_selection", "capability_refs", "acceptance"],
       "properties": {
         "schema": { "const": "adaos.builder.interface_context.v1" },
-        "authority": { "const": "accepted_design_contract" },
+        "authority": { "enum": ["accepted_design_contract", "admitted_prototype_design"] },
         "surface": { "enum": ["document", "workspace", "public_site", "tool"] },
         "viewports": {
           "type": "array", "minItems": 1, "maxItems": 3,
@@ -264,6 +281,12 @@
           "type": "array", "maxItems": 24, "uniqueItems": true,
           "items": { "type": "string", "minLength": 1, "maxLength": 120 }
         },
+        "functional_only": {"const": true},
+        "design_candidate": {"$ref": "#/$defs/activityDesignCandidate"},
+        "functional_surface_refs": {
+          "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true,
+          "items": {"enum": ["ui.chat", "feedback.taskProgress", "ui.list", "static.markdown", "visual.metricTile", "visual.workspacePreview", "item.details", "ui.list.summary"]}
+        },
         "region_content_budgets": {
           "type": "array", "maxItems": 8,
           "items": { "$ref": "#/$defs/interfaceRegionContentBudget" }
@@ -280,6 +303,82 @@
             }
           }
         }
+      },
+      "allOf": [{"if": {"properties": {"authority": {"const": "admitted_prototype_design"}}},
+        "then": {"required": ["design_candidate"], "allOf": [{
+          "if": {"properties": {"design_candidate": {"required": ["view_plan"]}}},
+          "then": {"not": {"required": ["functional_only"]}},
+          "else": {"required": ["functional_only", "functional_surface_refs"]}
+        }]},
+        "else": {"not": {"required": ["design_candidate"]}}}]
+    },
+    "activityDesignSurface": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "source_clause_refs", "purpose"],
+      "properties": {
+        "id": {"$ref": "#/$defs/activityId"},
+        "capability_ref": {"type": "string", "enum": ["ui.chat", "ui.list", "feedback.taskProgress", "static.markdown", "visual.metricTile", "visual.workspacePreview", "item.details", "ui.list.summary"]},
+        "region_role": {"type": "string", "enum": ["result", "dialogue", "inspector"]},
+        "source_clause_refs": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^clause:[0-9]{3,}$"}},
+        "purpose": {"type": "string", "minLength": 1, "maxLength": 500}
+      }
+    },
+    "activityDesignView": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "role", "surface", "source_clause_refs", "purpose"],
+      "properties": {
+        "id": {"$ref": "#/$defs/activityId"},
+        "role": {"type": "string", "enum": ["collection", "details", "editor"]},
+        "surface": {"type": "string", "enum": ["inline", "modal"]},
+        "source_clause_refs": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^clause:[0-9]{3,}$"}},
+        "purpose": {"type": "string", "minLength": 1, "maxLength": 500}
+      },
+      "allOf": [{"if": {"properties": {"role": {"enum": ["collection", "details"]}}},
+        "then": {"properties": {"surface": {"const": "inline"}}}}]
+    },
+    "activityDesignCandidate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "source_digest", "proposal_digest", "proposal_ref", "review_state", "surface_plan"],
+      "properties": {
+        "schema": {"const": "adaos.builder.activity_design_candidate.v1"},
+        "source_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "proposal_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "proposal_ref": {"type": "string", "pattern": "^activity-design:[a-f0-9]{24}$"},
+        "review_state": {"const": "proposal"},
+        "candidate_layout_mode": {"const": "core_owned_v1"},
+        "record_copy_mode": {"const": "selected_record_v1"},
+        "surface_plan": {"type": "array", "minItems": 0, "maxItems": 24, "items": {"$ref": "#/$defs/activityDesignSurface"}},
+        "view_plan": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/activityDesignView"}},
+        "display_literals": {"type": "array", "minItems": 1, "maxItems": 16,
+          "items": {"$ref": "#/$defs/activityDesignDisplayLiteral"}},
+        "required_guidance": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+          "items": {"$ref": "#/$defs/activityDesignRequiredGuidance"}}
+      },
+      "allOf": [{"if": {"not": {"required": ["view_plan"]}},
+        "then": {"properties": {"surface_plan": {"minItems": 1}}, "not": {"required": ["record_copy_mode"]}}},
+        {"if": {"required": ["required_guidance"]}, "then": {"required": ["candidate_layout_mode"], "not": {"required": ["view_plan"]}}}]
+    },
+    "activityDesignDisplayLiteral": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_ref", "clause_id", "locale", "values", "surface_ref"],
+      "properties": {
+        "source_ref": {"type": "string", "pattern": "^source-display:[a-f0-9]{24}$"},
+        "clause_id": {"type": "string", "pattern": "^clause:[0-9]{3,}$"},
+        "locale": {"enum": ["en", "ru"]},
+        "values": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+        "surface_ref": {"type": "string", "pattern": "^surface:[a-z][a-z0-9_-]{0,63}$"}
+      }
+    },
+    "activityDesignRequiredGuidance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["source_ref", "locale", "moment_ref"],
+      "properties": {
+        "source_ref": {"type": "string", "pattern": "^source-obligation:[a-f0-9]{24}$"},
+        "locale": {"enum": ["en", "ru"]},
+        "moment_ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"}
       }
     },
     "interfaceId": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$" },
@@ -299,15 +398,693 @@
     "interfaceLayout": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["pattern", "density", "content_width", "scroll", "regions"],
+      "required": [
+        "pattern",
+        "density",
+        "content_width",
+        "scroll",
+        "regions"
+      ],
       "properties": {
-        "pattern": { "enum": ["flow", "split", "grid", "focus_detail", "workbench"] },
-        "density": { "enum": ["compact", "comfortable"] },
-        "content_width": { "enum": ["fluid", "reading", "wide"] },
-        "scroll": { "enum": ["page", "regions"] },
+        "pattern": {
+          "enum": [
+            "flow",
+            "split",
+            "grid",
+            "focus_detail",
+            "workbench"
+          ]
+        },
+        "density": {
+          "enum": [
+            "compact",
+            "comfortable"
+          ]
+        },
+        "content_width": {
+          "enum": [
+            "fluid",
+            "reading",
+            "wide"
+          ]
+        },
+        "scroll": {
+          "enum": [
+            "page",
+            "regions"
+          ]
+        },
         "regions": {
-          "type": "array", "minItems": 1, "maxItems": 8,
-          "items": { "$ref": "#/$defs/interfaceRegion" }
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/interfaceRegion"
+          }
+        },
+        "workspace": {
+          "$ref": "#/$defs/workspaceComposition"
+        },
+        "activity": {
+          "$ref": "#/$defs/activityExperience"
+        }
+      }
+    },
+    "activityId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "activityText": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "en"
+              ]
+            },
+            {
+              "required": [
+                "ru"
+              ]
+            }
+          ],
+          "properties": {
+            "en": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "translations",
+            "parameters"
+          ],
+          "properties": {
+            "kind": {
+              "const": "message"
+            },
+            "translations": {
+              "type": "object",
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "required": [
+                    "en"
+                  ]
+                },
+                {
+                  "required": [
+                    "ru"
+                  ]
+                }
+              ],
+              "properties": {
+                "en": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                }
+              }
+            },
+            "parameters": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "surface_ref",
+                  "field"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$"
+                  },
+                  "surface_ref": {
+                    "type": "string",
+                    "pattern": "^surface:[A-Za-z0-9_.-]+$",
+                    "maxLength": 160
+                  },
+                  "field": {
+                    "anyOf": [
+                      {"enum": ["title", "fixture.text", "fixture.label", "fixture.value"]},
+                      {"type": "string", "pattern": "^fixture\\.fields\\.[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\\.value$"}
+                    ]
+                  }
+                }
+              },
+              "description": "Existing fixture surface data. Never a new data-source or Automation obligation."
+            }
+          }
+        }
+      ]
+    },
+    "activityMemberRef": {
+      "type": "string",
+      "pattern": "^(view|surface|group):[A-Za-z0-9_.-]+$",
+      "maxLength": 160
+    },
+    "activityExperience": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "goal",
+        "header_region_ref",
+        "focus_region_ref",
+        "companion_ref",
+        "moments",
+        "observation"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/activityId"
+        },
+        "kind": {
+          "enum": [
+            "journey",
+            "focus"
+          ]
+        },
+        "goal": {
+          "$ref": "#/$defs/activityText"
+        },
+        "header_region_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "focus_region_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "companion_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityMemberRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "moments": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/activityMoment"
+          }
+        },
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityFixtureObservation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "geometry": {
+          "$ref": "#/$defs/activityGeometry"
+        },
+        "deferred_content": {
+          "const": "navigation_only",
+          "description": "An explicitly unavailable journey moment may retain navigation state without an authored focal realization."
+        }
+      }
+    },
+    "activityGeometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_refs",
+        "viewport_refs"
+      ],
+      "properties": {
+        "region_refs": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/activityId"
+          }
+        },
+        "viewport_refs": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^surface:[a-z][a-z0-9_-]{0,63}$"
+          }
+        }
+      },
+      "description": "User-adjustable personal presentation geometry of existing bounded secondary regions and exact Preview surfaces; never a functional resource, operation or authored breakpoint."
+    },
+    "activityMoment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "caption",
+        "purpose",
+        "guidance",
+        "focal_refs",
+        "supporting_refs",
+        "decision"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/activityId"
+        },
+        "label": {
+          "$ref": "#/$defs/activityText"
+        },
+        "caption": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "purpose": {
+          "$ref": "#/$defs/activityText"
+        },
+        "guidance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "advice": {
+          "description": "Explicit supplemental help only; required guidance, status, verification and decision consequences remain essential.",
+          "anyOf": [{"$ref": "#/$defs/activityText"}, {"type": "null"}]
+        },
+        "focal_refs": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        },
+        "supporting_refs": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityDecision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "activityDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "guidance",
+        "surface_refs"
+      ],
+      "properties": {
+        "question": {
+          "$ref": "#/$defs/activityText"
+        },
+        "guidance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/activityText"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "surface_refs": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 12,
+          "items": {
+            "$ref": "#/$defs/activityMemberRef"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "activityFixtureObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "binding_mode",
+        "current_ref",
+        "initial_inspected_ref",
+        "states"
+      ],
+      "properties": {
+        "binding_mode": {
+          "const": "fixture"
+        },
+        "current_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "initial_inspected_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "states": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/activityFixtureMoment"
+          }
+        }
+      }
+    },
+    "activityFixtureMoment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "moment_ref",
+        "status",
+        "eligible",
+        "status_label"
+      ],
+      "properties": {
+        "moment_ref": {
+          "$ref": "#/$defs/activityId"
+        },
+        "status": {
+          "enum": [
+            "completed",
+            "working",
+            "ready",
+            "waiting",
+            "blocked",
+            "failed",
+            "unknown",
+            "not_started"
+          ]
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "status_label": {
+          "$ref": "#/$defs/activityText"
+        }
+      }
+    },
+    "workspaceId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+    },
+    "workspaceText": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "en"
+          ]
+        },
+        {
+          "required": [
+            "ru"
+          ]
+        }
+      ],
+      "properties": {
+        "en": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ru": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      }
+    },
+    "workspaceComposition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode_switcher",
+        "groups",
+        "compact_peers"
+      ],
+      "properties": {
+        "mode_switcher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/workspaceModeSwitcher"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "groups": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/workspaceGroup"
+          }
+        },
+        "compact_peers": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/workspaceCompactPeers"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "workspaceModeSwitcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_ref",
+        "initial_mode",
+        "modes"
+      ],
+      "properties": {
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "initial_mode": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "modes": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 6,
+          "items": {
+            "$ref": "#/$defs/workspaceMode"
+          }
+        }
+      }
+    },
+    "workspaceMode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "region_refs"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "label": {
+          "$ref": "#/$defs/workspaceText"
+        },
+        "region_refs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/interfaceId"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "workspaceGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "region_ref",
+        "title",
+        "layout",
+        "gap",
+        "columns",
+        "expanded",
+        "members"
+      ],
+      "allOf": [
+        {
+          "if": {"properties": {"title": {"type": "null"}}},
+          "then": {"properties": {"layout": {"enum": ["stack", "row", "grid"]}}}
+        }
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "title": {
+          "anyOf": [{"$ref": "#/$defs/workspaceText"}, {"type": "null"}]
+        },
+        "layout": {
+          "enum": [
+            "stack",
+            "section",
+            "row",
+            "grid",
+            "disclosure"
+          ]
+        },
+        "gap": {
+          "enum": [
+            "none",
+            "xs",
+            "sm",
+            "md",
+            "lg"
+          ]
+        },
+        "columns": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 6
+        },
+        "expanded": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "members": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/workspaceMember"
+          }
+        }
+      }
+    },
+    "workspaceMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "slot"
+      ],
+      "properties": {
+        "ref": {
+          "type": "string",
+          "pattern": "^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$"
+        },
+        "slot": {
+          "enum": [
+            "header",
+            "body",
+            "footer"
+          ]
+        }
+      }
+    },
+    "workspaceCompactPeers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "default_region_ref",
+        "members"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/workspaceId"
+        },
+        "default_region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "members": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": {
+            "$ref": "#/$defs/workspacePeerMember"
+          }
+        }
+      }
+    },
+    "workspacePeerMember": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "region_ref",
+        "label"
+      ],
+      "properties": {
+        "region_ref": {
+          "$ref": "#/$defs/interfaceId"
+        },
+        "label": {
+          "$ref": "#/$defs/workspaceText"
         }
       }
     },

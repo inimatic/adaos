@@ -12,6 +12,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.personalization_access import SubjectRef
 from adaos.services.resources import ResourceAccessDenied, ResourceConflict, ResourceWorkbenchService
 from adaos.services.resources.prototype import PrototypeResourceService
+from adaos.services.resources.read_authority import ResourceReadAuthority
 from adaos.services.resources.prototype_attachments import MAX_ATTACHMENT_BYTES, PrototypeAttachmentStore
 
 
@@ -29,6 +30,7 @@ def _get_attachment_store() -> PrototypeAttachmentStore:
 @router.put("/prototypes/{resource_type}/attachments")
 async def upload_prototype_attachment(resource_type: str, request: Request, field_id: str, filename: str,
                                       store: PrototypeAttachmentStore = Depends(_get_attachment_store)) -> dict:
+    _verified_resource_caller(request)
     content = bytearray()
     async for chunk in request.stream():
         if len(content) + len(chunk) > MAX_ATTACHMENT_BYTES:
@@ -43,8 +45,9 @@ async def upload_prototype_attachment(resource_type: str, request: Request, fiel
 
 
 @router.get("/prototypes/{resource_type}/attachments/{digest}/{filename}")
-def download_prototype_attachment(resource_type: str, digest: str, filename: str,
+def download_prototype_attachment(resource_type: str, digest: str, filename: str, request: Request,
                                   store: PrototypeAttachmentStore = Depends(_get_attachment_store)) -> FileResponse:
+    _verified_resource_caller(request)
     try:
         path, media_type = store.get(resource_type, digest, filename)
     except KeyError as exc:
@@ -104,30 +107,35 @@ def _recovery_key(request: Request, idempotency_key: str, resume_ref: str) -> st
     })
 
 
-def _verified_resource_identity(request: Request) -> dict[str, dict[str, str]]:
-    """Use only the authenticated owner-node caller in Workbench audit facts."""
+def _verified_resource_caller(request: Request) -> SubjectRef:
+    """The Workbench HTTP profile remains an owner-node control surface."""
     if not getattr(request.state, "adaos_owner_node_credential", False):
         raise HTTPException(status_code=403, detail="resource_workbench_owner_required")
     caller = getattr(request.state, "adaos_verified_caller", None)
     if not isinstance(caller, SubjectRef):
         raise HTTPException(status_code=401, detail="verified_caller_required")
-    caller_ref = caller.ref()
-    return {
-        "actor": {"id": caller_ref, "role": "owner"},
-        "subject": {"id": caller_ref, "kind": caller.kind},
-    }
+    return caller
+
+
+def _require_definition(service: ResourceWorkbenchService, resource_type: str) -> dict[str, Any]:
+    try:
+        definition = service.definition(resource_type)
+    except ResourceConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if not definition:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
+    return definition
 
 
 @router.get("/definitions")
 def list_resource_definitions(
+    request: Request,
     resource_type: str | None = None,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
+    _verified_resource_caller(request)
     if resource_type:
-        definition = service.definition(resource_type)
-        if not definition:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
-        definitions = [definition]
+        definitions = [_require_definition(service, resource_type)]
     else:
         definitions = service.definitions()
     return {"ok": True, "definitions": definitions, "items": definitions, "count": len(definitions)}
@@ -136,12 +144,11 @@ def list_resource_definitions(
 @router.get("/definitions/{resource_type:path}")
 def get_resource_definition(
     resource_type: str,
+    request: Request,
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
-    definition = service.definition(resource_type)
-    if not definition:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"resource_definition_not_found:{resource_type}")
-    return {"ok": True, "definition": definition}
+    _verified_resource_caller(request)
+    return {"ok": True, "definition": _require_definition(service, resource_type)}
 
 
 @router.post("/query")
@@ -152,8 +159,12 @@ def query_resources(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True)
-        payload.update(_verified_resource_identity(request))
-        return service.query(payload)
+        authority = ResourceReadAuthority.node_owner(_verified_resource_caller(request))
+        return service.query(payload, read_authority=authority)
+    except ResourceAccessDenied as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ResourceConflict as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -166,10 +177,11 @@ def operate_resource(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
-        payload.update(_verified_resource_identity(request))
+        authority = ResourceReadAuthority.node_owner(_verified_resource_caller(request))
         if body.resume_ref:
-            return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref))
-        return service.operate(payload)
+            return service.operate(payload, recovery_key=_recovery_key(request, body.idempotency_key, body.resume_ref),
+                                   operation_authority=authority)
+        return service.operate(payload, operation_authority=authority)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:
@@ -188,8 +200,8 @@ def observe_resource_operation(
 ) -> dict[str, Any]:
     try:
         payload = body.model_dump(by_alias=True, exclude={"resume_ref"})
-        payload.update(_verified_resource_identity(request))
-        return service.observe_operation(payload)
+        authority = ResourceReadAuthority.node_owner(_verified_resource_caller(request))
+        return service.observe_operation(payload, operation_authority=authority)
     except ResourceAccessDenied as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except ResourceConflict as exc:
@@ -205,6 +217,7 @@ def recover_resource_operation(
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
     try:
+        _verified_resource_caller(request)
         key = _recovery_key(request, body.idempotency_key, body.resume_ref)
         return service.recover_operation(body.resource_type, body.operation_id, key)
     except ResourceAccessDenied as exc:
@@ -213,19 +226,23 @@ def recover_resource_operation(
 
 @router.get("/traces")
 def list_resource_traces(
+    request: Request,
     resource_type: str | None = None,
     limit: int = Query(default=100, ge=0, le=1000),
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
+    _verified_resource_caller(request)
     traces = service.traces(resource_type=resource_type, limit=limit)
     return {"ok": True, "traces": traces, "items": traces, "count": len(traces)}
 
 
 @router.get("/events")
 def list_resource_events(
+    request: Request,
     resource_type: str | None = None,
     limit: int = Query(default=100, ge=0, le=1000),
     service: ResourceWorkbenchService = Depends(_get_service),
 ) -> dict[str, Any]:
+    _verified_resource_caller(request)
     events = service.events(resource_type=resource_type, limit=limit)
     return {"ok": True, "events": events, "items": events, "count": len(events)}

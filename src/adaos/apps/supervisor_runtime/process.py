@@ -10,7 +10,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from adaos.apps.supervisor_runtime.source import RuntimeOwnershipConflict, same_node_source_profile
+from adaos.apps.supervisor_runtime.source import (
+    CHECKOUT_SOURCE_MODE,
+    RuntimeOwnershipConflict,
+    same_node_source_profile,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +237,24 @@ class ProcessSupervisor:
                 return pid
         return None
 
+    @staticmethod
+    def installed_package_identity_matches(
+        proc: Any, identity: dict[str, Any], *, instance_id: str | None, runtime_port: int | None,
+    ) -> bool:
+        args = getattr(proc, "args", None)
+        source = identity.get("source")
+        return bool(
+            isinstance(args, (list, tuple))
+            and tuple(args[:3]) == (sys.executable, "-m", "adaos.apps.autostart_runner")
+            and proc.poll() is None
+            and instance_id and identity.get("runtime_instance_id") == instance_id
+            and identity.get("transition_role") == "active"
+            and identity.get("shared_state_write_authorized") is True
+            and not identity.get("slot")
+            and isinstance(source, dict) and source.get("mode") == "package" and not source.get("slot")
+            and runtime_port and identity.get("runtime_port") == runtime_port
+        )
+
 
     def runtime_launch_spec(
         self,
@@ -380,12 +402,12 @@ class ProcessSupervisor:
                     continue
         reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
         checkout = getattr(manager, "checkout_source", None)
+        source = identity.get("source")
         if checkout is not None:
             # Checkout adoption is recovery of this supervisor's previous
             # admitted owner, not a way to take over an arbitrary live API.
             profile = persisted.get("source_profile") or {}
             receipt = profile.get("running_checkout") or {}
-            source = identity.get("source") or {}
             expected_profile = manager.source_profile()
             observed_node: dict[str, Any] = {}
             if api_ready and manager.token:
@@ -404,15 +426,16 @@ class ProcessSupervisor:
                     or profile.get("node_id") != expected_profile.get("node_id")
                     or profile.get("subnet_id") != expected_profile.get("subnet_id")
                     or not expected_profile.get("node_id")
+                    or not isinstance(observed_node, dict)
                     or observed_node.get("node_id") != expected_profile.get("node_id")
                     or observed_node.get("subnet_id") != expected_profile.get("subnet_id")
                     or reported_instance_id != persisted.get("runtime_instance_id")
-                    or not receipt.get("commit") or source.get("commit") != receipt.get("commit")
-                    or source.get("mode") != "checkout" or identity.get("slot") is not None
+                    or not isinstance(receipt, dict) or not receipt
+                    or not isinstance(source, dict) or source.get("mode") != CHECKOUT_SOURCE_MODE
+                    or identity.get("slot") is not None
                     or identity.get("transition_role") != "active"
                     or identity.get("shared_state_write_authorized") is not True):
                 raise RuntimeError("checkout_runtime_listener_not_owned; retire the previous owner explicitly")
-            manager._managed_checkout_receipt = dict(receipt)
         if not reported_instance_id:
             managed = operations.proc_details(adopted, cwd_hint=str(adopted.cwd or "").strip() or None)
             expected_executable, expected_cwd, matches_active_slot = manager._managed_runtime_slot_expectations(
@@ -462,12 +485,24 @@ class ProcessSupervisor:
             )
         launch_instance_id = getattr(adopted, "launch_instance_id", None)
         retained_instance_id = str(persisted.get("runtime_instance_id") or "").strip()
+        installed_package = checkout is None and current_slot is None
+        if installed_package and (
+            not api_ready or not launch_instance_id or launch_instance_id != retained_instance_id
+            or persisted.get("managed_slot") or persisted.get("transition_role") != "active"
+            or persisted.get("managed_runtime_port") != runtime_port
+            or not self.installed_package_identity_matches(
+                adopted, identity, instance_id=retained_instance_id, runtime_port=runtime_port,
+            )
+        ):
+            raise RuntimeOwnershipConflict("installed_package_listener_owner_unverified")
         if reported_instance_id and retained_instance_id and reported_instance_id != retained_instance_id:
             raise RuntimeOwnershipConflict("runtime_listener_instance_mismatch")
         if reported_instance_id and not retained_instance_id and not launch_instance_id:
             raise RuntimeOwnershipConflict("runtime_listener_launch_identity_unavailable")
         if reported_instance_id and launch_instance_id and reported_instance_id != launch_instance_id:
             raise RuntimeError(f"runtime listener on {runtime_url} differs from its launched instance")
+        if checkout is not None:
+            manager._managed_checkout_receipt = checkout.runtime_receipt(source)
         manager._process_supervisor.track_active(adopted)
         manager._managed_runtime_instance_id = (
             launch_instance_id or str(identity.get("runtime_instance_id") or "").strip() or None
@@ -479,7 +514,7 @@ class ProcessSupervisor:
         manager._managed_runtime_base_url = runtime_url
         manager._managed_runtime_cwd = str(adopted.cwd or "").strip() or None
         manager._managed_start_reason = str(reason or "supervisor.adopt.active_listener")
-        manager._managed_runtime_api_identity_verified = checkout is not None or bool(
+        manager._managed_runtime_api_identity_verified = checkout is not None or installed_package or bool(
             api_ready
             and reported_slot
             and current_slot

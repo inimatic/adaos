@@ -1,16 +1,39 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.ports.resource_registry import DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_PAGE_ITEMS
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
 
 router = APIRouter(tags=["application-registry"], dependencies=[Depends(require_token)])
+
+
+class FederatedCatalogDiagnostics(BaseModel):
+    schema_: Literal["adaos.application.federated_catalog_diagnostics.v1"] = Field(alias="schema")
+    authority_ref: str
+    metadata_root_key_id: str
+    status: Literal["not_observed", "changing", "unavailable", "pending", "receipt_incomplete", "stale", "inconsistent", "current"]
+    reason_code: str | None
+    accepted_bundle_digest: str | None = None
+    projected_bundle_digest: str | None = None
+    observed_at: str | None = None
+    expires_at: str | None = None
+    public_release_count: int | None = None
+    projected_public_release_count: int | None = None
+
+
+class FederatedCatalogDiagnosticsPage(BaseModel):
+    schema_: Literal["adaos.application.federated_catalog_diagnostics_page.v1"] = Field(alias="schema")
+    as_of: str
+    catalogs: list[FederatedCatalogDiagnostics]
+    next_after_metadata_root_key_id: str | None
 
 
 def _service(ctx: AgentContext) -> ApplicationRegistryProjection:
@@ -22,3 +45,23 @@ def get_application_registry_diagnostics(
     ctx: AgentContext = Depends(get_ctx),
 ) -> dict[str, Any]:
     return _service(ctx).diagnostics()
+
+
+@router.get("/diagnostics/federation", response_model=FederatedCatalogDiagnostics, response_model_exclude_unset=True)
+def get_federated_catalog_diagnostics(
+    metadata_root_key_id: Annotated[str, Query(pattern="^sha256:[0-9a-f]{64}$")],
+    ctx: AgentContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    return _service(ctx).federation.catalog_diagnostics(metadata_root_key_id)
+
+
+@router.get("/diagnostics/federation/catalogs", response_model=FederatedCatalogDiagnosticsPage, response_model_exclude_unset=True)
+def get_federated_catalog_diagnostics_page(
+    limit: Annotated[int, Query(ge=1, le=MAX_REGISTRY_PAGE_ITEMS)] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    after_metadata_root_key_id: Annotated[str | None, Query(pattern="^sha256:[0-9a-f]{64}$")] = None,
+    ctx: AgentContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    try:
+        return _service(ctx).federation.catalog_diagnostics_page(limit=limit, after=after_metadata_root_key_id)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="federated_catalog_diagnostics_unavailable") from exc

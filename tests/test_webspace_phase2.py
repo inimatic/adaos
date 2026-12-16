@@ -2347,6 +2347,40 @@ def test_open_during_registry_startup_does_not_scan_or_replace_previous_view(mon
     }
 
 
+def test_release_bound_switch_reuses_verified_workspace_component_observation(tmp_path, monkeypatch):
+    from adaos.services.applications import runtime_selection, runtime_placement
+    from test_application_registry_materialization import fixture_state
+
+    room = "phase2-bound-owner-observation"
+    ensure_workspace(room)
+    set_workspace_current_scenario_overlay(room, "web_desktop")
+    _patch_switch_dependencies(monkeypatch)
+    store, _, ctx, app, value = fixture_state(tmp_path)
+    observed = runtime_selection.addressed_scenario_release_observation(
+        ctx, room, "editor", workspace_is_dev=False, observe_admission=True)
+    assert observed.admission_fact["admission"] == "admitted"
+    monkeypatch.setattr(webspace_runtime_module, "_verify_expected_scenario_release", lambda *_: observed)
+    calls = []
+    def attach(_ctx, target, scenario, **kwargs):
+        calls.append((target, scenario, kwargs["open_observation"]))
+        return False
+    monkeypatch.setattr(runtime_placement, "attach_scenario_runtime", attach)
+    original = webspace_runtime_module._scenario_exists_in_webspace
+    def existence(scenario, **kwargs):
+        if scenario == "editor":
+            pytest.fail("Workspace existence repeated the verified Application component lookup")
+        return original(scenario, **kwargs)
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_exists_in_webspace", existence)
+    scheduled = []
+    monkeypatch.setattr(webspace_runtime_module, "_schedule_scenario_switch_rebuild",
+                        lambda *args, **kwargs: scheduled.append((args, kwargs)))
+    result = asyncio.run(webspace_runtime_module.switch_webspace_scenario(
+        room, "editor", request_id="nav:bound-owner-observation", wait_for_rebuild=False,
+        expected_application_id=app.application_id, expected_release_digest=value.release_digest))
+    assert result["accepted"] is True
+    assert calls == [(room, "editor", observed)] and len(scheduled) == 1
+
+
 @pytest.mark.parametrize("failure", ["missing", "wrong_target", "owner_rejected", "release_changed"])
 def test_explicit_switch_does_not_announce_a_failed_target_as_ready(monkeypatch, failure):
     from adaos.services.yjs import projection_convergence as convergence
@@ -3471,6 +3505,7 @@ def test_materialized_worker_cache_round_trips_disk(monkeypatch, tmp_path) -> No
         webio={"receivers": {}},
         routing={"routes": {}},
         skill_decls=[],
+        scenario_ydoc_defaults={"data/todo_fixture/value": 7},
     )
     payload = webspace_runtime_module._resolved_outputs_to_materialized_payload(resolved)  # noqa: SLF001
     worker_result = {
@@ -3486,6 +3521,7 @@ def test_materialized_worker_cache_round_trips_disk(monkeypatch, tmp_path) -> No
     resident = webspace_runtime_module._get_cached_materialized_worker_result(identity)  # noqa: SLF001
     assert resident["materialization_cache"]["source"] == "memory"
     assert resident["resolver_debug"]["materialization_cache_source"] == "memory"
+    assert resident["materialized_payload"]["scenario_ydoc_defaults"] == {"data/todo_fixture/value": 7}
     mismatched = {**identity, "scenario_id": "other_scenario"}
     assert webspace_runtime_module._get_cached_materialized_worker_result(mismatched) is None
     webspace_runtime_module._RUNTIME.cache.clear_materialized_webspaces()  # noqa: SLF001
@@ -3499,6 +3535,7 @@ def test_materialized_worker_cache_round_trips_disk(monkeypatch, tmp_path) -> No
     assert cached["materialization_cache"]["hit"] is True
     assert cached["materialization_cache"]["source"] == "disk"
     assert cached["resolver_debug"]["materialization_cache_source"] == "disk"
+    assert cached["materialized_payload"]["scenario_ydoc_defaults"] == {"data/todo_fixture/value": 7}
     assert cached["rebuild_timings_ms"]["cached_original_total"] == 123.0
 
     dropped = webspace_runtime_module._drop_materialized_cache_for_webspace(  # noqa: SLF001
@@ -3526,6 +3563,39 @@ def test_builder_stage_authority_invalidates_contaminated_projection_cache(cache
     identity = {"key_hash": "same-release"}
     previous = hashlib.sha1(f"shared-ui-authority-v1:{cache_mode}:same-release".encode()).hexdigest()[:16]
     assert webspace_runtime_module._materialized_webspace_cache_key(identity, cache_mode=cache_mode) != previous
+
+
+@pytest.mark.parametrize("cache_mode", ["fresh_doc", "payload_only"])
+def test_scenario_default_contract_invalidates_payloads_without_default_declarations(cache_mode) -> None:
+    import hashlib
+
+    identity = {"key_hash": "same-release"}
+    previous = hashlib.sha1(f"shared-ui-authority-v1:builder-stage-authority-v1:{cache_mode}:same-release".encode()).hexdigest()[:16]
+    assert webspace_runtime_module._materialized_webspace_cache_key(identity, cache_mode=cache_mode) != previous
+
+
+def test_scenario_default_contract_rejects_incomplete_materialization_in_current_profile() -> None:
+    runtime = webspace_runtime_module.WebspaceScenarioRuntime(SimpleNamespace())
+    room, scenario = "incomplete-default-contract", "fixture"
+    identity = webspace_runtime_module.canonical_materialization_identity(
+        webspace_id=room, scenario_id=scenario, policy_fingerprint="resolver:4:skills:fixture",
+    )
+    payload = webspace_runtime_module._resolved_outputs_to_materialized_payload(
+        webspace_runtime_module.WebspaceResolverOutputs(room, scenario, "workspace"),
+    )
+    payload.pop("scenario_ydoc_defaults")
+    worker_result = {"materialized_payload": payload, "snapshot_update": b"legacy"}
+    assert webspace_runtime_module._clone_materialized_worker_result(
+        worker_result, cache_key="current-profile", cache_source="disk",
+    ) is None
+    doc = _real_y_py.YDoc()
+    before = _real_y_py.encode_state_vector(doc)
+    with pytest.raises(RuntimeError, match="materialized_payload_defaults_missing"):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload, materialization_identity=identity)
+    payload["metadata"] = {"materialization": {"identity": identity}}
+    with pytest.raises(RuntimeError, match="materialized_payload_defaults_missing"):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload)
+    assert _real_y_py.encode_state_vector(doc) == before
 
 
 def test_payload_only_materialized_worker_cache_round_trips_without_snapshot(monkeypatch, tmp_path) -> None:
@@ -4614,6 +4684,9 @@ def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
         def list_runtime_selections(self):
             return tuple(selections)
 
+        def runtime_channel_catalog_snapshot(self, **_kwargs):
+            return tuple(SimpleNamespace(placements=(item,), selected_edition=item) for item in selections), ()
+
         def get_verified_release_projection(self, application_id: str, release_digest: str, *, include_components=False):
             release_reads.append((application_id, release_digest))
             assert (application_id, release_digest) == (
@@ -4638,7 +4711,7 @@ def test_desktop_launcher_caches_admitted_trial_metadata_on_each_desktop(
         list_development_projects=lambda **_kwargs: [],
         navigation=SimpleNamespace(
             desktop_catalog_cut=lambda **_kwargs: None,
-            desktop_inventory=lambda: None,
+            desktop_inventory=lambda **_kwargs: None,
         ),
     )
     monkeypatch.setattr(
@@ -5882,7 +5955,8 @@ def test_phase4_collect_resolver_inputs_does_not_refresh_projection_registry(mon
     assert projection_calls == []
 
 
-def test_collect_resolver_inputs_uses_prepared_application_sources(monkeypatch) -> None:
+@pytest.mark.parametrize("profile", ["ordinary", "builder", "trial"])
+def test_collect_resolver_inputs_uses_prepared_application_sources(monkeypatch, profile) -> None:
     from adaos.services.applications import runtime_selection
 
     def _unexpected_application_read(*_args, **_kwargs):
@@ -5912,6 +5986,12 @@ def test_collect_resolver_inputs_uses_prepared_application_sources(monkeypatch) 
         "source": "prepared",
         "scenario_id": "web_desktop",
     }
+    scenario_content = None if profile == "ordinary" else {
+        "ui": {"application": {"desktop": {"pageSchema": {"widgets": [{
+            "id": "prepared-metric", "dataSource": {"kind": "y", "scope": "workspace", "path": "data/prepared_metric"},
+        }]}}}},
+        "ydoc_defaults": {"data/prepared_metric": {"value": 7}},
+    }
 
     inputs = runtime._collect_resolver_inputs_in_doc(
         fake_doc,
@@ -5921,7 +6001,8 @@ def test_collect_resolver_inputs_uses_prepared_application_sources(monkeypatch) 
         desktop_scenarios_override=[],
         external_inputs_override={
             "prepared": True,
-            "trial_active": False,
+            "trial_active": profile == "trial",
+            "scenario_content": scenario_content,
             "materialization_identity": {},
             "trial_apps": [{"id": "scenario:trial"}],
             "materialization": materialization,
@@ -5930,6 +6011,9 @@ def test_collect_resolver_inputs_uses_prepared_application_sources(monkeypatch) 
 
     assert inputs.metadata["trial_apps"] == [{"id": "scenario:trial"}]
     assert inputs.metadata["materialization"] == materialization
+    if profile != "ordinary":
+        assert inputs.scenario_ydoc_defaults == {"data/prepared_metric": {"value": 7}}
+        assert inputs.scenario_source == ("application_trial" if profile == "trial" else "builder_preview_override")
 
 
 def test_materialization_cpu_oneshot_stays_on_owner_thread(monkeypatch) -> None:
@@ -6044,6 +6128,60 @@ def test_phase_pointer_collect_resolver_inputs_prefers_loader_payload_over_legac
     assert inputs.scenario_source == "loader:workspace"
     assert inputs.legacy_scenario_fallback is False
     assert inputs.metadata["scenario_source"] == "loader:workspace"
+
+
+def test_scenario_workspace_defaults_follow_canonical_content_and_resolver_cache(monkeypatch, tmp_path) -> None:
+    import json
+    from dataclasses import replace
+
+    scenario = "workspace_default_fixture"
+    path = "data/workspace_default_fixture/metric"
+    (tmp_path / "scenario.yaml").write_text(
+        f"id: {scenario}\nui:\n  manifest: webui.json\n", encoding="utf-8",
+    )
+    (tmp_path / "webui.json").write_text(json.dumps({
+        "ui": {"application": {"desktop": {"pageSchema": {"id": scenario, "widgets": [{
+            "id": "metric", "type": "metric", "dataSource": {"kind": "y", "path": path, "scope": "workspace"},
+        }]}}}},
+        "ydoc_defaults": {path: {"value": 7}, "data/unbound": 99},
+    }), encoding="utf-8")
+    monkeypatch.setattr(webspace_runtime_module.scenarios_loader, "_candidate_roots", lambda *_: (tmp_path,))
+    webspace_runtime_module.scenarios_loader.invalidate_cache(scenario_id=scenario, space="workspace")
+    runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
+    monkeypatch.setattr(runtime, "_collect_skill_decls", lambda mode="mixed": [])
+    monkeypatch.setattr(runtime, "_list_desktop_scenarios", lambda space="mixed", webspace_id=None: [])
+    room = "phase-pointer-workspace-default"
+    ensure_workspace(room)
+    set_workspace_manifest(room, kind="workspace", source_mode="workspace", home_scenario=scenario)
+    doc = _real_y_py.YDoc()
+    with doc.begin_transaction() as txn:
+        doc.get_map("ui").set(txn, "current_scenario", scenario)
+        doc.get_map("data").set(txn, "live_user_data", {"value": "keep"})
+    inputs = runtime._collect_resolver_inputs_in_doc(doc, room)
+    assert inputs.scenario_source == "loader:workspace"
+    assert inputs.scenario_ydoc_defaults == {path: {"value": 7}}
+    assert "scenario_ydoc_defaults" not in inputs.metadata
+
+    webspace_runtime_module._RUNTIME.cache.clear_resolved_webspaces()
+    first = runtime.resolve_webspace(inputs)
+    assert first.scenario_ydoc_defaults == {path: {"value": 7}}
+    first.scenario_ydoc_defaults[path]["value"] = 123
+    cached = runtime.resolve_webspace(inputs)
+    assert runtime._last_resolver_debug["cache_hit"] is True
+    assert cached.scenario_ydoc_defaults == {path: {"value": 7}}
+    changed = runtime.resolve_webspace(replace(inputs, scenario_ydoc_defaults={path: {"value": 13}}))
+    assert runtime._last_resolver_debug["cache_hit"] is False
+    assert changed.scenario_ydoc_defaults == {path: {"value": 13}}
+
+    payload = webspace_runtime_module._resolved_outputs_to_materialized_payload(cached, inputs=inputs)
+    assert payload["scenario_ydoc_defaults"] == {path: {"value": 7}}
+    assert "scenario_ydoc_defaults" not in payload["metadata"]
+    runtime.apply_materialized_payload_to_doc(doc, room, payload)
+    data = json.loads(doc.get_map("data").to_json())
+    assert data[scenario] == {"metric": {"value": 7}}
+    assert data["live_user_data"] == {"value": "keep"}
+    assert "unbound" not in data
+    assert doc.get_map("runtime").get("materialization")["complete"]
 
 
 def test_phase_pointer_collect_resolver_inputs_falls_back_to_legacy_yjs_when_loader_missing(monkeypatch) -> None:
@@ -7556,6 +7694,129 @@ def test_scenario_rebuild_carries_selected_application_identity(monkeypatch, act
     assert result["accepted"] is True
     assert result["materialization_identity"] == expected_identity
     assert rebuild_kwargs["materialization_identity"] == expected_identity
+
+
+@pytest.mark.parametrize("trigger,case", [
+    (trigger, case)
+    for trigger in ("runtime_selection_refresh", "skill_activation_sync")
+    for case in ("historical", "before_status", "during_apply", "cancelled")
+] + [("skill_activation_sync", "owner_unavailable"), ("skill_activation_sync", "navigation_pending")])
+def test_runtime_selection_refresh_is_its_own_fenced_attempt(monkeypatch, case, trigger):
+    from collections import OrderedDict
+    import y_py as Y
+    from adaos.services.yjs import projection_convergence as convergence
+
+    room = f"runtime-refresh-{trigger}-{case}"
+    scenario = "web_desktop"
+    app_id = "fixture_app"
+    release_digest = "sha256:" + "a" * 64
+    for name in ("_projections", "_navigations", "_navigation_requests", "_browser_navigation_sequences"):
+        monkeypatch.setattr(convergence, name, OrderedDict())
+    identity = webspace_runtime_module.canonical_materialization_identity(
+        webspace_id=room, scenario_id=scenario, source_fingerprint="fixture", application_id=app_id,
+        application_release_digest=release_digest, runtime_authority_digest="sha256:" + "b" * 64,
+    )
+    convergence.publish(room, {
+        "scenario_id": scenario, "generation": "old-generation", "payload_hash": "old-hash",
+        "identity": identity, "complete": True, "navigation_id": "nav:historical",
+    })
+    assert not convergence.navigation_can_commit(room, "nav:historical")
+    prior_basis = convergence.runtime_refresh_basis(room)
+    assert prior_basis["navigation_fence"] == "nav:historical"
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        doc.get_map("ui").set(txn, "current_scenario", scenario)
+
+    def newer_navigation():
+        assert convergence.claim_navigation(room, "nav:new")
+        webspace_runtime_module._set_webspace_rebuild_status(
+            room, status="scheduled", pending=True, action="scenario_switch_rebuild",
+            request_id="nav:new", scenario_id="other",
+        )
+
+    def identity_read(**_):
+        if case == "before_status":
+            newer_navigation()
+        if case == "owner_unavailable":
+            return None
+        return dict(identity)
+
+    async def projection_rules(*_, **__):
+        return {"attempted": True}
+
+    calls = []
+    async def actual_apply(self, room_id, **kwargs):
+        calls.append(kwargs["request_id"])
+        assert kwargs["request_id"].startswith("refresh:")
+        if case == "cancelled":
+            raise asyncio.CancelledError()
+        if case == "during_apply":
+            newer_navigation()
+        inputs = webspace_runtime_module.WebspaceResolverInputs(
+            webspace_id=room_id, scenario_id=scenario, source_mode="workspace",
+            scenario_application={"desktop": {"pageSchema": {"id": "fixture", "widgets": []}}},
+            scenario_catalog={"apps": [], "widgets": []}, skill_decls=[],
+            desktop_scenarios=[], metadata={"materialization": {"identity": identity, "scenario_id": scenario}},
+        )
+        resolved = self.resolve_webspace(inputs)
+        self._apply_resolved_state_in_doc(doc, room_id, resolved, inputs=inputs,
+                                          expected_request_id=kwargs["request_id"])
+        self._last_rebuild_timings_ms = {"total": 1.0}
+        self._last_rebuild_ydoc_timings_ms = {"total": 1.0}
+        return resolved.to_registry_entry()
+
+    monkeypatch.setattr(webspace_runtime_module, "_scenario_switch_materialization_identity", identity_read)
+    monkeypatch.setattr(webspace_runtime_module, "_refresh_projection_rules_for_rebuild", projection_rules)
+    monkeypatch.setattr(webspace_runtime_module.WebspaceScenarioRuntime, "rebuild_webspace_async", actual_apply)
+    def refresh():
+        options = (
+            {"source_of_truth": "skill_runtime"} if trigger == "skill_activation_sync" else {
+                "source_of_truth": "application_core_lifecycle", "scenario_id": scenario,
+                "scenario_resolution": "active_projection", "refresh_basis": prior_basis,
+            }
+        )
+        return asyncio.run(webspace_runtime_module.rebuild_webspace_from_sources(
+            room, action=trigger, **options,
+        ))
+
+    if case == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            refresh()
+        status = webspace_runtime_module.describe_webspace_rebuild_state(room)
+        assert status["status"] == "cancelled" and not status["pending"]
+        assert status["error"] == "runtime_refresh_cancelled"
+        return
+
+    if case == "navigation_pending":
+        newer_navigation()
+    result = refresh()
+    status = webspace_runtime_module.describe_webspace_rebuild_state(room)
+    if case == "historical":
+        assert result["ok"] and result["accepted"]
+        assert status["status"] == "ready" and not status["pending"]
+        assert status["request_id"] == calls[0] == result["request_id"]
+        assert status["refresh_navigation_fence"] == "nav:historical"
+        current = convergence.snapshot(room)
+        assert current["navigation_id"] == "nav:historical"
+        assert current["generation"] != "old-generation"
+        assert not convergence.navigation_can_commit(room, "nav:historical")
+        assert convergence.runtime_refresh_basis(room)["ready"]
+        # Real resolver publication, not the historical persisted receipt.
+        observed = webspace_runtime_module.observe_invocation_materialization(
+            room, current["generation"], scenario,
+        )
+        assert observed.generation == current["generation"]
+        assert observed.application_id == app_id and observed.application_release_digest == release_digest
+        assert observed.runtime_authority_digest == identity["runtime_authority_digest"]
+    elif case == "owner_unavailable":
+        assert not result["ok"] and result["error"] == "application_release_changed"
+        assert convergence.snapshot(room)["generation"] == "old-generation"
+        assert calls == []
+    else:
+        assert not result["ok"] and not result["accepted"]
+        assert status["request_id"] == "nav:new" and status["status"] == "scheduled"
+        assert convergence.snapshot(room)["generation"] == "old-generation"
+        assert calls == [] if case in {"before_status", "navigation_pending"} else len(calls) == 1
 
 
 def test_resolver_reuses_scenario_core_across_webspaces_without_overlay_leakage() -> None:

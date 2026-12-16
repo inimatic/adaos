@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,24 @@ def dev_roots(monkeypatch, tmp_path: Path) -> tuple[Path, Path]:
     scenarios.mkdir()
     monkeypatch.setattr(projects, "_roots", lambda: (skills.resolve(), scenarios.resolve()))
     return skills, scenarios
+
+
+def test_template_catalog_keeps_builtin_when_a_workspace_folder_has_no_manifest(monkeypatch, tmp_path) -> None:
+    workspace = tmp_path / "workspace"
+    builtin = tmp_path / "builtin"
+    (workspace / "incomplete").mkdir(parents=True)
+    (workspace / "custom").mkdir()
+    (builtin / "scenario_default").mkdir(parents=True)
+    for template in (workspace / "custom", builtin / "scenario_default"):
+        (template / "scenario.yaml").write_text("version: 0.1.0\n", encoding="utf-8")
+    monkeypatch.setattr(projects, "_service", lambda: SimpleNamespace(
+        _workspace_templates_dir=lambda kind: workspace,
+        _builtin_templates_dir=lambda kind: builtin,
+        _default_template_name=lambda kind: "scenario_default",
+        _collect_templates=lambda root: sorted(child.name for child in root.iterdir()),
+    ))
+
+    assert [row["id"] for row in projects.list_templates("scenario")] == ["scenario_default", "custom"]
 
 
 def test_local_project_discovery_and_bounded_file_access(dev_roots) -> None:

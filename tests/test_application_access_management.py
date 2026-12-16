@@ -285,6 +285,37 @@ def test_approved_pending_action_creates_exact_roleless_runtime_grant(
     assert replay.grant_id == grant.grant_id
 
 
+@pytest.mark.parametrize("change", ("unreadable", "revised"))
+def test_pending_action_elevation_rechecks_native_permissions_after_review(tmp_path: Path, change: str) -> None:
+    from adaos.services.applications.store import ApplicationStoreError
+
+    applications = ApplicationService(ApplicationStore(tmp_path / "state"))
+    applications.register(_application())
+    release = _release(applications, roleless=True)
+    management = ApplicationAccessManagementService(applications)
+    applications.store._navigation_projection().rebuild(applications.store)
+    reviewed_digest = release.permission_profile_digest
+    native = applications.store._release_path(release.application_id, release.release_digest)
+    if change == "unreadable":
+        native.write_bytes(b"not a release record")
+        error = ApplicationStoreError
+    else:
+        profile = release.permission_profile.to_dict()
+        profile["required"][0]["purpose"] = "The revised use of this permission"
+        replacement = replace(release, permission_profile=profile)
+        assert replacement.release_digest == release.release_digest
+        native.write_text(json.dumps(replacement.to_dict()), encoding="utf-8")
+        error = ApplicationAccessError
+
+    with pytest.raises(error):
+        management.approve_missing_runtime_grant(
+            application_id=release.application_id, release_digest=release.release_digest,
+            permission_profile_digest=reviewed_digest, subject_ref="user:owner", permission_id="workspace.read",
+            approval_id="pa.runtime_action.stale", issuer_ref="user:owner",
+        )
+    assert applications.store.list_application_access_grants(release.application_id) == ()
+
+
 def test_pending_action_does_not_choose_an_application_role(tmp_path: Path) -> None:
     _, management, release = _services(tmp_path)
 
@@ -484,6 +515,34 @@ def test_webspace_selection_disambiguates_installed_stable_and_trial(
     else:
         assert resolved["release_digest"] == stable.release_digest
         assert resolved["runtime_selection"] is None
+
+
+def test_legacy_unscoped_access_does_not_infer_installed_fallback_from_unplaced_trial(tmp_path, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    applications, management, stable = _services(tmp_path)
+    trial = _release(applications, version="1.1.0", updated=True)
+    applications.store.save_installation(ApplicationInstallation(
+        installation_id="installation:family_tasks", application_id="family_tasks",
+        installed_release_digest=stable.release_digest,
+        component_refs=({"component_ref": "skill:family_tasks_skill", "package_digest": DIGEST_A, "lifecycle": "bound"},),
+        data_policy="retain", status="active", revision=1), expected_revision=0)
+    placement = applications.store.save_runtime_selection(RuntimeSelection(
+        webspace_id="desktop", application_id="family_tasks", source="local_trial",
+        release_digest=trial.release_digest, runtime_root_ref="trial:family-tasks", revision=1), expected_revision=0)
+    channel = ApplicationRuntimeChannel(applications.store.state_dir, "family_tasks")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    monkeypatch.setattr(applications.store, "list_runtime_selections",
+                        lambda: pytest.fail("Logical access observation must not enumerate placements"))
+    query = dict(skill_name="family_tasks_skill", requested_application_id="family_tasks")
+    with pytest.raises(ApplicationAccessError, match="ambiguous"):
+        management.resolve_runtime_context(**query)
+    with pytest.raises(ApplicationAccessError, match="actual Webspace placement"):
+        management.resolve_runtime_context(**query, requested_release_digest=placement.release_digest)
+    # This existing host-scoped compatibility observation is not an
+    # execution grant. The native admission fence still owns the effect.
+    scoped = management.resolve_runtime_context(**query, webspace_id="desktop")
+    assert scoped["release_digest"] == stable.release_digest and scoped["runtime_selection"] is None
 
 
 @pytest.mark.parametrize("requested_application_id", ("family_tasks", ""))
@@ -879,6 +938,37 @@ def test_applications_and_users_access_share_grants_roles_and_redacted_accounts(
         "editor",
         "viewer",
     }
+
+
+def test_profiler_reuses_verified_declarations_for_update_diff(tmp_path: Path, monkeypatch) -> None:
+    applications, management, previous = _services(tmp_path)
+    current = _release(applications, version="1.1.0", updated=True)
+    expected = management.update_review(
+        "family_tasks", old_release_digest=previous.release_digest, new_release_digest=current.release_digest,
+    )
+    native = applications.store._release_record_bytes
+    verified = []
+    full_releases = []
+    get_release = applications.store.get_release
+
+    def observe_source_bytes(application_id, release_digest):
+        verified.append(release_digest)
+        return native(application_id, release_digest)
+
+    def observe_full(application_id, release_digest):
+        full_releases.append(release_digest)
+        return get_release(application_id, release_digest)
+
+    monkeypatch.setattr(applications.store, "_release_record_bytes", observe_source_bytes)
+    monkeypatch.setattr(applications.store, "get_release", observe_full)
+    profile = management.permission_profiler(
+        "family_tasks", release_digest=current.release_digest, previous_release_digest=previous.release_digest,
+    )
+
+    assert profile["role_diff"] == expected
+    assert profile["permission_profile_digest"] == current.permission_profile.digest
+    assert sorted(verified) == sorted((previous.release_digest, current.release_digest))
+    assert full_releases == []
 
 
 def test_profiler_update_review_simulation_reviews_anomalies_and_snapshots(

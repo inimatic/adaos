@@ -12,6 +12,23 @@ class _StubRootHttpClient:
         return {"ok": True, "path": path}
 
 
+def test_root_mcp_client_preserves_exact_discovery_target_on_existing_surfaces() -> None:
+    stub = _StubRootHttpClient()
+    client = RootMcpClient(config=RootMcpClientConfig(root_url="https://root.example.test"),
+                           http=stub)  # type: ignore[arg-type]
+    target = "hub:fixture-target"
+    client.foundation(target_id=target)
+    client.list_contracts(plane_id="profile_ops", target_id=target)
+    client.list_planes(target_id=target)
+    client.get_plane("profile_ops", target_id=target)
+    client.get_descriptor("mcp_plane_registry", target_id=target)
+    assert stub.calls[0][2]["params"] == {"target_id": target}
+    assert stub.calls[1][2]["params"] == {"plane_id": "profile_ops", "target_id": target}
+    assert stub.calls[2][2]["json"]["arguments"] == {"target_id": target}
+    assert stub.calls[3][2]["json"]["arguments"] == {"plane_id": "profile_ops", "target_id": target}
+    assert stub.calls[4][2]["params"]["target_id"] == target
+
+
 def test_root_mcp_client_exposes_builder_source_recovery() -> None:
     stub = _StubRootHttpClient()
     client = RootMcpClient(

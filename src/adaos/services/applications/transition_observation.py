@@ -9,14 +9,24 @@ from threading import Lock
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.application_operation_projection import operation_task_status
+from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
 from .publication_readiness import PublicationPreconditionFailed, TEST_QUALIFICATION_BLOCKERS
 
 _ACTIVE: Counter[tuple[str, str]] = Counter()
 _LOCK = Lock()
-_TASK_STATUS = {
-    "planned": "input_required", "applying": "running", "reconciling": "running",
-    "succeeded": "completed", "failed": "failed", "cancelled": "cancelled",
-}
+
+
+def install_access_review_reason(operation: Mapping[str, Any]) -> str | None:
+    if operation.get("status") != "succeeded":
+        return None
+    if operation.get("install_access_reason") == INSTALL_ACCESS_REVIEW_REASON:
+        return INSTALL_ACCESS_REVIEW_REASON
+    outcome = (operation.get("result") or {}).get("install_access")
+    if (isinstance(outcome, Mapping) and outcome.get("status") == "review_required"
+            and outcome.get("reason") == INSTALL_ACCESS_REVIEW_REASON):
+        return INSTALL_ACCESS_REVIEW_REASON
+    return None
 
 
 def transition_worker(operation_id: str, worker_id: str, delta: int) -> None:
@@ -68,11 +78,7 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
     receipt = result.get("execution") or {}
     status = operation.get("status")
     execution = operation.get("execution_status") or receipt.get("status")
-    task_status = _TASK_STATUS.get(status, "unknown")
-    if execution == "blocked":
-        task_status = "failed"
-    elif execution in {"queued", "retrying"}:
-        task_status = "queued"
+    task_status = operation_task_status(operation)
     task = {"id": operation["operation_id"], "revision": operation.get("revision", 0),
             "status": task_status, "can_cancel": status == "planned" and task_status == "input_required"}
     for field in ("started_at", "updated_at"):
@@ -89,7 +95,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         return task
     failure = operation.get("execution_failure") or receipt.get("failure") or {}
     if status == "cancelled" and execution == "cancelled":
-        task["status"] = "cancelled"
         task["message"] = "Stable acceptance was cancelled after verified recovery. The retained Beta can be reviewed again."
     elif failure.get("code") == "RecoveryRelocationInProgress":
         task["message" if execution == "retrying" else "error"] = (
@@ -99,7 +104,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             + ("No application data was changed." if failure.get("stage") == "preflight" else
                "Completed steps and the original decision are retained."))
     elif failure.get("code") == "WorkspaceSlotPackageConflict":
-        task["status"] = "failed"
         task["error"] = (
             f"Stable acceptance is blocked: {failure['project_id']} uses "
             f"{failure['component_ref']} {failure['active_version']}, but this Beta requires "
@@ -118,12 +122,12 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             PublicationPreconditionFailed.MESSAGES.get(failure.get("code"),
                 "Publication prerequisites could not be verified. No application data was changed.")
             + (" Retrying automatically." if execution == "retrying" else ""))
-        if operation_task_action(operation):
+        if _test_ticket_action(operation):
             task[field] += " Open Dev tickets for this application to follow the Builder task."
-            if failure.get("stage") != "preflight":
-                task[field] += " Continue the exact Stable operation before replacing the Beta."
+        if status == "unknown" and failure.get("stage") != "preflight":
+            task[field] += (" Completed steps and data are retained. Continue the exact Stable operation "
+                            "after correcting the blocker and before replacing the Beta.")
     elif failure.get("code") == "SharedSkillConflict":
-        task["status"] = "failed"
         conflicts = failure.get("conflicts") or []
         providers = "; ".join(f"{item['skill']}" + (f" (Beta requires {item['candidate_version']}; active {item['active_version']})"
                               if item.get('candidate_version') and item.get('active_version') else '') +
@@ -135,7 +139,6 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
                 "Completed steps are retained." if transition and transition.get('completed_steps') else
                 "No application data was moved."))
     elif failure.get("code") == "StableDataDiverged":
-        task["status"] = "failed"
         task["error"] = ("Stable data changed after Beta started, and those changes are absent from its original snapshot. "
             "Acceptance stopped to protect the newer Stable data. Both data branches are retained; "
             "choose how to align them before accepting Stable.")
@@ -159,6 +162,8 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         from .execution_outcome import execution_error
         error = operation.get("error") or execution_error(result) or {}
         task["error"] = error.get("message") or "The operation could not be completed."
+    elif install_access_review_reason(operation):
+        task["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
     if transition:
         completed = list(transition.get("completed_steps") or [])
         total = int(transition.get("total_steps") or 0)
@@ -190,14 +195,19 @@ def runtime_transition_task(transition: Mapping[str, Any]) -> dict[str, Any]:
     return task
 
 
-def operation_task_action(operation: Mapping[str, Any]) -> dict[str, str] | None:
-    """Return the recovery action alongside the versioned task record."""
+def _test_ticket_action(operation: Mapping[str, Any]) -> dict[str, str] | None:
     receipt = (operation.get("result") or {}).get("execution") or {}
     failure = operation.get("execution_failure") or receipt.get("failure") or {}
     ticket_id = failure.get("development_ticket_id")
-    if (failure.get("code") in TEST_QUALIFICATION_BLOCKERS and isinstance(ticket_id, str)
+    if (operation.get("status") in {"failed", "unknown"}
+            and failure.get("code") in TEST_QUALIFICATION_BLOCKERS and isinstance(ticket_id, str)
             and re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", ticket_id)):
         return {"type": "open_dev_ticket", "ticket_id": ticket_id}
+    return None
+
+
+def _exact_finalization_recovery_action(operation: Mapping[str, Any]) -> dict[str, str] | None:
+    receipt = (operation.get("result") or {}).get("execution") or {}
     operation_id = operation.get("operation_id")
     plan_digest = operation.get("plan_digest")
     key = operation.get("idempotency_key")
@@ -218,6 +228,26 @@ def operation_task_action(operation: Mapping[str, Any]) -> dict[str, str] | None
         return {"type": "recover_lifecycle", "operation_id": operation_id,
                 "plan_digest": plan_digest, "idempotency_key": key}
     return None
+
+
+def operation_task_action(operation: Mapping[str, Any]) -> dict[str, str] | None:
+    """Compatibility projection for consumers that offer a single next action."""
+    return _test_ticket_action(operation) or _exact_finalization_recovery_action(operation)
+
+
+def operation_task_action_fields(operation: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep diagnosis and exact continuation available together, outside the task ABI.
+
+    A test ticket can explain a blocked, partially applied acceptance, but does
+    not retire its journal or authorize another Candidate. The original exact
+    recovery command must remain available after the ticket's work is done.
+    Never infer recovery authority from a compact UI projection or ticket id.
+    """
+    actions = [action for action in (_test_ticket_action(operation), _exact_finalization_recovery_action(operation))
+               if action is not None]
+    if not actions:
+        return {}
+    return {"next_action": actions[0], **({"next_actions": actions} if len(actions) > 1 else {})}
 
 
 def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:

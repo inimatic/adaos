@@ -11,7 +11,21 @@
     "input_shapes": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "object"}},
     "shape_refs": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}},
     "components": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["id", "role", "implementation", "module", "properties", "events", "effects", "required_inputs", "dependencies", "loading"], "properties": {
-      "id": {"type": "string", "minLength": 1}, "role": {"type": "string", "minLength": 1}, "implementation": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*Component$"}, "module": {"type": "string", "pattern": "^\\.\\./renderer/widgets/[a-z0-9.-]+$"}, "properties": {"type": "object", "additionalProperties": {"enum": ["array", "boolean", "string", "number"]}}, "events": {"$ref": "#/$defs/strings"}, "effects": {"$ref": "#/$defs/strings"}, "required_inputs": {"$ref": "#/$defs/strings"}, "dependencies": {"$ref": "#/$defs/strings"}, "loading": {"const": "common"}}}},
+      "id": {"type": "string", "minLength": 1}, "role": {"type": "string", "minLength": 1}, "implementation": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*Component$"}, "module": {"type": "string", "pattern": "^\\.\\./renderer/widgets/[a-z0-9.-]+$"}, "properties": {"type": "object", "additionalProperties": {"enum": ["array", "boolean", "string", "number", "object"]}}, "events": {"$ref": "#/$defs/strings"}, "effects": {"$ref": "#/$defs/strings"}, "required_inputs": {"$ref": "#/$defs/strings"}, "dependencies": {"$ref": "#/$defs/strings"}, "loading": {"enum": ["common", "on_demand"]}, "registration": {"enum": ["generated", "verified_existing"]}, "context_mapping_refs": {"$ref": "#/$defs/strings"}}}},
+    "surface_mappings": {
+      "type": "object", "minProperties": 1, "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["definition", "fixture_shape", "proof_shape", "binding_contract", "binding_modes", "mapping_id"],
+        "properties": {
+          "definition": {"type": "string", "minLength": 1},
+          "fixture_shape": {"type": "string", "minLength": 1},
+          "proof_shape": {"type": "string", "minLength": 1},
+          "binding_contract": {"type": "string", "minLength": 1},
+          "binding_modes": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["fixture"]}},
+          "mapping_id": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "mappings": {
       "type": "array",
       "minItems": 1,

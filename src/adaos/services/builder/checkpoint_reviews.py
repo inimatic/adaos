@@ -9,6 +9,7 @@ from .trial_reviews import current_review
 def reconcile(service, state: dict, ctx) -> None:
     from adaos.sdk import navigation
     from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
     from adaos.services.trial_permission_actions import owner_ref
 
@@ -28,8 +29,15 @@ def reconcile(service, state: dict, ctx) -> None:
     if not scope.get("subnet_id") or not scope.get("zone"):
         return
     root = service.root.parent
-    coordinator = ApplicationDevelopmentCoordinator(root)
-    for facts in coordinator.source_trial_summaries(scopes, subnet_id=scope["subnet_id"]):
+    owner = getattr(ctx, "authority_context", None) or ctx
+    coordinator = ApplicationDevelopmentCoordinator(root,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)))
+    try:
+        observed = tuple(coordinator.source_trial_summaries(scopes, subnet_id=scope["subnet_id"]))
+    except NavigationProjectionUnavailable:
+        # Keep the outstanding exact reviews until their owner cut is ready.
+        return
+    for facts in observed:
         candidate = facts["candidate_ref"]["candidate_id"]
         notice = pending.get(candidate)
         if not notice:

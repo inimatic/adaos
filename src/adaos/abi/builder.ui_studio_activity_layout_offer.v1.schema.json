@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "adaos.builder.ui_studio_activity_layout_offer.v1",
+  "title": "Preview-only layout alternatives from a committed activity design",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "address", "meaning", "realization", "adoption"],
+  "properties": {
+    "schema": {"const": "adaos.builder.ui_studio_activity_layout_offer.v1"},
+    "address": {"$ref": "#/$defs/address"},
+    "meaning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["activity_ref", "kind", "moment_ref", "focus_region_ref", "companion_ref", "focal_refs"],
+      "properties": {
+        "activity_ref": {"type": "string", "pattern": "^activity:[a-z][a-z0-9_-]{0,63}$"},
+        "kind": {"enum": ["journey", "focus"]},
+        "moment_ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
+        "focus_region_ref": {"type": "string", "pattern": "^region:[a-z][a-z0-9_-]{0,63}$"},
+        "companion_ref": {"type": "string", "minLength": 9, "maxLength": 168, "pattern": "^surface:"},
+        "focal_refs": {"type": "array", "minItems": 1, "maxItems": 12, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 6, "maxLength": 168, "pattern": "^(surface|view|group):"}}
+      }
+    },
+    "realization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["profile_ref", "primary_widget_id", "companion_widget_id", "option_ids"],
+      "properties": {
+        "profile_ref": {"const": "conversation_workbench.v1"},
+        "primary_widget_id": {"$ref": "#/$defs/widgetId"},
+        "companion_widget_id": {"$ref": "#/$defs/widgetId"},
+        "option_ids": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true,
+          "items": {"enum": ["result", "dialogue"]}}
+      }
+    },
+    "adoption": {"const": "separate_experiment_only"}
+  },
+  "$defs": {
+    "widgetId": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "address": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_ref", "publication_ref", "revision", "semantic_digest", "webui_digest"],
+      "properties": {
+        "project_ref": {"type": "string", "pattern": "^scenario:[A-Za-z0-9_.-]{1,128}$"},
+        "publication_ref": {"type": "string", "pattern": "^prototype-publication:[0-9a-f]{24}$"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 128},
+        "semantic_digest": {"$ref": "#/$defs/digest"},
+        "webui_digest": {"$ref": "#/$defs/digest"}
+      }
+    }
+  }
+}

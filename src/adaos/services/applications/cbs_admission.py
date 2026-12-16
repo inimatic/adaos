@@ -16,11 +16,12 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     ApplicationRequirement,
+    ApplicationResolution,
     BindingDefinition,
     BindingDelivery,
     BindingInstance,
@@ -28,14 +29,12 @@ from adaos.domain.capability_binding_state import (
     EnvironmentProfile,
     EvidenceAssessment,
     EvidenceClaim,
-)
-from adaos.services.artifact_pipeline.cbs_authoring import (
-    BINDING_OUTPUT_PATH,
-    CAPABILITY_OUTPUT_PATH,
+    StateContract,
 )
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 from adaos.services.capability_binding_state import (
     PortableContractCatalog,
     ResolutionFailure,
@@ -50,6 +49,123 @@ CBS_ADMISSION_POINTER_SCHEMA = "adaos.application.cbs_admission_pointer.v1"
 
 class NativeApplicationCBSAdmissionError(ValueError):
     """An exact release cannot be admitted against its semantic compilation."""
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSkillOperationDelivery:
+    """Private prepared operation map for one selected immutable resolution.
+
+    The selected resolution already identifies its exact primary contract,
+    binding and package closure. This adds only the missing authored tool
+    mapping and optional exact compiled policy declaration, not a second
+    package store, caller decision or invocation permission.
+    """
+
+    resolution_ref: str
+    resolution_digest: str
+    delivery_digest: str
+    package_digest: str
+    component_ref: str
+    operations: tuple[tuple[str, str], ...]
+    policy_contracts: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.resolution_ref, str)
+            or not self.resolution_ref.startswith("application-resolution:")
+            or not isinstance(self.component_ref, str)
+            or not self.component_ref.startswith("skill:")
+            or any(not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest)
+                   for digest in (self.resolution_digest, self.delivery_digest, self.package_digest))
+            or not self.operations
+            or any(not isinstance(operation, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]*", operation)
+                   or not isinstance(tool, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", tool)
+                   for operation, tool in self.operations)
+            or len({operation for operation, _ in self.operations}) != len(self.operations)
+            or len({tool for _, tool in self.operations}) != len(self.operations)
+            or self.operations != tuple(sorted(self.operations))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
+        if (
+            any(not isinstance(operation, str) or not isinstance(policy, PreparedSkillToolPolicy)
+                for operation, policy in self.policy_contracts)
+            or len({operation for operation, _ in self.policy_contracts}) != len(self.policy_contracts)
+            or not {operation for operation, _ in self.policy_contracts} <= {operation for operation, _ in self.operations}
+            or self.policy_contracts != tuple(sorted(self.policy_contracts, key=lambda item: item[0]))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "AdmittedSkillOperationDelivery":
+        base = {
+            "resolution_ref", "resolution_digest", "delivery_digest", "package_digest",
+            "component_ref", "operations",
+        }
+        if not isinstance(value, Mapping) or set(value) not in (base, base | {"policy_contracts"}):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is malformed")
+        operations = value["operations"]
+        if not isinstance(operations, list) or any(
+            not isinstance(item, Mapping) or set(item) != {"operation_id", "tool"}
+            for item in operations
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation map is malformed")
+        prepared = value.get("policy_contracts", [])
+        if not isinstance(prepared, list) or any(
+            not isinstance(item, Mapping) or set(item) != {"operation_id", "contract_digest", "contract"}
+            or not isinstance(item["contract"], Mapping) for item in prepared
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed")
+        policies = []
+        try:
+            for item in prepared:
+                policy = PreparedSkillToolPolicy.from_mapping(item["contract"])
+                if policy.digest != item["contract_digest"]:
+                    raise ValueError("prepared policy digest mismatch")
+                policies.append((item["operation_id"], policy))
+        except (TypeError, ValueError) as exc:
+            raise NativeApplicationCBSAdmissionError("CBS skill operation policy contracts are malformed") from exc
+        return cls(
+            value["resolution_ref"], value["resolution_digest"], value["delivery_digest"],
+            value["package_digest"], value["component_ref"],
+            tuple((item["operation_id"], item["tool"]) for item in operations),
+            tuple(policies),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        value = {
+            "resolution_ref": self.resolution_ref,
+            "resolution_digest": self.resolution_digest,
+            "delivery_digest": self.delivery_digest,
+            "package_digest": self.package_digest,
+            "component_ref": self.component_ref,
+            "operations": [
+                {"operation_id": operation, "tool": tool}
+                for operation, tool in self.operations
+            ],
+        }
+        if self.policy_contracts:
+            value["policy_contracts"] = [
+                {"operation_id": operation, "contract_digest": policy.digest, "contract": policy.to_dict()}
+                for operation, policy in self.policy_contracts
+            ]
+        return value
+
+    def verify_resolution(self, resolution: ApplicationResolution) -> None:
+        value = resolution.to_dict()
+        packages = [
+            item for item in value["package_closure"]
+            if f"{item['kind']}:{item['id']}" == self.component_ref
+            and item["digest"] == self.package_digest
+        ]
+        if (
+            resolution.resolution_ref != self.resolution_ref
+            or resolution.digest != self.resolution_digest
+            or value["delivery"]["delivery_digest"] != self.delivery_digest
+            or value["delivery"]["package_digest"] != self.package_digest
+            or len(packages) != 1
+            or value["selected_contracts"][0]["kind"] != "capability"
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS skill operation delivery differs from its resolution")
 
 
 def _key(value: str) -> str:
@@ -74,13 +190,6 @@ def _read_json_member(archive_bytes: bytes, name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise NativeApplicationCBSAdmissionError(f"{name} must contain an object")
     return value
-
-
-def _packaged_contracts(archive_bytes: bytes) -> tuple[CapabilityContract, BindingDefinition]:
-    return (
-        CapabilityContract.from_mapping(_read_json_member(archive_bytes, CAPABILITY_OUTPUT_PATH)),
-        BindingDefinition.from_mapping(_read_json_member(archive_bytes, BINDING_OUTPUT_PATH)),
-    )
 
 
 def _ui_provider(package: Any) -> tuple[CapabilityContract, BindingDefinition, BindingDelivery]:
@@ -150,6 +259,14 @@ def _declares_logical_presentation(
     return presentation_ref in application_ids and presentation_ref in contribution_ids
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedApplicationCBSAdmission:
+    record: dict[str, Any]
+    requirements: tuple[ApplicationRequirement, ...] | None
+    resolutions: tuple[ApplicationResolution, ...]
+    operation_deliveries: tuple[AdmittedSkillOperationDelivery, ...]
+
+
 @dataclass(slots=True)
 class NativeApplicationCBSAdmissionService:
     state_dir: Path
@@ -216,21 +333,84 @@ class NativeApplicationCBSAdmissionService:
         return admission
 
     def inspect(self, application_ref: str) -> dict[str, Any] | None:
+        pointer = self._admission_pointer(application_ref)
+        return self._pointed_admission(application_ref, pointer) if pointer is not None else None
+
+    def _admission_pointer(self, application_ref: str) -> dict[str, Any] | None:
         directory = self.root / _key(application_ref)
         pointer_path = directory / "latest.json"
-        if not pointer_path.is_file():
+        try:
+            pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return None
-        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
         if (
-            not isinstance(pointer, Mapping)
+            not isinstance(pointer, dict)
             or pointer.get("schema") != CBS_ADMISSION_POINTER_SCHEMA
             or pointer.get("application_ref") != application_ref
         ):
             raise NativeApplicationCBSAdmissionError("invalid CBS admission pointer")
+        return pointer
+
+    def _pointed_admission(self, application_ref: str, pointer: Mapping[str, Any]) -> dict[str, Any]:
         digest = str(pointer.get("admission_digest") or "")
+        record = self.get_exact(application_ref, digest)
+        if (pointer.get("compilation_digest") != record["compilation_digest"]
+                or pointer.get("project_release_digest") != record["project_release_digest"]):
+            raise NativeApplicationCBSAdmissionError("CBS admission pointer differs from its record")
+        return record
+
+    def get_exact(self, application_ref: str, admission_digest: str) -> dict[str, Any]:
+        """Read an owner-retained immutable admission, not the latest release/history.
+
+        The caller must independently establish why this exact digest is
+        current (for example the committed WorkspaceLock resolution member).
+        Content identity alone is not activation or execution authority.
+        """
+        return self.read_verified(application_ref, admission_digest).record
+
+    def read_verified(self, application_ref: str, admission_digest: str) -> VerifiedApplicationCBSAdmission:
+        """Return the exact admission and the models verified from those bytes."""
+        digest = str(admission_digest or "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise NativeApplicationCBSAdmissionError("invalid CBS admission digest address")
+        directory = self.root / _key(application_ref)
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
         record = json.loads(record_path.read_text(encoding="utf-8"))
-        return self._validate_record(record, application_ref=application_ref)
+        if not isinstance(record, Mapping):
+            raise NativeApplicationCBSAdmissionError("CBS admission record is malformed")
+        verified = self._verify_record(record, application_ref=application_ref)
+        if verified.record["admission_digest"] != digest:
+            raise NativeApplicationCBSAdmissionError("CBS admission record address mismatch")
+        return verified
+
+    @staticmethod
+    def _release_addresses(pointer: Mapping[str, Any]) -> dict[str, str | None] | None:
+        if "release_addresses" not in pointer and "release_addresses_digest" not in pointer:
+            return None
+        addresses = pointer.get("release_addresses")
+        latest_release = pointer.get("project_release_digest")
+        if (
+            not isinstance(addresses, dict) or not isinstance(latest_release, str)
+            or canonical_payload_digest(addresses) != pointer.get("release_addresses_digest")
+            or latest_release not in addresses or addresses[latest_release] not in (None, pointer.get("admission_digest"))
+        ):
+            raise NativeApplicationCBSAdmissionError("CBS admission release address index is invalid")
+        return addresses
+
+    def _historical_records(self, application_ref: str) -> Iterator[Mapping[str, Any]]:
+        owner_directory = _key(application_ref) if application_ref else "*"
+        for path in sorted(self.root.glob(f"{owner_directory}/records/*.json")):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise NativeApplicationCBSAdmissionError(f"cannot read CBS admission record: {path}") from exc
+            if not isinstance(value, Mapping):
+                raise NativeApplicationCBSAdmissionError(f"CBS admission record must be an object: {path}")
+            yield value
+
+    @staticmethod
+    def _remember_release_address(addresses: dict[str, str | None], release: str, digest: str) -> None:
+        addresses[release] = digest if addresses.get(release, digest) == digest else None
 
     def find_by_project_release(
         self,
@@ -244,34 +424,33 @@ class NativeApplicationCBSAdmissionService:
         Application admission and the accepted Prototype/Scenario admission.
         They protect different lifecycle boundaries while sharing the same
         package closure.  Callers that know their Application identity must
-        therefore select it explicitly; an unqualified ambiguous lookup stays
-        fail-closed for legacy callers.
+        therefore select it explicitly. The owner's committed pointer either
+        addresses one historical admission or records ambiguity. Older owner
+        records and unqualified callers retain the history scan.
         """
 
         expected = str(project_release_digest or "").strip().lower()
         expected_application = str(application_ref or "").strip()
         if expected_application:
-            current = self.inspect(expected_application)
-            if (
-                current is not None
-                and str(current.get("project_release_digest") or "").lower()
-                == expected
-            ):
-                return current
+            pointer = self._admission_pointer(expected_application)
+            if pointer is not None:
+                if str(pointer.get("project_release_digest") or "").lower() == expected:
+                    return self._pointed_admission(expected_application, pointer)
+                addresses = self._release_addresses(pointer)
+                if addresses is not None:
+                    if expected not in addresses:
+                        return None
+                    admission_digest = addresses[expected]
+                    if admission_digest is None:
+                        raise NativeApplicationCBSAdmissionError(
+                            "ProjectRelease has more than one CBS admission revision without an exact latest pointer"
+                        )
+                    exact = self.get_exact(expected_application, admission_digest)
+                    if exact["project_release_digest"] != expected:
+                        raise NativeApplicationCBSAdmissionError("CBS admission release address differs from its record")
+                    return exact
         matches: list[dict[str, Any]] = []
-        if not self.root.is_dir():
-            return None
-        for path in sorted(self.root.glob("*/records/*.json")):
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise NativeApplicationCBSAdmissionError(
-                    f"cannot read CBS admission record: {path}"
-                ) from exc
-            if not isinstance(value, Mapping):
-                raise NativeApplicationCBSAdmissionError(
-                    f"CBS admission record must be an object: {path}"
-                )
+        for value in self._historical_records(expected_application):
             if str(value.get("project_release_digest") or "").lower() != expected:
                 continue
             record_application = str(value.get("application_ref") or "")
@@ -312,11 +491,12 @@ class NativeApplicationCBSAdmissionService:
         """Check every authored provider before Trial consent or a remote write."""
         records = []
         for package in release_plan.packages:
-            archive, verified = package_store.read_verified(package.digest)
+            _, verified = package_store.read_verified(package.digest)
             if verified.ref != package:
                 raise NativeApplicationCBSAdmissionError(f"verified package identity changed: {package.key}")
-            if verified.binding_deliveries:
-                records.extend(_packaged_contracts(archive))
+            if verified.cbs_provider_contracts is not None:
+                records.extend(verified.cbs_provider_contracts)
+                records.extend(verified.cbs_state_contracts)
                 records.extend(verified.binding_deliveries)
         self.portable_catalog.validate_many(records)
 
@@ -348,11 +528,19 @@ class NativeApplicationCBSAdmissionService:
             and current.get("workspace_ref") == workspace_ref
             and isinstance(current.get("binding_instance_records"), list)
         ):
+            # Retain the existing immutable admission. A pre-extension
+            # admission is not silently reissued (or activated) by a read or
+            # retry. Newly admitted release/requirement revisions prepare maps
+            # from the same verified package closure.
             return current
 
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
+        state_contracts: list[StateContract] = []
         deliveries: list[BindingDelivery] = []
+        verified_operation_maps: dict[str, tuple[
+            str, str, tuple[tuple[str, str], ...], tuple[tuple[str, PreparedSkillToolPolicy], ...]
+        ]] = {}
         scenario_packages = []
         logical_ui_packages = []
         presentation_ref = str(compilation.get("presentation_ref") or "").strip()
@@ -368,12 +556,23 @@ class NativeApplicationCBSAdmissionService:
                 webui = _read_json_member(archive_bytes, "webui.json")
                 if _declares_logical_presentation(webui, presentation_ref):
                     logical_ui_packages.append(package)
-            if not verified.binding_deliveries:
+            if verified.cbs_provider_contracts is None:
                 continue
-            capability, binding = _packaged_contracts(archive_bytes)
+            capability, binding = verified.cbs_provider_contracts
             contracts.append(capability)
             bindings.append(binding)
+            state_contracts.extend(verified.cbs_state_contracts)
             deliveries.extend(verified.binding_deliveries)
+            if (
+                verified.cbs_operation_bindings
+                and package.kind == "skill"
+                and binding.to_dict()["entry_protocol"] == "adaos.skill.tools.v1"
+            ):
+                for delivery in verified.binding_deliveries:
+                    verified_operation_maps[delivery.digest] = (
+                        package.key, capability.digest, verified.cbs_operation_bindings,
+                        verified.cbs_operation_policies,
+                    )
 
         ui_requirements = [
             item
@@ -416,7 +615,7 @@ class NativeApplicationCBSAdmissionService:
         catalog = self.portable_catalog
         # A conflict must leave the complete imported set unchanged, including
         # otherwise valid records preceding the conflicting provider.
-        catalog.put_many((*contracts, *bindings, *deliveries))
+        catalog.put_many((*contracts, *bindings, *state_contracts, *deliveries))
 
         features = sorted(
             {
@@ -602,6 +801,7 @@ class NativeApplicationCBSAdmissionService:
         resolver = SemanticResolver(now=self.now)
         planner = ResolutionPlanner(now=self.now)
         resolutions = []
+        operation_deliveries: list[AdmittedSkillOperationDelivery] = []
         plans = []
         unresolved = []
         requirements = [
@@ -615,7 +815,7 @@ class NativeApplicationCBSAdmissionService:
                     semantic_revision_digest=str(compilation["semantic_revision_digest"]),
                     target_mode="production",
                     capability_contracts=contracts,
-                    state_contracts=(),
+                    state_contracts=state_contracts,
                     binding_definitions=bindings,
                     deliveries=deliveries,
                     environment_profile=profile,
@@ -636,8 +836,21 @@ class NativeApplicationCBSAdmissionService:
                 )
                 continue
             plan = planner.build(resolution, current_lock=None)
-            resolutions.append(resolution.to_dict())
+            resolved = resolution.to_dict()
+            resolutions.append(resolved)
             plans.append(plan.to_dict())
+            delivery = resolved["delivery"]
+            operation_map = verified_operation_maps.get(delivery["delivery_digest"])
+            if operation_map is not None:
+                component_ref, capability_digest, operations, policy_contracts = operation_map
+                if resolved["selected_contracts"][0]["digest"] != capability_digest:
+                    raise NativeApplicationCBSAdmissionError("CBS skill operation contract mismatch")
+                operation_delivery = AdmittedSkillOperationDelivery(
+                    resolution.resolution_ref, resolution.digest, delivery["delivery_digest"],
+                    delivery["package_digest"], component_ref, operations, policy_contracts,
+                )
+                operation_delivery.verify_resolution(resolution)
+                operation_deliveries.append(operation_delivery)
 
         selected_instance_identities = {
             (str(item.get("ref") or ""), str(item.get("revision_digest") or ""))
@@ -656,7 +869,15 @@ class NativeApplicationCBSAdmissionService:
             "requirements_total": len(requirements),
             "requirements_resolved": len(resolutions),
             "status": "admitted" if len(resolutions) == len(requirements) else "unresolved",
+            # Retain the exact immutable requirement/policy inputs in the
+            # admitted release closure, including imported semantic sources.
+            # This is not a new current policy/grant decision.
+            "requirements": [item.to_dict() for item in requirements],
             "resolutions": resolutions,
+            "skill_operation_deliveries": [
+                item.to_dict()
+                for item in sorted(operation_deliveries, key=lambda item: item.resolution_digest)
+            ],
             "plans": plans,
             "binding_instance_records": [
                 item.to_dict()
@@ -684,6 +905,18 @@ class NativeApplicationCBSAdmissionService:
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
         pointer_path = directory / "latest.json"
         with mutation_lock(self.writer_lock_path):
+            pointer = {
+                "schema": CBS_ADMISSION_POINTER_SCHEMA,
+                "application_ref": application_ref,
+                "admission_digest": digest,
+                "compilation_digest": record["compilation_digest"],
+                "project_release_digest": record["project_release_digest"],
+            }
+            addresses = self._prepare_release_addresses(application_ref)
+            if addresses is not None:
+                self._remember_release_address(addresses, record["project_release_digest"], digest)
+                pointer["release_addresses"] = addresses
+                pointer["release_addresses_digest"] = canonical_payload_digest(addresses)
             if record_path.is_file():
                 existing = json.loads(record_path.read_text(encoding="utf-8"))
                 if existing != dict(record):
@@ -692,21 +925,39 @@ class NativeApplicationCBSAdmissionService:
                     )
             else:
                 atomic_write_json(record_path, record)
-            atomic_write_json(
-                pointer_path,
-                {
-                    "schema": CBS_ADMISSION_POINTER_SCHEMA,
-                    "application_ref": application_ref,
-                    "admission_digest": digest,
-                    "compilation_digest": record["compilation_digest"],
-                    "project_release_digest": record["project_release_digest"],
-                },
-            )
+            # The immutable record precedes the one owner publication of both
+            # the latest selection and its historical lookup addresses.
+            atomic_write_json(pointer_path, pointer)
+
+    def _prepare_release_addresses(self, application_ref: str) -> dict[str, str | None] | None:
+        try:
+            previous = self._admission_pointer(application_ref)
+            addresses = self._release_addresses(previous) if previous is not None else None
+            if addresses is not None:
+                return addresses
+        except (OSError, ValueError):
+            # An authorized native admission can reconstruct a damaged pointer
+            # from the immutable sources it owns.
+            pass
+        addresses = {}
+        try:
+            for value in self._historical_records(application_ref):
+                verified = self._validate_record(value, application_ref=application_ref)
+                self._remember_release_address(addresses, verified["project_release_digest"], verified["admission_digest"])
+        except (OSError, ValueError, KeyError, TypeError):
+            # Retain exact current publication even if legacy history cannot
+            # be indexed. Historical readers keep their existing validation.
+            return None
+        return addresses
 
     @staticmethod
     def _validate_record(
         value: Mapping[str, Any], *, application_ref: str
     ) -> dict[str, Any]:
+        return NativeApplicationCBSAdmissionService._verify_record(value, application_ref=application_ref).record
+
+    @staticmethod
+    def _verify_record(value: Mapping[str, Any], *, application_ref: str) -> VerifiedApplicationCBSAdmission:
         record = dict(value)
         if record.get("schema") != CBS_ADMISSION_SCHEMA:
             raise NativeApplicationCBSAdmissionError("unsupported CBS admission schema")
@@ -723,6 +974,28 @@ class NativeApplicationCBSAdmissionService:
             raise NativeApplicationCBSAdmissionError("invalid CBS requirement counters")
         if (record.get("status") == "admitted") != (resolved == total):
             raise NativeApplicationCBSAdmissionError("CBS admission status is inconsistent")
+        raw_requirements = record.get("requirements")
+        requirements = None
+        if "requirements" in record:
+            if (not isinstance(raw_requirements, list) or len(raw_requirements) != total
+                    or any(not isinstance(item, Mapping) for item in raw_requirements)):
+                raise NativeApplicationCBSAdmissionError("CBS admission requirements are malformed")
+            requirements = tuple(ApplicationRequirement.from_mapping(item) for item in raw_requirements)
+            by_ref = {item.requirement_ref: item for item in requirements}
+            resolutions = record.get("resolutions")
+            if (len(by_ref) != total or not isinstance(resolutions, list)
+                    or len(resolutions) != resolved
+                    or any(not isinstance(item, Mapping) for item in resolutions)):
+                raise NativeApplicationCBSAdmissionError("CBS admission requirements differ from resolutions")
+            selected_refs = set()
+            for resolution in resolutions:
+                ref = resolution.get("requirement_ref")
+                requirement = by_ref.get(ref) if isinstance(ref, str) else None
+                if (requirement is None or ref in selected_refs
+                        or resolution.get("requirement_digest") != requirement.digest
+                        or resolution.get("policy_digest") != requirement.policy_digest):
+                    raise NativeApplicationCBSAdmissionError("CBS admission requirement policy mismatch")
+                selected_refs.add(ref)
         raw_instances = record.get("binding_instance_records")
         if raw_instances is not None:
             if not isinstance(raw_instances, list) or any(
@@ -744,7 +1017,24 @@ class NativeApplicationCBSAdmissionService:
                 raise NativeApplicationCBSAdmissionError(
                     "CBS admission BindingInstance records differ from resolutions"
                 )
-        return record
+        verified_resolutions = ()
+        verified_deliveries = []
+        if "skill_operation_deliveries" in record:
+            raw_deliveries = record["skill_operation_deliveries"]
+            if not isinstance(raw_deliveries, list):
+                raise NativeApplicationCBSAdmissionError("CBS skill operation deliveries are malformed")
+            verified_resolutions = tuple(ApplicationResolution.from_mapping(item) for item in record.get("resolutions") or ())
+            by_digest = {resolution.digest: resolution for resolution in verified_resolutions}
+            seen: set[str] = set()
+            for item in raw_deliveries:
+                delivery = AdmittedSkillOperationDelivery.from_mapping(item)
+                resolution = by_digest.get(delivery.resolution_digest)
+                if resolution is None or delivery.resolution_digest in seen:
+                    raise NativeApplicationCBSAdmissionError("CBS skill operation delivery is not uniquely selected")
+                delivery.verify_resolution(resolution)
+                seen.add(delivery.resolution_digest)
+                verified_deliveries.append(delivery)
+        return VerifiedApplicationCBSAdmission(record, requirements, verified_resolutions, tuple(verified_deliveries))
 
 
 __all__ = [

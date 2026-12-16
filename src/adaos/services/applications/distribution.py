@@ -15,10 +15,10 @@ from adaos.services.artifact_pipeline.candidates import (
 from adaos.services.artifact_pipeline.channels import ChannelPointer, ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.storage import mutation_lock
 
 from .service import ApplicationService, ApplicationServiceError
-from .store import _read
+from .distribution_journal import DistributionOperationJournal
 
 
 class ApplicationDistributionError(ApplicationServiceError):
@@ -70,6 +70,43 @@ def _missing(exc: Exception) -> bool:
     )
 
 
+def read_candidate_release_projection(
+    applications: ApplicationService,
+    application_id: str,
+    candidate_id: str,
+    *,
+    publisher_ref: str,
+    candidates: CandidateStore | None = None,
+    releases: ReleaseRepository | None = None,
+) -> ApplicationRelease:
+    """Read the exact local Candidate for access verification."""
+    application = applications.store.get_application(application_id)
+    if application.publisher_ref != publisher_ref:
+        raise ApplicationDistributionError("only the Application publisher may verify a candidate")
+    state = applications.store.state_dir / "artifact_pipeline"
+    if candidates is None:
+        candidates = CandidateStore(state / "candidates")
+    if releases is None:
+        releases = ReleaseRepository(state / "release-cache")
+    candidate = candidates.load(candidate_id)
+    if candidate.project_id != application.legacy_project_id:
+        raise ApplicationDistributionError("candidate belongs to another Application")
+    plan = releases.get_release(candidate.project_id, candidate.release_digest)
+    if candidate.release_digest != str(plan.release.release_digest):
+        raise ApplicationDistributionError("candidate and immutable ProjectRelease digests differ")
+    if not candidate.validation_evidence:
+        raise ApplicationDistributionError("candidate has no deterministic validation evidence")
+    return ApplicationRelease(
+        application_id=application_id,
+        publisher_ref=publisher_ref,
+        project_release=plan.release,
+        accepted_candidate_id=candidate.candidate_id,
+        acceptance_evidence=candidate.validation_evidence,
+        provenance_refs=(candidate.digest, candidate.release_digest),
+        lifecycle="candidate",
+    )
+
+
 @dataclass(slots=True)
 class ApplicationDistributionService:
     applications: ApplicationService
@@ -95,6 +132,7 @@ class ApplicationDistributionService:
         from adaos.domain.artifact_release import canonical_payload_digest
         if (receipt.get("schema") != "adaos.application.test_acceptance.v1"
                 or receipt.get("status") != "passed"
+                or receipt.get("published_release_digest") != candidate.release_digest
                 or receipt.get("receipt_digest") != canonical_payload_digest(unsigned)
                 or any(receipt.get(key) != getattr(candidate, key)
                        for key in ("candidate_id", "project_id", "package_digest", "release_digest"))):
@@ -107,18 +145,16 @@ class ApplicationDistributionService:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _operation_path(self, candidate_id: str) -> Path:
-        safe = "".join(char for char in candidate_id if char.isalnum() or char in {"-", "_"})
-        if not safe or safe != candidate_id:
-            raise ApplicationDistributionError("candidate_id contains unsafe characters")
-        return self.root / f"{safe}.json"
-
     def _load_operation(self, candidate_id: str) -> dict[str, Any] | None:
-        path = self._operation_path(candidate_id)
-        return _read(path) if path.is_file() else None
+        try:
+            return DistributionOperationJournal(self.applications.store.state_dir).get(candidate_id)
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
+            raise ApplicationDistributionError(str(exc)) from exc
 
     def _save_operation(self, operation: Mapping[str, Any]) -> None:
-        atomic_write_json(self._operation_path(str(operation["candidate_id"])), operation)
+        DistributionOperationJournal(self.applications.store.state_dir).save(operation)
 
     def _candidate_plan(
         self,
@@ -355,33 +391,9 @@ class ApplicationDistributionService:
     ) -> ApplicationRelease:
         """Return a non-installable release view for pre-publication verification."""
 
-        application = self.applications.store.get_application(application_id)
-        if application.publisher_ref != publisher_ref:
-            raise ApplicationDistributionError(
-                "only the Application publisher may verify a candidate"
-            )
-        candidate = self.candidates.load(candidate_id)
-        if candidate.project_id != application.legacy_project_id:
-            raise ApplicationDistributionError(
-                "candidate belongs to another Application"
-            )
-        plan = self.releases.get_release(candidate.project_id, candidate.release_digest)
-        if candidate.release_digest != str(plan.release.release_digest):
-            raise ApplicationDistributionError(
-                "candidate and immutable ProjectRelease digests differ"
-            )
-        if not candidate.validation_evidence:
-            raise ApplicationDistributionError(
-                "candidate has no deterministic validation evidence"
-            )
-        return ApplicationRelease(
-            application_id=application_id,
-            publisher_ref=publisher_ref,
-            project_release=plan.release,
-            accepted_candidate_id=candidate.candidate_id,
-            acceptance_evidence=candidate.validation_evidence,
-            provenance_refs=(candidate.digest, candidate.release_digest),
-            lifecycle="candidate",
+        return read_candidate_release_projection(
+            self.applications, application_id, candidate_id, publisher_ref=publisher_ref,
+            candidates=self.candidates, releases=self.releases,
         )
 
     def _validate_addressed_reports(
@@ -639,7 +651,6 @@ class ApplicationDistributionService:
                 if not channels.get("stable"):
                     raise ApplicationDistributionError("public prerelease requires the first stable release")
             candidate, plan = self._candidate_plan(application_id, candidate_id, publisher_ref)
-            test_acceptance = self._require_candidate_tests(candidate)
             bounded_report_ids = tuple(
                 sorted({str(item).strip() for item in addresses_report_ids if str(item).strip()})
             )
@@ -659,7 +670,6 @@ class ApplicationDistributionService:
                 self.prepare_candidate_distribution(candidate_id)
             _, binding = self._provenance(plan)
             operation = self._operation(application_id, candidate, binding)
-            operation["test_acceptance"] = test_acceptance
             release = self._release_projection(
                 application_id, publisher_ref, candidate, plan, binding,
                 bounded_report_ids,
@@ -668,8 +678,9 @@ class ApplicationDistributionService:
                 release,
                 stage="publication" if mode == "prerelease" else "trial",
             )
-            release = self._register_release(release)
             self._ensure_uploaded(operation, plan)
+            operation["test_acceptance"] = self._require_candidate_tests(candidate)
+            release = self._register_release(release)
             publication: dict[str, Any] = {"mode": mode, "release": release.to_dict()}
             if mode == "prerelease":
                 if self.prepare_prerelease_catalog is None:
@@ -765,7 +776,6 @@ class ApplicationDistributionService:
                 }
             if not isinstance(trial, Mapping) or trial.get("status") != "completed":
                 raise ApplicationDistributionError("stable promotion requires a completed Trial publication")
-            operation["test_acceptance"] = self._require_candidate_tests(candidate)
             stable_state = (operation.get("publications") or {}).get("stable")
             stable_already_moved = (
                 channels.get("stable") == candidate.release_digest
@@ -781,6 +791,7 @@ class ApplicationDistributionService:
                         raise ApplicationDistributionError("later stable must promote the exact current prerelease")
             retire_prerelease = trial.get("mode") == "prerelease"
             self._ensure_uploaded(operation, plan)
+            operation["test_acceptance"] = self._require_candidate_tests(candidate)
             try:
                 existing_release = self.applications.store.get_release(application_id, candidate.release_digest)
                 addresses_report_ids = existing_release.addresses_report_ids

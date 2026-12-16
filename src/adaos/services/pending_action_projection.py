@@ -12,6 +12,9 @@ import threading
 from jsonschema import Draft202012Validator
 
 from adaos.services import conversation_store
+from adaos.services.pending_action_review import (
+    bound_review, read_owner_review, review_schema_identity, validate_review,
+)
 
 
 PROJECTION_SCHEMA = "adaos.pending_action.projection.v1"
@@ -73,6 +76,13 @@ def _validate(value: Mapping[str, Any]) -> dict[str, Any]:
     if errors:
         location = ".".join(str(item) for item in errors[0].absolute_path) or "$"
         raise PendingActionProjectionError(f"invalid Pending Action projection at {location}: {errors[0].message}")
+    if "review_evidence" in record:
+        from jsonschema.exceptions import ValidationError
+
+        try:
+            validate_review(record["review_evidence"])
+        except ValidationError as exc:
+            raise PendingActionProjectionError(f"invalid Pending Action review evidence: {exc.message}") from exc
     return record
 
 
@@ -102,6 +112,7 @@ def project_pending_action(
     decision_receipt: Mapping[str, Any] | None = None,
     execution_receipt: Mapping[str, Any] | None = None,
     outcome_receipt: Mapping[str, Any] | None = None,
+    review_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Project canonical Interaction/GWR state; never create an independent PA state machine."""
 
@@ -241,7 +252,34 @@ def project_pending_action(
         "created_at": str(semantic.get("created_at") or "").strip(),
         "updated_at": str(semantic.get("updated_at") or semantic.get("created_at") or "").strip(),
     }
+    if review_evidence:
+        source_actions = [item for item in semantic.get("actions") or [] if isinstance(item, Mapping)]
+        joined = bound_review(review_evidence, source_actions, {item["id"] for item in choices})
+        if joined is not None:
+            record["review_evidence"] = joined
     return _validate(record)
+
+
+def task_review_reference(projection: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Project an exact, navigation-only reference from an authorized PA view.
+
+    The existing Interaction/response and WorkflowCommand remain the only
+    decision and effect owners. A stale/terminal/unavailable presentation
+    supplies no button, and no response token is copied into the task feed.
+    """
+    value = _validate(projection)
+    ref = value["interaction_ref"]
+    if (value["status"] != "awaiting_decision"
+            or ref["generation"] != ref["presentation_generation"]
+            or ref["generation"] != value["lineage"]["current_interaction_generation"]
+            or not any(choice["available"] and choice["action_token"] for choice in value["choices"])):
+        return None
+    result = {"type": "review_pending_action", "address": {
+        "projection_id": value["projection_id"], "interaction_ref": copy.deepcopy(ref),
+        "subject_digest": value["subject_digest"], "plan_digest": value["plan_digest"]}}
+    schema_path = _SCHEMA_PATH.with_name("ui.task_next_action.v1.schema.json")
+    Draft202012Validator(json.loads(schema_path.read_text(encoding="utf-8"))).validate(result)
+    return result
 
 
 def project_pending_action_from_store(
@@ -258,7 +296,7 @@ def project_pending_action_from_store(
         raise PendingActionProjectionError("interaction is unavailable")
     if str(interaction.get("interaction_id") or "") != identity:
         raise PendingActionProjectionError("interaction identity mismatch")
-    from adaos.services.conversation_interactions import principal_can_read_interaction
+    from adaos.services.conversation_interactions import _principal_in_scope, principal_can_read_interaction
 
     if not principal_can_read_interaction(interaction, principal):
         raise PendingActionProjectionError("interaction principal is not authorized")
@@ -284,8 +322,13 @@ def project_pending_action_from_store(
     # Authorization always runs above, including on a cache hit. A view is
     # reusable only for the exact current canonical inputs and ABI revision;
     # changes to decisions, dispatch outcomes or presentation invalidate it.
+    review_actor = (f"user:{principal.get('id')}" if principal.get("kind") == "user" and principal.get("id")
+                    and interaction.get("owner") == "builder.semantic_options" else None)
+    if principal.get("actor_id", review_actor) != review_actor:
+        review_actor = None
     cache_key = (*_schema_identity(), _digest({"interaction": interaction, "response": response,
-                                             "presentation": presentation, "dispatch": dispatch}))
+                                             "presentation": presentation, "dispatch": dispatch}),
+                 (review_actor, review_schema_identity()) if review_actor else None)
     with _PROJECTION_CACHE_LOCK:
         cached = _PROJECTION_CACHE.get(cache_key)
         if cached is not None:
@@ -315,12 +358,21 @@ def project_pending_action_from_store(
                 "status": dispatch["status"],
                 **_mapping(dispatch.get("outcome")),
             }
+    review_evidence = read_owner_review(interaction) if review_actor else None
+    if review_evidence:
+        scoped_choices = {action["action_id"] for action in interaction.get("actions", [])
+                          if _principal_in_scope(review_actor, action.get("principal_scope") or [])}
+        review_evidence = {**review_evidence, "alternatives": [row for row in review_evidence["alternatives"]
+                           if row["choice_id"] in scoped_choices]}
+        if not review_evidence["alternatives"]:
+            review_evidence = None
     result = project_pending_action(
         interaction,
         presentation,
         decision_receipt=decision_receipt,
         execution_receipt=execution_receipt,
         outcome_receipt=outcome_receipt,
+        review_evidence=review_evidence,
     )
     weight = len(_canonical(result))
     if weight <= _PROJECTION_CACHE_MAX_BYTES:
@@ -332,6 +384,91 @@ def project_pending_action_from_store(
             ) > _PROJECTION_CACHE_MAX_BYTES:
                 _PROJECTION_CACHE.popitem(last=False)
     return result
+
+
+def observe_exact_pending_decision(
+    address: Mapping[str, Any], *, principal: Mapping[str, Any], webspace_id: str,
+) -> dict[str, Any]:
+    """A token-free, exact TaskProgress observation from one durable snapshot.
+
+    The caller must establish Desktop/invocation authority first. This
+    narrower binding requires the original reply webspace even when a
+    personally assigned decision is also visible on other Desktops.
+    Never substitute another generation, decision or owner, and never
+    return a response token, command, prompt or choice.
+    """
+    from adaos.services.conversation_interactions import (
+        _is_expired, _principal_in_scope, principal_can_read_interaction,
+    )
+    from jsonschema.exceptions import ValidationError
+
+    schema_path = _SCHEMA_PATH.with_name("ui.task_next_action.v1.schema.json")
+    stat = schema_path.stat()
+    validator = _validator((str(schema_path), stat.st_mtime_ns, stat.st_size))
+    try:
+        validator.validate({"type": "review_pending_action", "address": address})
+    except ValidationError as exc:
+        raise PendingActionProjectionError("invalid exact decision address") from exc
+    ref = address["interaction_ref"]
+    identity = ref["id"]
+    actor_id = f"user:{principal.get('id') or ''}"
+    if (principal.get("kind") != "user" or not principal.get("id")
+            or principal.get("actor_id", actor_id) != actor_id
+            or address["projection_id"] != f"pending-action:{identity}"
+            or ref["generation"] != ref["presentation_generation"]):
+        raise PendingActionProjectionError("exact decision observation unavailable")
+    inputs = conversation_store.read_interaction_projection_inputs([identity]).get(identity, {})
+    interaction = inputs.get("interaction")
+    if (not interaction or (interaction.get("metadata") or {}).get("reply_webspace_id") != webspace_id
+            or not principal_can_read_interaction(interaction, principal)):
+        raise PendingActionProjectionError("exact decision observation unavailable")
+
+    def unavailable() -> dict[str, Any]:
+        # No revision asserted for a replaced or otherwise unproved address.
+        return {"task": {"id": identity, "status": "unknown", "can_cancel": False}, "next_action": None}
+
+    try:
+        projection = project_pending_action_from_store(identity, principal=principal, _inputs=inputs)
+    except PendingActionProjectionError:
+        return unavailable()
+    actual = projection["interaction_ref"]
+    if (projection["projection_id"] != address["projection_id"]
+            or any(projection[key] != address[key] for key in ("subject_digest", "plan_digest"))
+            or any(actual[key] != ref[key] for key in ("id", "presentation_generation", "presentation_id"))):
+        return unavailable()
+    decision = projection["receipts"].get("decision") or {}
+    status = projection["status"]
+    if decision:
+        # Responses advance the current interaction generation. The retained
+        # response still must bind the *presented* generation and plan.
+        if decision.get("interaction_generation") != ref["generation"]:
+            return unavailable()
+    elif actual["generation"] != ref["generation"]:
+        return unavailable()
+    elif _is_expired(interaction.get("expires_at")):
+        return unavailable()
+
+    next_action = task_review_reference(projection) if not decision else None
+    if next_action:
+        available_ids = {choice["id"] for choice in projection["choices"] if choice["available"]}
+        if (next_action["address"] != address
+                or not any(action["action_id"] in available_ids
+                           and _principal_in_scope(actor_id, action.get("principal_scope") or [])
+                           for action in interaction.get("actions") or [])):
+            next_action = None
+
+    # A recorded decision is not evidence of its execution outcome. The
+    # canonical projector owns dispatch/result status; unknown remains unknown.
+    if status == "succeeded" and (not decision or (projection["receipts"].get("execution") or {}).get("status") != "succeeded"):
+        status = "outcome_unknown"
+    task_status = {
+        "awaiting_decision": "input_required", "decision_recorded": "queued",
+        "decision_rejected": "failed", "dispatch_pending": "queued",
+        "running": "running", "succeeded": "completed", "failed": "failed",
+        "input_required": "input_required", "cancelled": "cancelled",
+    }.get(status, "unknown")
+    return {"task": {"id": identity, "revision": actual["generation"],
+                     "status": task_status, "can_cancel": False}, "next_action": next_action}
 
 
 def project_pending_action_page_from_store(
@@ -376,4 +513,5 @@ __all__ = [
     "project_pending_action",
     "project_pending_action_from_store",
     "project_pending_action_page_from_store",
+    "observe_exact_pending_decision",
 ]

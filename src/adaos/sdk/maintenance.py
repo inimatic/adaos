@@ -27,6 +27,18 @@ def delivery_snapshot():
     return snapshot(section="delivery")
 
 
+def review_recovery_rotation():
+    _authorize(write=True)
+    from .system import _post_local_admin
+    return _post_local_admin("/api/admin/maintenance/recovery/rotation/review", {}, timeout_seconds=180)
+
+
+def apply_recovery_rotation(plan_digest):
+    _authorize(write=True)
+    from .system import _post_local_admin
+    return _post_local_admin("/api/admin/maintenance/recovery/rotation/apply", {"plan_digest": plan_digest}, timeout_seconds=180)
+
+
 def plan_location(role, desired_path, expected_revision, quota_bytes=None, min_free_bytes=20*1024**3):
     _authorize(write=True)
     return from_context().locations.plan(role=role, desired_path=desired_path, expected_revision=expected_revision,

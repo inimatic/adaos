@@ -12,6 +12,8 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_json_bytes
 from adaos.services.applications.development_reports import DevelopmentReportStore
+from adaos.services.applications.read_observation import observe_read
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.access_management import ApplicationAccessManagementService
 from adaos.services.applications.service import ApplicationService
@@ -95,20 +97,28 @@ class BuilderWorkPlans:
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
 
-    def publisher_applications(self):
+    def publisher_applications(self, *, offset: int = 0, limit: int | None = None, require_addressed: bool = False):
+        page = self.applications.publisher_application_page(self.publisher_ref, offset=offset, limit=limit)
+        if page is not None:
+            return list(page)
+        if require_addressed:
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
         owned = (app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref)
-        return sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        ordered = sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        stop = None if limit is None else offset + limit
+        return ordered[offset:stop]
 
-    def list_applications(self, *, offset: int = 0, limit: int = 100) -> dict:
+    @observe_read("builder.planning_applications")
+    def list_applications(self, *, offset: int = 0, limit: int = 100, require_addressed: bool = False) -> dict:
         """List the publisher's plan targets using only Application definitions."""
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid work plan page")
-        owned = self.publisher_applications()
+        owned = self.publisher_applications(offset=offset, limit=limit + 1, require_addressed=require_addressed)
         rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
                                  "display": {"title": app.display.get("title") or app.application_id}}}
-                for app in owned[offset:offset + limit]]
+                for app in owned[:limit]]
         return {"applications": rows, "page": {"offset": offset, "limit": limit, "returned": len(rows),
-                                               "has_more": offset + len(rows) < len(owned)}}
+                                               "has_more": len(owned) > limit}}
 
     def publisher_application(self, application_id: str):
         app = self.applications.get_application(application_id)

@@ -17,7 +17,7 @@ from adaos.services.runtime_executor import runtime_default_executor_snapshot
 
 DEFERRABLE_OWNERS = frozenset({
     "builder.work_plan", "builder.trial_rework",
-    "builder.detached_execution",
+    "builder.detached_execution", "builder.catalog_metadata",
     "applications.registry_sync", "applications.auto_update", "applications.publication",
     "applications.materialization_background",
 })
@@ -124,12 +124,14 @@ class RuntimePressureGate:
                 state = "draining" if self._shared_closed else self._state
                 if self._observed_at is None or time.monotonic() - self._observed_at > 4.0:
                     state = "draining" if self._shared_closed else "observation_stale"
+                loop_progress = self._sample.get("loop_progress_monotonic")
             if directory is None or not runtime_shared_state_write_authorized():
                 return
             try:
                 published = publish_observation(directory, state=state, limit=_work_budget(),
                     runtime_instance_id=runtime_instance_id(), creation_time=psutil.Process().create_time(),
-                    supervised=str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes"})
+                    supervised=str(os.getenv("ADAOS_SUPERVISOR_ENABLED") or "").lower() in {"1", "true", "yes"},
+                    loop_progress_monotonic=loop_progress)
                 publication = "published" if published else "authority_unavailable"
             except (OSError, TimeoutError, psutil.Error):
                 # A missing/stale receipt closes new cross-process admission.
@@ -197,6 +199,10 @@ class RuntimePressureMonitor:
             reasons.append("loop:late_or_unobserved")
         sample["loop_lag_ms"] = lag_ms
         sample["loop_sample_age_s"] = age
+        # This is the timestamp of a callback executed by the Core event
+        # loop, not the independent sampler thread's own heartbeat.
+        if self._observe_event_loop:
+            sample["loop_progress_monotonic"] = lag.get("last_sample_monotonic")
         cpu = float(psutil.cpu_percent(interval=None))
         memory = psutil.virtual_memory()
         sample["host_cpu_percent"] = cpu

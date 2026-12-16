@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/invocation.capability_call.v1.schema.json",
+  "title": "Local admitted Application logical capability call",
+  "description": "Experimental stateless Workspace profile; an optional group id is logical, never a physical node or executor. Omission requires exactly one current desired group for the admitted binding. The Core launch reference is required and is not an authorization grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "capability_ref", "operation_id", "invocation_context_ref", "context"],
+  "properties": {
+    "schema": {"const": "adaos.invocation.capability_call.v1"},
+    "group_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 500},
+    "capability_ref": {"type": "string", "pattern": "^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$"},
+    "operation_id": {"type": "string", "maxLength": 200, "pattern": "^[a-z][a-z0-9_.-]*$"},
+    "requirement_ref": {"type": ["string", "null"], "pattern": "^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$"},
+    "invocation_context_ref": {"type": "string", "pattern": "^ic\\.v1\\.[A-Za-z0-9_-]{43}$"},
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["webspace_id"],
+      "properties": {
+        "webspace_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "scenario_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+        "projection_generation": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+        "application_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+        "application_release_digest": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+        "action_approval": {"type": ["object", "null"]}
+      }
+    },
+    "arguments": {"type": ["object", "null"]},
+    "intent": {"enum": ["read", "mutation", null]},
+    "timeout": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 3600},
+    "request_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 200},
+    "idempotency_key": {"type": ["string", "null"], "minLength": 1, "maxLength": 512}
+  }
+}

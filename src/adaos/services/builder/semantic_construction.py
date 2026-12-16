@@ -14,7 +14,10 @@ from jsonschema import Draft202012Validator
 from .prototype_context import prototype_model_requirement_inventory
 
 OWNER_SCHEMAS = ('resource', 'relationship', 'field', 'view', 'queryControl',
-                 'command', 'sourceTransitionCommand', 'representativeState', 'sitePreviewSurface')
+                 'command', 'sourceTransitionCommand', 'representativeState', 'sitePreviewSurface',
+                 'workspaceConversationSurface', 'workspaceOperationSurface', 'workspaceInspectionSurface',
+                 'workspaceSummarySurface', 'workspaceMetricSurface', 'workspacePreviewSurface',
+                 'workspaceFieldStackSurface', 'workspaceReadOnlySummarySurface')
 
 
 def source_transition_guidance():
@@ -191,7 +194,13 @@ def lower_constructions(value, brief, schema):
         if command['field_ref'] not in {field.get('id') for field in resource.get('fields', [])}:
             reject('transition_field_unknown', path, 'field_ref must name a field of the editor resource')
         exposure = copy.deepcopy(command['exposure'])
-        if view['role'] == 'collection':
+        if exposure['placement'] == 'details_action':
+            detail = views.get(exposure.get('details_view_ref'), {})
+            if ((view['role'] == 'details' and detail.get('id') != view['id'])
+                    or (view['role'] == 'collection' and detail.get('activation_source_view_ref') != view['id'])):
+                reject('transition_context_conflict', path,
+                       'A details decision must remain in the declared source transition context')
+        elif view['role'] == 'collection':
             explicit = exposure.get('collection_view_ref')
             if explicit is not None and explicit != view['id']:
                 reject('transition_context_conflict', path,
@@ -205,6 +214,19 @@ def lower_constructions(value, brief, schema):
             reject('transition_policy_conflict', path, 'Explicit resource policy contradicts the admitted source transition')
         policies[resource['id']] = policy
         locales = [locale for locale in candidate.get('title', {}) if locale in {'en', 'ru'}]
+        label = {locale: source['command_label'] for locale in locales}
+        if presentation := command.get('presentation_label'):
+            # The source language is the exact independently admitted command
+            # label. Other locales may describe that same operation; they do
+            # not supply its effect, precondition, field or authority.
+            source_locale = str((brief.get('task_contract') or {}).get('source', {}).get('locale') or '').split('-',1)[0]
+            if (source_locale not in locales or set(presentation) != set(locales)
+                    or presentation.get(source_locale) != source['command_label']):
+                reject('transition_presentation_label_conflict', path + '.presentation_label',
+                    'Presentation translation must retain the exact command label in its source locale and cover the admitted locales')
+            label = copy.deepcopy(presentation)
+            receipts.append({'kind':'source_transition_presentation_translation','source_requirement_ref':source['requirement_id'],
+                             'source_locale':source_locale,'source_label':source['command_label'],'to':copy.deepcopy(label)})
         editor_ref = view['id']
         if view['role'] != 'editor':
             # An explicit source command owns its technical editor scaffolding.
@@ -217,7 +239,7 @@ def lower_constructions(value, brief, schema):
                 'region_role': view['region_role'],
                 'surface': 'inline' if command['exposure']['placement'].startswith('editor_') else 'modal',
                 'presentation': None,
-                'title': {locale: source['command_label'] for locale in locales},
+                'title': copy.deepcopy(label),
                 'field_refs': list(dict.fromkeys([*view.get('field_refs', []), command['field_ref']])),
                 'filter': None, 'query_controls': [], 'empty_state': None,
                 'section': copy.deepcopy(view.get('section'))}
@@ -226,9 +248,11 @@ def lower_constructions(value, brief, schema):
             receipts.append({'kind': 'source_transition_editor_construction', 'from': view['id'],
                              'to': copy.deepcopy(editor), 'command_ref': command['id']})
         expanded = {'id': command['id'], 'kind': 'transition', 'view_ref': editor_ref,
-            'label': {locale: source['command_label'] for locale in locales}, 'confirmation': None,
+            'label': label, 'confirmation': None,
             'input_field_refs': [], 'fixed_values': [{'field_ref': command['field_ref'], 'value': source['to_value']}],
             'guard': None, 'exposure': exposure}
+        if command.get('related_record_precondition') is not None:
+            expanded['related_record_precondition'] = copy.deepcopy(command['related_record_precondition'])
         candidate['commands'][index] = expanded
         constructed.add(index)
         bind(source['requirement_id'], 'command', command['id'], path + '.transition_ref')

@@ -1344,7 +1344,20 @@ def test_conversation_store_returns_latest_dialog_channel_from_messages() -> Non
         ts=10.0,
     )
 
-    latest = conversation_store.latest_dialog_channel_for_webspace("desktop")
+    conversation_store.append_message(
+        conversation_id="conv.latest",
+        webspace_id="desktop",
+        channel_id="builder",
+        owner="skill:test",
+        role="hub",
+        text="messenger reply",
+        payload={"id": "latest.2", "from": "hub", "text": "messenger reply"},
+        route_id="max",
+        ts=20.0,
+    )
+
+    assert conversation_store.latest_dialog_channel_for_webspace("desktop")["route_id"] == "max"
+    latest = conversation_store.latest_dialog_channel_for_webspace("desktop", exclude_messenger=True)
     assert latest is not None
     assert latest["channel_id"] == "conversational"
     assert latest["conversation_id"] == "conv.latest"

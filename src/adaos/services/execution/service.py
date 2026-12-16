@@ -8,12 +8,27 @@ from typing import Any
 from adaos.domain.execution import ExecutionAttempt, ExecutionSpec
 from adaos.domain.ownership import OwnershipIsolationError, validate_owner_ref
 from adaos.services.execution.local import LocalProcessExecutor
+from adaos.services.policy.caller import CallerAccessDenied
+from adaos.services.policy.invocation import current_accepted_executor_facts, current_envelope
 from adaos.services.policy.skill_capabilities import require_skill_capability
 from adaos.services.skill.data_paths import (
     resolve_installed_skill_data_root,
     resolve_skill_data_root,
 )
 from adaos.services.skill.runtime import find_skill_dir
+from adaos.services.skill.tool_contract import side_effects_are_read_only
+from adaos.services.tool_continuations import observe_execution
+
+
+def _require_application_mutation() -> None:
+    envelope = current_envelope()
+    if envelope is None:
+        return
+    facts = current_accepted_executor_facts()
+    if facts is None or side_effects_are_read_only(envelope.effect):
+        raise CallerAccessDenied("execution_requires_accepted_application_mutation")
+    if "execution.jobs" not in facts.grant.permission_ceiling:
+        raise CallerAccessDenied("application_execution_permission_missing")
 
 
 class ExecutionService:
@@ -31,17 +46,15 @@ class ExecutionService:
         provider = getattr(self._ctx, "execution_provider", None)
         if provider is not None:
             return provider
-        owner_ref, current = self._current()
-        del owner_ref
+        _, current = self._current()
         data_root = resolve_skill_data_root(self._ctx, current)
-        provider = LocalProcessExecutor(
+        return LocalProcessExecutor(
             state_root=data_root / "providers",
             allowed_roots=(Path(current.path), data_root),
         )
-        object.__setattr__(self._ctx, "execution_provider", provider)
-        return provider
 
     def submit(self, spec: ExecutionSpec, *, idempotency_key: str) -> ExecutionAttempt:
+        _require_application_mutation()
         owner_ref, current = self._current()
         if spec.owner_ref != owner_ref:
             raise OwnershipIsolationError(
@@ -82,11 +95,13 @@ class ExecutionService:
             "ADAOS_SKILL_ROOT": str(skill_root),
             "ADAOS_SKILL_MODE": "runtime",
         }
-        return self._provider().submit(
+        attempt = self._provider().submit(
             spec,
             idempotency_key=idempotency_key,
             runtime_environment=runtime_environment,
         )
+        observe_execution(attempt)
+        return attempt
 
     @staticmethod
     def _is_under(path: Path, root: Path) -> bool:
@@ -109,11 +124,16 @@ class ExecutionService:
 
     def reconcile(self, attempt_id: str) -> ExecutionAttempt:
         owner_ref, _ = self._current()
-        return self._provider().reconcile(attempt_id, owner_ref=owner_ref)
+        attempt = self._provider().reconcile(attempt_id, owner_ref=owner_ref)
+        observe_execution(attempt)
+        return attempt
 
     def cancel(self, attempt_id: str) -> ExecutionAttempt:
+        _require_application_mutation()
         owner_ref, _ = self._current()
-        return self._provider().cancel(attempt_id, owner_ref=owner_ref)
+        attempt = self._provider().cancel(attempt_id, owner_ref=owner_ref)
+        observe_execution(attempt)
+        return attempt
 
 
 __all__ = ["ExecutionService"]

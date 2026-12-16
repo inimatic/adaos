@@ -32,6 +32,7 @@
     "status": { "enum": ["evaluated", "selected", "staged", "discarded"] },
     "base_revision": { "type": ["string", "null"], "maxLength": 128 },
     "base_digest": { "$ref": "#/$defs/digest" },
+    "activity_layout_source_ref": { "type": "string", "pattern": "^prototype-publication:[0-9a-f]{24}$" },
     "intent": {
       "type": "object",
       "required": ["schema"],

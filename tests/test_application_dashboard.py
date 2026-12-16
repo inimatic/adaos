@@ -56,6 +56,128 @@ def dashboard_model():
                                                       "application_catalog_publication": {"release_digest": "stable"}}}}
 
 
+def test_dashboard_current_installation_result_does_not_change_selected_beta():
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["installed_release"] = release("1.2.0", "installed")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "succeeded", "release_digest": "installed",
+        "source_version": "1.1.0", "target_version": "1.2.0", "phase": "committed_refresh_pending",
+    }
+    result = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+
+    assert result["runtime"]["selected_release_digest"] == "local-beta"
+    assert result["operation"]["release_digest"] == result["runtime"]["installed_release_digest"] == "installed"
+    assert result["operation"]["source_version"] == "1.1.0"
+    assert result["operation"]["task"]["status"] == "completed"
+    assert result["operation"]["phase"] == "committed_refresh_pending"
+
+    operation["release_digest"] = "superseded-installation"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+    operation["status"] = "planned"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
+def test_paired_dashboard_publishes_review_failure_code_without_internal_details():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "failed", "release_digest": "new-installation",
+        "target_version": "1.2.0", "error": {"phase": "review", "code": "component_conflicts_review_changed",
+                                           "message": "private dependency information"},
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+
+    result = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert result["reason_code"] == "component_conflicts_review_changed"
+    assert result["action"] == "update" and result["task"]["status"] == "failed"
+    assert "private dependency information" not in str(result)
+    assert "operation_id" not in result and "release_digest" not in result
+
+    operation["superseded_by_runtime"] = True
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
+def test_paired_dashboard_reports_install_access_review_for_a_completed_update():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+    from adaos.services.applications.transition_observation import operation_task
+
+    reason = "existing_owner_grant_requires_review"
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["installed_release"] = release("1.2.0", "installed")
+    operation = model["lifecycle"]["operation"] = {
+        "operation_id": "appop.update", "kind": "update", "status": "succeeded", "release_digest": "installed",
+        "target_version": "1.2.0", "install_access_reason": reason,
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["reason_code"] == reason
+    assert progress["task"]["status"] == "completed"
+    task = operation_task({"operation_id": "appop.update", "status": "succeeded", "result": {
+        "install_access": {"status": "review_required", "reason": reason, "grant": "private metadata"},
+    }})
+    assert progress["task"]["message"] == task["message"] == "The release was installed with owner access pending review."
+    assert "private metadata" not in str(task) and "operation_id" not in progress
+    operation["release_digest"] = "older-installation"
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+
+
+def test_dashboard_keeps_the_observed_edition_while_operation_index_prepares(monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    model = dashboard_model()
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:consumer")
+    monkeypatch.setattr(applications, "get_runtime_revisions", lambda *_args, **_kwargs: {
+        "selected_edition": {"application_id": "app", "release_digest": "local-beta", "source": "local_trial"},
+        "beta": [release("0.1.48", "local-beta")],
+    })
+
+    def pending(*_args, **_kwargs):
+        raise NavigationProjectionUnavailable("operation_profile_unprepared")
+
+    monkeypatch.setattr(applications, "get_lifecycle", pending)
+    model = applications._with_application_runtime_facts(model, "app", "desktop")
+    dashboard = model["dashboard"]
+    assert dashboard["runtime"]["selected_release_digest"] == "local-beta"
+    assert dashboard["runtime"]["selected_version"] == "0.1.48"
+    assert dashboard["runtime"]["admission"] is None
+    assert dashboard["busy"] and dashboard["operation"] is None
+    assert dashboard["actions"]["review_repair"]["reason"] == "ApplicationRegistryPreparing"
+    assert all(not action["eligible"] for position in dashboard["positions"] for action in position["actions"].values())
+    paired = browser_application_dashboard(model)
+    assert paired["dashboard"]["operation_observation"] == {
+        "status": "preparing", "reason": "operation_profile_unprepared",
+    }
+    assert paired["ready"] is False and paired["state"] == "initializing" and paired["retry_after_ms"] == 800
+
+
+def test_removal_progress_follows_its_exact_transition_and_current_installation():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    lifecycle = model["lifecycle"]
+    lifecycle["transition"] = {"operation_id": "application-remove:appop.removal", "phase": "remove_packages"}
+    operation = lifecycle["operation"] = {"operation_id": "appop.removal", "kind": "remove", "status": "applying"}
+    projection = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    assert projection["operation"]["action"] == "remove"
+    assert projection["operation"]["phase"] == "remove_packages" and projection["busy"]
+    assert projection["operation"]["task"]["status"] == "running"
+
+    lifecycle.pop("transition")
+    operation.update(status="succeeded", phase="committed_refresh_pending")
+    assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
+    lifecycle["runtime"] = {}
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["action"] == "remove" and progress["task"]["status"] == "completed"
+    assert progress["phase"] == "desktop_refresh_pending" and "operation_id" not in progress
+
+
 @pytest.mark.parametrize("published_version,behind", [
     ("0.3.51", True), ("0.3.49", False), ("0.3.9", False), ("unknown", False),
 ])

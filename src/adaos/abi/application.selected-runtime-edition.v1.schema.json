@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/application.selected-runtime-edition.v1.schema.json",
+  "title": "AdaOS Application-wide Selected Runtime Edition v1",
+  "description": "Current logical edition identity, independent of any Workspace placement or grant.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "application_id", "source", "release_digest", "runtime_root_ref", "revision", "updated_at"],
+  "properties": {
+    "schema": {"const": "adaos.application.selected_runtime_edition.v1"},
+    "application_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"},
+    "source": {"enum": ["stable_installation", "prerelease_trial", "local_trial"]},
+    "release_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "runtime_root_ref": {"type": "string", "pattern": "^(workspace|trial:.+)$", "maxLength": 200},
+    "revision": {"type": "integer", "minimum": 1},
+    "updated_at": {"type": "string", "format": "date-time"}
+  },
+  "allOf": [{
+    "if": {"properties": {"source": {"const": "stable_installation"}}},
+    "then": {"properties": {"runtime_root_ref": {"const": "workspace"}}},
+    "else": {"properties": {"runtime_root_ref": {"pattern": "^trial:.+$"}}}
+  }]
+}

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Mapping
+import copy
 import logging
 from pathlib import Path
 import re
@@ -13,7 +14,7 @@ from adaos.services.eventbus import emit
 
 from .development import ApplicationDevelopmentCoordinator
 from .store import ApplicationStore
-from .transition_observation import observed_finalization_task, operation_task, operation_task_action
+from .transition_observation import observed_finalization_task, operation_task, operation_task_action_fields
 
 
 RECEIVER = "applications.operation_activity"
@@ -63,21 +64,30 @@ def _publication_task(operation, candidate_version):
     return task
 
 
-def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dict:
+def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, require_addressed: bool = False) -> dict:
+    """Observe the Application's operations; Webspace identifies stream delivery only.
+
+    Acceptance, installation, update and channel publication affect the local
+    Application or its distribution, not a particular observing placement.
+    Historical plans may record the origin/initial placement Webspace; that
+    provenance must never hide a global operation or its recovery controls.
+    """
     store = ApplicationStore(state)
     rows = []
     seen = set()
-    for operation in store.list_operations(application_id):
+    for operation in store.list_operations(application_id, require_addressed=require_addressed):
         action = operation.plan.get("action")
-        if operation.plan.get("webspace_id") not in {None, webspace_id}:
-            continue
-        if action == "promote_stable" and (operation.result.get("confirmation") or {}).get("confirmed"):
+        finalization = action == "promote_stable" and (operation.result.get("confirmation") or {}).get("confirmed")
+        if finalization:
             label = "accept_stable"
             task = observed_finalization_task(operation, state)
-            if ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "CandidateTestExecutionUnavailable":
+            failure_code = ((operation.result.get("execution") or {}).get("failure") or {}).get("code")
+            if failure_code == "CandidateTestSourceUnavailable" and operation.status == "unknown":
+                task["error_key"] = "StableTestSourceRecoveryRequired"
+            elif failure_code == "CandidateTestExecutionUnavailable":
                 task["error_key"] = "StableChecksInterrupted"
             elif (operation.recovery_reason == "PublicationPreflightRejected" and operation.status == "failed"
-                  and ((operation.result.get("execution") or {}).get("failure") or {}).get("code") == "FinalizationBlocked"):
+                  and failure_code == "FinalizationBlocked"):
                 task["error_key"] = "StablePreflightRecovered"
         elif operation.kind in {"install", "update"}:
             label = ("automatic_update" if operation.actor_ref == "service:application-auto-update"
@@ -95,7 +105,8 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
                     task.pop("error", None)
         else:
             continue
-        if label in seen and task["status"] not in {"queued", "running", "input_required"}:
+        unresolved = finalization and operation.status in {"applying", "unknown", "reconciling"}
+        if label in seen and not unresolved and task["status"] not in {"queued", "running", "input_required"}:
             continue
         seen.add(label)
         version = operation.plan.get("target_version")
@@ -105,18 +116,16 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
             except FileNotFoundError:
                 pass
         task.update(label_key=label, version=version)
-        rows.append({"task": task, "next_action": operation_task_action(operation.to_dict())})
+        rows.append({"task": task, "next_action": None, **operation_task_action_fields(operation.to_dict())})
 
     from adaos.services.artifact_pipeline.candidates import CandidateStore
     candidates = CandidateStore(state / "artifact_pipeline" / "candidates")
-    coordinator = ApplicationDevelopmentCoordinator(state)
-    summaries = sorted((item for item in coordinator.summaries() if item["application_id"] == application_id),
+    coordinator = ApplicationDevelopmentCoordinator(state, require_addressed=require_addressed)
+    summaries = sorted(coordinator.summaries(application_id, actions=("publish_prerelease", "publish_to_registry")),
         key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
     for summary in summaries:
         action = summary["action"]
         if action not in {"publish_prerelease", "publish_to_registry"}:
-            continue
-        if summary["intent"].get("source_webspace_id") not in {None, webspace_id}:
             continue
         if action in seen and summary["status"] not in {"applying", "planned"}:
             continue
@@ -136,11 +145,16 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str) -> dic
         row = {"task": task}
         result = operation.get("result") or {}
         ticket = str(result.get("development_ticket_id") or "")
+        actions = []
         if re.fullmatch(r"dticket\.[A-Za-z0-9_-]{1,100}", ticket):
-            row["next_action"] = {"type": "open_dev_ticket", "ticket_id": ticket}
-        elif (latest and (operation["status"] == "unknown"
+            actions.append({"type": "open_dev_ticket", "ticket_id": ticket})
+        if (latest and (operation["status"] == "unknown"
                 or operation["status"] == "failed" and (operation.get("result") or {}).get("status") == "blocked")):
-            row["next_action"] = {"type": "continue_publication", "operation_id": operation["operation_id"]}
+            actions.append({"type": "continue_publication", "operation_id": operation["operation_id"]})
+        if actions:
+            row["next_action"] = actions[0]
+            if len(actions) > 1:
+                row["next_actions"] = actions
         rows.append(row)
     rows.sort(key=lambda row: row["task"].get("updated_at", ""), reverse=True)
     return {"items": rows}
@@ -158,10 +172,24 @@ def _scope(event, owner):
     return Path(owner.paths.state_dir()), webspace_id, application_id
 
 
-def _send(owner, scope, *, initial=False):
+def _observe_activity(owner, scope):
     state, webspace_id, application_id = scope
-    data = activity_snapshot(state, application_id, webspace_id)
-    digest = canonical_payload_digest(data)
+    from .registry_navigation import NavigationProjectionUnavailable
+    authority = getattr(owner, "authority_context", None) or owner
+    try:
+        data = activity_snapshot(state, application_id, webspace_id,
+                                 require_addressed=bool(getattr(authority, "application_registry_profile_required", False)))
+    except NavigationProjectionUnavailable as exc:
+        # Preserve the last observation; the next bounded worker tick will
+        # publish a fresh cut once the owner has settled its obligations.
+        _LOG.debug("Application activity observation deferred reason=%s", exc.reason_code)
+        return None
+    return data, canonical_payload_digest(data)
+
+
+def _publish_activity(owner, scope, observation, *, initial=False):
+    _, webspace_id, application_id = scope
+    data, digest = observation
     with _LOCK:
         if not initial and (scope not in _SUBSCRIPTIONS or _LAST.get(scope) == digest):
             return
@@ -171,10 +199,16 @@ def _send(owner, scope, *, initial=False):
     # application parameters alone do not identify its authoritative producer.
     node_id = str(getattr(getattr(owner, "config", None), "node_id", "") or "")
     emit(owner.bus, "io.out.stream.publish", {
-        "receiver": RECEIVER, "data": data, "ts": time.time(),
+        "receiver": RECEIVER, "data": copy.deepcopy(data), "ts": time.time(),
         "_meta": {"webspace_id": webspace_id, "node_id": node_id,
                   "params": {"application_id": application_id}},
     }, "core.applications.operation_activity")
+
+
+def _send(owner, scope, *, initial=False):
+    observation = _observe_activity(owner, scope)
+    if observation is not None:
+        _publish_activity(owner, scope, observation, initial=initial)
 
 
 def _change_subscription(owner, event):
@@ -197,41 +231,68 @@ def _change_subscription(owner, event):
 def _read_subscriptions(owner, state: Path):
     with _LOCK:
         scopes = [scope for scope in _SUBSCRIPTIONS if scope[0] == state]
+    # Application activity is an owner observation. Each subscribed Webspace
+    # still has its own delivery and last-published revision for this tick.
+    activities = {}
     for scope in scopes:
+        application_id = scope[2]
         try:
-            _send(owner, scope)
+            if application_id not in activities:
+                activities[application_id] = None
+                activities[application_id] = _observe_activity(owner, scope)
+            if (observation := activities[application_id]) is not None:
+                _publish_activity(owner, scope, observation)
         except (OSError, ValueError, RuntimeError):
-            _LOG.warning("Application activity read failed application=%s", scope[2], exc_info=True)
+            _LOG.warning("Application activity read failed application=%s", application_id, exc_info=True)
 
 
 async def _observe(owner, state: Path):
-    from adaos.services.continuation_observation import project_events
-    from adaos.services.core_update_observation import catch_up as observe_core_updates
     from adaos.services.operation_registry import OperationRegistry, PAGE_SIZE
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
     from adaos.services.tool_continuations import _database
 
-    registry = OperationRegistry.from_context(owner)
+    registry = None
     continuation_db = _database(owner)
     core_attempt_write = None
+    last_owner_error = None
     try:
         while True:
             indexed = 0
-            if runtime_shared_state_write_authorized():
-                try:
-                    indexed = await asyncio.to_thread(registry.project_application_events)
-                except Exception:
-                    _LOG.exception("Unable to index the retained Application operation journal")
-                try:
-                    continuations = await asyncio.to_thread(project_events, registry, continuation_db, PAGE_SIZE)
-                    indexed = max(indexed, continuations)
-                except Exception:
-                    _LOG.exception("Unable to index the retained continuation journal")
-                try:
-                    core_attempt_write, count = await asyncio.to_thread(observe_core_updates, registry, core_attempt_write)
-                    indexed = max(indexed, count)
-                except Exception:
-                    _LOG.exception("Unable to index the Supervisor update history")
+            try:
+                if registry is None:
+                    registry = await asyncio.to_thread(OperationRegistry.from_context, owner)
+                if runtime_shared_state_write_authorized():
+                    try:
+                        indexed = await asyncio.to_thread(registry.project_application_events)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the retained Application operation journal")
+                    try:
+                        continuations = await asyncio.to_thread(registry.project_continuation_events, continuation_db, PAGE_SIZE)
+                        indexed = max(indexed, continuations)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the retained continuation journal")
+                    try:
+                        core_attempt_write, count = await asyncio.to_thread(registry.project_core_update_events, core_attempt_write)
+                        indexed = max(indexed, count)
+                    except StorageOwnerUnavailable:
+                        raise
+                    except Exception:
+                        _LOG.exception("Unable to index the Supervisor update history")
+                    last_owner_error = None
+            except StorageOwnerUnavailable as exc:
+                # A single owner outage is not three independent failures.
+                # Keep unrelated activity subscribers working, and replay
+                # retained projection pages on a later bounded iteration.
+                if last_owner_error != str(exc):
+                    _LOG.warning("Operation index temporarily unavailable: %s", exc)
+                last_owner_error = str(exc)
+                registry = None
+                indexed = 0
             await asyncio.to_thread(_read_subscriptions, owner, state)
             await asyncio.sleep(0.1 if indexed == PAGE_SIZE else 2)
     finally:

@@ -84,6 +84,7 @@ class WebspaceRebuildService:
         skill_source_mode: str | None = None,
         skill_decls_snapshot: Any = None,
         skill_decls_fingerprint: str | None = None,
+        refresh_basis: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Single semantic rebuild primitive for the current runtime.
@@ -118,7 +119,7 @@ class WebspaceRebuildService:
         previous_status = operations.describe_rebuild_state(webspace_id)
         request_status = previous_status
         if (
-            requested_action == "scenario_switch_rebuild"
+            requested_action in {"scenario_switch_rebuild", "runtime_selection_refresh"}
             and request_id
             and previous_status.get("request_id") != request_id
         ):
@@ -139,10 +140,17 @@ class WebspaceRebuildService:
         effective_switch_mode = str(switch_mode or request_status.get("switch_mode") or "").strip() or None
         if requested_action == "scenario_switch_rebuild":
             effective_switch_mode = "pointer_only"
-        from adaos.services.yjs.projection_convergence import navigation_target, require_navigation_release_identity
+        from adaos.services.yjs.projection_convergence import (
+            navigation_can_commit, navigation_target, observed_room_projection, require_navigation_release_identity,
+        )
 
         bound_target = navigation_target(webspace_id, request_id) if requested_action == "scenario_switch_rebuild" else None
         release_bound = bound_target is not None and bound_target.release_expectation is not None
+        skill_refresh_identity = {}
+        if refresh_basis is not None and source_of_truth == "skill_runtime" and target_scenario:
+            previous_projection = observed_room_projection(webspace_id, target_scenario)
+            skill_refresh_identity = (previous_projection or {}).get("identity", {})
+        skill_application_id = skill_refresh_identity.get("application_id")
         shared_projection_context: dict[str, Any] = {}
         effective_materialization_identity = dict(materialization_identity) if isinstance(materialization_identity, Mapping) else None
         startup_materialization_hydration = requested_action == "startup_materialization_hydration"
@@ -177,7 +185,8 @@ class WebspaceRebuildService:
                         scenario_id=target_scenario,
                         source_mode=source_mode_for_identity,
                         timing_sink=identity_phases,
-                        **({"require_addressed": True, "retention_sink": shared_projection_context} if release_bound else {}),
+                        **({"require_addressed": True} if release_bound or skill_application_id else {}),
+                        **({"retention_sink": shared_projection_context} if release_bound else {}),
                     )
                     identity_ms = (time.perf_counter() - identity_started) * 1000.0
                     if source_mode_ms >= 250.0 or identity_ms >= 250.0:
@@ -197,9 +206,29 @@ class WebspaceRebuildService:
                 # by a larger projection. A tiny interactive identity read must
                 # not sit behind either queue before cached materialization can
                 # even be addressed.
-                effective_materialization_identity = await operations.run_materialization_identity(
-                    _resolve_materialization_identity
-                )
+                from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+                try:
+                    effective_materialization_identity = await operations.run_materialization_identity(
+                        _resolve_materialization_identity
+                    )
+                except NavigationProjectionUnavailable as exc:
+                    if not release_bound or exc.reason_code not in {
+                        "desktop_catalog_changed_during_read", "desktop_catalog_projection_pending",
+                    }:
+                        raise
+                if (effective_materialization_identity is None and release_bound
+                        and navigation_can_commit(webspace_id, request_id)):
+                    # The complete identity gets one fresh observation before
+                    # any semantic work. Publication still checks the exact
+                    # bound release and caller against their current owners.
+                    identity_phases.clear()
+                    shared_projection_context.clear()
+                    retry_started = time.perf_counter()
+                    effective_materialization_identity = await operations.run_materialization_identity(
+                        _resolve_materialization_identity
+                    )
+                    operations.record_timing(timings_ms, "materialization_identity_retry", retry_started)
             except Exception as exc:
                 effective_materialization_identity = None
                 operations.log.warning(
@@ -215,25 +244,43 @@ class WebspaceRebuildService:
                 f"resolve_materialization_identity.{key}": duration
                 for key, duration in identity_phases.items()
             })
+        if skill_application_id:
+            current_identity = effective_materialization_identity or {}
+            if (current_identity.get("application_id") != skill_application_id
+                    or current_identity.get("application_release_digest") != skill_refresh_identity.get("application_release_digest")
+                    or not current_identity.get("runtime_authority_digest")):
+                return {"ok": False, "accepted": False, "error": ApplicationReleaseChanged.code,
+                        "request_id": request_id, "webspace_id": webspace_id, "scenario_id": target_scenario}
         running_materialization = operations.pending_materialization_snapshot(
             webspace_id,
             scenario_id=target_scenario,
             snapshot_source="rebuild:running",
             rebuild_state=previous_status,
         )
-        if request_id and requested_action == "scenario_switch_rebuild":
-            from adaos.services.yjs.projection_convergence import navigation_can_commit
+        if request_id and requested_action == "scenario_switch_rebuild" and not navigation_can_commit(webspace_id, request_id):
+            raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
+        from adaos.services.yjs.projection_convergence import (
+            navigation_commit_async, navigation_fenced_call, runtime_refresh_basis, runtime_refresh_status_write_async,
+        )
 
-            if not navigation_can_commit(webspace_id, request_id):
-                raise operations.stale_request_error_type(webspace_id, request_id, "newer_navigation")
-        from adaos.services.yjs.projection_convergence import navigation_commit
-
-        with navigation_commit(webspace_id, request_id if requested_action == "scenario_switch_rebuild" else None):
+        if refresh_basis is not None:
+            status_gate = runtime_refresh_status_write_async(webspace_id, refresh_basis["navigation_fence"])
+        else:
+            status_gate = navigation_commit_async(webspace_id, request_id if requested_action == "scenario_switch_rebuild" else None)
+        async with status_gate as fence_current:
+            if refresh_basis is not None and (
+                not fence_current or runtime_refresh_basis(webspace_id) != dict(refresh_basis)
+                or refresh_basis["scenario_id"] and refresh_basis["scenario_id"] != target_scenario
+            ):
+                return {"ok": False, "accepted": False, "error": "refresh_basis_changed",
+                        "request_id": request_id, "webspace_id": webspace_id, "scenario_id": target_scenario}
             operations.set_rebuild_status(
                 webspace_id,
                 status="running",
                 pending=True,
-                background=bool(request_status.get("background")),
+                background=bool(request_status.get("background")) or (
+                    refresh_basis is not None and source_of_truth == "application_core_lifecycle"
+                ),
                 request_id=request_id,
                 action=requested_action,
                 source_of_truth=source_of_truth,
@@ -253,6 +300,10 @@ class WebspaceRebuildService:
                 semantic_rebuild_timings_ms=None,
                 phase_timings_ms=None,
                 materialization=running_materialization,
+                **({
+                    "refresh_navigation_fence": refresh_basis["navigation_fence"],
+                    "refresh_generation": refresh_basis["generation"],
+                } if refresh_basis is not None else {}),
             )
 
         reset_room_result: dict[str, Any] | None = None
@@ -547,7 +598,8 @@ class WebspaceRebuildService:
                 semantic_rebuild_timings_ms=semantic_timings,
                 switch_mode=effective_switch_mode,
             )
-            operations.set_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="cancelled",
@@ -609,7 +661,8 @@ class WebspaceRebuildService:
                 semantic_rebuild_timings_ms=semantic_timings,
                 switch_mode=effective_switch_mode,
             )
-            operations.set_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_rebuild_status_if_current,
                 webspace_id,
                 request_id,
                 status="failed",
@@ -677,14 +730,14 @@ class WebspaceRebuildService:
             return {"ok": False, "accepted": False, "error": "navigation_superseded",
                     "webspace_id": webspace_id, "scenario_id": target_scenario, "request_id": request_id}
 
-        def switch_commit_failed(error: str, refresh: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        async def switch_commit_failed(error: str, refresh: Mapping[str, Any] | None = None) -> dict[str, Any]:
             from adaos.services.yjs.projection_convergence import fail_navigation_commit, navigation_selector_persistence
 
             overlay = navigation_selector_persistence(webspace_id, request_id) if request_id else None
             if overlay is not None and overlay.get("state") == "failed":
                 error = "navigation_selector_persistence_failed"
             if request_id:
-                fail_navigation_commit(webspace_id, request_id)
+                await navigation_fenced_call(webspace_id, fail_navigation_commit, webspace_id, request_id)
             finalized = operations.finalize_timing_map(timings_ms, started_at=rebuild_started)
             # A resolved payload is not a completed materialization. Do not
             # emit estimated pointer/structure/hydration readiness timings.
@@ -698,7 +751,8 @@ class WebspaceRebuildService:
                 "room_present": refresh.get("room_present"),
                 "phase_timings_ms": operations.copy_timing_map(refresh.get("phase_timings_ms")),
             } if isinstance(refresh, Mapping) else None)
-            operations.set_rebuild_status_if_current(
+            await navigation_fenced_call(
+                webspace_id, operations.set_rebuild_status_if_current,
                 webspace_id, request_id, status="failed", pending=False, finished_at=time.time(),
                 error=error, scenario_id=target_scenario, scenario_resolution=resolved_scenario_resolution,
                 switch_mode=effective_switch_mode, projection_refresh=projection_refresh,
@@ -724,7 +778,7 @@ class WebspaceRebuildService:
             if request_id and not navigation_can_commit(webspace_id, request_id):
                 return switch_superseded()
             if not materialized_payload or materialized_payload.get("scenario_id") != target_scenario:
-                return switch_commit_failed("scenario_materialization_target_unavailable")
+                return await switch_commit_failed("scenario_materialization_target_unavailable")
             materialized_payload.pop("_shared_projection_context", None)
             if request_id:
                 materialized_payload["navigation_id"] = request_id
@@ -858,13 +912,13 @@ class WebspaceRebuildService:
                 error = (ApplicationReleaseChanged.code if isinstance(live_room_refresh_result, Mapping)
                          and live_room_refresh_result.get("error") == ApplicationReleaseChanged.code
                          else "scenario_materialization_commit_failed")
-                return switch_commit_failed(error, live_room_refresh_result)
+                return await switch_commit_failed(error, live_room_refresh_result)
             if request_id:
                 from adaos.services.yjs.projection_convergence import navigation_selector_persistence
 
                 overlay_persistence = navigation_selector_persistence(webspace_id, request_id)
                 if overlay_persistence is None or overlay_persistence.get("state") not in {"ready", "deferred"}:
-                    return switch_commit_failed("navigation_selector_commit_unconfirmed", live_room_refresh_result)
+                    return await switch_commit_failed("navigation_selector_commit_unconfirmed", live_room_refresh_result)
             if operations.scenario_switch_inline_listing_sync_enabled() or (
                     overlay_persistence and overlay_persistence.get("set_home")
                     and overlay_persistence.get("state") == "ready"):
@@ -1062,7 +1116,8 @@ class WebspaceRebuildService:
                     for key in ("schema", "webspace_id", "scenario_id", "revision", "source_fingerprint")
                 },
             }
-        committed = operations.set_rebuild_status_if_current(
+        committed = await navigation_fenced_call(
+            webspace_id, operations.set_rebuild_status_if_current,
             webspace_id,
             request_id,
             status="ready",

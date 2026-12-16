@@ -4,13 +4,13 @@ import json
 import platform
 import time
 from urllib.parse import urlencode, urlparse, urlunparse
-from typing import Any
+from typing import Annotated, Any
 
 import requests
 import typer
 
 from adaos.services.node_config import load_config, save_config, set_role as cfg_set_role
-from adaos.services.node_runtime_state import save_node_runtime_state
+from adaos.services.node_runtime_state import MemberLinkPairing, load_member_hub_token, save_node_runtime_state
 from adaos.services.runtime_topology import (
     DEFAULT_CANDIDATE_RUNTIME_PORT,
     DEFAULT_DEV_RUNTIME_PORT,
@@ -2701,6 +2701,7 @@ def node_join(
     root: str = typer.Option(..., "--root", help="Join endpoint base URL (Hub or Root proxy)"),
     hub_url: str | None = typer.Option(None, "--hub-url", help="Optional explicit Hub URL override (offline/LAN setups)"),
     json_output: bool = typer.Option(False, "--json", help="JSON output"),
+    paired: Annotated[bool, typer.Option("--paired", help="Use a node-specific join code at the Hub or its current Root route")] = False,
 ):
     """
     Join a subnet as member using a short one-time join-code.
@@ -2711,16 +2712,37 @@ def node_join(
     previous_role = str(getattr(cfg, "role", "") or "").strip().lower() or None
 
     root_base = root.rstrip("/")
+    direct_join = root_base + "/api/node/join"
     candidates = [
         # Root-mediated join (preferred): Root issues/validates join-code and returns hub rendezvous.
         root_base + "/v1/subnets/join",
         # Legacy / offline: join directly against a hub node that holds the join-code locally.
-        root_base + "/api/node/join",
+        direct_join,
     ]
+    request_options: dict[str, Any] = {}
+    routed_pairing = False
+    if paired:
+        endpoint = urlparse(root_base)
+        if (endpoint.scheme != "https" or not endpoint.hostname or endpoint.username is not None
+                or endpoint.params or endpoint.query or endpoint.fragment or hub_url):
+            raise typer.BadParameter("--paired requires the Hub HTTPS URL in --root and accepts no URL override")
+        candidates = [direct_join]
+        ca_path = cfg.ca_cert_path()
+        request_options["allow_redirects"] = False
+        if ca_path.is_file():
+            request_options["verify"] = str(ca_path)
+        if endpoint.path.startswith("/hubs/"):
+            configured_route = str(getattr(cfg, "hub_url", "") or "").rstrip("/")
+            routing_token = load_member_hub_token()
+            if previous_role != "member" or configured_route != root_base or not routing_token:
+                raise typer.BadParameter("Pair through the current Root Hub route after joining its subnet")
+            routed_pairing = True
+            request_options["headers"] = {"X-AdaOS-Token": routing_token}
     payload = {
         "code": code,
         "node_id": cfg.node_id,
         "hostname": platform.node(),
+        **({"member_identity_version": 1} if paired else {}),
     }
     sess = requests.Session()
     try:
@@ -2746,7 +2768,7 @@ def node_join(
     last_body: Any = None
     for url in candidates:
         try:
-            r = sess.post(url, json=payload, timeout=10)
+            r = sess.post(url, json=payload, timeout=10, **request_options)
         except Exception as exc:
             typer.secho(f"[AdaOS] join failed: {type(exc).__name__}: {exc}", fg=typer.colors.RED)
             typer.echo(f"url: {url}")
@@ -2805,24 +2827,44 @@ def node_join(
         typer.secho("[AdaOS] join failed: invalid response from server (missing token/subnet_id/hub_url)", fg=typer.colors.RED)
         raise typer.Exit(code=1)
 
+    member_pairing = None
+    if paired:
+        from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
+
+        diagnostics = data.get("diagnostics")
+        hub_node_id = str(diagnostics.get("hub_node_id") or "").strip() if isinstance(diagnostics, dict) else ""
+        if data.get("member_identity_version") != 1 or not hub_node_id or not token.startswith(MEMBER_LINK_BEARER_PREFIX):
+            typer.secho("[AdaOS] join failed: expected a node-specific Hub pairing", fg=typer.colors.RED)
+            raise typer.Exit(code=1)
+        if routed_pairing and subnet_id != cfg.subnet_id:
+            typer.secho("[AdaOS] join failed: the Hub pairing does not match the current routed subnet", fg=typer.colors.RED)
+            raise typer.Exit(code=1)
+        rendezvous_url = root_base
+        member_pairing = MemberLinkPairing(rendezvous_url, hub_node_id, token, routed=routed_pairing)
+    elif data.get("member_identity_version") is not None:
+        typer.secho("[AdaOS] join failed: use --paired with a new node-specific Hub join code", fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+
     cfg.subnet_id = subnet_id
     cfg.hub_url = rendezvous_url
-    try:
-        from adaos.services.node_config import resolve_effective_root_base_url
+    if not paired:
+        try:
+            from adaos.services.node_config import resolve_effective_root_base_url
 
-        cfg.root_settings.base_url = resolve_effective_root_base_url(
-            root.strip(),
-            zone_id=getattr(cfg, "zone_id", None),
-        )
-    except Exception:
-        pass
+            cfg.root_settings.base_url = resolve_effective_root_base_url(
+                root.strip(),
+                zone_id=getattr(cfg, "zone_id", None),
+            )
+        except Exception:
+            pass
+        _ensure_managed_key_paths(cfg)
     cfg.role = "member"
-    _ensure_managed_key_paths(cfg)
     save_config(cfg)
     save_node_runtime_state(
         role="member",
         hub_url=rendezvous_url,
-        member_hub_token=token,
+        member_link_pairing=member_pairing,
+        **({} if routed_pairing else {"member_hub_token": None if paired else token}),
     )
     activation = _request_local_member_activation(cfg, previous_role=previous_role)
 
@@ -2835,6 +2877,7 @@ def node_join(
         "root_url": cfg.root_settings.base_url,
         "join_url": used_url,
         "activation": activation,
+        **({"member_identity_version": 1, "hub_node_id": member_pairing.hub_node_id} if member_pairing else {}),
     }
     if not json_output:
         if activation.get("ok"):

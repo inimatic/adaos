@@ -1288,9 +1288,12 @@ class HubPeer:
 
     async def _send_event_channel_message(self, msg: dict[str, Any]) -> None:
         if msg.get("t") == "evt":
-            from adaos.services.desktop_access import desktop_event_allowed
-            if not await asyncio.to_thread(desktop_event_allowed, getattr(self, "_desktop_principal", None), msg):
+            from adaos.services.desktop_access import desktop_event_message
+
+            outgoing = await asyncio.to_thread(desktop_event_message, getattr(self, "_desktop_principal", None), msg)
+            if outgoing is None:
                 return
+            msg = outgoing
         channel = self._events_channel
         if channel is None or str(getattr(channel, "readyState", "") or "").strip().lower() != "open":
             _unregister_event_channel_subscriptions(self)

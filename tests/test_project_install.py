@@ -268,3 +268,21 @@ def test_list_workspace_projects_uses_registry_projection_without_reparse(
     assert [item["id"] for item in second] == ["alpha"]
     assert [item["id"] for item in including_hidden] == ["alpha", "hidden"]
     assert all("source_kind" not in item for item in second)
+
+
+def test_workspace_projection_applies_the_abi_supplied_to_its_parser():
+    import json
+
+    import pytest
+    import yaml
+
+    from adaos.sdk.developer.compositions import ProjectCompositionError
+    from adaos.services.project_install import _parse_workspace_project, _project_schema_bytes
+
+    raw = yaml.safe_dump(_project_manifest("sample", "scenario:sample")).encode("utf-8")
+    schema = _project_schema_bytes()
+    assert _parse_workspace_project(raw, schema)["id"] == "sample"
+    changed = json.loads(schema)
+    changed["properties"]["id"] = {"const": "different"}
+    with pytest.raises(ProjectCompositionError, match="different"):
+        _parse_workspace_project(raw, json.dumps(changed).encode("utf-8"))

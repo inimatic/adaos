@@ -15,6 +15,49 @@ from adaos.services.runtime_refresh import (
 )
 
 
+@pytest.mark.parametrize("prior_origin,completion", [(False, "restored"), (True, "refreshed"), (False, "superseded")])
+@pytest.mark.parametrize("source", ["application_core_lifecycle", "restored_room"])
+def test_refresh_notifies_only_a_current_restored_origin(monkeypatch, prior_origin, completion, source):
+    from adaos.services.scenario import webspace_runtime
+    from adaos.services.yjs import gateway_ws, projection_convergence
+
+    webspace = f"{source}-origin-{completion}"
+    scenario = "sample-application"
+    contract = {
+        "generation": "previous", "scenario_id": scenario, "navigation_id": "nav:previous",
+        "complete": True, "payload_hash": "payload", "identity": {
+            "schema": "adaos.materialization.identity.v1", "webspace_id": webspace, "scenario_id": scenario,
+        },
+    }
+    projection_convergence.publish(webspace, contract, launch_surfaces=[] if prior_origin else None)
+    status: dict[str, Any] = {}
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def commit(_operations, requested_webspace, *, request_id, refresh_basis, **_kwargs):
+        assert requested_webspace == webspace
+        assert refresh_basis["generation"] == "previous"
+        projection_convergence.publish(webspace, {**contract, "generation": "current"}, launch_surfaces=[])
+        if completion == "superseded":
+            assert projection_convergence.claim_navigation(webspace, "nav:newer")
+        status.update(request_id=request_id, status="ready", pending=False)
+        return {"ok": True, "scenario_id": scenario}
+
+    monkeypatch.setattr(webspace_runtime, "_RUNTIME", types.SimpleNamespace(rebuild=types.SimpleNamespace(rebuild=commit)))
+    monkeypatch.setattr(webspace_runtime, "_rebuild_operations", lambda: None)
+    monkeypatch.setattr(webspace_runtime, "describe_webspace_rebuild_state", lambda _webspace: status)
+    monkeypatch.setattr(gateway_ws, "_publish_runtime_event", lambda topic, payload, **_kwargs: events.append((topic, payload)))
+    result = asyncio.run(webspace_runtime.rebuild_webspace_from_sources(
+        webspace, action="runtime_selection_refresh", scenario_id=scenario,
+        source_of_truth=source, request_id="refresh:qualified",
+    ))
+
+    assert result["ok"]
+    expected = [("desktop.materialization.restored", {
+        "webspace_id": webspace, "request_id": "refresh:qualified", "generation": "current",
+    })] if completion == "restored" else []
+    assert events == expected
+
+
 def test_committed_package_identity_is_forwarded_to_prepare_and_activation():
     from types import SimpleNamespace
     calls = []

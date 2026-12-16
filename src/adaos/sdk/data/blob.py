@@ -9,7 +9,7 @@ from adaos.domain.blob_storage import BlobStorageBinding, BlobStorageRequirement
 from adaos.sdk.core._ctx import require_ctx
 from adaos.services.policy.skill_capabilities import require_skill_capability
 from adaos.services.storage.blob import BlobStore, BlobStorageService
-from adaos.services.storage.upload_context import MAX_TOOL_ATTACHMENT_BYTES, consume_verified_tool_upload
+from adaos.services.storage.upload_context import MAX_TOOL_ATTACHMENT_BYTES, StagedToolUpload, consume_verified_tool_upload
 
 
 def store(
@@ -58,17 +58,17 @@ def put_upload(name: str = "attachments") -> dict:
     ``media_type``, ``owner_ref``, ``logical_name``, ``field_id`` and
     ``filename``. Persist the browser attachment reference supplied to the form,
     not this internal blob identity. Failed upload/save must retain the prior
-    record value. The ingress rejects empty bodies and bodies over 64 MiB; an
-    application should enforce its narrower MIME and size policy before calling
-    this function.
+    record value. The default ingress limit is 64 MiB. A development tool can
+    declare a larger ``size_bytes.maximum`` and receive a staged upload. The
+    handler still validates the admitted MIME and size before calling this function.
     """
 
     upload = consume_verified_tool_upload()
-    result = store(name).put_bytes(
-        upload.filename,
-        upload.content,
-        media_type=upload.media_type,
-    )
+    binding = store(name)
+    if isinstance(upload.content, StagedToolUpload):
+        result = binding._put_staged_upload(upload.filename, upload.content, media_type=upload.media_type)
+    else:
+        result = binding.put_bytes(upload.filename, upload.content, media_type=upload.media_type)
     result.update(
         {
             "field_id": upload.field_id,

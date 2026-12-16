@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import copy
 import importlib
+import json
 import sys
 import threading
 import types
@@ -29,33 +30,105 @@ from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopSnapsho
 from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
 
-def test_application_switch_observation_requires_qualified_owner_visibility(monkeypatch):
+def test_application_switch_observation_keeps_unqualified_guest_out_of_owner_view(monkeypatch):
     from adaos.services import desktop_access
     from adaos.services.scenario import application_switch_observation
+    from adaos.services.yjs import projection_convergence
 
     calls = []
     principal = SimpleNamespace(actor="guest")
     policy = SimpleNamespace(
         access=SimpleNamespace(owner="owner"),
+        invocation_subject=lambda caller: (caller.actor, None),
         require=lambda *_: pytest.fail("attachment already checks the current scope"),
+        require_attachment_manifest=lambda actor, desktop: (
+            calls.append(("manifest", actor.actor, desktop)) or SimpleNamespace(workspace_id=desktop)),
         require_attachment=lambda actor, desktop: calls.append(("attachment", actor.actor, desktop)),
     )
     monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
     monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(projection_convergence, "snapshot", lambda _: {})
+    monkeypatch.setattr(webspace_runtime_module._RUNTIME.cache, "resident_payload_identities", lambda *_, **__: ())
     monkeypatch.setattr(application_switch_observation, "observe_application_switches",
                         lambda desktop, **_: calls.append(("observe", desktop)) or {"entries": [{"scenario_id": "warm"}]})
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["state"] == "unavailable"
     assert result["reason"] == "visibility_profile_unqualified" and result["entries"] == []
-    assert calls == []
+    assert calls == [("manifest", "guest", "desktop"), ("attachment", "guest", "desktop")]
 
+    calls.clear()
     principal.actor = "owner"
     result = asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
     assert result["entries"] == [{"scenario_id": "warm"}]
     assert calls == [
-        ("attachment", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
+        ("manifest", "owner", "desktop"), ("observe", "desktop"), ("attachment", "owner", "desktop"),
     ]
+    from adaos.services.policy.caller import CallerAccessDenied
+    def disappeared(*_):
+        raise CallerAccessDenied("desktop_access_denied")
+    policy.require_attachment = disappeared
+    with pytest.raises(CallerAccessDenied):
+        asyncio.run(node_api_module.node_yjs_application_switches("desktop"))
+
+
+def test_application_switch_http_reuses_attachment_manifest_and_rechecks_access(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_access as http_access
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import desktop_access
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.scenario import application_switch_observation
+
+    actor = SubjectRef("user", "owner")
+    principal = desktop_access.DesktopPrincipal(actor)
+    manifest = SimpleNamespace(workspace_id="desktop")
+    calls = []
+    revoked = False
+    revoke_during_read = False
+
+    def require_manifest(caller, webspace):
+        assert caller == principal and webspace == "desktop"
+        calls.append("manifest")
+        return manifest
+
+    def require_attachment(caller, webspace):
+        assert caller == principal and webspace == "desktop"
+        calls.append("attachment")
+        if revoked:
+            raise CallerAccessDenied("desktop_access_denied")
+
+    def observe(webspace, *, workspace_row, **_):
+        nonlocal revoked
+        assert webspace == "desktop" and workspace_row is manifest
+        calls.append("observe")
+        if revoke_during_read:
+            revoked = True
+        return {"state": "ready", "entries": [{"scenario_id": "warm"}]}
+
+    policy = SimpleNamespace(access=SimpleNamespace(owner=actor),
+                             invocation_subject=lambda caller: (caller.actor, None),
+                             require_attachment_manifest=require_manifest, require_attachment=require_attachment)
+    monkeypatch.setattr(http_access, "connection_principal", lambda _: principal)
+    monkeypatch.setattr(http_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(node_api_module, "default_webspace_id", lambda: "desktop")
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    app = FastAPI()
+    app.include_router(node_api_module.router, prefix="/api/node")
+    with TestClient(app) as client:
+        endpoint = "/api/node/yjs/webspaces/desktop/application-switches"
+        response = client.get(endpoint)
+        assert response.status_code == 200 and response.json()["entries"] == [{"scenario_id": "warm"}]
+        assert calls == ["manifest", "observe", "attachment"]
+
+        calls.clear()
+        revoke_during_read = True
+        response = client.get(endpoint)
+        assert response.status_code == 403 and response.json() == {"detail": "desktop_access_denied"}
+        assert calls == ["manifest", "observe", "attachment"]
 
 
 def test_materialization_snapshot_cache_identity_tracks_fresh_source_fingerprint() -> None:
@@ -480,15 +553,18 @@ def test_node_yjs_switch_scenario_endpoint_forwards_exact_release_precondition(m
     monkeypatch.setattr(node_api_module, "switch_webspace_scenario", switch)
     monkeypatch.setattr(node_api_module, "_publish_yjs_control_event", lambda **_: None)
     release = "sha256:" + "a" * 64
+    runtime_authority = "sha256:" + "b" * 64
     result = asyncio.run(node_api_module.node_yjs_switch_scenario(
         "phase2-node", node_api_module.WebspaceYjsActionRequest(scenario_id="editor",
-            expected_application_id="actual_app", expected_release_digest=release, navigation_id="nav:bound"),
+            expected_application_id="actual_app", expected_release_digest=release,
+            expected_runtime_authority_digest=runtime_authority, navigation_id="nav:bound"),
         _fake_request(port=8899),
     ))
     assert not result["accepted"] and result["error"] == "application_release_changed"
     assert captured[0][0:2] == ("phase2-node", "editor")
     assert captured[0][2]["expected_application_id"] == "actual_app"
     assert captured[0][2]["expected_release_digest"] == release
+    assert captured[0][2]["expected_runtime_authority_digest"] == runtime_authority
     assert captured[0][2]["request_id"] == "nav:bound"
 
 
@@ -818,6 +894,123 @@ def test_node_yjs_builder_materialize_runs_in_owner_runtime(monkeypatch) -> None
     assert captured[0]["event_payload"]["_meta"]["cmd_id"] == "builder.ui.applications.027"
 
 
+def test_exact_sync_builder_materialization_passes_owner_operation_to_materializer(monkeypatch):
+    calls, rendered, prewarmed = [], [], []
+    operation = "preview-" + "a"*16
+    def admit(**kwargs):
+        calls.append(kwargs)
+        if kwargs["source_webspace_id"] != "desktop":
+            raise ValueError("Exact source differs")
+        return {"operation_id": operation}
+    async def materialize(webspace_id, **kwargs):
+        rendered.append((webspace_id, kwargs))
+        return {"ok": True, "materialization_identity": {"revision": kwargs["revision"]}}
+    async def prewarm(webspace_id, *, timeout_s):
+        assert rendered and rendered[-1][0] == webspace_id
+        prewarmed.append(webspace_id)
+        return {"ready": True}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
+                        lambda: SimpleNamespace(begin_exact_preview_materialization=admit))
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", materialize)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    request = SimpleNamespace(url=SimpleNamespace(path="/api/node/yjs/webspaces/desktop-dev/builder-materialize"),
+        headers={}, client=SimpleNamespace(host="127.0.0.1",port=1))
+    async def run(source):
+        return await node_api_module.node_yjs_builder_materialize("desktop-dev",
+            node_api_module.BuilderRevisionMaterializationRequest(
+                scenario_id="target", revision="002", preview_stage="prototype",
+                source_webspace_id=source, exact_preview_operation=True), request)
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(run("other"))
+    assert rejected.value.status_code == 409 and not rendered and not prewarmed
+    result = asyncio.run(run("desktop"))
+    assert result["preview_operation_id"] == operation
+    assert result["room_prewarm"]["ready"] is True and prewarmed == ["desktop-dev"]
+    assert rendered[0][1]["event_payload"]["operation_id"] == operation
+    assert calls[-1] == {"source_webspace_id":"desktop", "preview_webspace_id":"desktop-dev",
+                         "scenario_id":"target", "stage":"prototype", "revision":"002"}
+
+
+def test_new_exact_automation_selection_cannot_borrow_unrelated_rebuild(monkeypatch):
+    from types import SimpleNamespace
+    class Owner:
+        reconciler=SimpleNamespace(describe=lambda _: {"preview_webspace_id":"desktop-dev",
+            "selected_project":{"kind":"scenario","id":"target"},"desired_scenario":"target",
+            "exact_target":{"stage":"automation","revision":"task.other"},"operation_id":"preview-old"})
+        def exact_preview_selection(self, **kwargs):
+            assert kwargs == {"source_webspace_id":"desktop","preview_webspace_id":"desktop-dev","scenario_id":"target"}
+            return {"kind":"scenario","id":"target"}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda:Owner())
+    monkeypatch.setattr(node_api_module,"describe_webspace_rebuild_state",lambda *_:pytest.fail("No current exact operation"))
+    result=asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="target",revision="task.fixed",
+            preview_stage="automation",source_webspace_id="desktop",exact_preview_operation=True)))
+    assert result["status"]=="not_observed" and result["accepted"] is False
+
+
+@pytest.mark.parametrize("condition", ["ready", "room_already_live", "transport_pending", "wrong_operation", "stale", "dependency_changed", "pending"])
+def test_exact_prototype_owner_observation_restores_lost_notification_without_apply(monkeypatch, tmp_path, condition):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    operation, _ = reconciler.request(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+        project_kind="project", project_id="adaos_builder", desired_scenario="builder",
+        target_stage="prototype", target_revision="013")
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+        "scenario_id": "builder", "revision": "013", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    active = {**identity, "user_id": "guest", "roles": [], "policy_fingerprint": None,
+              "dependencies_fingerprint": "sha256_" + "b" * 64}
+    rebuild = {"status": "running" if condition == "pending" else "ready", "scenario_id": "builder", "request_id": "owner-013",
+        "builder_preview_receipt": {"request_id": "owner-013", "operation_id": "other" if condition == "wrong_operation" else operation["operation_id"], "identity": identity}}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: rebuild)
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies", lambda *a, **kw: {
+        "ok": True, "fingerprint": "sha256:" + ("c" if condition == "dependency_changed" else "b") * 64})
+
+    async def read(*args, **kwargs):
+        return {"state": "ready", "stale": condition == "stale", "degraded": False,
+            "materialization": {"current_scenario": "builder", "ready": True}, "rebuild": rebuild,
+            "snapshot": {"runtime": {"environment": {"materialization": {"identity": active}}}}}
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Exact observation must not reapply the owner's revision")
+
+    prewarmed = []
+
+    async def prewarm(webspace_id, *, timeout_s):
+        prewarmed.append(webspace_id)
+        if condition == "transport_pending":
+            raise TimeoutError
+        return {"ready": True}
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready",
+                        lambda _webspace, *, require_transport=False: not require_transport and condition == "room_already_live")
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="013", preview_stage="prototype",
+            source_webspace_id="desktop", exact_preview_operation=True)))
+    current = reconciler.describe("desktop")
+    qualified = condition in {"ready", "room_already_live", "transport_pending"}
+    assert result["accepted"] is qualified
+    assert prewarmed == (["desktop-dev"] if condition in {"ready", "transport_pending"} else [])
+    if qualified:
+        assert current["status"] == "ready"
+        assert current["review_evidence"]["ui_digest"] == "sha256:" + "a" * 64
+        assert result["preview_operation_id"] == operation["operation_id"] and result["retained_owner_materialization"]
+        if condition == "transport_pending":
+            assert result["room_prewarm"]["reason"] == "prototype_transport_pending"
+    else:
+        assert current["status"] == "requested" and not current.get("review_evidence")
+
+
 def test_builder_materialization_unavailable_revision_is_conflict_not_server_error(monkeypatch) -> None:
     from fastapi import HTTPException
 
@@ -833,6 +1026,124 @@ def test_builder_materialization_unavailable_revision_is_conflict_not_server_err
             node_api_module.BuilderRevisionMaterializationRequest(scenario_id="test_owned", revision="001"), request))
     assert error.value.status_code == 409
     assert error.value.detail == "Builder prototype revision is unavailable: 001"
+
+
+@pytest.mark.parametrize("condition", ["live_dev", "committed_dev", "same_identity", "no_live_room", "wrong_room", "pending_rebuild"])
+def test_completed_prototype_requires_owner_identity_drift_before_recovery(monkeypatch, tmp_path, condition):
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = dict(source_webspace_id="desktop", preview_webspace_id="desktop-dev",
+                  project_kind="project", project_id="adaos_builder", desired_scenario="builder",
+                  target_stage="prototype", target_revision="014")
+    operation, _ = reconciler.request(**target)
+    operation_id = operation["operation_id"]
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+                "scenario_id": "builder", "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation_id, materialization_identity=identity)
+    live = {**identity, "revision": None, "source_fingerprint": "dev_committed"}
+    rebuild = {"status": "idle"}
+    committed = None
+    if condition == "same_identity":
+        live = identity
+    elif condition == "no_live_room":
+        live = None
+    elif condition == "wrong_room":
+        live["webspace_id"] = "other-dev"
+    elif condition == "pending_rebuild":
+        rebuild = {"status": "running", "pending": True, "scenario_id": "other"}
+    elif condition == "committed_dev":
+        rebuild = {"status": "ready", "pending": False, "scenario_id": "builder"}
+        committed = {"scenario_id": "builder", "metadata": {"materialization": {"identity": live}}}
+        live = None
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: rebuild)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_materialization_identity", lambda _: live)
+    monkeypatch.setattr(node_api_module, "get_webspace_rebuild_materialized_payload", lambda _: committed)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Exact observation cannot apply a new revision")
+
+    monkeypatch.setattr(node_api_module, "apply_builder_revision_materialization", forbidden)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="014",
+            preview_stage="prototype", source_webspace_id="desktop", exact_preview_operation=True)))
+    current = reconciler.describe("desktop")
+    assert result["accepted"] is False
+    if condition in {"live_dev", "committed_dev"}:
+        assert result["status"] == "drifted" and result["preview_operation_id"] == operation_id
+        assert current["review_evidence"] is None and current["exact_target"] == operation["exact_target"]
+        replacement, coalesced = reconciler.request(**target, recover_operation_id=operation_id)
+        assert not coalesced and replacement["operation_id"] != operation_id
+    else:
+        assert result["status"] == ("pending" if condition == "pending_rebuild" else "not_observed")
+        assert current["status"] == "ready" and current["review_evidence"]["operation_id"] == operation_id
+    with pytest.raises(ValueError, match="changed before recovery"):
+        reconciler.request(**target, recover_operation_id=operation_id)
+
+
+@pytest.mark.parametrize("condition", ["exact", "wrong_checkpoint", "stale_checkpoint", "different_live_generation"])
+def test_ready_prototype_reopens_after_core_restart_using_the_owner_checkpoint(monkeypatch, tmp_path, condition):
+    from collections import OrderedDict
+
+    from adaos.services.builder.preview_reconciler import BuilderPreviewReconciler
+    from adaos.services.yjs import projection_convergence
+
+    reconciler = BuilderPreviewReconciler(state_dir=tmp_path)
+    target = {"source_webspace_id": "desktop", "preview_webspace_id": "desktop-dev",
+              "project_kind": "project", "project_id": "adaos_builder", "desired_scenario": "builder",
+              "target_stage": "prototype", "target_revision": "014"}
+    operation, _ = reconciler.request(**target)
+    identity = {"schema": "adaos.materialization.identity.v1", "webspace_id": "desktop-dev",
+                "scenario_id": "builder", "revision": "014", "source_fingerprint": "prototype_sha256_" + "a" * 64,
+                "user_id": "guest", "roles": [], "policy_fingerprint": None, "dependencies_fingerprint": "sha256_" + "b" * 64}
+    reconciler.observe(source_webspace_id="desktop", preview_webspace_id="desktop-dev", observed_scenario="builder",
+                       operation_id=operation["operation_id"], materialization_identity=identity)
+    checkpoint = {"complete": True, "generation": "retained", "payload_hash": "payload", "identity": identity}
+    idle = {"status": "idle", "pending": False}
+    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(node_api_module, "describe_webspace_rebuild_state", lambda _: idle)
+    monkeypatch.setattr("adaos.services.builder.workbench.BuilderWorkbenchService.from_context", lambda: SimpleNamespace(
+        reconciler=reconciler, exact_preview_selection=lambda **_: {"kind": "project", "id": "adaos_builder"}))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.observe_dev_prototype_dependencies", lambda *a, **kw: {
+        "ok": True, "fingerprint": "sha256:" + "b" * 64})
+
+    async def read(*args, **kwargs):
+        observed = checkpoint
+        if condition == "wrong_checkpoint":
+            observed = {**checkpoint, "identity": {**identity, "source_fingerprint": "prototype_sha256_" + "c" * 64}}
+        return {"state": "ready", "stale": condition == "stale_checkpoint", "degraded": False, "rebuild": idle,
+                "materialization": {"ready": True, "current_scenario": "builder"},
+                "snapshot": {"runtime": {"environment": {"materialization": observed}}}}
+
+    prewarmed = []
+    live = {**checkpoint, "generation": "different"} if condition == "different_live_generation" else checkpoint
+    monkeypatch.setattr(projection_convergence, "_projections", OrderedDict())
+
+    async def prewarm(webspace_id, *, timeout_s):
+        prewarmed.append(webspace_id)
+        projection_convergence.publish(webspace_id, {**live, "scenario_id": "builder"})
+        return {"ready": True}
+
+    monkeypatch.setattr(node_api_module, "node_yjs_webspace_materialization_snapshot", read)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_materialization_identity", lambda _: None)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.live_webspace_room_ready",
+                        lambda _webspace, *, require_transport=False: bool(prewarmed) and not require_transport)
+    monkeypatch.setattr("adaos.services.yjs.gateway_ws.prewarm_live_webspace_room", prewarm)
+    result = asyncio.run(node_api_module.node_yjs_builder_materialization_observe("desktop-dev",
+        node_api_module.BuilderRevisionMaterializationRequest(scenario_id="builder", revision="014", preview_stage="prototype",
+            source_webspace_id="desktop", exact_preview_operation=True)))
+    assert result["accepted"] is (condition == "exact")
+    assert prewarmed == (["desktop-dev"] if condition in {"exact", "different_live_generation"} else [])
+    if condition == "exact":
+        assert result["preview_operation_id"] == operation["operation_id"]
+        assert result["materialization_identity"] == identity
+        assert result["source_of_truth"] == "retained_builder_preview"
+        assert projection_convergence.retained_projection_contract("desktop-dev", "builder") is None
+    assert reconciler.describe("desktop")["operation_id"] == operation["operation_id"]
 
 
 @pytest.mark.parametrize("condition", ["ready", "stale", "wrong_revision", "target_changed", "pending", "dependency_changed"])
@@ -862,11 +1173,10 @@ def test_observe_exact_automation_never_reapplies_and_prewarms_only_verified_own
     monkeypatch.setattr(
         "adaos.services.builder.workbench.BuilderWorkbenchService.from_context",
         lambda: SimpleNamespace(
-            existing_preview_target=lambda *_: {
+            existing_preview_target=lambda *_, **_options: {
                 "stage": "automation", "scenario_id": "recipes",
                 "revision": "task.new" if condition == "target_changed" else revision,
             },
-            resolve_source_webspace_id=lambda *_: "desktop",
         ),
     )
 
@@ -1530,38 +1840,21 @@ def test_node_yjs_webspaces_endpoint_returns_manifest_listing(monkeypatch) -> No
 
     index.ensure_workspace("desktop")
     WebspaceRelationshipRegistry().ensure("desktop", purpose=BUILDER_PROJECT_PREVIEW)
+    index.set_workspace_manifest("desktop", display_name="Desktop", kind="workspace",
+                                 home_scenario="web_desktop", source_mode="workspace")
+    index.ensure_workspace("desktop-dev")
+    index.set_workspace_manifest("desktop-dev", display_name="Prompt IDE", kind="dev",
+                                 home_scenario="prompt_engineer_scenario", source_mode="dev")
     monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
-    monkeypatch.setattr(
-        node_api_module,
-        "WebspaceService",
-        lambda: SimpleNamespace(
-            list=lambda mode="mixed", validate=True: [
-                SimpleNamespace(
-                    id="desktop",
-                    title="Desktop",
-                    created_at=123.0,
-                    kind="workspace",
-                    home_scenario="web_desktop",
-                    source_mode="workspace",
-                ),
-                SimpleNamespace(
-                    id="desktop-dev",
-                    title="Prompt IDE",
-                    created_at=456.0,
-                    kind="dev",
-                    home_scenario="prompt_engineer_scenario",
-                    source_mode="dev",
-                ),
-            ]
-        ),
-    )
 
     result = asyncio.run(node_api_module.node_yjs_webspaces())
 
     assert result["ok"] is True
     assert result["accepted"] is True
-    assert result["items"][0]["id"] == "desktop"
-    assert result["items"][1]["kind"] == "dev"
+    items = {item["id"]: item for item in result["items"]}
+    assert items["desktop"]["title"] == "Desktop"
+    assert items["desktop-dev"]["kind"] == "dev"
+    assert items["desktop-dev"]["home_scenario"] == "prompt_engineer_scenario"
 
 
 def test_node_yjs_create_webspace_endpoint_uses_service(monkeypatch) -> None:
@@ -1851,7 +2144,13 @@ def test_node_yjs_webspace_rebuild_state_endpoint_returns_lightweight_snapshot(m
 
 def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_snapshot(monkeypatch) -> None:
     webspace_id = "lightweight-materialization-probe"
-    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    configuration_reads = []
+
+    def load_configuration():
+        configuration_reads.append("hub")
+        return SimpleNamespace(role="hub")
+
+    monkeypatch.setattr(node_api_module, "load_config", load_configuration)
     monkeypatch.setattr(
         node_api_module,
         "describe_webspace_rebuild_state",
@@ -1886,6 +2185,7 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
 
     result = asyncio.run(node_api_module.node_yjs_webspace_materialization_state(webspace_id))
 
+    assert configuration_reads == []
     assert result.pop("convergence")["state"] == "unpublished"
     assert result == {
         "ok": True,
@@ -1909,13 +2209,43 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
             "request_id": "req-bench-1",
         },
     }
+    detailed = asyncio.run(node_api_module.node_yjs_webspace_materialization_state(webspace_id, include_runtime=True))
+    assert configuration_reads == ["hub"]
+    assert detailed["runtime"] == {"role": "hub", "webspace_id": webspace_id}
 
 
-def test_materialization_preflight_recovers_ready_persisted_snapshot_when_process_cache_is_empty(monkeypatch) -> None:
+@pytest.mark.parametrize("cache_state", ["empty", "previous_home", "checkpoint_behind", "previous_home_finalizing"])
+def test_materialization_preflight_observes_ready_persisted_snapshot(monkeypatch, cache_state) -> None:
+    from adaos.services.yjs import projection_convergence
+
+    workspace = f"materialization-preflight-{cache_state.replace('_', '-')}"
+    rebuild = {"webspace_id": workspace, "status": "idle", "pending": False}
+    if cache_state != "empty":
+        previous = "nav:previous-home"
+        rebuild = {"webspace_id": workspace, "status": "ready", "pending": False, "request_id": previous,
+                   "materialization": {"ready": True, "current_scenario": "applications"}}
+        projection = {"scenario_id": "web_desktop", "complete": True,
+                      "generation": "current-home", "payload_hash": "current-home"}
+        if cache_state == "previous_home_finalizing":
+            rebuild.update(status="running", pending=True, action="scenario_switch_rebuild")
+            convergence = projection_convergence
+            assert convergence.claim_navigation(workspace, previous, target=convergence.NavigationTarget("applications"))
+            selector = convergence.confirm_navigation_selection(workspace, previous, "applications")
+            assert convergence.mark_navigation_selector_persistence(selector, "ready")
+            convergence.publish(workspace, {"scenario_id": "applications", "complete": True,
+                                            "generation": "old-home", "payload_hash": "old-home", "navigation_id": previous})
+            projection["identity"] = {"schema": "adaos.materialization.identity.v1", "webspace_id": workspace,
+                                      "scenario_id": "web_desktop"}
+            convergence.publish_workspace_selection(workspace, projection, launch_surfaces=[],
+                                                     previous_basis=convergence.runtime_refresh_basis(workspace),
+                                                     settled_request=previous)
+        else:
+            projection_convergence.publish(workspace, projection)
+
     async def _persisted_snapshot(*_args, **_kwargs):
         return {
             "ui": {
-                "current_scenario": "web_desktop",
+                "current_scenario": "applications" if cache_state == "checkpoint_behind" else "web_desktop",
                 "application": {
                     "desktop": {
                         "pageSchema": {"id": "desktop", "widgets": []},
@@ -1943,19 +2273,18 @@ def test_materialization_preflight_recovers_ready_persisted_snapshot_when_proces
 
     result = asyncio.run(
         node_api_module._describe_yjs_materialization(
-            "desktop",
-            rebuild_state={
-                "webspace_id": "desktop",
-                "status": "idle",
-                "pending": False,
-            },
+            workspace,
+            rebuild_state=rebuild,
             recover_persisted=True,
         )
     )
 
-    assert result["ready"] is True
-    assert result["current_scenario"] == "web_desktop"
-    assert result["snapshot_source"] == "disk_snapshot_preflight"
+    if cache_state == "checkpoint_behind":
+        assert result["ready"] is False
+    else:
+        assert result["ready"] is True
+        assert result["current_scenario"] == "web_desktop"
+        assert result["snapshot_source"] == "disk_snapshot_preflight"
 
 
 @pytest.mark.parametrize("migrate", [False, True])
@@ -1974,7 +2303,8 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
         ),
         "data": _FakeMap(
             {
-                "catalog": {"apps": [{"id": "app-1"}], "widgets": [{"id": "w1"}]},
+                "catalog": {"apps": [{"id": "app-1"}, {"id": "scenario:beta", "application_id": "beta",
+                    "runtime_selection": {"release_digest": "sha256:" + "b" * 64}}], "widgets": [{"id": "w1"}]},
                 "desktop": {"installed": {"apps": ["app-1"], "widgets": ["w1"]}},
                 "installed": {"apps": ["app-1"], "widgets": ["w1"]},
                 "nodes": {"hub-1": {"weather": {"current": {"city": "Moscow"}}}},
@@ -2064,6 +2394,8 @@ def test_node_yjs_webspace_materialization_snapshot_returns_live_branches(monkey
     assert result["snapshot"]["ui"]["application"]["desktop"]["pageSchema"]["id"] == "desktop"
     assert "application_projections" not in result["snapshot"]["ui"]
     assert result["snapshot"]["data"]["catalog"]["widgets"][0]["id"] == "w1"
+    assert result["snapshot"]["data"]["catalog"]["apps"] == [{"id": "app-1"}]
+    assert result["snapshot"]["data"]["catalog"]["applicationLaunchers"] == "principal"
     assert result["snapshot"]["data"]["installed"]["widgets"] == ["w1"]
     assert result["snapshot"]["registry"]["scenarios"]["hub-1"]["web_desktop"]["title"] == "Desktop"
     assert result["snapshot"]["runtime"]["environment"]["materialization"]["identity"]["application_id"] == "web_desktop"
@@ -2190,6 +2522,27 @@ def test_node_yjs_webspace_path_omits_oversized_value(monkeypatch) -> None:
     assert result["found"] is True
     assert result["value"] is None
     assert result["payload_bytes"] > result["max_bytes"]
+
+
+def test_workspace_path_reads_only_the_effective_launcher_catalog(monkeypatch) -> None:
+    from fastapi import HTTPException
+    from adaos.services.workspaces import index
+
+    exact = {"id": "scenario:beta", "application_id": "beta", "application_release_digest": "sha256:" + "b" * 64}
+    ambient = {"id": "scenario:ambient"}
+    state = {"ui": _FakeMap({"application_projections": {"retained": exact}}),
+             "data": _FakeMap({"catalog": {"apps": [ambient, exact]}})}
+    monkeypatch.setattr(node_api_module, "async_read_ydoc", lambda *_args, **_kwargs: _FakeAsyncDoc(state))
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda *_: SimpleNamespace(effective_source_mode="workspace"))
+    parent = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog", max_bytes=4096))
+    items = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog/apps", max_bytes=4096))
+    assert parent["value"] == {"apps": [ambient], "applicationLaunchers": "principal"}
+    assert items["value"] == [ambient]
+    with pytest.raises(HTTPException, match="path must address an effective branch"):
+        asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="ui/application_projections", max_bytes=4096))
+    monkeypatch.setattr(index, "observe_workspace_manifest", lambda *_: SimpleNamespace(effective_source_mode="dev"))
+    development = asyncio.run(node_api_module.node_yjs_webspace_path("desktop", path="data/catalog/apps", max_bytes=4096))
+    assert development["value"] == [ambient, exact]
 
 
 def test_node_yjs_webspace_materialization_snapshot_returns_degraded_on_timeout(monkeypatch) -> None:
@@ -2895,6 +3248,26 @@ def test_node_yjs_desktop_state_endpoint_returns_snapshot(monkeypatch) -> None:
     assert result["desktop"]["topbar"][0]["id"] == "home"
     assert result["desktop"]["pageSchema"]["id"] == "desktop"
     assert result["runtime"]["webspace_id"] == "desktop"
+
+
+def test_scoped_launcher_catalog_reads_the_authenticated_desktop_without_materializing(monkeypatch) -> None:
+    from adaos.services import desktop_applications
+
+    principal = object()
+    seen = []
+
+    def observe(webspace_id, caller):
+        seen.append((webspace_id, caller))
+        return [{'id': 'scenario:editor'}]
+
+    monkeypatch.setattr(node_api_module, "current_desktop_principal", lambda: principal)
+    monkeypatch.setattr(desktop_applications, "desktop_application_launchers", observe)
+    monkeypatch.setattr(node_api_module, "load_config", lambda: pytest.fail("unexpected inventory read"))
+    response = asyncio.run(node_api_module.node_yjs_catalog_state("default", "apps", "application_launchers"))
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert json.loads(response.body)["items"] == [{'id': 'scenario:editor'}]
+    assert seen == [("desktop", principal)]
 
 
 def test_node_yjs_catalog_state_endpoint_returns_items_and_materialization(monkeypatch) -> None:

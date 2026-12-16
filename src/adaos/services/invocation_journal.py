@@ -16,18 +16,20 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationEnvelope, InvocationPrincipal
 from adaos.domain.personalization_access import ScopeRef
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.skill.tool_contract import side_effects_are_read_only
 
 
 JOURNAL_SCHEMA = "adaos.invocation.local_journal.v1"
 RESULT_SCHEMA = "adaos.invocation.result.v1"
 _TERMINAL = {"completed", "failed", "cancelled", "outcome_unknown"}
+_DEFINITE_TERMINAL = _TERMINAL - {"outcome_unknown"}
 _MAX_EVENTS = 300_000
 _MAX_ENVELOPE_BYTES = 64 * 1024
 _INITIALIZE_LOCK = threading.RLock()
@@ -56,8 +58,26 @@ def intent_address(principal: InvocationPrincipal, scope: ScopeRef, key: str) ->
     })
 
 
+def _envelope_intent_address(envelope: InvocationEnvelope) -> str:
+    key = envelope.control.idempotency_key
+    if key:
+        return intent_address(envelope.principal, envelope.effective_scope, key)
+    if envelope.executor_node_ref == envelope.admitted_by or not side_effects_are_read_only(envelope.effect):
+        raise InvocationAdmissionError("authority_invalid", "durable_reservation_invalid")
+    return canonical_payload_digest({"schema": "adaos.invocation.member_intent.v1", "id": envelope.invocation_id})
+
+
 def _attempt(raw: str) -> InvocationAttempt:
     return InvocationAttempt.from_mapping(json.loads(raw))
+
+
+def _attempt_matches(envelope: InvocationEnvelope, attempt: InvocationAttempt) -> bool:
+    return (
+        attempt.invocation_id == envelope.invocation_id
+        and attempt.runtime_root_ref == envelope.binding.provider.runtime_root_ref
+        and attempt.node_ref == envelope.executor_node_ref
+        and (attempt.dispatched_at is None or envelope.executor_node_ref != envelope.admitted_by)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +91,11 @@ class InvocationObservation:
     def projection(self, *, now: float | None = None, response_retained: bool = False) -> dict[str, Any]:
         observed = time.time() if now is None else now
         outcome = self.attempt.outcome
+        may_have_executed = self.attempt.dispatched_at is not None or self.attempt.accepted_at is not None
         # A crashed accepted worker may leave no terminal event. This is
         # observational uncertainty, not fabricated cancellation/completion.
         status = (
-            "outcome_unknown" if outcome == "accepted" and observed >= self.deadline_at
+            "outcome_unknown" if outcome in {"started", "accepted"} and may_have_executed and observed >= self.deadline_at
             else "in_progress" if outcome in {"started", "accepted"} else outcome
         )
         return {
@@ -85,11 +106,12 @@ class InvocationObservation:
             "result_digest": self.attempt.result_digest,
             "timing": {
                 "started_at": self.attempt.started_at,
+                **({"dispatched_at": self.attempt.dispatched_at} if self.attempt.dispatched_at is not None else {}),
                 "accepted_at": self.attempt.accepted_at,
                 "finished_at": self.attempt.finished_at,
             },
             "result_payload_retained": bool(response_retained and status == "completed"),
-            "re_admission_possible": self.attempt.accepted_at is None and (
+            "re_admission_possible": not may_have_executed and (
                 outcome in _TERMINAL or observed >= self.deadline_at
             ),
             "supersedes_invocation_id": self.supersedes_invocation_id,
@@ -100,6 +122,19 @@ class InvocationObservation:
 class InvocationReservation:
     owner: bool
     observation: InvocationObservation
+
+
+@dataclass(frozen=True, slots=True)
+class MemberReconciliationTarget:
+    observation: InvocationObservation
+    envelope_digest: str
+    admitted_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class MemberTerminalOutcome:
+    attempt: InvocationAttempt
+    failure_reason: str | None
 
 
 class InvocationJournal:
@@ -204,25 +239,36 @@ class InvocationJournal:
     def _row(db: sqlite3.Connection, invocation_id: str) -> sqlite3.Row | None:
         return db.execute("SELECT * FROM invocation_records WHERE invocation_id=?", (invocation_id,)).fetchone()
 
+    def _scoped_row(self, db: sqlite3.Connection, principal: InvocationPrincipal, scope: ScopeRef,
+                    invocation_id: str | None, key: str | None) -> sqlite3.Row | None:
+        if (invocation_id is None) == (key is None):
+            raise ValueError("one invocation observation selector required")
+        if key is not None:
+            current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                                 (intent_address(principal, scope, key),)).fetchone()
+            invocation_id = current["invocation_id"] if current else ""
+        row = self._row(db, invocation_id or "")
+        if row is None or (row["actor_ref"], row["subject_ref"], row["scope_ref"]) != (
+            intent_actor(principal), principal.subject.ref(), scope.ref(),
+        ):
+            return None
+        return row
+
     @staticmethod
-    def _observation(row: sqlite3.Row) -> InvocationObservation:
-        envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+    def _observation(row: sqlite3.Row, envelope: InvocationEnvelope | None = None) -> InvocationObservation:
+        if envelope is None:
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
         attempt = _attempt(row["attempt_json"])
         projection = envelope.projection()
         if (
             envelope.digest != row["envelope_digest"] or envelope.invocation_id != row["invocation_id"]
-            or attempt.invocation_id != envelope.invocation_id
-            or attempt.runtime_root_ref != envelope.binding.provider.runtime_root_ref
-            or attempt.node_ref != envelope.admitted_by
+            or not _attempt_matches(envelope, attempt)
             or json.loads(row["projection_json"]) != projection
             or envelope.control.deadline_at != row["deadline_at"]
-            or not envelope.control.idempotency_key
             or row["actor_ref"] != intent_actor(envelope.principal)
             or row["subject_ref"] != envelope.principal.subject.ref()
             or row["scope_ref"] != envelope.effective_scope.ref()
-            or row["intent_address"] != intent_address(
-                envelope.principal, envelope.effective_scope, envelope.control.idempotency_key,
-            )
+            or row["intent_address"] != _envelope_intent_address(envelope)
         ):
             raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
         reason = row["failure_reason"]
@@ -246,11 +292,15 @@ class InvocationJournal:
                    (_json(attempt.to_dict()), reason, attempt.invocation_id))
         cls._event(db, attempt, phase, reason)
 
-    def reserve(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, fingerprint: str) -> InvocationReservation:
-        key, deadline = envelope.control.idempotency_key, envelope.control.deadline_at
-        if not key or deadline is None or attempt.invocation_id != envelope.invocation_id or attempt.outcome != "started":
+    def reserve(
+        self, envelope: InvocationEnvelope, attempt: InvocationAttempt, fingerprint: str, *,
+        fingerprint_on_previous_executor: Callable[[InvocationEnvelope], str] | None = None,
+    ) -> InvocationReservation:
+        deadline = envelope.control.deadline_at
+        if (deadline is None or not _attempt_matches(envelope, attempt)
+                or attempt.outcome != "started" or attempt.dispatched_at is not None):
             raise InvocationAdmissionError("authority_invalid", "durable_reservation_invalid")
-        address = intent_address(envelope.principal, envelope.effective_scope, key)
+        address = _envelope_intent_address(envelope)
         encoded = _json(envelope.to_dict())
         if len(encoded.encode("utf-8")) > _MAX_ENVELOPE_BYTES:
             raise InvocationAdmissionError("authority_invalid", "invocation_envelope_bounds")
@@ -258,20 +308,27 @@ class InvocationJournal:
             current = db.execute("SELECT fingerprint,invocation_id FROM invocation_intents WHERE address=?", (address,)).fetchone()
             supersedes = None
             if current is not None:
-                if current["fingerprint"] != fingerprint:
-                    raise InvocationAdmissionError("idempotency_conflict", "admitted_operation_changed")
                 row = self._row(db, current["invocation_id"])
                 if row is None:
                     raise InvocationAdmissionError("authority_invalid", "invocation_journal_inconsistent")
-                observation = self._observation(row)
+                original = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observation = self._observation(row, original)
+                if current["fingerprint"] != fingerprint and (
+                    fingerprint_on_previous_executor is None or envelope.logical_target is None or original.logical_target is None
+                    or current["fingerprint"] != fingerprint_on_previous_executor(original)
+                ):
+                    raise InvocationAdmissionError("idempotency_conflict", "admitted_operation_changed")
                 previous = observation.attempt
-                # Expiry cancels *only* a reservation that never accepted.
-                # The old worker's acceptance CAS now necessarily fails.
-                if previous.outcome == "started" and self.now() >= observation.deadline_at:
+                # The dispatch record preserves ambiguous delivery across
+                # waiters, deadlines and Core restarts.
+                if (previous.outcome == "started" and previous.dispatched_at is None
+                        and self.now() >= observation.deadline_at):
                     previous = replace(previous, outcome="cancelled",
                                        finished_at=max(self.now(), previous.started_at), failure_code="deadline_exceeded")
                     self._update(db, previous, "terminal", "reservation_expired_before_acceptance")
-                if previous.accepted_at is not None or previous.outcome not in _TERMINAL:
+                if (previous.invocation_id == envelope.invocation_id
+                        or previous.accepted_at is not None or previous.dispatched_at is not None
+                        or previous.outcome not in _TERMINAL):
                     return InvocationReservation(False, observation)
                 supersedes = previous.invocation_id
             if self.now() >= deadline:
@@ -290,26 +347,102 @@ class InvocationJournal:
             self._event(db, attempt, "reserved")
             return InvocationReservation(True, InvocationObservation(envelope.projection(), attempt, deadline, supersedes, None))
 
+    def _unaccepted_reservation(self, db: sqlite3.Connection, envelope: InvocationEnvelope,
+                                attempt_id: str) -> InvocationAttempt:
+        row = self._row(db, envelope.invocation_id)
+        if row is None or row["envelope_digest"] != envelope.digest:
+            raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
+        prior = self._observation(row).attempt
+        current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                             (row["intent_address"],)).fetchone()
+        if (prior.attempt_id != attempt_id or prior.outcome != "started"
+                or current is None or current["invocation_id"] != envelope.invocation_id):
+            raise InvocationAdmissionError("cancelled", "invocation_reservation_retired")
+        return prior
+
+    def record_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str, *,
+                               member_link_ref: str) -> InvocationAttempt:
+        """Persist the member send boundary before delivery can become uncertain."""
+        if envelope.executor_node_ref == envelope.admitted_by:
+            raise InvocationAdmissionError("authority_invalid", "member_dispatch_requires_member_target")
+        with self._write() as db:
+            prior = self._unaccepted_reservation(db, envelope, attempt_id)
+            if prior.dispatched_at is not None:
+                raise InvocationAdmissionError("authority_invalid", "member_attempt_already_dispatched")
+            now = self.now()
+            deadline = envelope.control.deadline_at
+            if deadline is None or now >= deadline:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+            updated = replace(prior, dispatched_at=now, member_link_ref=member_link_ref)
+            self._update(db, updated, "dispatched")
+            return updated
+
+    def require_current_member_dispatch(self, invocation_id: str, attempt_id: str, envelope_digest: str, *,
+                                        executor_node_ref: str, member_link_ref: str) -> InvocationEnvelope:
+        """Resolve one private dispatched intent for its authenticated peer."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is not None and row["envelope_digest"] == envelope_digest:
+                envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observed = self._observation(row, envelope)
+                attempt = observed.attempt
+                if (envelope.executor_node_ref == executor_node_ref and attempt.attempt_id == attempt_id
+                        and attempt.outcome == "started" and attempt.dispatched_at is not None
+                        and attempt.member_link_ref == member_link_ref and self.now() < observed.deadline_at):
+                    active = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
+                                        (row["intent_address"],)).fetchone()
+                    if active is not None and active["invocation_id"] == invocation_id:
+                        return envelope
+        raise InvocationAdmissionError("not_authorized", "current_member_dispatch_required")
+
     def accept(self, envelope: InvocationEnvelope, attempt: InvocationAttempt) -> None:
+        with self._write() as db:
+            prior = self._unaccepted_reservation(db, envelope, attempt.attempt_id)
+            deadline = envelope.control.deadline_at
+            if deadline is None or self.now() >= deadline:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
+            if (attempt.outcome != "accepted"
+                    or replace(attempt, accepted_at=None, outcome="started") != prior):
+                raise InvocationAdmissionError("authority_invalid", "invocation_acceptance_invalid")
+            self._update(db, attempt, "accepted")
+
+    def accept_member_dispatch(self, envelope: InvocationEnvelope, attempt_id: str, *, member_link_ref: str) -> None:
+        """Record the receiver's acceptance on the exact dispatched connection."""
+        with self._write() as db:
+            prior = self._unaccepted_reservation(db, envelope, attempt_id)
+            if prior.dispatched_at is None or prior.member_link_ref != member_link_ref:
+                raise InvocationAdmissionError("not_authorized", "current_member_dispatch_required")
+            now = max(self.now(), prior.dispatched_at)
+            if envelope.control.deadline_at is None or now >= envelope.control.deadline_at:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
+            self._update(db, replace(prior, accepted_at=now, outcome="accepted"), "accepted")
+
+    def settle_member_dispatch(
+        self, envelope: InvocationEnvelope, attempt_id: str, *, member_link_ref: str,
+        outcome: str, failure_code: str | None = None, result_digest: str | None = None, reason: str | None = None,
+    ) -> InvocationAttempt:
+        """Apply a bound receiver's terminal reply or record uncertain delivery."""
         with self._write() as db:
             row = self._row(db, envelope.invocation_id)
             if row is None or row["envelope_digest"] != envelope.digest:
                 raise InvocationAdmissionError("authority_invalid", "invocation_reservation_missing")
             prior = self._observation(row).attempt
-            current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
-                                 (row["intent_address"],)).fetchone()
-            if (
-                prior.attempt_id != attempt.attempt_id or prior.outcome != "started"
-                or current is None or current["invocation_id"] != envelope.invocation_id
-            ):
-                raise InvocationAdmissionError("cancelled", "invocation_reservation_retired")
-            if self.now() >= float(row["deadline_at"]):
-                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
-            if attempt.accepted_at is None or attempt.outcome != "accepted":
-                raise InvocationAdmissionError("authority_invalid", "invocation_acceptance_invalid")
-            self._update(db, attempt, "accepted")
+            if (prior.attempt_id != attempt_id or prior.dispatched_at is None
+                    or prior.member_link_ref != member_link_ref or outcome not in _TERMINAL):
+                raise InvocationAdmissionError("authority_invalid", "member_dispatch_settlement_invalid")
+            if prior.outcome in _TERMINAL:
+                return prior
+            if outcome == "completed" and prior.accepted_at is None:
+                raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
+            finished = replace(prior, finished_at=max(self.now(), prior.accepted_at or prior.dispatched_at),
+                               outcome=outcome, failure_code=failure_code, result_digest=result_digest)
+            self._update(db, finished, "terminal", reason)
+            return finished
 
-    def finish(self, envelope: InvocationEnvelope, attempt: InvocationAttempt, *, reason: str | None = None) -> InvocationAttempt:
+    def finish(
+        self, envelope: InvocationEnvelope, attempt: InvocationAttempt, *, reason: str | None = None,
+        verified_member_result: str | None = None,
+    ) -> InvocationAttempt:
         with self._write() as db:
             row = self._row(db, envelope.invocation_id)
             if row is None or row["envelope_digest"] != envelope.digest:
@@ -319,9 +452,19 @@ class InvocationJournal:
                 raise InvocationAdmissionError("authority_invalid", "invocation_attempt_mismatch")
             if prior.outcome in _TERMINAL:
                 return prior
-            if prior.accepted_at != attempt.accepted_at or attempt.outcome not in _TERMINAL:
+            if (prior.accepted_at != attempt.accepted_at or attempt.outcome not in _TERMINAL
+                    or (prior.dispatched_at is not None and prior.accepted_at is None
+                        and attempt.outcome != "outcome_unknown")
+                    or replace(attempt, finished_at=None, outcome=prior.outcome,
+                               failure_code=None, result_digest=None) != prior):
                 raise InvocationAdmissionError("authority_invalid", "invocation_terminal_invalid")
-            self._update(db, attempt, "terminal", reason)
+            phase = "terminal"
+            if verified_member_result is not None:
+                if (envelope.executor_node_ref == envelope.admitted_by or prior.dispatched_at is not None
+                        or attempt.outcome != "completed" or attempt.result_digest != verified_member_result):
+                    raise InvocationAdmissionError("authority_invalid", "member_result_validation_invalid")
+                phase = "member_result_verified"
+            self._update(db, attempt, phase, reason)
             return attempt
 
     def current(self, invocation_id: str) -> InvocationObservation | None:
@@ -329,6 +472,19 @@ class InvocationJournal:
         with self._read() as db:
             row = self._row(db, invocation_id) if db is not None else None
             return self._observation(row) if row is not None else None
+
+    def continuation_parent(self, invocation_id: str, envelope_digest: str) -> InvocationEnvelope:
+        """Resolve private evidence from a committed continuation registration."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is not None and row["envelope_digest"] == envelope_digest:
+                envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observation = self._observation(row, envelope)
+                if observation.attempt.accepted_at is not None and observation.attempt.outcome in {
+                    "accepted", "completed", "outcome_unknown",
+                }:
+                    return envelope
+        raise InvocationAdmissionError("authority_invalid", "continuation_parent_unavailable")
 
     def has_intent(self, principal: InvocationPrincipal, scope: ScopeRef, key: str) -> bool:
         with self._read() as db:
@@ -341,18 +497,73 @@ class InvocationJournal:
         if (invocation_id is None) == (key is None):
             raise ValueError("one invocation observation selector required")
         with self._read() as db:
-            if db is None:
+            row = self._scoped_row(db, principal, scope, invocation_id, key) if db is not None else None
+            return self._observation(row) if row is not None else None
+
+    def project_result(self, observation: InvocationObservation) -> dict[str, Any]:
+        retained = invocation_responses.retains(self, observation.attempt.invocation_id)
+        return observation.projection(response_retained=retained)
+
+    def member_reconciliation_target(
+        self, principal: InvocationPrincipal, scope: ScopeRef, *, invocation_id: str | None = None, key: str | None = None,
+    ) -> MemberReconciliationTarget | None:
+        with self._read() as db:
+            row = self._scoped_row(db, principal, scope, invocation_id, key) if db is not None else None
+            if row is None:
                 return None
-            if key is not None:
-                current = db.execute("SELECT invocation_id FROM invocation_intents WHERE address=?",
-                                     (intent_address(principal, scope, key),)).fetchone()
-                invocation_id = current["invocation_id"] if current else ""
-            row = self._row(db, invocation_id or "")
-            if row is None or (row["actor_ref"], row["subject_ref"], row["scope_ref"]) != (
-                intent_actor(principal), principal.subject.ref(), scope.ref(),
-            ):
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+            return MemberReconciliationTarget(self._observation(row, envelope), envelope.digest, envelope.admitted_by)
+
+    def member_terminal_outcome(
+        self, invocation_id: str, attempt_id: str, envelope_digest: str, *, admitted_by: str, executor_node_ref: str,
+    ) -> MemberTerminalOutcome | None:
+        """Find one terminal receiver record for its authenticated origin."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is None or row["envelope_digest"] != envelope_digest or admitted_by == executor_node_ref:
                 return None
-            return self._observation(row)
+            envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+            observed = self._observation(row, envelope)
+            attempt = observed.attempt
+            if (envelope.admitted_by != admitted_by or envelope.executor_node_ref != executor_node_ref
+                    or attempt.attempt_id != attempt_id or attempt.dispatched_at is not None
+                    or attempt.outcome not in _DEFINITE_TERMINAL):
+                return None
+            if attempt.outcome == "completed":
+                terminal = db.execute("""SELECT phase,attempt_json FROM invocation_attempt_events
+                    WHERE invocation_id=? ORDER BY sequence DESC LIMIT 1""", (invocation_id,)).fetchone()
+                if terminal is None or terminal["phase"] != "member_result_verified" or terminal["attempt_json"] != row["attempt_json"]:
+                    return None
+            return MemberTerminalOutcome(attempt, observed.failure_reason)
+
+    def reconcile_member_outcome(
+        self, principal: InvocationPrincipal, scope: ScopeRef, target: MemberReconciliationTarget, received: MemberTerminalOutcome,
+    ) -> tuple[InvocationObservation | None, bool]:
+        """Resolve one ambiguous dispatched attempt without re-admitting its intent."""
+        invocation_id = target.observation.attempt.invocation_id
+        with self._write() as db:
+            row = self._scoped_row(db, principal, scope, invocation_id, None)
+            if row is None:
+                return None, False
+            observed = self._observation(row)
+            prior = observed.attempt
+            terminal = received.attempt
+            if (row["envelope_digest"] != target.envelope_digest or prior.attempt_id != target.observation.attempt.attempt_id
+                    or terminal.invocation_id != invocation_id or terminal.attempt_id != prior.attempt_id
+                    or terminal.ordinal != prior.ordinal or terminal.node_ref != prior.node_ref
+                    or terminal.runtime_root_ref != prior.runtime_root_ref or terminal.dispatched_at is not None
+                    or prior.dispatched_at is None or terminal.outcome not in _DEFINITE_TERMINAL):
+                raise InvocationAdmissionError("authority_invalid", "member_outcome_attempt_mismatch")
+            if prior.outcome != "outcome_unknown" and (prior.outcome in _TERMINAL or self.now() < observed.deadline_at):
+                return observed, False
+            if (prior.accepted_at is not None and terminal.accepted_at is None
+                    or terminal.outcome == "completed" and prior.accepted_at is None):
+                raise InvocationAdmissionError("authority_invalid", "member_outcome_acceptance_mismatch")
+            reconciled = replace(prior, outcome=terminal.outcome, failure_code=terminal.failure_code,
+                                 result_digest=terminal.result_digest,
+                                 finished_at=max(self.now(), prior.finished_at or prior.accepted_at or prior.dispatched_at))
+            self._update(db, reconciled, "reconciled", received.failure_reason)
+            return self._observation(self._row(db, invocation_id)), True
 
     def cancel_unaccepted(self, principal: InvocationPrincipal, scope: ScopeRef, invocation_id: str) -> InvocationObservation | None:
         """Cancel one queued reservation; cannot assert accepted effects stopped."""
@@ -365,7 +576,7 @@ class InvocationJournal:
             ):
                 return None
             attempt = self._observation(row).attempt
-            if attempt.outcome == "started":
+            if attempt.outcome == "started" and attempt.dispatched_at is None:
                 cancelled = replace(attempt, outcome="cancelled", failure_code="cancelled",
                                     finished_at=max(self.now(), attempt.started_at))
                 self._update(db, cancelled, "terminal", "cancelled_before_acceptance")

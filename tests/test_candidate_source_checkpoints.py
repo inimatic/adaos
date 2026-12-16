@@ -188,7 +188,7 @@ def test_root_finalize_automatically_prepares_source_before_data_cutover(reviewe
     def qualify(_ctx, value):
         assert not root.uploads
         qualified.append(value.candidate_id)
-    monkeypatch.setattr('adaos.services.applications.test_acceptance.qualify_candidate_tests', qualify)
+    monkeypatch.setattr('adaos.services.applications.test_acceptance.require_candidate_test_acceptance', qualify)
 
     def adopt(_ctx, candidate_id, publish):
         assert qualified == [candidate_id]
@@ -213,7 +213,7 @@ def test_failed_tests_do_not_publish_source_or_start_data_cutover(reviewed_beta,
     owner._artifact_publication_service = lambda _cfg: service
     def reject(*_args):
         raise RuntimeError('exact_candidate_tests_failed')
-    monkeypatch.setattr('adaos.services.applications.test_acceptance.qualify_candidate_tests', reject)
+    monkeypatch.setattr('adaos.services.applications.test_acceptance.require_candidate_test_acceptance', reject)
     monkeypatch.setattr('adaos.services.applications.local_release_transition.promote_with_local_data',
         lambda *_args, **_kwargs: pytest.fail('Failed tests cannot start data cutover'))
     with pytest.raises(RuntimeError, match='exact_candidate_tests_failed'):

@@ -12,7 +12,10 @@ from contextvars import ContextVar
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest as digest
-from adaos.services.ui_component_contracts import project_component_contract
+from adaos.services.contract_projections import _resolve_dependency_ids
+from adaos.services.ui_component_contracts import (
+    component_context_for_workspace, project_component_contract, snapshot_family_sources,
+)
 
 _INPUT_SCOPE = ContextVar('adaos_contract_input_scope', default=None)
 
@@ -38,16 +41,17 @@ class ContractInputRejected(ValueError):
 
 
 def dependency_closure(snapshot: Mapping[str, Any], required_ids: list[str]) -> list[str]:
+    from adaos.services.ui_component_contracts import COMPONENT_FAMILY_SET_SCHEMA
+    if snapshot.get("schema") == COMPONENT_FAMILY_SET_SCHEMA:
+        try:
+            snapshot_family_sources(snapshot)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContractInputRejected([{"code": "contract.family_set_incompatible"}]) from exc
     units = {unit["id"]: unit for unit in snapshot["retrieval_units"]}
-    closure = set(required_ids)
-    while True:
-        missing = closure - set(units)
-        if missing:
-            raise ContractInputRejected([{"code": "contract.required_missing", "refs": sorted(missing)}])
-        expanded = closure | {ref for identity in closure for ref in units[identity]["dependencies"]}
-        if closure == expanded:
-            return sorted(closure)
-        closure = expanded
+    closure, missing = _resolve_dependency_ids(units, required_ids)
+    if missing:
+        raise ContractInputRejected([{"code": "contract.required_missing", "refs": sorted(missing)}])
+    return sorted(closure)
 
 
 def _carriers(envelope: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -199,6 +203,43 @@ def prepare_component_input(envelope: Mapping[str, Any], *, snapshot: Mapping[st
         else:
             result["messages"] = [*result.get("messages", []), {"role": "system", "content": content}]
     return result, admit_contract_input(result, snapshot=snapshot, required_ids=required_ids)
+
+
+def workspace_generation_scope(messages: list[Mapping[str, Any]], plan: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Select a new family only from the Core-pinned task model context.
+
+    The final generation gate independently verifies the plan, Brief, schema
+    and carrier. A user message, tool result or forged platform packet cannot
+    grant a workspace grammar or change an existing run's snapshot.
+    """
+    candidates = []
+    for message in messages:
+        try:
+            carrier = json.loads(message.get("content", ""))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(carrier, Mapping) or message.get("role") != "user":
+            continue
+        for key in ("builder_request", "semantic_repair"):
+            request = carrier.get(key)
+            if isinstance(request, Mapping):
+                brief = request.get("prototype_brief")
+                if isinstance(brief, Mapping):
+                    selected = component_context_for_workspace(brief)
+                    if selected is not None or "component_family_context" in brief:
+                        candidates.append((brief, selected))
+    if not candidates:
+        return None
+    if len(candidates) != 1:
+        raise ContractInputRejected([{"code": "contract.workspace_context_ambiguous"}])
+    brief, selected = candidates[0]
+    if selected is None or brief.get("component_family_context") != selected["pin"]:
+        raise ContractInputRejected([{"code": "contract.workspace_snapshot_conflict"}])
+    if (not isinstance(plan, Mapping) or plan.get("model_context_digest") != digest(brief)
+            or plan.get("brief_ref") != brief.get("brief_ref")
+            or plan.get("brief_digest") != brief.get("brief_digest")):
+        raise ContractInputRejected([{"code": "contract.workspace_plan_required"}])
+    return {"snapshot": selected["snapshot"], "required_ids": selected["required_ids"], "route": "workspace"}
 
 
 def discover_semantic_candidates(query: Mapping[str, Any], **snapshot_inputs: Any) -> dict[str, Any]:

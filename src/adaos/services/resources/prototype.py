@@ -16,30 +16,19 @@ from adaos.services.resources.storage import ResourceStorage
 from adaos.services.resources.operation_receipts import (
     OperationIntent, operation_receipt, recover_operation_authority, retain_operation_receipt,
 )
+from adaos.services.resources.schema import packaged_schema, validate_resource_declaration
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 
 
 PROTOTYPE_RESOURCE_SCHEMA = "adaos.builder.prototype_resource.v1"
 PROTOTYPE_RESOURCE_STATE_SCHEMA = "adaos.builder.prototype_resource_state.v1"
+COMMAND_AVAILABILITY_INCLUDE = "prototype.command_availability"
+COMMAND_AVAILABILITY_FIELD = "_prototypeCommandAvailability"
 
 
 class PrototypeResourceConflict(ValueError):
     pass
-
-
-def _schema(name: str) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "abi" / name
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def _validate(schema_name: str, value: Mapping[str, Any], *, label: str) -> None:
-    try:
-        Draft202012Validator(_schema(schema_name)).validate(dict(value))
-    except ValidationError as exc:
-        path = ".".join(str(item) for item in exc.absolute_path)
-        suffix = f" at {path}" if path else ""
-        raise ValueError(f"invalid {label}{suffix}: {exc.message}") from exc
 
 
 def _clone(value: Any) -> Any:
@@ -119,14 +108,14 @@ class PrototypeResourceService:
         from adaos.services.builder.prototype_runtime import PrototypeDataRuntime
 
         value = copy.deepcopy(dict(bundle))
-        _validate(
+        validate_resource_declaration(
             "builder.prototype_resource.v1.schema.json",
             value,
             label="prototype resource bundle",
         )
         definition = dict(value["resource_definition"])
         data_definition = dict(value["data_definition"])
-        _validate("resource.definition.v1.schema.json", definition, label="resource definition")
+        validate_resource_declaration("resource.definition.v1.schema.json", definition, label="resource definition")
         runtime = PrototypeDataRuntime.start(data_definition)
         resource_type = _text(definition.get("resource_type"))
         if not resource_type.startswith("prototype."):
@@ -161,7 +150,7 @@ class PrototypeResourceService:
         commands = policy.get("commands") or {}
         if not isinstance(commands, dict):
             raise ValueError("prototype commands must be an owned mapping")
-        semantic_defs = _schema("webui.semantic.v1.schema.json")["$defs"]
+        semantic_defs = packaged_schema("webui.semantic.v1.schema.json")["$defs"]
         fields = record_schema.get("properties") or {}
         from adaos.services.resources.command_policy import validate_command_policy
         # Validate the optional draft read scope without turning it into
@@ -203,9 +192,10 @@ class PrototypeResourceService:
         }).validate(relationships)
         if any(item["field_ref"] not in record_schema.get("properties", {}) for item in relationships):
             raise ValueError("prototype relationship references an unknown record property")
+        self._validate_related_preconditions(policy, commands, relationships)
         condition = policy.get("read_only_when")
         if condition is not None:
-            Draft202012Validator({"$ref": "#/$defs/condition", "$defs": _schema("webui.semantic.v1.schema.json")["$defs"]}).validate(condition)
+            Draft202012Validator({"$ref": "#/$defs/condition", "$defs": semantic_defs}).validate(condition)
             field = condition["field_ref"]
             properties = record_schema.get("properties") or {}
             if field not in properties:
@@ -381,29 +371,25 @@ class PrototypeResourceService:
         sort: Sequence[Any] | None,
         limit: int | None,
         search_fields: Sequence[str] | None = None,
+        include_command_availability: bool = False,
     ) -> list[dict[str, Any]]:
+        from .search_scope import select_matching_records
+
         state = self._require_state(resource_type)
-        records = [dict(item) for item in state.get("records") or [] if isinstance(item, Mapping)]
         if search_fields is not None:
             properties = state["definition"]["record_schema"]["properties"]
             if (not isinstance(search_fields, (list, tuple)) or not search_fields
                     or len(set(search_fields)) != len(search_fields)
                     or any(not isinstance(field, str) or field not in properties for field in search_fields)):
                 raise ValueError("Scoped search requires unique declared record fields")
-        token = _text(search).lower()
-        result: list[dict[str, Any]] = []
-        for record in records:
-            from .search_scope import search_text
-            haystack = search_text(record, search_fields)
-            if token and token not in haystack:
-                continue
-            if any(
-                not self._filter_matches(record, key, expected)
-                for key, expected in filters.items()
-                if key != "search" and expected is not None and expected != ""
-            ):
-                continue
-            result.append(record)
+        maximum = limit if not sort and limit is not None and limit >= 0 else None
+        result = select_matching_records(
+            state.get("records") or [],
+            filters=((key, expected) for key, expected in filters.items()
+                     if key != "search" and expected is not None and expected != ""),
+            filter_matches=self._filter_matches, search=_text(search).lower(), search_fields=search_fields,
+            maximum=maximum,
+        )
         for spec in reversed(list(sort or [])):
             if isinstance(spec, Mapping):
                 field = _text(spec.get("field") or spec.get("key"))
@@ -424,7 +410,10 @@ class PrototypeResourceService:
                     key=sort_value,
                     reverse=descending,
                 )
-        return _clone(result[:limit] if limit is not None else result)
+        records = result[:limit] if limit is not None else result
+        if include_command_availability:
+            records = self._project_command_availability(state, records)
+        return _clone(records)
 
     def operate(
         self,
@@ -480,11 +469,12 @@ class PrototypeResourceService:
                 (item for item in runtime.records if _record_id(item) == identifier),
                 None,
             )
-            command_policies = (definition.get("metadata", {}).get("prototype_policy") or {}).get("commands") or {}
+            policy = definition.get("metadata", {}).get("prototype_policy") or {}
+            command_policies = policy.get("commands") or {}
             if guard_draft is not None:
                 from adaos.services.resources.command_policy import enforce_command_policy
                 try:
-                    enforce_command_policy(definition.get('metadata', {}).get('prototype_policy') or {},
+                    enforce_command_policy(policy,
                         operation_kind=operation_kind, command_id=command_id, values=values, current=current,
                         guard_draft=guard_draft, record_schema=definition['record_schema'])
                 except ValueError as exc:
@@ -500,6 +490,10 @@ class PrototypeResourceService:
                 allowed = set(command["input_field_refs"]) | set(command["fixed_values"])
                 if not provided <= allowed or any(values.get(key) != value for key, value in command["fixed_values"].items()):
                     raise PrototypeResourceConflict("prototype command payload exceeds its declared effect")
+                preconditions = policy.get("related_record_preconditions") or {}
+                related = preconditions.get(_text(command_id))
+                if related is not None and not self._related_precondition_met(state, current, related):
+                    raise PrototypeResourceConflict("prototype command requires an eligible related record")
                 guard = command.get("guard")
                 # Fixed effects do not alter the condition before the guard is
                 # evaluated. Writable draft inputs do, exactly as in the editor.
@@ -517,7 +511,7 @@ class PrototypeResourceService:
                     if any(before_effect.get(key) is None or before_effect.get(key) == "" or before_effect.get(key) == []
                            for key in guard["require_nonempty"]):
                         raise PrototypeResourceConflict("prototype command guard rejected the mutation")
-            condition = (definition.get("metadata", {}).get("prototype_policy") or {}).get("read_only_when")
+            condition = policy.get("read_only_when")
             if operation_kind in {"update", "delete"} and current is not None and condition and self._condition_matches(current, condition):
                 raise PrototypeResourceConflict("prototype record is read-only in its current state")
             if expected_revision is not None and operation_kind in {"update", "delete"}:
@@ -591,6 +585,86 @@ class PrototypeResourceService:
     def recover_operation(self, resource_type: str, recovery_key: str, operation_id: str) -> dict[str, Any] | None:
         state = self._state(resource_type)
         return recover_operation_authority(state, recovery_key, operation_id) if state else None
+
+    @staticmethod
+    def _validate_related_preconditions(policy, commands, relationships):
+        preconditions = policy.get("related_record_preconditions", {})
+        if not isinstance(preconditions, Mapping) or not set(preconditions) <= set(commands):
+            raise ValueError("prototype related record preconditions require declared commands")
+        fields = {key: {"type": "string", "minLength": 1} for key in (
+            "source_field_ref", "target_resource_type", "target_key_field_ref", "target_field_ref",
+        )}
+        validator = Draft202012Validator({"type": "object", "additionalProperties": False,
+            "required": [*fields, "equals"], "properties": {**fields, "equals": {"type": ["string", "number", "boolean"]}}})
+        for key, condition in preconditions.items():
+            validator.validate(condition)
+            command = commands[key]
+            if command["kind"] == "create" or condition["source_field_ref"] in (
+                set(command["input_field_refs"]) | set(command["fixed_values"])
+            ):
+                raise ValueError("prototype command must retain the existing related record identity")
+            if not any((edge["field_ref"], edge["target_resource_type"], edge["target_field_ref"]) == (
+                condition["source_field_ref"], condition["target_resource_type"], condition["target_key_field_ref"],
+            ) for edge in relationships):
+                raise ValueError("prototype command precondition must use a declared resource relationship")
+
+    @staticmethod
+    def _related_key(value: Any) -> tuple[str, Any] | None:
+        if isinstance(value, bool):
+            return ("boolean", value)
+        if isinstance(value, (int, float)):
+            return ("number", value)
+        if isinstance(value, str) and value:
+            return ("string", value)
+        return None
+
+    def _eligible_related_keys(self, state, target, condition) -> set[tuple[str, Any]]:
+        if target is None or any(target[key] != state[key] for key in ("project_ref", "change_id", "webui_digest", "revision")):
+            return set()
+        predicate = {
+            "field_ref": condition["target_field_ref"], "operator": "equals", "value": condition["equals"],
+        }
+        eligible = set()
+        seen = set()
+        ambiguous = set()
+        for record in target["records"]:
+            key = self._related_key(_read_path(record, condition["target_key_field_ref"]))
+            if key is None:
+                continue
+            if key in seen:
+                ambiguous.add(key)
+            elif self._condition_matches(record, predicate):
+                eligible.add(key)
+            seen.add(key)
+        return eligible - ambiguous
+
+    def _related_precondition_met(self, state, current, condition):
+        key = self._related_key(_read_path(current, condition["source_field_ref"]))
+        if key is None:
+            return False
+        target = self._state(condition["target_resource_type"])
+        return key in self._eligible_related_keys(state, target, condition)
+
+    def _project_command_availability(self, state, records):
+        policy = state["definition"].get("metadata", {}).get("prototype_policy") or {}
+        preconditions = policy.get("related_record_preconditions") or {}
+        commands = policy.get("commands") or {}
+        targets = {kind: self._state(kind) for kind in {
+            guard["target_resource_type"] for guard in preconditions.values()
+        }}
+        keys = {command: self._eligible_related_keys(state, targets[guard["target_resource_type"]], guard)
+                for command, guard in preconditions.items()}
+        read_only = policy.get("read_only_when")
+        projected = []
+        for record in records:
+            editable = not (read_only and self._condition_matches(record, read_only))
+            availability = {
+                command: editable and (command not in preconditions or
+                           self._related_key(_read_path(record, preconditions[command]["source_field_ref"])) in keys[command])
+                for command, descriptor in commands.items() if descriptor["kind"] != "create"
+            }
+            projected.append({**record, COMMAND_AVAILABILITY_FIELD: availability})
+        return projected
 
     @staticmethod
     def _validate_relationships(registry: Mapping[str, Any], changed: Mapping[str, Any]) -> None:

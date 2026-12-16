@@ -8,7 +8,7 @@ from typing import Any
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .semantic_admission import SemanticAdmissionService, PROPOSAL_SCHEMA, proposal_contract, compiler_digest
-from .semantic_graph import _read, digest
+from .semantic_graph import INSPECTION_PROPERTY, INSPECTION_SELECTION, MOMENT_ADVICE_COPY, MOMENT_MEMBER_ORDER, _read, digest
 from .run_observability import execution_metrics_from_llm
 from .workflow import BuilderWorkflowError
 
@@ -22,6 +22,9 @@ Read-only dependency descriptors explain current labels; they grant no write aut
 command.guard.value.set edits only the value of an admitted existing simple equals
 predicate within its declared typed domain. Preserve its field, operator, required
 inputs, fixed effects, confirmation and every other command obligation.
+An admitted fixture inspection selection changes only its exact local default
+among the declared eligible ids (or null); it does not change owner observations
+or acceptance. Core derives the matching proof. Never invent a fixture or owner.
 Do not change ids, records, relationships or other unadmitted properties.
 If the request is ambiguous, return clarification and no operations. If it requires
 an unadmitted operation, return unsupported and no operations. Do not guess a target.
@@ -42,6 +45,49 @@ def provider_contract(admission: Mapping[str, Any]) -> dict[str, Any]:
         if kind not in admission['operation_kinds']:
             continue
         props['kind'].update(type='string', enum=[kind])
+        if kind == MOMENT_MEMBER_ORDER:
+            for mask in admission['write_masks']:
+                for prop in mask['properties']:
+                    if prop not in {'focal_refs', 'supporting_refs'}:
+                        continue
+                    selected = copy.deepcopy(variant)
+                    fields = selected['properties']
+                    fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                    fields['role'] = {'type': 'string', 'enum': [prop.removesuffix('_refs')]}
+                    target = next(item for item in admission['context']['targets'] if item['ref'] == mask['ref'])
+                    members = target['values'][prop]
+                    fields['member_refs'] = {'type': 'array', 'minItems': len(members), 'maxItems': len(members),
+                                             'items': {'type': 'string', 'enum': members}}
+                    admitted.append(selected)
+            continue
+        if kind == MOMENT_ADVICE_COPY:
+            for mask in admission['write_masks']:
+                for prop in mask['properties']:
+                    if prop not in {'advice.en', 'advice.ru'}:
+                        continue
+                    selected = copy.deepcopy(variant)
+                    fields = selected['properties']
+                    fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                    fields['locale'] = {'type': 'string', 'enum': [prop.partition('.')[2]]}
+                    fields['text'] = {'type': 'string'}
+                    admitted.append(selected)
+            continue
+        if kind == INSPECTION_SELECTION:
+            for mask in admission['write_masks']:
+                if INSPECTION_PROPERTY not in mask['properties']:
+                    continue
+                selected = copy.deepcopy(variant)
+                fields = selected['properties']
+                fields['ref'] = {'type': 'string', 'enum': [mask['ref']]}
+                target = next(item for item in admission['context']['targets'] if item['ref'] == mask['ref'])
+                values = target['allowed_values'][INSPECTION_PROPERTY]
+                choices = [value for value in values if value is not None]
+                fields['value'] = {'anyOf': [
+                    *([{'type': 'string', 'enum': choices}] if choices else []),
+                    {'type': 'null'},
+                ]}
+                admitted.append(selected)
+            continue
         if kind == 'view.scope.value.set':
             for mask in admission['write_masks']:
                 for prop in mask['properties']:
@@ -193,8 +239,18 @@ class SemanticProposer:
         if output_mode not in ('bounded_ops', 'full_document', 'option_set'):
             raise BuilderWorkflowError('unsupported semantic proposal output mode')
         reasoning = reasoning_for_model(model, reasoning_effort)
-        root, path = self.admission._location(project_ref, admission_id)
+        _root, path = self.admission._location(project_ref, admission_id)
         record = _read(path)
+        if record.get('verbatim_order_digest') is not None:
+            raise BuilderWorkflowError('verbatim presentation order does not admit a model proposal')
+        if record.get('verbatim_advice_digest') is not None:
+            raise BuilderWorkflowError('verbatim advice copy does not admit a model proposal')
+        model_order = record.get('model_order_scope') is not None
+        model_advice = record.get('model_advice_scope') is not None
+        if model_order and output_mode != 'bounded_ops':
+            raise BuilderWorkflowError('one existing role admits only a bounded presentation order suggestion')
+        if model_advice and output_mode != 'bounded_ops':
+            raise BuilderWorkflowError('one existing tip locale admits only a bounded wording suggestion')
         model_path = path.with_suffix('.model.json')
         observed_request = _read(model_path) if model_path.is_file() else {}
         submit, wait = self.submit, self.wait
@@ -208,6 +264,7 @@ class SemanticProposer:
         if 'component_snapshot' not in record and not observed_request.get('job_id'):
             raise BuilderWorkflowError('An unpinned legacy admission requires explicit new admission before inference')
         self.admission._verify_admission_digest(record)
+        human_decision = record.get('require_human_decision', False)
         if compiler_digest() != record['compiler_digest'] and not observed_request.get('job_id'):
             raise BuilderWorkflowError('Proposal admission integrity/compiler dependency mismatch')
         gate = self.admission.graph.workflow.prototype_edit_context('scenario', project_ref.partition(':')[2])
@@ -218,10 +275,46 @@ class SemanticProposer:
             'authoring_discovery': packet['authoring_discovery'],
             'admitted_scope': {'write_masks': packet['write_masks'], 'max_ops': packet['max_ops'],
                                'operation_kinds': packet['operation_kinds']}}
+        if model_advice:
+            [target] = packet['context']['targets']
+            # A translated template can be revised with its existing token
+            # names; neither bound values nor app/dependency drafts are input.
+            user_input['context'] = {key: target[key] for key in ('ref', 'values', 'template_parameters')}
+            user_input.pop('authoring_discovery')
         contract = provider_contract(packet)
         instructions = RULES
+        if model_order:
+            instructions += (
+                '\nThe only writable value is the display order inside one existing moment role. '
+                'Use captions as read-only context; output a permutation of all listed members in the same role. '
+                'Never move a member across roles, rename a panel, or change executor sequence, data, requirements '
+                'or authority. If a change needs any of those, return unsupported with no operations. '
+                'Return one useful proposal or none; separate human review is required.'
+            )
+        if model_advice:
+            instructions += (
+                '\nThe only writable value is one existing optional tip template in the admitted locale. '
+                'Keep the same named tokens in braces as listed in template_parameters. Never fill them in, '
+                'drop them, add another data source, change required guidance, or imply a new workflow effect. '
+                'Return one useful wording or none; separate human review is required.'
+            )
         if output_mode == 'full_document':
-            source = _read(self.admission.graph._file(root, 'semantic.webui.json'))
+            frozen = observed_request.get('request')
+            if frozen:
+                # Resume from the already sealed input, never a later source
+                # file. The full-document lane is an explicit opt-in.
+                if digest(frozen) != observed_request['request_digest']:
+                    raise BuilderWorkflowError('Retained full-document request integrity mismatch')
+                try:
+                    [content] = [message['content'] for message in frozen['messages'] if message['role'] == 'user']
+                    source = json.loads(content)['semantic_document']
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise BuilderWorkflowError('Retained request is not an exact full-document proposal') from exc
+                if digest(source) != record['base_hash']:
+                    raise BuilderWorkflowError('Retained full-document input differs from its admitted basis')
+            else:
+                _root, full_gate, source, full_runtime, full_locales = self.admission._base(project_ref)
+                self.admission._require_admitted_base(record, full_gate, source, full_runtime, full_locales)
             user_input['semantic_document'] = source
             contract = {'type': 'object', 'additionalProperties': False, 'required': ['status', 'message', 'semantic_document'],
                 'properties': {'status': {'type': 'string', 'enum': ['proposed', 'clarification', 'unsupported']},
@@ -287,16 +380,16 @@ class SemanticProposer:
                 envelope = copy.deepcopy(frozen)
                 request_digest = retained['request_digest']
             if 'result' in retained:
+                if human_decision and digest(retained['result']) != retained.get('result_digest'):
+                    raise BuilderWorkflowError('Retained model decision result integrity mismatch')
                 return copy.deepcopy(retained['result'])
             # Recheck the immutable base before any paid submission, not after it.
             if not retained.get('job_id'):
                 _root, gate, document, runtime, locales = self.admission._base(project_ref)
-                if (gate['generation'] != record['expected_generation']
-                        or self.admission.graph.workflow.current_prototype_revision('scenario', gate['object_id']) != record['source_revision']
-                        or digest(document) != record['base_hash']
-                        or digest(runtime) != record['runtime_hash']
-                        or {locale: digest(value) for locale, value in locales.items()} != record['locale_hashes']):
-                    raise BuilderWorkflowError('The proposal base changed before model submission')
+                try:
+                    self.admission._require_admitted_base(record, gate, document, runtime, locales)
+                except BuilderWorkflowError as exc:
+                    raise BuilderWorkflowError('The proposal base changed before model submission') from exc
             if not retained:
                 retained = {'schema': 'adaos.builder.semantic_model_request.v1', 'admission_id': admission_id,
                     'request_id': f'builder-semantic-proposal:{admission_id}', 'request_digest': request_digest,
@@ -326,7 +419,10 @@ class SemanticProposer:
                     'root_job_id': retained['job_id'],
                     'request_digest': request_digest, 'findings': [{'code': 'contract.compiler_snapshot_incompatible',
                     'detail': 'The paid job was observed on its pinned input; no proposal was applied or rebased.'}]}
-                atomic_write_json(model_path, {**retained, 'status': 'stale_contract', 'result': result})
+                persisted = {**retained, 'status': 'stale_contract', 'result': result}
+                if human_decision:
+                    persisted['result_digest'] = digest(result)
+                atomic_write_json(model_path, persisted)
                 return result
             if not output or str(job.get('status') or '') not in ('succeeded', 'completed'):
                 self._observe_run(record, retained, 'failed')
@@ -337,20 +433,26 @@ class SemanticProposer:
                     prepared = self._prepare_options(project_ref, admission_id, proposal)
                 elif output_mode == 'full_document':
                     prepared = self.admission.prepare_document(
-                        project_ref=project_ref, admission_id=admission_id, candidate=proposal)
+                        project_ref=project_ref, admission_id=admission_id, candidate=proposal, for_review=human_decision)
+                elif human_decision:
+                    prepared = self.admission.prepare_model_review(
+                        project_ref=project_ref, admission_id=admission_id, proposal=proposal)
                 else:
                     prepared = self.admission.prepare(
                         project_ref=project_ref, admission_id=admission_id, proposal=proposal)
             except Exception as exc:
                 self._observe_run(record, retained, 'failed')
                 raise BuilderWorkflowError('The model returned no valid semantic proposal') from exc
-            self._observe_run(record, retained, 'ready' if prepared['status'] in {'planned', 'options_ready'} else prepared['status'])
+            self._observe_run(record, retained, 'ready' if prepared['status'] in {'planned', 'options_ready', 'review_ready'} else prepared['status'])
             result = {**prepared, 'proposal': proposal, 'execution_metrics': metrics, 'root_job_id': retained['job_id'],
                 'provider_job_id': retained['job_id'], 'ai_resource_ref': ai_resource_ref,
                 'admission_id': admission_id, 'model_calls': metrics['llm_calls'], 'requested_model': model,
                 'reasoning_effort': reasoning_effort, 'output_mode': output_mode,
                 'input_bytes': len(json.dumps(envelope['messages'], ensure_ascii=False).encode('utf-8'))}
-            atomic_write_json(model_path, {**retained, 'status': 'completed', 'result': result})
+            persisted = {**retained, 'status': 'completed', 'result': result}
+            if human_decision:
+                persisted['result_digest'] = digest(result)
+            atomic_write_json(model_path, persisted)
             return result
 
     def _prepare_options(self, project_ref, admission_id, proposal):

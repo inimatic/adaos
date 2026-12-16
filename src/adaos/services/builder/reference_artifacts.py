@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
+from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Any
 from adaos.services.context_control import ContextControlService
@@ -21,11 +22,23 @@ def _project(value):
         raise ValueError('A concrete Builder project reference is required')
 
 
+class _DesignVariants(HTMLParser):
+    """Collect declared variant labels without rendering the reference."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.names: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.names.extend(value for key, value in attrs if key == 'data-variant' and value)
+
+
 class BuilderReferenceArtifacts:
     def __init__(self, *, state_dir=None):
         self.store = ContextControlService(state_dir=state_dir)
 
-    def add(self, *, project_ref: str, name: str, media_type: str, text: str) -> dict[str, Any]:
+    def add(self, *, project_ref: str, name: str, media_type: str, text: str,
+            selected_variant: str | None = None, source_reference: Mapping[str, Any] | None = None) -> dict[str, Any]:
         _project(project_ref)
         if (not isinstance(name, str) or not name or len(name) > 160 or name in {'.', '..'}
                 or PurePosixPath(name).name != name or '\\' in name or ':' in name
@@ -35,13 +48,34 @@ class BuilderReferenceArtifacts:
             raise ValueError('Unsupported reference text media type')
         if not isinstance(text, str) or not text or len(text.encode('utf-8')) > MAX_FILE_BYTES:
             raise ValueError('Reference text must be nonempty UTF-8 within 256 KiB')
+        selection = {}
+        if selected_variant is not None:
+            if (media_type != 'text/html' or not isinstance(selected_variant, str) or not selected_variant
+                    or len(selected_variant) > 160 or any(ord(char) < 32 for char in selected_variant)):
+                raise ValueError('Select a named HTML design variant')
+            variants = _DesignVariants()
+            variants.feed(text)
+            variants.close()
+            if variants.names.count(selected_variant) != 1:
+                raise ValueError('The selected design variant must identify one declaration in the HTML reference')
+            selection['selected_variant'] = selected_variant
+        if source_reference is not None:
+            if media_type != 'application/json' or selected_variant is not None:
+                raise ValueError('A compact design observation must be JSON with its variant supplied by the source')
+            if not isinstance(json.loads(text), dict):
+                raise ValueError('A compact design observation must be a JSON object')
+            original, = self.resolve(project_ref=project_ref, receipts=[source_reference])
+            if original['media_type'] != 'text/html' or not original.get('selected_variant'):
+                raise ValueError('A compact observation requires one retained HTML design variant')
+            selection = {'selected_variant': original['selected_variant'],
+                         'source_reference': {key: original['receipt'][key] for key in ('ref', 'digest', 'content_sha256')}}
         value = {'schema': SCHEMA, 'project_ref': project_ref, 'name': name,
                  'media_type': media_type, 'text': text,
                  'content_sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
-                 'authority': 'reference_only', 'execution': 'never'}
+                 'authority': 'reference_only', 'execution': 'never', **selection}
         receipt = self.store.put_artifact(value)
         return {**receipt, 'project_ref': project_ref, 'name': name, 'media_type': media_type,
-                'content_sha256': value['content_sha256'], 'content_bytes': len(text.encode('utf-8'))}
+                'content_sha256': value['content_sha256'], 'content_bytes': len(text.encode('utf-8')), **selection}
 
     def resolve(self, *, project_ref: str, receipts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         _project(project_ref)
@@ -66,6 +100,8 @@ class BuilderReferenceArtifacts:
                     or hashlib.sha256(text.encode('utf-8')).hexdigest() != receipt.get('content_sha256')
                     or value.get('content_sha256') != receipt.get('content_sha256')
                     or value.get('name') != receipt.get('name') or receipt.get('project_ref') != project_ref
+                    or value.get('selected_variant') != receipt.get('selected_variant')
+                    or value.get('source_reference') != receipt.get('source_reference')
                     or len(text.encode('utf-8')) != receipt.get('content_bytes')
                     or len(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                       separators=(',', ':')).encode('utf-8')) != receipt.get('bytes')):

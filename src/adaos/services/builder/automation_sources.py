@@ -56,12 +56,15 @@ def materialized_automation_matches_acceptance(*, state_dir, runs_root, factory,
 
 
 def capture_automation_sources(*, workflow, object_type, object_id, acceptance,
-                               state_dir, artifacts, attachments, created_at, preserve_materialized_source=False):
+                               state_dir, artifacts, attachments, created_at, preserve_materialized_source=False,
+                               observation_profile=None, observation_scope=None):
     artifacts = list(artifacts)
     publication = (workflow._committed_prototype_publication(object_type, object_id)
                    if object_type == "scenario" and acceptance
                    and acceptance.get("decision") == "accepted" else None)
     if publication is None:
+        if observation_profile is not None:
+            raise ValueError("Workspace observation binding requires an admitted semantic Prototype publication")
         return capture_source_snapshot(state_dir=state_dir, artifacts=artifacts,
                                        attachments=attachments, created_at=created_at)
     compiled = publication["compiled"]
@@ -69,13 +72,39 @@ def capture_automation_sources(*, workflow, object_type, object_id, acceptance,
     if (publication["seed"]["revision"] != acceptance.get("revision")
             or prototype_webui_digest(webui) != acceptance.get("webui_digest")):
         raise ValueError("Core Prototype source differs from the accepted revision")
+    matches = [(index, path) for index, (kind, identity, path) in enumerate(artifacts)
+               if kind == object_type and identity == object_id]
+    bound = None
+    if observation_profile is not None:
+        if observation_scope is None:
+            raise ValueError("Workspace observation binding lacks its admitted owner scope")
+        from .workspace_owner_bindings import bind_workspace_observations
+        bound = bind_workspace_observations(publication, acceptance=acceptance, profile=observation_profile,
+                                           state_dir=state_dir, scope=observation_scope, retain_existing=preserve_materialized_source)
     if preserve_materialized_source:
         # The same design has already become implemented DEV source. Later
         # repairs must start from that mutable source, preserving user edits.
+        # A changed owner port cannot silently be rebound over that source.
+        if len(matches) == 1:
+            receipt_path = Path(matches[0][1]) / "workspace.owner-bindings.json"
+            if receipt_path.is_file() or bound is not None:
+                try:
+                    prior = json.loads(receipt_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ValueError("Retained workspace binding receipt is unavailable") from exc
+                from adaos.domain.artifact_release import canonical_payload_digest
+                supplied = prior.get("digest")
+                current = bound["receipt"] if bound else {}
+                if (supplied != canonical_payload_digest({key: value for key, value in prior.items() if key != "digest"}) or not bound
+                        or any(prior.get(key) != current.get(key) for key in
+                               ("schema", "profile_digest", "semantic_digest", "prototype_acceptance_digest"))):
+                    raise ValueError("Changed workspace owner binding requires a reviewed source transition")
+                from .workspace_owner_bindings import verify_workspace_observation_realization
+                verify_workspace_observation_realization(Path(matches[0][1]), receipt=prior, reference_webui=bound["webui"])
         return capture_source_snapshot(state_dir=state_dir, artifacts=artifacts,
                                        attachments=attachments, created_at=created_at)
-    matches = [(index, path) for index, (kind, identity, path) in enumerate(artifacts)
-               if kind == object_type and identity == object_id]
+    if bound:
+        webui = bound["webui"]
     if len(matches) != 1:
         raise ValueError("Core Prototype requires exactly one owning source artifact")
     staging_root = Path(state_dir) / "builder" / "source_staging"
@@ -95,7 +124,11 @@ def capture_automation_sources(*, workflow, object_type, object_id, acceptance,
 
         write("webui.json", webui)
         write("semantic.webui.json", publication["document"])
-        dictionaries = compiled.get("locale_dictionaries") or {}
+        if bound:
+            write("workspace.owner-bindings.json", bound["receipt"])
+        else:
+            (target / "workspace.owner-bindings.json").unlink(missing_ok=True)
+        dictionaries = (bound["locale_dictionaries"] if bound else compiled.get("locale_dictionaries")) or {}
         declared_locales = set()
         for definition in webui.get("ui", {}).get("application", {}).get("resources", {}).values():
             if definition.get("role") != "i18n":

@@ -4,9 +4,10 @@ import base64
 import hashlib
 import json
 import os
+import stat
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar
 
 from adaos.domain.distributed_runtime import (
     Dataset,
@@ -24,6 +25,7 @@ from adaos.domain.distributed_runtime import (
 from adaos.domain.distributed_operations import TopologyPlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.runtime_paths import current_state_dir
+from adaos.services.registry.owner_relation_observation import OwnerRelationObservationIndex, OwnerRelationObservations
 
 
 class DistributedStoreError(RuntimeError):
@@ -190,6 +192,89 @@ class DistributedRuntimeStore:
                     values.append(value)
         return _page(values, key=key, cursor=cursor, limit=limit)
 
+    def relation_inventory_revision(self, kind: str) -> tuple[int, int] | None:
+        """Observe the existing atomic-record directory generation."""
+        if kind not in {"instances", "replicas", "groups"}:
+            raise ValueError("unknown distributed relation inventory")
+        try:
+            info = (self.state_dir / "distributed_runtime" / kind).stat()
+            return ((int(info.st_mtime_ns), int(info.st_ctime_ns))
+                    if stat.S_ISDIR(info.st_mode) else None)
+        except FileNotFoundError:
+            return (0, 0)
+        except OSError:
+            return None
+
+    def _iter_relation_records(self, kind: str, parser: Callable[[Mapping[str, Any]], _T],
+                               identity: Callable[[_T], str]) -> Iterator[_T]:
+        """Inventory/repair only; no prepared read goes through this port."""
+        root = self.state_dir / "distributed_runtime" / kind
+        if root.exists() and not root.is_dir():
+            raise DistributedStoreError("distributed relation inventory is not a directory")
+        if root.is_dir():
+            for path in root.glob("*.json"):
+                record = parser(_read_mapping(path))
+                if path.stem != _token(identity(record)):
+                    raise DistributedStoreError("distributed relation record address mismatch")
+                yield record
+
+    def iter_authoritative_instances(self) -> Iterator[ServiceInstance]:
+        return self._iter_relation_records("instances", ServiceInstance.from_mapping, lambda item: item.instance_id)
+
+    def iter_authoritative_replicas(self) -> Iterator[Replica]:
+        return self._iter_relation_records("replicas", Replica.from_mapping, lambda item: item.replica_id)
+
+    def iter_authoritative_groups(self) -> Iterator[ServiceGroup]:
+        return self._iter_relation_records("groups", ServiceGroup.from_mapping, lambda item: item.group_id)
+
+    @staticmethod
+    def _observe_relation(index: OwnerRelationObservationIndex[_T], scopes: Sequence[str], *, limit: int,
+                          require_addressed: bool) -> OwnerRelationObservations[_T]:
+        from .relation_observation import DistributedObservationUnavailable
+
+        requested = tuple(sorted(set(scopes)))
+        size = min(1000, max(1, int(limit)))
+        if not requested:
+            return OwnerRelationObservations({})
+        observed = index.read(requested, limit_per_scope=size)
+        if observed is not None:
+            return observed
+        if require_addressed:
+            raise DistributedObservationUnavailable(index.layout.record + "_observation_unprepared")
+        # Explicit migration compatibility. One inventory pass for the
+        # requested batch, not one full scan per scope or history page.
+        records = {scope: [] for scope in requested}
+        for record in index.iter_authoritative():
+            scope = index.scope_of(record)
+            if scope in records:
+                records[scope].append(record)
+        return OwnerRelationObservations(
+            {scope: tuple(sorted(values, key=index.identity_of)[:size]) for scope, values in records.items()},
+            partial=frozenset(scope for scope, values in records.items() if len(values) > size),
+            profile="legacy_unprepared",
+        )
+
+    def observe_instances(self, group_ids: Sequence[str], *, limit_per_group: int = 200,
+                          require_addressed: bool = False) -> OwnerRelationObservations[ServiceInstance]:
+        from .relation_observation import ServiceInstanceObservationIndex
+
+        return self._observe_relation(ServiceInstanceObservationIndex(self), group_ids,
+            limit=limit_per_group, require_addressed=require_addressed)
+
+    def observe_replicas(self, partition_ids: Sequence[str], *, limit_per_partition: int = 200,
+                         require_addressed: bool = False) -> OwnerRelationObservations[Replica]:
+        from .relation_observation import ReplicaObservationIndex
+
+        return self._observe_relation(ReplicaObservationIndex(self), partition_ids,
+            limit=limit_per_partition, require_addressed=require_addressed)
+
+    def observe_logical_groups(self, binding_keys: Sequence[str], *, limit_per_binding: int = 2
+                               ) -> OwnerRelationObservations[ServiceGroup]:
+        """Current exact reverse relation; no unprepared inventory fallback."""
+        from .relation_observation import GroupBindingObservationIndex
+        return self._observe_relation(GroupBindingObservationIndex(self), binding_keys,
+            limit=limit_per_binding, require_addressed=True)
+
     def put_definition(self, definition: ServiceDefinition) -> ServiceDefinition:
         path = self._path(
             "definitions",
@@ -252,6 +337,8 @@ class DistributedRuntimeStore:
     def save_group(
         self, group: ServiceGroup, *, expected_revision: int, actor_ref: str
     ) -> ServiceGroup:
+        from .relation_observation import GroupBindingObservationIndex, logical_group_scope
+
         path = self._path("groups", group.group_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             previous = (
@@ -270,6 +357,9 @@ class DistributedRuntimeStore:
                 raise DistributedStoreError(
                     "group desired_revision must advance by one"
                 )
+            relation = GroupBindingObservationIndex(self)
+            previous_scope = logical_group_scope(previous) if previous is not None else None
+            token = relation.begin(logical_group_scope(group), previous_scope=previous_scope)
             atomic_write_json(path, group.to_dict())
             revision_path = (
                 self.root
@@ -284,6 +374,7 @@ class DistributedRuntimeStore:
                     )
             else:
                 atomic_write_json(revision_path, group.to_dict())
+            relation.finish(token, group, previous_scope=previous_scope)
             self._audit(
                 "service.group.desired.saved",
                 group_id=group.group_id,
@@ -293,7 +384,10 @@ class DistributedRuntimeStore:
         return group
 
     def get_group(self, group_id: str) -> ServiceGroup:
-        return self._get("groups", group_id, ServiceGroup.from_mapping)
+        group = self._get("groups", group_id, ServiceGroup.from_mapping)
+        if group.group_id != group_id:
+            raise DistributedStoreError("service group address mismatch")
+        return group
 
     def list_groups(
         self, *, cursor: str | None = None, limit: int = 50
@@ -313,6 +407,8 @@ class DistributedRuntimeStore:
         expected_revision: int,
         allow_generation_change: bool = False,
     ) -> ServiceInstance:
+        from .relation_observation import ServiceInstanceObservationIndex
+
         path = self._path("instances", instance.instance_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             previous = (
@@ -371,7 +467,10 @@ class DistributedRuntimeStore:
                         raise DistributedStoreError(
                             "service instance topology generation must advance"
                         )
+            observation = ServiceInstanceObservationIndex(self)
+            token = observation.begin(instance.group_id)
             atomic_write_json(path, instance.to_dict())
+            observation.finish(token, instance)
             self._audit(
                 "service.instance.observed",
                 instance_id=instance.instance_id,
@@ -383,7 +482,10 @@ class DistributedRuntimeStore:
         return instance
 
     def get_instance(self, instance_id: str) -> ServiceInstance:
-        return self._get("instances", instance_id, ServiceInstance.from_mapping)
+        value = self._get("instances", instance_id, ServiceInstance.from_mapping)
+        if value.instance_id != instance_id:
+            raise DistributedStoreError("service instance address mismatch")
+        return value
 
     def list_instances(
         self,
@@ -618,6 +720,8 @@ class DistributedRuntimeStore:
         )
 
     def put_replica(self, replica: Replica, *, expected_revision: int) -> Replica:
+        from .relation_observation import ReplicaObservationIndex
+
         path = self._path("replicas", replica.replica_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
             previous = (
@@ -637,7 +741,10 @@ class DistributedRuntimeStore:
                     for name in immutable
                 ):
                     raise DistributedStoreError("replica immutable identity changed")
+            observation = ReplicaObservationIndex(self)
+            token = observation.begin(replica.partition_id)
             atomic_write_json(path, replica.to_dict())
+            observation.finish(token, replica)
             self._audit(
                 "replica.observed",
                 replica_id=replica.replica_id,
@@ -649,7 +756,10 @@ class DistributedRuntimeStore:
         return replica
 
     def get_replica(self, replica_id: str) -> Replica:
-        return self._get("replicas", replica_id, Replica.from_mapping)
+        value = self._get("replicas", replica_id, Replica.from_mapping)
+        if value.replica_id != replica_id:
+            raise DistributedStoreError("replica address mismatch")
+        return value
 
     def list_replicas(
         self,
@@ -669,9 +779,11 @@ class DistributedRuntimeStore:
             limit=limit,
         )
 
-    def put_route(self, route: DistributedRoute) -> DistributedRoute:
+    def put_route(self, route: DistributedRoute, *, verify_current: Callable[[], None] | None = None) -> DistributedRoute:
         path = self._path("routes", route.route_id)
         with mutation_lock(self.lock_path, timeout_s=30.0):
+            if verify_current is not None:
+                verify_current()
             if path.is_file():
                 previous = DistributedRoute.from_mapping(_read_mapping(path))
                 if previous != route:

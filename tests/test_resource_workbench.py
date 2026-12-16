@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator
 
@@ -22,6 +22,128 @@ def _client(service: ResourceWorkbenchService) -> TestClient:
 
 def _headers() -> dict[str, str]:
     return {"X-AdaOS-Token": "dev-local-token"}
+
+
+def test_addressed_builtin_query_does_not_read_any_mutable_provider_catalog(tmp_path, monkeypatch):
+    from adaos.services.resources.local import LocalCrudResourceService
+    from adaos.services.resources.prototype import PrototypeResourceService
+    def forbidden(*_args):
+        pytest.fail("immutable addressed definition enumerated unrelated provider state")
+    monkeypatch.setattr(LocalCrudResourceService, "_read_registry", forbidden)
+    monkeypatch.setattr(PrototypeResourceService, "_read_registry", forbidden)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    definition = service.definition("demo.metric")
+    assert definition["resource_type"] == "demo.metric"
+    result = service.query({"resource_type": "demo.metric", "limit": 1})
+    assert result["count"] == 1 and result["definition"] == definition
+    definition["title"] = "consumer mutation"
+    assert service.definition("demo.metric")["title"] != definition["title"]
+
+
+@pytest.mark.parametrize("provider", ["local", "prototype"])
+def test_resource_queries_bound_unsorted_work_and_keep_provider_ordering(tmp_path, monkeypatch, provider):
+    from adaos.services.resources import LocalCrudResourceService, PrototypeResourceService, search_scope
+
+    if provider == "local":
+        from test_local_resource_workbench import _bundle
+        owner = LocalCrudResourceService(state_dir=tmp_path)
+    else:
+        from test_prototype_resource_workbench import _bundle
+        owner = PrototypeResourceService(state_dir=tmp_path)
+
+    bundle = _bundle()
+    records = []
+    for index in range(20):
+        title = f"Rank {19 - index:02d}"
+        if index in {1, 10, 18}:
+            title += " picked"
+        record = {"id": f"item-{index:02d}", "title": title, "status": "done" if index % 4 == 2 else "planned",
+                  "revision": 1}
+        if provider == "prototype":
+            record["priority"] = "medium"
+        records.append(record)
+    if provider == "local":
+        bundle["seed"] = records
+    else:
+        bundle["data_definition"]["seed"] = records
+    owner.materialize(bundle)
+    resource_type = bundle["resource_definition"]["resource_type"]
+    original_filter, original_search = owner._filter_matches, search_scope.search_text
+    filtered, searched = [], []
+
+    def filter_record(record, key, expected):
+        filtered.append(record["id"])
+        return original_filter(record, key, expected)
+
+    def search_record(record, fields=None):
+        searched.append(record["id"])
+        return original_search(record, fields)
+
+    monkeypatch.setattr(type(owner), "_filter_matches", staticmethod(filter_record))
+    monkeypatch.setattr(search_scope, "search_text", search_record)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    request = {"resource_type": resource_type, "filters": {"status": "done"}, "limit": 2}
+    assert workbench.query(request)["items"] == [records[2], records[6]]
+    assert filtered == [record["id"] for record in records[:7]]
+    assert searched == []
+
+    filtered.clear()
+    assert workbench.query({**request, "sort": ["title"]})["items"] == [records[18], records[14]]
+    assert filtered == [record["id"] for record in records]
+    assert searched == []
+
+    filtered.clear()
+    assert workbench.query({**request, "search": "picked", "search_fields": ["title"], "limit": 1})["items"] == [records[10]]
+    assert filtered == [record["id"] for record in records[:11]]
+    assert searched == [records[index]["id"] for index in (2, 6, 10)]
+    assert owner.query(resource_type, filters={}, search="", sort=None, limit=-1) == records[:-1]
+
+
+def test_resource_declaration_limit_reports_constraint_without_logging_records():
+    import traceback
+    from adaos.services.resources.schema import validate_resource_declaration
+
+    marker = "PRIVATE-RESOURCE-RECORD-VALUE"
+    value = {"schema": "adaos.resource.local_crud.v1", "owner_ref": "skill:fixture", "resource_definition": {},
+             "seed": [{"title": marker}] * 1001}
+    with pytest.raises(ValueError) as error:
+        validate_resource_declaration("resource.local_crud.v1.schema.json", value, label="local resource declaration")
+    message = str(error.value)
+    assert marker not in message
+    assert marker not in "".join(traceback.format_exception(error.value))
+    assert "seed" in message and "1000" in message
+
+
+def test_resource_query_validation_keeps_caller_values_out_of_its_error(tmp_path):
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    marker = "PRIVATE-QUERY-NONINTEGER-LIMIT"
+    with pytest.raises(ValueError) as error:
+        workbench.query({"resource_type": "demo.metric", "limit": marker})
+    assert marker not in str(error.value)
+    assert "limit" in str(error.value) and "type" in str(error.value)
+
+
+def test_resource_trace_preserves_request_shape_without_business_values(tmp_path):
+    from adaos.services.resources.storage import ResourceStorage
+
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    resource = "demo.metric_note"
+    private = "CONTROLLED-SYNTHETIC-PRIVATE-VALUE"
+    query = service.query({"resource_type": resource, "filters": {"metric_id": private}, "search": private, "limit": 4})
+    operation = service.operate({"resource_type": resource, "operation_id": "create", "idempotency_key": private,
+                                 "payload": {"metric_id": "fixture", "title": private, "body": private},
+                                 "context": {"source": private}})
+    assert operation["result"]["record"]["title"] == private
+    assert private not in json.dumps([query["trace"], operation["trace"], service.traces()])
+    assert query["trace"]["request"]["limit"] == 4
+    assert query["trace"]["request"]["filter_fields"] == ["metric_id"]
+    assert operation["trace"]["request"]["payload_fields"] == ["body", "metric_id", "title"]
+
+    journal = ResourceStorage(service.root)
+    assert private.encode("utf-8") not in journal.path.read_bytes()
+    previous_trace = {**query["trace"], "request": {**query["trace"]["request"], "search": private, "filters": {"metric_id": private}}}
+    journal.append("traces", previous_trace)
+    assert private not in json.dumps(service.traces(limit=1))
 
 
 def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Path) -> None:
@@ -42,6 +164,100 @@ def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Pa
     from adaos.services.resources.storage import ResourceStorage
     assert title.encode("utf-8") in ResourceStorage(service.root).path.read_bytes()
     assert ResourceWorkbenchService(state_dir=tmp_path).traces(limit=1)[0] == appended
+
+
+def test_resource_trace_writer_reuses_one_connection_across_workers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+
+    from adaos.services.resources.storage import ResourceStorage, close_cached_resource_trace_writer
+
+    store = ResourceStorage(tmp_path / "resources")
+    store.append("traces", {"trace_id": "initial"})
+    opens = []
+    open_normally = ResourceStorage._open
+
+    def observe_open(self, *, shareable=False):
+        connection = open_normally(self, shareable=shareable)
+        if self.path == store.path and shareable:
+            opens.append(connection)
+        return connection
+
+    monkeypatch.setattr(ResourceStorage, "_open", observe_open)
+    try:
+        store.append("traces", {"trace_id": "current"}, reuse_writer=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(ResourceStorage(store.root).append, "traces", {"trace_id": "next"},
+                        reuse_writer=True).result(timeout=10)
+        assert len(opens) == 1
+        assert store.journal("traces") == [{"trace_id": value} for value in ("initial", "current", "next")]
+        close_cached_resource_trace_writer()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            opens[0].execute("SELECT 1")
+        store.append("traces", {"trace_id": "reopened"}, reuse_writer=True)
+        assert len(opens) == 2 and store.journal("traces")[-1] == {"trace_id": "reopened"}
+    finally:
+        close_cached_resource_trace_writer()
+
+
+def test_resource_trace_writer_retires_failed_and_inflight_connections(tmp_path):
+    import sqlite3
+
+    from adaos.services.resources.storage import ResourceStorage, close_cached_resource_trace_writer
+
+    store = ResourceStorage(tmp_path / "resources")
+    store.append("traces", {"trace_id": "original"})
+    try:
+        with pytest.raises(RuntimeError, match="rollback fixture"), store._trace_writer() as failed, failed:
+            failed.execute("INSERT INTO resource_journal (stream, body) VALUES (?, ?)",
+                           ("traces", json.dumps({"trace_id": "aborted"})))
+            raise RuntimeError("rollback fixture")
+        assert store.journal("traces") == [{"trace_id": "original"}]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            failed.execute("SELECT 1")
+        with store._trace_writer() as inflight:
+            close_cached_resource_trace_writer()
+            assert inflight.execute("SELECT 1").fetchone() == (1,)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            inflight.execute("SELECT 1")
+        store.append("traces", {"trace_id": "recovered"}, reuse_writer=True)
+        assert store.journal("traces") == [{"trace_id": "original"}, {"trace_id": "recovered"}]
+    finally:
+        close_cached_resource_trace_writer()
+
+
+def test_resource_trace_reuses_writer_only_for_native_core_state(tmp_path, monkeypatch):
+    from adaos.services.resources import workbench
+    from adaos.services.resources.storage import ResourceStorage
+
+    authority = tmp_path / "core"
+    active = authority
+    seen = []
+    append_normally = ResourceStorage.append
+
+    def observe_append(self, stream, payload, *, legacy_path=None, reuse_writer=False):
+        seen.append((self.root.parent, reuse_writer))
+        return append_normally(self, stream, payload, legacy_path=legacy_path)
+
+    monkeypatch.setattr(workbench, "current_state_dir", lambda: active)
+    monkeypatch.setattr(workbench, "current_authority_state_dir", lambda: authority)
+    monkeypatch.setattr(ResourceStorage, "append", observe_append)
+    assert ResourceWorkbenchService().query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    active = tmp_path / "isolated-trial"
+    assert ResourceWorkbenchService().query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    assert ResourceWorkbenchService(state_dir=authority).query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    assert seen == [(authority, True), (active, False), (authority, False)]
+
+
+def test_zero_limit_trace_and_event_reads_do_not_touch_owner_state(tmp_path, monkeypatch):
+    from adaos.services.resources.storage import ResourceStorage
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("a zero limit must not hydrate journal state")
+    monkeypatch.setattr(ResourceStorage, "_connect", forbidden)
+    monkeypatch.setattr(ResourceWorkbenchService, "_read_event_state", forbidden)
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    assert service.traces(limit=0) == []
+    assert service.events(limit=0) == []
 
 
 def test_resource_definitions_validate_and_include_dev_tickets_and_demo_metrics(tmp_path: Path) -> None:
@@ -570,6 +786,8 @@ def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
     assert query_trace["actor"] == {"id": "user:verified", "role": "owner"}
     assert query_trace["subject"] == {"id": "user:verified", "kind": "user"}
     assert query_trace["request"]["actor"] == query_trace["actor"]
+    assert query_trace["access_decision"]["profile"] == "verified_node_owner"
+    assert query_trace["access_decision"]["capability_admission"] == "node_owner"
 
     operated = client.post(
         "/api/resources/operate",
@@ -586,4 +804,30 @@ def test_resource_api_uses_verified_caller_for_query_and_operation_audit(
     operation_trace = service.traces(resource_type="demo.metric_note", limit=1)[0]
     assert operation_trace["actor"] == {"id": "user:verified", "role": "owner"}
     assert operation_trace["subject"] == {"id": "user:verified", "kind": "user"}
+    assert operation_trace["access_decision"]["profile"] == "verified_node_owner"
+    assert operation_trace["access_decision"]["capability_admission"] == "node_owner"
     assert operated.json()["event"]["actor"] == operation_trace["actor"]
+
+
+def test_workbench_http_inventory_and_traces_share_owner_admission(tmp_path):
+    from adaos.domain.personalization_access import SubjectRef
+    service = ResourceWorkbenchService(state_dir=tmp_path)
+    app = FastAPI()
+    app.include_router(resources_api.router, prefix="/api/resources")
+    app.dependency_overrides[resources_api._get_service] = lambda: service
+    def scoped_caller(request: Request):
+        request.state.adaos_verified_caller = SubjectRef("session", "scope-fixture")
+        request.state.adaos_owner_node_credential = False
+    app.dependency_overrides[resources_api.require_token] = scoped_caller
+    client = TestClient(app)
+    for route in ("definitions", "definitions/demo.metric", "traces", "events"):
+        response = client.get("/api/resources/" + route)
+        assert response.status_code == 403
+    assert client.post("/api/resources/query", json={"resource_type": "demo.metric"}).status_code == 403
+    request = {"resource_type": "demo.metric", "operation_id": "list", "idempotency_key": "fixture"}
+    assert client.post("/api/resources/operation-outcome", json=request).status_code == 403
+    assert client.post("/api/resources/operation-recovery",
+                       json={**request, "resume_ref": "a" * 32}).status_code == 403
+    assert client.put("/api/resources/prototypes/prototype.fixture/attachments",
+                      params={"field_id": "file", "filename": "fixture.txt"}, content=b"fixture").status_code == 403
+    assert client.get("/api/resources/prototypes/prototype.fixture/attachments/" + "a" * 64 + "/fixture.txt").status_code == 403

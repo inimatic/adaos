@@ -4523,7 +4523,10 @@ def get_active_dialog_channel(webspace_id: str) -> dict[str, Any] | None:
     }
 
 
-def latest_dialog_channel_for_webspace(webspace_id: str) -> dict[str, Any] | None:
+def latest_dialog_channel_for_webspace(
+    webspace_id: str, *, exclude_messenger: bool = False
+) -> dict[str, Any] | None:
+    """Find a historical selection, optionally excluding messenger-scoped turns."""
     if not ensure_schema():
         return None
     ws = str(webspace_id or "").strip() or "default"
@@ -4535,10 +4538,11 @@ def latest_dialog_channel_for_webspace(webspace_id: str) -> dict[str, Any] | Non
                    actor_label, actor_icon, route_id, ts
             FROM conversation_messages
             WHERE webspace_id=? AND COALESCE(channel_id, '') <> ''
+              AND (? = 0 OR COALESCE(LOWER(TRIM(route_id)), '') NOT IN ('telegram', 'max'))
             ORDER BY ts DESC, created_at DESC
             LIMIT 1
             """,
-            (ws,),
+            (ws, exclude_messenger),
         ).fetchone()
     if not row:
         return None
@@ -5060,7 +5064,7 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
         row = con.execute(
-            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq, m.meta_json
+            """SELECT m.message_id AS source_message_id, m.conversation_id, m.thread_id, m.text, m.seq, m.meta_json, m.route_id
                FROM conversation_messages m JOIN conversation_conversations c USING (conversation_id)
                WHERE m.message_id=? AND m.webspace_id=? AND m.channel_id=? AND m.owner=?
                  AND c.owner=m.owner AND m.role='user' AND m.redaction_state='active'""",
@@ -5105,10 +5109,10 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
     topic = {"conversation_id": row["conversation_id"], "thread_id": row["thread_id"]}
     messages = [dict(item) for item in reversed(history)]
     messages.append({"id": message_id, "role": "user"})
-    return {**topic, "source_message_id": message_id, "text": row["text"],
+    resolution = _json_load(row["meta_json"], {}).get("builder_route_resolution") if channel_id == "builder" else None
+    return {**topic, "source_message_id": message_id, "text": row["text"], "ingress_route_id": row["route_id"],
             "conversation_context": {**topic, "messages": messages},
-            **({"route_resolution": "registry_busy"} if channel_id == "builder" and
-               _json_load(row["meta_json"], {}).get("builder_route_resolution") == "registry_busy" else {}),
+            **({"route_resolution": resolution} if resolution in ("registry_busy", "selected_project_unavailable") else {}),
             **({"discussion_context": discussion} if discussion is not None else {})}
 
 
@@ -5125,7 +5129,8 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
                       CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
                            THEN json_extract(i.payload_json, '$.metadata.decision_context.change_ref') END AS change_ref,
                       CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
-                           THEN json_extract(i.payload_json, '$.metadata.decision_context.prototype_revision') END AS base_revision,
+                           THEN COALESCE(json_extract(i.payload_json, '$.metadata.decision_context.prototype_revision'),
+                                         json_extract(d.payload_json, '$.outcome.base_revision')) END AS base_revision,
                       json_extract(d.payload_json, '$.outcome.receipt_ref') AS receipt_ref,
                       json_extract(d.payload_json, '$.outcome.attempt_id') AS attempt_id,
                       json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code,
@@ -5155,6 +5160,53 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
     return [{key: value for key, value in dict(row).items()
              if isinstance(value, str) and 0 < len(value) <= (1000 if key == "requested_input" else 240)}
             for row in rows if isinstance(row["operation"], str)]
+
+
+def read_latest_topic_semantic_decision(message_id: str, *, conversation_id: str, thread_id: str, webspace_id: str,
+                                        channel_id: str, message_owner: str, decision_owner: str, actor_id: str,
+                                        exact_text: str) -> dict[str, Any] | None:
+    """Observe one last causal choice in an exact, verified participant topic.
+
+    Do not look past a newer choice with a different meaning. A named origin
+    counts only if it is an earlier active user turn in the same topic.
+    Router stamps verified_user_ref from the invocation, after removing an
+    untrusted marker. The message's actor_id is display routing, not that proof.
+    """
+    if not ensure_schema():
+        return None
+    with _sql().connect() as con:  # type: ignore[union-attr]
+        con.row_factory = sqlite3.Row
+        row = con.execute(
+            """SELECT i.payload_json AS interaction, r.payload_json AS response, d.payload_json AS dispatch,
+                      origin.message_id AS origin_message_id, m.created_at AS reply_epoch
+                 FROM conversation_messages m
+                 JOIN conversation_interactions i ON i.conversation_id=m.conversation_id
+                       AND COALESCE(i.thread_id, json_extract(i.payload_json, '$.metadata.thread_id'))=m.thread_id
+                 JOIN conversation_interaction_responses r ON r.interaction_id=i.interaction_id
+                       AND r.actor_id=json_extract(m.meta_json, '$.verified_user_ref')
+                 LEFT JOIN conversation_interaction_dispatches d ON d.response_id=r.response_id
+                 LEFT JOIN conversation_messages origin ON origin.message_id=COALESCE(
+                       json_extract(i.payload_json, '$.metadata.copy_origin_message_id'),
+                       json_extract(i.payload_json, '$.metadata.order_origin_message_id'))
+                       AND origin.conversation_id=m.conversation_id AND origin.thread_id=m.thread_id
+                       AND origin.webspace_id=m.webspace_id AND origin.channel_id=m.channel_id
+                       AND origin.owner=m.owner AND origin.route_id='voice_chat' AND origin.role='user'
+                       AND json_extract(origin.meta_json, '$.verified_user_ref')=r.actor_id
+                       AND origin.redaction_state='active' AND origin.seq<m.seq
+                WHERE m.message_id=? AND m.conversation_id=? AND m.thread_id=? AND m.webspace_id=?
+                  AND m.channel_id=? AND m.owner=? AND json_extract(m.meta_json, '$.verified_user_ref')=?
+                  AND m.text=? AND m.route_id='voice_chat' AND m.role='user' AND m.redaction_state='active'
+                  AND i.owner=? AND json_extract(i.payload_json, '$.metadata.reply_webspace_id')=m.webspace_id
+                  AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+                  AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+                  AND julianday(r.created_at)<=julianday(m.created_at, 'unixepoch')
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1""",
+            (message_id, conversation_id, thread_id, webspace_id, channel_id, message_owner, actor_id, exact_text, decision_owner),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**{key: _json_load(row[key], {}) for key in ('interaction', 'response', 'dispatch')},
+            'origin_message_id': row['origin_message_id'], 'reply_epoch': row['reply_epoch']}
 
 
 def last_confirmed_topic(*, conversation_id: str, webspace_id: str, owner: str,

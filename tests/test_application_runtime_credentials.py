@@ -142,7 +142,8 @@ def test_copied_reference_cannot_resolve_from_another_application(credentials, m
     channel = ApplicationRuntimeChannel(ctx.paths.state_dir(), "another_application")
     channel.select(replace(stable, application_id="another_application"), expected_revision=0)
     monkeypatch.setattr(runtime_configuration, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: channel.read(), get_release=lambda *_: release))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
+        list_selected_runtime_editions=lambda: (channel.read_edition(),), get_release=lambda *_: release))
     target = ApplicationConfigurationStore(ctx.paths.state_dir(), "another_application", "skill:worker")
     target.set_stable(release_digest=DIGEST, schema=SCHEMA, values={"page_size": 10},
                       credentials=original["stable"]["credentials"], expected_revision=0)

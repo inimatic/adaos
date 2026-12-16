@@ -2909,7 +2909,6 @@ class BuilderWorkflowService:
             copy.deepcopy(committed["compiled"].get("locale_dictionaries") or {})
             if committed is not None else {}
         )
-        declared_locales: set[str] = set()
         definitions: list[dict[str, str]] = []
         for resource_id, raw in sorted(
             resources.items(), key=lambda item: str(item[0])
@@ -2945,15 +2944,9 @@ class BuilderWorkflowService:
                 raise BuilderWorkflowError(
                     f"prototype i18n resource {resource_id!s} must be a string dictionary"
                 )
-            if locale in declared_locales:
-                raise BuilderWorkflowError(
-                    f"prototype declares more than one i18n resource for locale {locale}"
-                )
-            declared_locales.add(locale)
-            dictionaries[locale] = {
-                str(key): str(value)
-                for key, value in sorted(loaded.items(), key=lambda item: str(item[0]))
-            }
+            # Like the app renderer, load the locale dictionaries in resource ID
+            # order so the later dictionary can override reused message keys.
+            dictionaries.setdefault(locale, {}).update(loaded)
             definitions.append(
                 {
                     "resource_id": str(resource_id),
@@ -3018,7 +3011,9 @@ class BuilderWorkflowService:
         )
 
         try:
-            resources = PrototypeResourceService()
+            # Review the records of this workflow owner, not the ambient
+            # workspace's resources when this authority is addressed directly.
+            resources = PrototypeResourceService(state_dir=self.state_dir)
             component_ref = f"{_kind(object_type)}:{_project_id(object_id)}"
             owner_ref = resolve_prototype_resource_owner(
                 resources,
@@ -3186,13 +3181,14 @@ class BuilderWorkflowService:
         )
         if not acceptance:
             raise BuilderWorkflowError("Prototype acceptance evidence is required")
-        return admit_prototype_acceptance(
+        resources = self._prototype_resource_evidence(snapshots)
+        accepted = admit_prototype_acceptance(
             acceptance,
             expected_project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             expected_change_id=str(change.get("change_id") or ""),
             expected_revision=revision,
             expected_webui_digest=webui_digest,
-            expected_prototype_resources=self._prototype_resource_evidence(snapshots),
+            expected_prototype_resources=resources,
             expected_automation_requirements=prototype_automation_requirements(webui),
             expected_cbs_intent=prototype_cbs_intent(webui),
             expected_admitted_meaning=self._prototype_acceptance_meaning(
@@ -3200,6 +3196,24 @@ class BuilderWorkflowService:
                 change_id=str(change.get('change_id') or '')
             ).get('meaning_evidence'),
         )
+        if reference := accepted.get("owner_review_ref"):
+            from adaos.services.context_control import ContextControlService
+
+            try:
+                review = ContextControlService(state_dir=self.state_dir).get_artifact(reference)
+            except (ValueError, FileNotFoundError) as exc:
+                raise BuilderWorkflowError("The owner's Prototype review receipt is unavailable") from exc
+            observed = {row["breakpoint"]: row["viewport"] for row in accepted["visual_checks"]}
+            if (not isinstance(review, Mapping)
+                    or review.get("schema") != "adaos.builder.prototype_human_review.v1"
+                    or review.get("decision") != "accepted"
+                    or any(review.get(key) != accepted[key] for key in ("project_ref", "change_id", "webui_digest", "reviewer"))
+                    or _mapping(review.get("preview")).get("revision") != revision
+                    or review.get("resources_digest") != canonical_payload_digest(resources)
+                    or review.get("viewports") != observed
+                    or any(row["evidence_ref"] != reference for row in accepted["visual_checks"])):
+                raise BuilderWorkflowError("The owner's review receipt does not match this Prototype acceptance")
+        return accepted
 
     def _initial_prototype_canvas(self, object_type, object_id):
         from .prototype_stage import is_initial_canvas
@@ -3212,18 +3226,14 @@ class BuilderWorkflowService:
             return False
         return is_initial_canvas(webui)
 
-    def _assess_prototype(
+    def _prototype_assessment_inputs(
         self,
         object_type: str,
         object_id: str,
         current: Mapping[str, Any],
         *,
-        reviewer: Mapping[str, Any],
-        behavior_checks: Sequence[Mapping[str, Any]],
-        visual_checks: Sequence[Mapping[str, Any]],
         domain_packs: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        from .prototype_acceptance import assess_prototype
         change = _normalize_change(current.get("change") or current.get("change_set"))
         if change is None:
             raise BuilderWorkflowError("prototype acceptance requires an active Change")
@@ -3253,15 +3263,12 @@ class BuilderWorkflowService:
         ]
         meaning = self._prototype_acceptance_meaning(
             object_type, object_id, revision=revision, webui_digest=webui_digest, change_id=str(change['change_id']))
-        return assess_prototype(
+        return dict(
             project_ref=f"{_kind(object_type)}:{_project_id(object_id)}",
             change_id=str(change["change_id"]),
             revision=revision,
             webui=webui,
             request=meaning['intent']['statement'] if meaning else self._prototype_acceptance_request(change),
-            reviewer=reviewer,
-            behavior_checks=behavior_checks,
-            visual_checks=visual_checks,
             prototype_records=prototype_records,
             prototype_resources=self._prototype_resource_evidence(snapshots),
             prototype_resource_snapshots=resource_snapshots,
@@ -3273,6 +3280,18 @@ class BuilderWorkflowService:
             ),
             **meaning,
         )
+
+    def _assess_prototype(
+        self, object_type: str, object_id: str, current: Mapping[str, Any], *, reviewer: Mapping[str, Any],
+        behavior_checks: Sequence[Mapping[str, Any]], visual_checks: Sequence[Mapping[str, Any]],
+        domain_packs: Sequence[str] | None = None,
+        owner_review_ref: str | None = None,
+    ) -> dict[str, Any]:
+        from .prototype_acceptance import assess_prototype
+
+        return assess_prototype(**self._prototype_assessment_inputs(object_type, object_id, current, domain_packs=domain_packs),
+                                reviewer=reviewer, behavior_checks=behavior_checks, visual_checks=visual_checks,
+                                owner_review_ref=owner_review_ref)
 
     def stage_prototype_review_evidence(self, object_type, object_id, *, reviewer, behavior_checks, visual_checks,
                                         expected_generation, expected_change_id, expected_revision, expected_webui_digest):
@@ -3323,13 +3342,22 @@ class BuilderWorkflowService:
         acceptance_id: str | None = None, actor: str = "builder.prototype.reviewer",
         expected_generation: int | None = None, domain_packs: Sequence[str] | None = None,
         review_evidence_ref: str | None = None,
+        expected_webui_digest: str | None = None,
+        expected_resources_digest: str | None = None,
+        owner_review_ref: str | None = None,
     ) -> dict[str, Any]:
         """Accept the exact executable prototype and advance its Change gate."""
         from .prototype_acceptance import acceptance_from_assessment
 
         current = self.describe(object_type, object_id)
         assessment = self._assess_prototype(object_type, object_id, current, reviewer=reviewer,
-            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs)
+            behavior_checks=behavior_checks, visual_checks=visual_checks, domain_packs=domain_packs,
+            owner_review_ref=owner_review_ref)
+        if expected_webui_digest is not None and assessment["webui_digest"] != expected_webui_digest:
+            raise BuilderWorkflowError("The prototype content changed before confirmation")
+        if (expected_resources_digest is not None
+                and canonical_payload_digest(assessment["prototype_resources"]) != expected_resources_digest):
+            raise BuilderWorkflowError("The prototype data or translations changed before confirmation")
         if review_evidence_ref:
             from adaos.services.context_control import ContextControlService
 
@@ -3894,7 +3922,7 @@ class BuilderWorkflowService:
                 selected = normalize_portfolio(workflow.get('change_portfolio'), workflow).get(change_id) or {}
             return {'change_id': change_id, 'delivery': copy.deepcopy(selected.get('delivery') or {})}
 
-    def describe(self, object_type: str, object_id: str) -> dict[str, Any]:
+    def describe(self, object_type: str, object_id: str, *, include_inspection: bool = True) -> dict[str, Any]:
         kind = _kind(object_type)
         project_id = _project_id(object_id)
         with _LOCK:
@@ -3924,12 +3952,13 @@ class BuilderWorkflowService:
         projection['capabilities']['can_checkpoint'] = not projection['archived'] and any(
             item.get('command') == 'accept_verification'
             for item in projection['workflow_description'].get('allowed_commands', []))
-        projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
-        projection["process"] = self._process_projection(projection, normalized=True)
-        projection["project_summary"] = self._project_summary(projection)
-        projection["specification"] = specification_projection(
-            projection.get("change") or projection.get("change_set")
-        )
+        if include_inspection:
+            projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
+            projection["process"] = self._process_projection(projection, normalized=True)
+            projection["project_summary"] = self._project_summary(projection)
+            projection["specification"] = specification_projection(
+                projection.get("change") or projection.get("change_set")
+            )
         return projection
 
     def development_summary(self, object_type: str, object_id: str) -> dict[str, Any]:
@@ -9850,7 +9879,7 @@ class BuilderWorkflowService:
         copied: list[str] = []
         components: list[dict[str, Any]] = []
         names = (
-            ("webui.json", "scenario.yaml", "scenario.json")
+            ("webui.json", "scenario.yaml", "scenario.json", "assets/i18n/en.json", "assets/i18n/ru.json")
             if kind == "scenario"
             else ("skill.yaml",)
         )
@@ -9859,7 +9888,13 @@ class BuilderWorkflowService:
                 source = root / name
                 if not source.is_file():
                     continue
-                shutil.copy2(source, temporary / name)
+                if name.startswith("assets/i18n/"):
+                    if (source.is_symlink() or not source.resolve().is_relative_to(root.resolve())
+                            or source.stat().st_size > 1024*1024):
+                        raise BuilderWorkflowError("cannot snapshot an unowned or oversized locale sidecar")
+                target = temporary / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
                 copied.append(name)
             project_token = str(project_ref or "").strip()
             if project_token.startswith("project:"):
@@ -9956,6 +9991,8 @@ class BuilderWorkflowService:
         *,
         source_task_id: str | None = None,
         request_text: str | None = None,
+        source_review_ref: str | None = None,
+        expected_webui_digest: str | None = None,
     ) -> dict[str, Any]:
         kind = _kind(object_type)
         if kind != "scenario":
@@ -9976,6 +10013,19 @@ class BuilderWorkflowService:
             raise BuilderWorkflowError(
                 "cannot snapshot prototype: webui.json has no ui object"
             )
+        review_ref = str(source_review_ref or "").strip()
+        if review_ref or expected_webui_digest is not None:
+            from adaos.services.resources.prototype import prototype_webui_digest
+
+            # This is a working inspection revision, not an accepted Prototype
+            # or a completed Automation. Its caller supplies the verified
+            # source identity and an exact digest of the current presentation.
+            if (
+                source_task_id
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", review_ref)
+                or prototype_webui_digest(webui) != expected_webui_digest
+            ):
+                raise BuilderWorkflowError("Current source review requires its exact WebUI digest and source reference")
         revision_dir = root / "ui_revisions"
         revision_dir.mkdir(parents=True, exist_ok=True)
         numbers = [
@@ -10013,15 +10063,19 @@ class BuilderWorkflowService:
             "scenario_id": _project_id(object_id),
             "request": {
                 "text": str(
-                    request_text or "Derived safe prototype from Automation result"
+                    request_text or (
+                        "Inspect current qualified source" if review_ref
+                        else "Derived safe prototype from Automation result"
+                    )
                 )
             },
             "patch": {
-                "id": f"workflow-return-{revision}",
+                "id": f"source-review-{revision}" if review_ref else f"workflow-return-{revision}",
                 "target": "ui",
-                "operation": "derive_prototype_from_automation",
+                "operation": "capture_current_source_for_review" if review_ref else "derive_prototype_from_automation",
                 "status": "applied",
                 "source_task_id": str(source_task_id or "").strip() or None,
+                **({"source_review_ref": review_ref, "webui_digest": expected_webui_digest} if review_ref else {}),
             },
             "after_webui": copy.deepcopy(dict(webui)),
             "preview_state": {},

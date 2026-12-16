@@ -1256,6 +1256,12 @@ def test_beta_distribution_prepares_exact_provenance_without_promoting_stable(tm
     prepared = service.prepare_candidate(kind="scenario", artifact_id="recipes", artifact_dir=dev,
         change_ids=("publish-beta",), validation_evidence={"status": "passed"})
     candidate_id = prepared.candidate.candidate_id
+    release_digest = prepared.candidate.release_digest
+    assert service.publish_candidate_package(candidate_id, release_digest=release_digest) == release_digest
+    assert remote.get_release("recipes", release_digest) == prepared.plan
+    assert remote.channel_writes == 0
+    assert remote.attestation_binding_writes == 0
+    assert service.candidate_store.load(candidate_id).status == "trial"
     service.decide_candidate(candidate_id, accepted=True)
     service.prepare_candidate_distribution(candidate_id)
     service.prepare_candidate_distribution(candidate_id)

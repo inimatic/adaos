@@ -1,6 +1,8 @@
 # src\adaos\api\tool_bridge.py
 import asyncio
 import copy
+from contextlib import asynccontextmanager
+from dataclasses import replace
 import hashlib
 import json
 import logging
@@ -10,6 +12,7 @@ import os
 import threading
 import time
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from typing import Any, Dict, Literal, Mapping
 from urllib.parse import quote, urlparse
@@ -28,8 +31,8 @@ from adaos.apps.api.invocation_context import (
 )
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
-    InvocationAdmissionError, InvocationContractError, InvocationControl, InvocationEnvelope,
-    InvocationPrincipal, InvocationRequest, RuntimeClosureProviderIdentity, normalize_idempotency_key,
+    ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, InvocationAttempt, InvocationContractError, InvocationControl, InvocationEnvelope,
+    InvocationPrincipal, InvocationRequest, LogicalOperationAddress, RuntimeClosureProviderIdentity, normalize_idempotency_key,
     valid_invocation_context_ref,
 )
 from adaos.domain.personalization_access import ScopeRef
@@ -37,11 +40,13 @@ from adaos.domain.node_identity import node_identities_match, node_identity_toke
 from adaos.services.observe import attach_http_trace_headers
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.applications.invocation_execution import (
-    PreparedInvocation, prepare_component_binding, verify_component_binding,
+    PreparedInvocation, prepare_component_binding, prepare_semantic_operation_contract, verify_component_binding,
 )
+from adaos.services.applications.invocation_execution import workspace_execution_lock as _workspace_runtime_lock
 from adaos.services.eventbus import emit
 from adaos.services.pending_actions import list_pending_actions_async, publish_pending_action_async
 from adaos.services.policy.caller import CallerAccessDenied, current_caller, current_caller_scope
+from adaos.services.policy.invocation import ToolCompatibilityEffect, ToolCompatibilityRoute, record_tool_compatibility
 from adaos.services.runtime_lifecycle import is_accepting_new_work
 from adaos.services.runtime_action_grants import (
     find_runtime_action_grant,
@@ -55,6 +60,7 @@ from adaos.services.skill.tool_contract import (
     declared_tool_permissions as _declared_tool_permissions,
     declared_tool_side_effects as _declared_tool_side_effects,
     side_effects_are_read_only as _declared_side_effects_are_read_only,
+    tool_spec_from_manifest,
 )
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.services.registry.subnet_directory import get_directory
@@ -64,6 +70,7 @@ from adaos.services.yjs.webspace import default_webspace_id
 
 router = APIRouter()
 _log = logging.getLogger("adaos.api.tool_bridge")
+_large_attachment_ingress = threading.Lock()
 _HUB_LOCAL_TOOL_PREFIXES: tuple[str, ...] = (
     "browsers_skill:",
     "infra_access_skill:",
@@ -94,7 +101,14 @@ _DECLARED_SIDE_EFFECT_RISK_CLASS: dict[str, str] = {
 
 
 async def _skill_manager_for_context(ctx: AgentContext) -> SkillManager:
-    registry = await asyncio.to_thread(SqliteSkillRegistry, ctx.sql)
+    sql = ctx.sql
+    registry = getattr(ctx, "_skill_registry", None)
+    if registry is None or registry.sql is not sql:
+        registry = await asyncio.to_thread(SqliteSkillRegistry, sql)
+        if ctx.sql is not sql:
+            raise RuntimeError("Skill registry SQL authority changed during initialization")
+        if isinstance(ctx, AgentContext):
+            ctx._skill_registry = registry
     return SkillManager(
         repo=ctx.skills_repo,
         registry=registry,
@@ -180,8 +194,6 @@ _WORKSPACE_RUNTIME_SYNC_MIN_INTERVAL_S = max(
     0.0,
     float(os.getenv("ADAOS_TOOL_BRIDGE_WORKSPACE_AUTOSYNC_MIN_INTERVAL_S") or "10"),
 )
-_WORKSPACE_RUNTIME_LOCKS_LOCK = threading.RLock()
-_WORKSPACE_RUNTIME_LOCKS: dict[str, threading.RLock] = {}
 _WORKSPACE_RUNTIME_LAST_SYNC_AT: dict[str, float] = {}
 _TOOL_CALL_IDEMPOTENCY_TTL_S = max(
     1.0,
@@ -1503,16 +1515,6 @@ def _should_autosync_workspace_runtime(
     return True
 
 
-def _workspace_runtime_lock(skill_name: str) -> threading.RLock:
-    key = str(skill_name or "").strip()
-    with _WORKSPACE_RUNTIME_LOCKS_LOCK:
-        lock = _WORKSPACE_RUNTIME_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _WORKSPACE_RUNTIME_LOCKS[key] = lock
-        return lock
-
-
 def _workspace_runtime_guard_required(
     ctx: AgentContext,
     skill_name: str,
@@ -2189,6 +2191,36 @@ class ToolCall(BaseModel):
     model_config = {"extra": "ignore"}
 
 
+class LogicalLaunchContext(BaseModel):
+    """Only launch claims and the existing reviewed action approval."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    webspace_id: str = Field(min_length=1, max_length=200)
+    scenario_id: str | None = Field(default=None, min_length=1, max_length=200)
+    projection_generation: str | None = Field(default=None, min_length=1, max_length=200)
+    application_id: str | None = Field(default=None, min_length=1, max_length=200)
+    application_release_digest: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    action_approval: Dict[str, Any] | None = None
+
+
+class LogicalCapabilityCall(BaseModel):
+    """An explicit, versioned logical call; never a compatibility ToolCall."""
+
+    model_config = {"extra": "forbid", "strict": True}
+    schema_id: Literal["adaos.invocation.capability_call.v1"] = Field(alias="schema")
+    group_id: str | None = Field(default=None, min_length=1, max_length=500)
+    capability_ref: str = Field(pattern=r"^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+    operation_id: str = Field(min_length=1, max_length=200, pattern=r"^[a-z][a-z0-9_.-]*$")
+    requirement_ref: str | None = Field(default=None, pattern=r"^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+    invocation_context_ref: str = Field(pattern=r"^ic\.v1\.[A-Za-z0-9_-]{43}$")
+    context: LogicalLaunchContext
+    arguments: Dict[str, Any] | None = None
+    intent: Literal["read", "mutation"] | None = None
+    timeout: float | None = Field(default=None, gt=0, le=3600, allow_inf_nan=False)
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=512)
+
+
 _DEV_ROLE_SIMULATION_SCHEMA = "adaos.dev_role_simulation.v1"
 
 
@@ -2418,7 +2450,7 @@ async def _authorize_application_tool_call(
     ctx: AgentContext,
     skill_name: str,
     public_tool: str,
-    manager: SkillManager,
+    manager: SkillManager | None,
     declared_side_effects: str,
     component_capabilities: tuple[str, ...],
     application_contract: Mapping[str, Any],
@@ -2849,16 +2881,7 @@ async def _authorize_application_tool_call(
         "external_provider_ref": _first_text(payload.get(provider_argument)) if provider_argument else "",
     }
     stage_started = time.perf_counter()
-    decision_key = (
-        str(state_dir),
-        runtime["application_id"],
-        runtime["release_digest"],
-        subject_ref,
-        permission_id,
-        app_capability,
-        json.dumps(actor_chain, sort_keys=True, separators=(",", ":"), default=str),
-        tuple(component_capabilities),
-    )
+
     def evaluate_current_access():
         evaluate = management.access.decide_observed if prepared_invocation is not None else management.access.decide
         return evaluate(
@@ -2883,13 +2906,31 @@ async def _authorize_application_tool_call(
         from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
         from adaos.services.applications.store import ApplicationStoreError
 
+        def evaluate_fresh_access():
+            started = time.perf_counter()
+            receipt = evaluate_current_access()
+            return receipt, (started - submitted) * 1000.0, (time.perf_counter() - started) * 1000.0
+
+        submitted = time.perf_counter()
         try:
-            access_receipt = await asyncio.to_thread(evaluate_current_access)
+            access_receipt, queue_ms, work_ms = await asyncio.to_thread(evaluate_fresh_access)
         except (NavigationProjectionUnavailable, ApplicationStoreError) as exc:
             raise InvocationAdmissionError("authority_invalid", "application_grant_index_unavailable") from exc
+        admission_timings["application_access_queue_ms"] = queue_ms
+        admission_timings["application_access_work_ms"] = work_ms
         decision = access_receipt.decision
     else:
         access_receipt = None
+        decision_key = (
+            str(state_dir),
+            runtime["application_id"],
+            runtime["release_digest"],
+            subject_ref,
+            permission_id,
+            app_capability,
+            json.dumps(actor_chain, sort_keys=True, separators=(",", ":"), default=str),
+            tuple(component_capabilities),
+        )
         decision = await _cached_thread_singleflight(
             cache=_APPLICATION_ACCESS_ASYNC_CACHE,
             inflight=_APPLICATION_ACCESS_ASYNC_INFLIGHT,
@@ -2921,7 +2962,7 @@ async def _authorize_application_tool_call(
         "application_release_version": runtime["release"].project_release.version if component is not None or prepared_invocation is not None else None,
         "runtime_source": runtime_source,
         "runtime_root_ref": runtime_root_ref,
-        "package_digest": prepared_invocation.binding.package_digest if prepared_invocation is not None else (component.digest if component is not None else ""),
+        "package_digest": prepared_invocation.requirement.package_digest if prepared_invocation is not None else (component.digest if component is not None else ""),
         "permission_profile_digest": runtime["permission_profile_digest"],
         "subject_ref": subject_ref,
         "holder_ref": holder_ref,
@@ -2951,11 +2992,13 @@ async def _authorize_application_tool_call(
         ),
     }
     if prepared_invocation is not None:
+        provider = prepared_invocation.requirement.provider.identity
+        is_application = isinstance(provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity))
         verified.update({
-            "provider_kind": prepared_invocation.binding.provider_kind,
-            "provider_application_id": prepared_invocation.binding.provider_application_id,
-            "provider_release_digest": prepared_invocation.binding.provider_release_digest,
-            "provider_runtime_root_ref": prepared_invocation.binding.provider.runtime_root_ref,
+            "provider_kind": "selected_application" if isinstance(provider, ApplicationExecutionIdentity) else provider.kind,
+            "provider_application_id": provider.application_id if is_application else None,
+            "provider_release_digest": provider.release_digest if is_application else None,
+            "provider_runtime_root_ref": provider.runtime_root_ref,
         })
     if decision.grant_id:
         grant = access_receipt.grant if access_receipt is not None else await asyncio.to_thread(
@@ -3003,6 +3046,12 @@ def _apply_application_runtime_headers(
 
 
 async def call_tool(body: ToolCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx)):
+    # Preserve the established physical callable/HTTP body contract.
+    return await _call_tool_in_scope(body, request, response, ctx)
+
+
+async def _call_tool_in_scope(body: ToolCall, request: Request, response: Response, ctx: AgentContext,
+                              *, logical_address: LogicalOperationAddress | None = None):
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.application import clear_application
     from adaos.services.policy.invocation import verified_invocation
@@ -3034,7 +3083,10 @@ async def call_tool(body: ToolCall, request: Request, response: Response, ctx: A
         zone_id=zone_id,
     ):
         try:
-            return await _call_tool_with_identity(body, request, response, ctx)
+            return await _call_tool_with_identity(
+                body, request, response, ctx,
+                **({"logical_address": logical_address} if logical_address is not None else {}),
+            )
         finally:
             clear_application()
 
@@ -3047,6 +3099,33 @@ async def _http_call_tool(body: ToolCall, request: Request, response: Response, 
     # binary egress callers. HTTP alone needs fully rendered response bytes;
     # returning those bytes avoids FastAPI's recursive owner-loop encoder.
     result = await call_tool(body, request, response, ctx)
+    if isinstance(result, Response):
+        return result
+    return await materialize_json_response(
+        result, status_code=response.status_code or 200, raw_headers=list(response.raw_headers),
+    )
+
+
+@router.post("/tools/invoke-capability", dependencies=[Depends(require_tool_caller)], name="invoke_capability")
+async def _http_invoke_capability(
+    body: LogicalCapabilityCall, request: Request, response: Response, ctx: AgentContext = Depends(get_ctx),
+):
+    from adaos.apps.api.response_work import materialize_json_response
+
+    try:
+        address = LogicalOperationAddress(
+            body.group_id, body.capability_ref, body.operation_id, body.requirement_ref,
+        )
+    except InvocationContractError as exc:
+        raise invocation_failure_http(InvocationAdmissionError("authority_invalid", "logical_address_invalid")) from exc
+    # The physical operation is selected only from the verified current
+    # Application's immutable CBS admission, never from this request.
+    transport = ToolCall(
+        tool="logical:unresolved", arguments=body.arguments, context=body.context.model_dump(exclude_none=True),
+        invocation_context_ref=body.invocation_context_ref, intent=body.intent, timeout=body.timeout,
+        idempotency_key=body.idempotency_key, request_id=body.request_id,
+    )
+    result = await _call_tool_in_scope(transport, request, response, ctx, logical_address=address)
     if isinstance(result, Response):
         return result
     return await materialize_json_response(
@@ -3102,6 +3181,96 @@ async def _read_tool_attachment_body(request: Request) -> bytes:
     return bytes(content)
 
 
+def _development_attachment_stage(ctx, manager, skill: str, tool: str, size: int) -> Path | None:
+    from adaos.services.skill.data_paths import resolve_skill_data_root
+
+    try:
+        status = manager.dev_runtime_status(skill)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    manifest_path = Path(str(status.get("resolved_manifest") or ""))
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    spec = tool_spec_from_manifest(manifest, tool)
+    size_field = (spec.get("schema") or {}).get("input", {}).get("properties", {}).get("size_bytes", {})
+    maximum = size_field.get("maximum")
+    if type(maximum) is not int or size > maximum or "storage.blob" not in (spec.get("permissions") or []):
+        return None
+    source = Path(str(manifest.get("source") or "")).resolve()
+    if not source.is_dir():
+        return None
+    data = resolve_skill_data_root(getattr(manager, "ctx", ctx), SimpleNamespace(name=skill, path=source)).resolve()
+    stage = data / "attachment_ingress"
+    return stage if stage.resolve() == stage else None
+
+
+@asynccontextmanager
+async def _admit_tool_attachment(request, ctx, skill, tool, webspace, filename, field_id):
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.storage.upload_context import (
+        MAX_STREAMED_TOOL_ATTACHMENT_BYTES, MAX_TOOL_ATTACHMENT_BYTES, StagedToolUpload,
+        VerifiedToolUpload, attachment_field_id, attachment_filename,
+    )
+
+    try:
+        filename = attachment_filename(filename)
+        field_id = attachment_field_id(field_id)
+        length = int(request.headers.get("content-length") or "0")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    media_type = str(request.headers.get("content-type") or "application/octet-stream")
+    if length <= MAX_TOOL_ATTACHMENT_BYTES:
+        try:
+            upload = VerifiedToolUpload(filename, field_id, media_type, await _read_tool_attachment_body(request))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        yield upload
+        return
+    if length > MAX_STREAMED_TOOL_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="attachment exceeds 3 GB")
+
+    state = request.state
+    if not getattr(state, "adaos_owner_node_credential", False):
+        principal = getattr(state, "adaos_desktop_principal", None)
+        if principal is None:
+            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+        policy = DesktopAccessService()
+        subject, _ = await asyncio.to_thread(policy.invocation_subject, principal)
+        if subject != policy.access.owner:
+            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+    if not webspace or not await asyncio.to_thread(_webspace_uses_dev_runtime, {"webspace_id": webspace}):
+        raise HTTPException(status_code=413, detail="attachment exceeds 64 MiB")
+    manager = await _skill_manager_for_context(ctx)
+    stage = await asyncio.to_thread(_development_attachment_stage, ctx, manager, skill, tool, length)
+    if stage is None:
+        raise HTTPException(status_code=413, detail="attachment exceeds the development tool's declared limit")
+    if not _large_attachment_ingress.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="another large attachment is being received", headers={"Retry-After": "3"})
+    partial = stage / f"{uuid4().hex}.part"
+    try:
+        stage.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(stage).free < length + 8 * 1024**3:
+            raise HTTPException(status_code=507, detail="insufficient node storage for attachment")
+        digest = hashlib.sha256()
+        received = 0
+        async with await anyio.open_file(partial, "xb") as stream:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > length:
+                    raise HTTPException(status_code=413, detail="attachment exceeds content length")
+                digest.update(chunk)
+                await stream.write(chunk)
+        if received != length:
+            raise HTTPException(status_code=400, detail="attachment does not match content length")
+        yield VerifiedToolUpload(filename, field_id, media_type, StagedToolUpload(partial, received, f"sha256:{digest.hexdigest()}"))
+    finally:
+        try:
+            partial.unlink(missing_ok=True)
+        finally:
+            _large_attachment_ingress.release()
+
+
 def _attachment_invocation_webspace(request: Request, query_webspace: str) -> str:
     if request.headers.get(CONTEXT_HEADER) is None:
         return query_webspace
@@ -3133,7 +3302,7 @@ async def upload_tool_attachment(
     from adaos.services.policy.application import clear_application
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.invocation import verified_invocation
-    from adaos.services.storage.upload_context import VerifiedToolUpload, verified_tool_upload
+    from adaos.services.storage.upload_context import verified_tool_upload
 
     webspace_id = _attachment_invocation_webspace(request, webspace_id)
     skill = str(skill_name or "").strip()
@@ -3141,38 +3310,28 @@ async def upload_tool_attachment(
     read = str(read_tool or "").strip()
     if not skill or not upload or not read or any(":" in item for item in (skill, upload, read)):
         raise HTTPException(status_code=400, detail="invalid attachment tool identity")
-    try:
-        admitted = VerifiedToolUpload(
-            filename=filename,
-            field_id=field_id,
-            media_type=str(request.headers.get("content-type") or "application/octet-stream"),
-            content=await _read_tool_attachment_body(request),
+    async with _admit_tool_attachment(request, ctx, skill, upload, webspace_id, filename, field_id) as admitted:
+        arguments = {**admitted.metadata(), "webspace_id": webspace_id}
+        body = ToolCall(
+            tool=f"{skill}:{upload}",
+            arguments=arguments,
+            context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
+            intent="mutation",
+            dev=dev,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        state = getattr(request, "state", None)
+        actor = getattr(state, "adaos_verified_caller", None)
+        scope = getattr(state, "adaos_verified_caller_scope", None)
+        with verified_caller(actor, scope), verified_invocation(
+            request_id=body.request_id,
+            idempotency_key=_tool_call_idempotency_key(body, request) or None,
+            webspace_id=_resolve_tool_webspace_id(arguments, context=body.context),
+        ), verified_tool_upload(admitted):
+            try:
+                envelope = await _call_tool_with_identity(body, request, response, ctx)
+            finally:
+                clear_application()
 
-    arguments = {**admitted.metadata(), "webspace_id": webspace_id}
-    body = ToolCall(
-        tool=f"{skill}:{upload}",
-        arguments=arguments,
-        context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
-        intent="mutation",
-        dev=dev,
-    )
-    state = getattr(request, "state", None)
-    actor = getattr(state, "adaos_verified_caller", None)
-    scope = getattr(state, "adaos_verified_caller_scope", None)
-    with verified_caller(actor, scope), verified_invocation(
-        request_id=body.request_id,
-        idempotency_key=_tool_call_idempotency_key(body, request) or None,
-        webspace_id=_resolve_tool_webspace_id(
-            body.arguments or {}, context=body.context
-        ),
-    ), verified_tool_upload(admitted):
-        try:
-            envelope = await _call_tool_with_identity(body, request, response, ctx)
-        finally:
-            clear_application()
     receipt = _tool_attachment_result(envelope)
     if (
         receipt.get("digest") != admitted.digest
@@ -3696,10 +3855,10 @@ def _requested_invocation_context_ref(body: ToolCall, request: Request) -> str |
 
 async def _call_tool_from_launch(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext, ref: str,
+    *, logical_address: LogicalOperationAddress | None = None,
 ):
     """Resolve one explicit Core launch before entering the common action gate."""
-    from adaos.services.applications.runtime_selection import selected_trial_exact
-    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
+    from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 
     started_at = time.perf_counter()
@@ -3727,21 +3886,25 @@ async def _call_tool_from_launch(
         raise InvocationAdmissionError("binding_unavailable", "tool_identity_invalid")
     if not valid_invocation_context_ref(ref):
         raise InvocationAdmissionError("context_missing", "launch_reference_invalid")
-    from adaos.services.workspaces.index import get_workspace_kind
-    try:
-        workspace_kind = await asyncio.to_thread(get_workspace_kind, webspace)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise InvocationAdmissionError("authority_invalid", "workspace_authority_unavailable") from exc
-    if not workspace_kind or str(workspace_kind).lower() == "dev":
-        raise InvocationAdmissionError("authority_invalid", "launch_cannot_execute_dev")
+    if logical_address is not None and any(
+        key in source for source in (arguments, meta)
+        for key in ("node_id", "target_node_id", "node_target_id", "controller_endpoint_id", "controller_surface_instance_id",
+                    "controller_device_ref", "controller_playback_target_id")
+    ):
+        raise InvocationAdmissionError("authority_invalid", "logical_physical_route_override")
+    selection_timings = {"request_started_at": started_at}
+    worker_queued_at = time.perf_counter()
 
     def resolve_authority():
-        principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace)
+        principal_started_at = time.perf_counter()
+        selection_timings["selection_worker_queue_ms"] = (principal_started_at - worker_queued_at) * 1000.0
+        principal, _desktop = verified_browser_invocation_principal(request, ctx, webspace, production_workspace=True)
+        launch_started_at = time.perf_counter()
+        selection_timings["selection_desktop_principal_ms"] = (launch_started_at - principal_started_at) * 1000.0
         # Authenticate the caller before canonicalizing attacker-controlled
         # tool arguments. The byte limit bounds this work; it is not an
         # authorization check and must not run on the unauthenticated path.
-        normalized = InvocationRequest.bind(
-            arguments=arguments, operation_ref=f"tool:{skill}:{public_tool}",
+        claims = dict(
             invocation_context_ref=ref, webspace_id=webspace, scenario_id=context.get("scenario_id"),
             projection_generation=context.get("projection_generation"),
             application_id=context.get("application_id"),
@@ -3751,41 +3914,101 @@ async def _call_tool_from_launch(
             intent=body.intent, deadline_at=deadline_at,
         )
         service = invocation_context_service(ctx)
-        launch, selected = service.resolve(
-            normalized.invocation_context_ref, principal, webspace_id=normalized.webspace_id,
-            claimed_scenario_id=normalized.scenario_id,
-            claimed_generation=normalized.projection_generation,
-            claimed_application_id=normalized.application_id,
-            claimed_release_digest=normalized.application_release_digest,
-        )
-        requirement = service.authority.component(
-            selected, f"skill:{skill}", workspace_root=Path(ctx.paths.workspace_dir()),
-        )
-        return principal, normalized, launch, selected, requirement
+        resolved_skill, resolved_tool, logical_binding = skill, public_tool, None
+        if logical_address is None:
+            normalized = InvocationRequest.bind(
+                arguments=arguments, operation_ref=f"tool:{skill}:{public_tool}", **claims,
+            )
+            launch, selected = service.resolve(
+                normalized.invocation_context_ref, principal, webspace_id=normalized.webspace_id,
+                claimed_scenario_id=normalized.scenario_id,
+                claimed_generation=normalized.projection_generation,
+                claimed_application_id=normalized.application_id,
+                claimed_release_digest=normalized.application_release_digest,
+            )
+        else:
+            from adaos.services.applications.logical_invocation import prepare_logical_operation
 
-    principal, normalized_request, launch, selected, requirement = await asyncio.to_thread(resolve_authority)
+            # The strict logical request carries only bounded launch claims.
+            # Resolve that actual caller before consulting semantic delivery.
+            launch, selected = service.resolve(
+                ref, principal, webspace_id=webspace, claimed_scenario_id=claims["scenario_id"],
+                claimed_generation=claims["projection_generation"],
+                claimed_application_id=claims["application_id"],
+                claimed_release_digest=claims["application_release_digest"],
+            )
+            logical_binding = prepare_logical_operation(ctx, selected.identity, logical_address)
+            resolved_skill = logical_binding.package.artifact_id
+            resolved_tool = logical_binding.operation_tool
+            normalized = InvocationRequest.bind(
+                arguments=arguments, operation_ref=f"tool:{resolved_skill}:{resolved_tool}", **claims,
+            )
+        component_started_at = time.perf_counter()
+        selection_timings["selection_launch_ms"] = (component_started_at - launch_started_at) * 1000.0
+        requirement = service.authority.component(
+            selected, f"skill:{resolved_skill}", workspace_root=Path(ctx.paths.workspace_dir()),
+        )
+        selection_timings["selection_component_ms"] = (time.perf_counter() - component_started_at) * 1000.0
+        if logical_binding is not None and requirement.package != logical_binding.package:
+            raise InvocationAdmissionError("binding_mismatch", "logical_release_component_changed")
+        return principal, normalized, launch, selected, requirement, resolved_skill, resolved_tool, logical_binding
+
+    (principal, normalized_request, launch, selected, requirement,
+     skill, public_tool, logical_binding) = await asyncio.to_thread(resolve_authority)
     provider = requirement.provider.identity
     trial_runtime = None
+    manager, binding = None, None
+    semantic_first = (
+        logical_binding is not None and logical_binding.operation_policy is not None
+        and provider.runtime_root_ref == "workspace"
+    )
     try:
-        if provider.runtime_root_ref != "workspace":
+        runtime_started_at = time.perf_counter()
+        if semantic_first:
+            # A real current launch and exact closure already bind this
+            # immutable effect declaration. A local slot is not required
+            # to evaluate the caller, nor is the declaration a slot grant.
+            contract = await asyncio.to_thread(
+                prepare_semantic_operation_contract, requirement, public_tool, logical_binding,
+            )
+        elif provider.runtime_root_ref != "workspace":
+            if isinstance(provider, ApplicationEditionExecutionIdentity):
+                # The current cross-Application dependency profile admits
+                # only exact Workspace editions. Trials use their own
+                # committed closure; never invent a provider placement.
+                raise InvocationAdmissionError("binding_unavailable", "logical_trial_provider_not_admitted")
             if isinstance(provider, RuntimeClosureProviderIdentity):
-                from adaos.services.applications.trial_runtime import NativeTrialRuntime
-
-                trial_runtime = await asyncio.to_thread(
-                    NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"),
-                    provider.consumer_release_digest,
-                )
+                application_id, release_digest = provider.consumer_application_id, provider.consumer_release_digest
             else:
-                trial_runtime = await asyncio.to_thread(
-                    selected_trial_exact, ctx, provider.webspace_id, provider.application_id,
-                    provider.release_digest, "skill", skill, True, fresh=True,
+                application_id, release_digest = provider.application_id, provider.release_digest
+            # The current launch has already proved selection and component
+            # ownership. Resolve the immutable executor from that observation.
+            # The executing worker rechecks authority under its own lease.
+            def resolve_trial():
+                started = time.perf_counter()
+                selection_timings["selection_trial_worker_queue_ms"] = (started - runtime_started_at) * 1000.0
+                runtime = NativeTrialRuntime.resolve(
+                    ctx, provider.runtime_root_ref.removeprefix("trial:"), release_digest, application_id=application_id,
                 )
-            if trial_runtime is None or trial_runtime.component("skill", skill) != requirement.package:
+                selection_timings["selection_trial_resolution_ms"] = (time.perf_counter() - started) * 1000.0
+                return runtime
+
+            trial_runtime = await asyncio.to_thread(resolve_trial)
+            if trial_runtime.component("skill", skill) != requirement.package:
                 raise InvocationAdmissionError("binding_mismatch", "selected_provider_changed")
+            manager_started_at = time.perf_counter()
             manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
+            selection_timings["selection_trial_manager_ms"] = (time.perf_counter() - manager_started_at) * 1000.0
         else:
             manager = await _skill_manager_for_context(ctx)
-        binding, contract = await asyncio.to_thread(prepare_component_binding, manager, requirement, public_tool)
+        binding_started_at = time.perf_counter()
+        selection_timings["selection_runtime_ms"] = (binding_started_at - runtime_started_at) * 1000.0
+        if not semantic_first:
+            binding, contract = await asyncio.to_thread(
+                prepare_component_binding, manager, requirement, public_tool,
+                **({"logical_binding": logical_binding} if logical_binding is not None else {}),
+            )
+            selection_timings["selection_prepare_binding_ms"] = (time.perf_counter() - binding_started_at) * 1000.0
     except InvocationAdmissionError:
         raise
     except (TrialRuntimeUnavailable, FileNotFoundError, RuntimeChannelConflict) as exc:
@@ -3816,26 +4039,32 @@ async def _call_tool_from_launch(
             }
         }
     body = body.model_copy(update={
-        "context": context, "arguments": arguments, "invocation_context_ref": ref,
+        "tool": f"{skill}:{public_tool}", "context": context, "arguments": arguments, "invocation_context_ref": ref,
     })
     prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
-                                  deadline_at, normalized_request)
+                                  deadline_at, normalized_request, logical_address, logical_binding)
+    selection_timings["runtime_selection_ms"] = (time.perf_counter() - started_at) * 1000.0
     return await _call_tool_impl(
         body, request, response, ctx, trial_runtime=trial_runtime, resolved_manager=manager,
         implicit_dev_webspace=False, prepared_invocation=prepared,
-        outer_timings={"request_started_at": started_at,
-                       "runtime_selection_ms": (time.perf_counter() - started_at) * 1000.0},
+        outer_timings=selection_timings,
     )
 
 
-async def _call_tool_with_identity(body: ToolCall, request: Request, response: Response, ctx: AgentContext):
+async def _call_tool_with_identity(body: ToolCall, request: Request, response: Response, ctx: AgentContext,
+                                   *, logical_address: LogicalOperationAddress | None = None):
     from adaos.apps.api.response_work import run_response_work
     try:
         ref = _requested_invocation_context_ref(body, request)
         if ref is not None:
             # Explicit context never falls through to the compatibility owner
             # heuristics or the pre-policy transport result cache below.
-            return await _call_tool_from_launch(body, request, response, ctx, ref)
+            return await _call_tool_from_launch(
+                body, request, response, ctx, ref,
+                **({"logical_address": logical_address} if logical_address is not None else {}),
+            )
+        if logical_address is not None:
+            raise InvocationAdmissionError("context_missing", "logical_launch_reference_required")
     except InvocationAdmissionError as exc:
         raise invocation_failure_http(exc) from exc
     except InvocationContractError as exc:
@@ -3881,6 +4110,12 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             routing,
         )
         body = _admit_dev_role_simulation(body, dev_webspace=dev_webspace)
+    compatibility_route: ToolCompatibilityRoute = "ambient"
+    if body.dev or implicit_dev_webspace:
+        compatibility_route = "development"
+    elif has_exact_application_authority:
+        compatibility_route = "application_claims"
+    record_tool_compatibility(compatibility_route, "entered")
     stage_started = time.perf_counter()
     try:
         # A DEV webspace is authoritative for its preview rail. Selecting a
@@ -3985,14 +4220,17 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
     mode, key, entry = (("continuation", "", None) if is_replay() else
                         await run_response_work(_tool_call_idempotency_begin, body, request))
     if mode == "cached" and entry is not None:
+        record_tool_compatibility(compatibility_route, "transport_replay")
         return await run_response_work(_tool_call_idempotency_replay, entry, response)
     if mode == "wait" and entry is not None:
+        record_tool_compatibility(compatibility_route, "transport_wait")
         return await _tool_call_idempotency_wait(entry, response)
     if mode != "owner" or entry is None:
         impl_options = {
             "trial_runtime": trial_runtime,
             "outer_timings": outer_timings,
             "implicit_dev_webspace": implicit_dev_webspace,
+            "compatibility_route": compatibility_route,
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
@@ -4008,6 +4246,7 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             "trial_runtime": trial_runtime,
             "outer_timings": outer_timings,
             "implicit_dev_webspace": implicit_dev_webspace,
+            "compatibility_route": compatibility_route,
         }
         if resolved_manager is not None:
             impl_options["resolved_manager"] = resolved_manager
@@ -4049,9 +4288,14 @@ def _reject_unavailable_trial_execution(body: ToolCall, ctx: AgentContext) -> No
     from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 
     state_dir = Path(ctx.paths.state_dir())
-    activation = TrialActivationStore(state_dir / "artifact_pipeline/trial-activations").find_for_target(
-        scenario_id=str(target.get("object_id") or ""),
-        revision=target.get("candidate_id") or target.get("revision"))
+    scenario = str(target.get("scenario_id") or target.get("object_id") or "").strip()
+    candidate = str(target.get("candidate_id") or "").strip()
+    selector = {"candidate_id": candidate} if candidate else {"revision": target.get("revision")}
+    activation = None
+    if scenario:
+        activation = TrialActivationStore(state_dir / "artifact_pipeline/trial-activations").find_for_target(
+            scenario_id=scenario, **selector,
+        )
     skill = body.tool.partition(":")[0]
     if activation and not any(item.get("kind") == "skill" and item.get("artifact_id") == skill
                               for item in activation.get("package_refs", [])):
@@ -4189,6 +4433,8 @@ def _exact_idempotency_fingerprint(envelope: InvocationEnvelope, payload: Mappin
         "schema": "adaos.invocation.idempotency.v1",
         "actor": intent_actor(envelope.principal), "subject": envelope.principal.subject.ref(),
         "authority": authority, "binding": private["binding"], "input": semantic,
+        # Logical operation identity is not its transient physical route.
+        **({"logical_target": envelope.logical_target.projection()} if envelope.logical_target is not None else {}),
     })
 
 
@@ -4240,10 +4486,12 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
         return result
     if attempt.outcome == "completed":
         failure = InvocationAdmissionError("result_unavailable", "completed_result_not_retained")
-    elif attempt.accepted_at is not None:
-        failure = InvocationAdmissionError("outcome_unknown", observation.failure_reason or "accepted_invocation_result_pending")
+    elif attempt.outcome == "failed":
+        failure = InvocationAdmissionError(attempt.failure_code, observation.failure_reason or "invocation_failed")
     elif attempt.outcome == "cancelled":
         failure = InvocationAdmissionError("cancelled", observation.failure_reason or "invocation_cancelled_before_acceptance")
+    elif attempt.outcome == "outcome_unknown" or attempt.accepted_at is not None:
+        failure = InvocationAdmissionError("outcome_unknown", observation.failure_reason or "accepted_invocation_result_pending")
     else:
         failure = InvocationAdmissionError("binding_unavailable", observation.failure_reason or "invocation_reservation_pending")
     error = invocation_failure_http(failure)
@@ -4254,7 +4502,7 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
     raise error
 
 
-async def _execute_exact_local_invocation(
+async def _execute_exact_invocation(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext,
     manager: Any, prepared: PreparedInvocation, *,
     payload: dict[str, Any], action_risk: Mapping[str, Any],
@@ -4263,7 +4511,11 @@ async def _execute_exact_local_invocation(
 ):
     from adaos.services.agent_context import use_ctx
     from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
-    from adaos.services.applications.invocation_execution import verify_current_invocation_access
+    from adaos.services.applications.invocation_execution import (
+        validate_logical_output, validate_operation_input, verify_current_invocation_access,
+    )
+    from adaos.services.applications.member_execution import dispatch_member_execution, prepare_member_executor
+    from adaos.services.applications.member_invocation import MemberExecutionRequest, verify_member_invocation_origin
     from adaos.services.applications.runtime_selection import application_execution
     from adaos.services.invocation_journal import InvocationJournal, invocation_responses
     from adaos.apps.api.response_work import run_response_work
@@ -4291,6 +4543,56 @@ async def _execute_exact_local_invocation(
         raise InvocationAdmissionError("authority_invalid", "mutation_idempotency_required")
     approval = _mapping(action_risk.get("approval"))
     approval_ref = _first_text(decision.get("approval_id"), approval.get("pending_action_id")) or None
+    skill, _, public_tool = body.tool.partition(":")
+    binding = prepared.binding
+    executor_binding_ms = 0.0
+    logical_target = None
+    member_executor = None
+    if prepared.logical_address is not None:
+        from adaos.services.applications.logical_invocation import observe_logical_execution_target
+
+        if prepared.logical_binding is None:
+            raise InvocationAdmissionError("authority_invalid", "logical_operation_witness_missing")
+        if binding is None:
+            # Same input policy as the real local slot. An invalid request
+            # cannot learn placement or create even a pre-acceptance attempt.
+            await run_response_work(
+                validate_operation_input, prepared.logical_binding.operation_contract["input_schema"], payload,
+            )
+        # Placement follows the original Application and action admission.
+        logical_target, route = await anyio.to_thread.run_sync(lambda: observe_logical_execution_target(
+            ctx, prepared.launch.application, prepared.logical_address,
+            binding if binding is not None else prepared.logical_binding,
+            expected_binding_digest=prepared.logical_binding.binding_digest,
+        ))
+        if route.selected is not None and route.selected.transport == "member":
+            if binding is not None:
+                await run_response_work(
+                    validate_operation_input, prepared.logical_binding.operation_contract["input_schema"], payload,
+                )
+            phase_started = time.perf_counter()
+            member_executor = await anyio.to_thread.run_sync(prepare_member_executor, ctx, prepared, route)
+            binding = member_executor.binding
+            executor_binding_ms = (time.perf_counter() - phase_started) * 1000.0
+        elif binding is None:
+            if prepared.deadline_at is not None and time.time() >= prepared.deadline_at:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
+            phase_started = time.perf_counter()
+            try:
+                manager = await _skill_manager_for_context(ctx)
+                binding, _ = await asyncio.to_thread(
+                    prepare_component_binding, manager, prepared.requirement, public_tool,
+                    logical_binding=prepared.logical_binding,
+                )
+            except FileNotFoundError as exc:
+                raise InvocationAdmissionError("binding_unavailable", "selected_executor_unavailable") from exc
+            if binding.contract_digest != canonical_payload_digest(prepared.contract):
+                raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
+            executor_binding_ms = (time.perf_counter() - phase_started) * 1000.0
+    if binding is None or (manager is None and member_executor is None):
+        raise InvocationAdmissionError("authority_invalid", "local_executor_witness_missing")
+    if member_executor is not None:
+        _reject_obsolete_projection_read(body, mutating=mutating)
     now = time.time()
     if prepared.deadline_at is not None and now >= prepared.deadline_at:
         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
@@ -4309,25 +4611,33 @@ async def _execute_exact_local_invocation(
         permission_id=str(decision["permission_id"]),
         app_capability=str(decision["app_capability"]),
         decision_digest=decision_digest,
-        grant_ref=str(decision["grant_id"]), approval_ref=approval_ref, binding=prepared.binding,
+        grant_ref=str(decision["grant_id"]), approval_ref=approval_ref, binding=binding,
         input_digest=input_digest, effect=effect,
         control=InvocationControl(
             prepared.request.request_id or "req:" + uuid4().hex, key, prepared.deadline_at,
         ),
         admitted_by="node:" + (node_identity_token(getattr(getattr(ctx, "config", None), "node_id", "")) or "local"),
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),
+        logical_target=logical_target,
     )
-    skill, _, public_tool = body.tool.partition(":")
     fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
     journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
-    durable = journal if mutating else None
-    attempt = LocalInvocationAttempt(envelope, journal=durable)
+    durable = journal if mutating or member_executor is not None or (logical_target is not None and key) else None
+    attempt = LocalInvocationAttempt(envelope, journal=durable) if member_executor is None else None
+    reserved_attempt = attempt.snapshot() if attempt is not None else InvocationAttempt(
+        attempt_id="attempt:" + uuid4().hex, invocation_id=envelope.invocation_id,
+        ordinal=1, node_ref=envelope.executor_node_ref,
+        runtime_root_ref=envelope.binding.provider.runtime_root_ref, started_at=time.time(),
+    )
 
     def remaining() -> float | None:
         deadline = envelope.control.deadline_at
         return None if deadline is None else deadline - time.time()
 
     def fence_replay():
+        if member_executor is not None:
+            verify_member_invocation_origin(ctx, envelope)
+            return
         with use_ctx(manager.ctx), application_execution(manager.ctx, skill):
             verify_component_binding(manager, envelope.binding)
             verify_current_invocation_access(manager.ctx, envelope)
@@ -4340,8 +4650,19 @@ async def _execute_exact_local_invocation(
             _tool_call_idempotency_cleanup(time.time())
             if (principal.actor.ref(), envelope.effective_scope.ref(), key) in _TOOL_CALL_IDEMPOTENCY_CACHE:
                 raise InvocationAdmissionError("idempotency_conflict", "ephemeral_intent_already_exists")
+
+        def fingerprint_on_previous_executor(original: InvocationEnvelope) -> str:
+            # Leave the current actor, release and operation contract in the
+            # fingerprint. A recorded result can survive a new physical slot.
+            previous_slot = replace(binding, runtime_slot_ref=original.binding.runtime_slot_ref,
+                                    resolved_manifest_digest=original.binding.resolved_manifest_digest)
+            return _exact_idempotency_fingerprint(replace(envelope, binding=previous_slot), payload)
+
         def reserve():
-            reservation = durable.reserve(envelope, attempt.snapshot(), fingerprint)
+            reservation = durable.reserve(
+                envelope, reserved_attempt, fingerprint,
+                fingerprint_on_previous_executor=fingerprint_on_previous_executor if logical_target is not None else None,
+            )
             if reservation.owner:
                 invocation_responses.active(durable, envelope.invocation_id, True)
             return reservation
@@ -4354,7 +4675,8 @@ async def _execute_exact_local_invocation(
                 await anyio.to_thread.run_sync(fence_replay)
             if idempotency_key:
                 response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
-            _remember_exact_execution(request, response, envelope, manager, result)
+            same_local_executor = member_executor is None and reservation.observation.attempt.node_ref == envelope.executor_node_ref
+            _remember_exact_execution(request, response, envelope, manager if same_local_executor else None, result)
             return result
     else:
         if key and await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
@@ -4379,7 +4701,33 @@ async def _execute_exact_local_invocation(
 
     dispatch_started = time.perf_counter()
 
-    def run_local():
+    if member_executor is not None:
+        dispatch = MemberExecutionRequest(envelope, reserved_attempt.attempt_id, payload, mutating)
+        try:
+            with admitted_invocation(envelope):
+                report, value, failure = await anyio.to_thread.run_sync(lambda: dispatch_member_execution(
+                    ctx, member_executor, dispatch, journal,
+                    validate_result=lambda result: validate_logical_output(prepared.logical_binding, result),
+                ))
+                if failure is not None:
+                    error = invocation_failure_http(failure)
+                    error.detail = {**error.detail, "invocation_id": envelope.invocation_id, "attempt": report.projection()}
+                    if idempotency_key:
+                        error.headers = {"X-AdaOS-Idempotency-Key": idempotency_key}
+                    raise error
+                await anyio.to_thread.run_sync(fence_replay)
+            _reject_obsolete_projection_read(body, mutating=mutating)
+            result = {"ok": True, "result": value, "trace_id": trace,
+                      "invocation": envelope.projection(), "attempt": report.projection()}
+            with anyio.CancelScope(shield=True):
+                await run_response_work(invocation_responses.put, journal, envelope.invocation_id, result)
+            _remember_exact_execution(request, response, envelope, None, result)
+            response.headers["Server-Timing"] = f"member_dispatch;dur={(time.perf_counter()-dispatch_started)*1000.0:.3f}"
+            return result
+        finally:
+            invocation_responses.active(journal, envelope.invocation_id, False)
+
+    def run_local(on_read_execution_deadline=None):
         admitted_body = body.model_copy(update={"arguments": payload, "invocation_context_ref": None})
         _reject_obsolete_projection_read(body, mutating=mutating)
         budget = remaining()
@@ -4394,17 +4742,52 @@ async def _execute_exact_local_invocation(
                     if budget is not None and budget <= 0:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
                     return manager.run_tool(skill, public_tool, payload, timeout=budget)
-            return manager.run_tool(skill, public_tool, payload, timeout=budget)
+            return manager.run_tool(
+                skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
+            )
 
     try:
         with admitted_invocation(envelope, attempt=attempt):
-            result_value = await anyio.to_thread.run_sync(run_local)
+            budget = remaining()
+            if budget is not None and budget <= 0:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+            if mutating:
+                result_value = await anyio.to_thread.run_sync(run_local)
+            else:
+                # Bound the read waiter separately so the dispatch worker can
+                # run the handler and keep its capacity slot until it exits.
+                loop = asyncio.get_running_loop()
+                read_timeout = asyncio.timeout(budget)
+                waiting_for_read = True
+
+                def shorten_read_deadline(deadline_at: float) -> None:
+                    current_deadline = read_timeout.when()
+                    if waiting_for_read and not read_timeout.expired() and (
+                        current_deadline is None or deadline_at < current_deadline
+                    ):
+                        read_timeout.reschedule(deadline_at)
+
+                def on_read_execution_deadline(deadline_at: float) -> None:
+                    loop_deadline = loop.time() + (deadline_at - time.monotonic())
+                    loop.call_soon_threadsafe(shorten_read_deadline, loop_deadline)
+
+                async with read_timeout:
+                    worker = asyncio.create_task(anyio.to_thread.run_sync(run_local, on_read_execution_deadline))
+                    try:
+                        result_value = await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        worker.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+                        raise
+                    finally:
+                        waiting_for_read = False
         if not attempt.accepted():
             raise InvocationAdmissionError("authority_invalid", "attempt_acceptance_missing")
         _reject_obsolete_projection_read(body, mutating=mutating)
         def normalize_result(value):
             from fastapi.encoders import jsonable_encoder
             plain = jsonable_encoder(value)
+            if prepared.logical_binding is not None:
+                validate_logical_output(prepared.logical_binding, plain)
             return plain, canonical_payload_digest({"result": plain})
 
         result_value, result_digest = await run_response_work(normalize_result, result_value)
@@ -4498,9 +4881,24 @@ async def _execute_exact_local_invocation(
     _remember_exact_execution(request, response, envelope, manager, result)
     response.headers["Server-Timing"] = ", ".join([
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",
+        f"selection-worker-queue;dur={float(phase_timings.get('selection_worker_queue_ms') or 0):.1f}",
+        f"selection-desktop-principal;dur={float(phase_timings.get('selection_desktop_principal_ms') or 0):.1f}",
+        f"selection-launch;dur={float(phase_timings.get('selection_launch_ms') or 0):.1f}",
+        f"selection-component;dur={float(phase_timings.get('selection_component_ms') or 0):.1f}",
+        f"selection-runtime;dur={float(phase_timings.get('selection_runtime_ms') or 0):.1f}",
+        *(f"selection-trial-{label};dur={phase_timings[key]:.1f}"
+          for label, key in (
+              ("queue", "selection_trial_worker_queue_ms"),
+              ("resolution", "selection_trial_resolution_ms"),
+              ("manager", "selection_trial_manager_ms"),
+          ) if key in phase_timings),
+        f"selection-prepare-binding;dur={float(phase_timings.get('selection_prepare_binding_ms') or 0):.1f}",
         f"application-admission;dur={float(phase_timings.get('application_admission_ms') or 0):.1f}",
         f"application-decision;dur={float(phase_timings.get('application_access_decision_ms') or 0):.1f}",
+        f"application-decision-queue;dur={float(phase_timings.get('application_access_queue_ms') or 0):.1f}",
+        f"application-decision-work;dur={float(phase_timings.get('application_access_work_ms') or 0):.1f}",
         f"action-admission;dur={float(phase_timings.get('action_admission_ms') or 0):.1f}",
+        f"executor-binding;dur={executor_binding_ms:.1f}",
         f"skill-dispatch;dur={(time.perf_counter() - dispatch_started) * 1000:.1f}",
         f"total;dur={(time.perf_counter() - call_started_at) * 1000:.1f}",
     ])
@@ -4519,6 +4917,7 @@ async def _call_tool_impl(
     outer_timings: Mapping[str, float] | None = None,
     implicit_dev_webspace: bool | None = None,
     prepared_invocation: PreparedInvocation | None = None,
+    compatibility_route: ToolCompatibilityRoute | None = None,
 ):
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     call_started_at = float(
@@ -4557,7 +4956,8 @@ async def _call_tool_impl(
         raise HTTPException(status_code=403, detail="scoped_caller_dev_runtime_not_supported")
 
     phase_started = time.perf_counter()
-    mgr = resolved_manager or (
+    semantic_first = prepared_invocation is not None and prepared_invocation.binding is None
+    mgr = resolved_manager if semantic_first else resolved_manager or (
         await _ready_trial_manager_singleflight(trial_runtime, skill_name)
         if trial_runtime is not None
         else await _skill_manager_for_context(ctx)
@@ -4583,16 +4983,14 @@ async def _call_tool_impl(
     if implicit_dev_runtime_available:
         body = body.model_copy(update={"dev": True})
 
-    phase_started = time.perf_counter()
-    preview_data_binding = await asyncio.to_thread(
-        _verified_preview_data_binding,
-        body=body,
-        ctx=ctx,
-        skill_name=skill_name,
-    )
-    phase_timings["preview_data_binding_ms"] = (
-        time.perf_counter() - phase_started
-    ) * 1000.0
+    preview_data_binding = None
+    phase_timings["preview_data_binding_ms"] = 0.0
+    if body.dev:
+        phase_started = time.perf_counter()
+        preview_data_binding = await asyncio.to_thread(
+            _verified_preview_data_binding, body=body, ctx=ctx, skill_name=skill_name,
+        )
+        phase_timings["preview_data_binding_ms"] = (time.perf_counter() - phase_started) * 1000.0
 
     simulation = _mapping(_mapping(body.context).get("dev_role_simulation"))
     if simulation.get("verified") is True and not body.dev:
@@ -4683,7 +5081,7 @@ async def _call_tool_impl(
     )
     _enforce_dev_role_simulation_effects(body, read_only=trusted_read_only)
     if body.intent == "read" and not trusted_read_only:
-        runtime_contract = await asyncio.to_thread(
+        runtime_contract = {"runtime_status": "semantic_prepared"} if semantic_first else await asyncio.to_thread(
             _runtime_contract_diagnostics,
             mgr,
             skill_name,
@@ -4810,6 +5208,7 @@ async def _call_tool_impl(
             body.model_copy(update={"context": provider_context}), request, response, ctx,
             trial_runtime=provider_trial, resolved_manager=provider_manager,
             outer_timings={**phase_timings, "request_started_at": call_started_at},
+            compatibility_route=compatibility_route,
         )
     _apply_application_runtime_headers(response, application_access)
     gate_started_at = time.perf_counter()
@@ -4852,11 +5251,18 @@ async def _call_tool_impl(
                 application_contract=declared_application_access,
                 prepared_invocation=prepared_invocation,
             )
-        return await _execute_exact_local_invocation(
+        return await _execute_exact_invocation(
             body, request, response, ctx, mgr, prepared_invocation,
             payload=payload, action_risk=action_risk, application_access=application_access,
             trace=trace, call_started_at=call_started_at, phase_timings=phase_timings,
         )
+    compatibility_effect: ToolCompatibilityEffect = "unknown"
+    if mutating_call:
+        compatibility_effect = "may_mutate"
+    elif trusted_read_only:
+        compatibility_effect = "read"
+    if compatibility_route is not None:
+        record_tool_compatibility(compatibility_route, "dispatch_ready", compatibility_effect)
     if conf and _should_proxy_tool_call_to_target(
         conf=conf,
         tool_name=body.tool,
@@ -4963,6 +5369,8 @@ async def _call_tool_impl(
 
         result = await anyio.to_thread.run_sync(_run_local_tool)
         _reject_obsolete_projection_read(body, mutating=mutating_call)
+        if compatibility_route is not None:
+            record_tool_compatibility(compatibility_route, "local_result", compatibility_effect)
         took_ms = (time.perf_counter() - started_at) * 1000.0
         total_ms = (time.perf_counter() - call_started_at) * 1000.0
         admission_ms = sum(

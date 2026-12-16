@@ -66,7 +66,10 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     if not isinstance(text, str) or not text.strip() or len(text) > 8000 or not isinstance(request_id, str) or not 1 <= len(request_id) <= 180:
         raise ValueError("A bounded user turn and stable source message ID are required")
     observed = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
-    view = turn_view(frame, projects=projects, reviews=reviews, run={**(run or {}), "recent_actions": observed}, route=route,
+    facts = {**(run or {}), "recent_actions": observed}
+    if not facts.get("prototype_attempt"):
+        facts["prototype_attempt"] = dialogue.observe_prototype_edit_failure(frame.get("context", {}), observed, thread_id)
+    view = turn_view(frame, projects=projects, reviews=reviews, run=facts, route=route,
                      reply_to=reply_to, project_matches=project_matches)
     history = dialogue.previous_exchange(conversation_context, conversation_id=conversation_id,
                                          thread_id=thread_id, source_id=request_id)
@@ -211,6 +214,12 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
         frame["context"] = {**focus, **navigation["context"]}
         frame["actions"] = [*frame["actions"], *({**row, "expected_generation": focus["generation"]}
                                                  for row in navigation["actions"])]
+    if scoped and turn.get("text") == text and turn.get("conversation_id") == conversation_id and turn.get("thread_id") == thread_id:
+        from adaos.services.builder.attended_semantic_edit import maybe_review_native_edit
+
+        exact = maybe_review_native_edit(turn, focus, cancelled=cancelled)
+        if exact is not None:
+            return {**exact, "owner_context_digest": snapshot["context_digest"]}
     observed_discussion = None
     run = view["process"]
     if scoped and turn.get("text") == text and turn.get("user_ref") and turn.get("discussion_context") is not None:
@@ -242,7 +251,10 @@ def respond_in_application(text: str, *, application_id: str, request_id: str, l
             observation = dialogue.trial_status(current["project"], current["process"])
         else:
             recent = dialogue_ingress.recent_actions(request_id, conversation_id, thread_id)
-            observation = dialogue.prototype_submission(current["project"], {**current["process"], "recent_actions": recent})
+            process = {**current["process"], "recent_actions": recent}
+            if not process.get("prototype_attempt"):
+                process["prototype_attempt"] = dialogue.observe_prototype_edit_failure(current["project"], recent, thread_id)
+            observation = dialogue.prototype_submission(current["project"], process)
         if not observation or observation["observation_ref"] != result["observation_ref"]:
             result.pop("observation_ref")
             result.pop("observation_kind", None)

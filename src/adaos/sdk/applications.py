@@ -11,7 +11,8 @@ from copy import deepcopy
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Annotated, Any, Iterable, Literal, Required, TypedDict
+import sqlite3
+from typing import Annotated, Any, Iterable, Literal, NotRequired, Required, TypedDict
 import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
@@ -51,10 +52,18 @@ from adaos.services.applications import (
     project_setup_state,
 )
 from adaos.services.applications.configuration import ApplicationConfigurationStore
-from adaos.services.applications.conditions import enrich_application_conditions
+from adaos.services.applications.conditions import application_condition_projection, enrich_application_conditions
+from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.read_observation import observe_read, read_phase
-from adaos.services.applications.registry_read import application_registry_read_profile
+from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
+from adaos.services.applications.registry_read import (
+    PACKAGE_IMPACT_COMPONENT_PATTERN,
+    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
+    cbs_summary_read_profile, federated_release_read_profile,
+    package_impact_read_profile,
+)
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
+from adaos.services.applications.release_interface import release_home_presentation
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
 )
@@ -149,6 +158,209 @@ class ApplicationCatalogEntryEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCatalogEntryResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class FederatedApplicationChannelPointer(TypedDict):
+    channel: Literal["stable", "prerelease"]
+    pointer_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    published_at: Annotated[str, {"format": "date-time"}]
+
+
+class FederatedDeclarationIds(TypedDict):
+    ids: Annotated[list[Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]],
+                   {"maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True}]
+    count: Annotated[int, {"minimum": 0}]
+
+
+class FederatedPublicPrivacyLabels(TypedDict):
+    collected: bool
+    linked_to_user: bool
+    sent_off_device: bool
+    tracking: bool
+
+
+class FederatedPermissionProfileSummary(TypedDict):
+    profile_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    role_set_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    required_permissions: FederatedDeclarationIds
+    optional_permissions: FederatedDeclarationIds
+    application_roles: FederatedDeclarationIds
+    sensitive_role_count: Annotated[int, {"minimum": 0}]
+    privacy_labels: FederatedPublicPrivacyLabels
+
+
+class FederatedApplicationComponent(TypedDict):
+    component_ref: Annotated[str, {"pattern": PUBLIC_COMPONENT_REF_PATTERN}]
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    exposure: Literal["application"]
+    lifecycle: Literal["bound", "shared"]
+
+
+class FederatedApplicationComponentSummary(TypedDict):
+    items: Annotated[list[FederatedApplicationComponent], {"maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True}]
+    count: Annotated[int, {"minimum": 0}]
+
+
+class FederatedApplicationRelease(TypedDict):
+    application_id: str
+    release_digest: str
+    publisher_ref: str
+    version: str
+    declared_channels: Annotated[list[str], {"maxItems": 16}]
+    channel_pointers: NotRequired[Annotated[list[FederatedApplicationChannelPointer], {"minItems": 1, "maxItems": 2}]]
+    permission_profile_summary: NotRequired[FederatedPermissionProfileSummary]
+    component_summary: NotRequired[FederatedApplicationComponentSummary]
+    status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
+
+
+class FederatedApplicationReleaseObservation(TypedDict):
+    state: Literal["current"]
+    authority_ref: str
+    origin_ref: str
+    observed_at: str
+    expires_at: str
+    bundle_digest: str
+    release: FederatedApplicationRelease
+
+
+class ApplicationRegistryDigestMetadata(TypedDict):
+    resource_ref: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    resource_revision: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    consistency: Literal["current"]
+    read_mode: Literal["current", "exact"]
+    cut: RegistryCutInput
+
+
+class FederatedApplicationReleaseResult(TypedDict):
+    observation: FederatedApplicationReleaseObservation
+    registry: ApplicationRegistryDigestMetadata
+
+
+class FederatedApplicationReleaseEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: FederatedApplicationReleaseResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+def _cbs_summary_schema() -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema
+
+    return cbs_browser_summary_schema()
+
+
+def _cbs_requirement_schema() -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import cbs_requirement_schema
+
+    return cbs_requirement_schema()
+
+
+class ApplicationCBSReadResult(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    summary: Annotated[dict[str, Any], _cbs_summary_schema()]
+    registry: ApplicationRegistryDigestMetadata
+
+
+class ApplicationCBSReadEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSReadResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCBSRequirementPageResult(TypedDict):
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    requirements: Annotated[list[Annotated[dict[str, Any], _cbs_requirement_schema()]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCBSRequirementPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSRequirementPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationInstalledImpactRow(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    installation_revision: Annotated[int, {"minimum": 1}]
+
+
+class ApplicationPackageImpactRow(ApplicationInstalledImpactRow):
+    relation: Literal["component", "dependency"]
+
+
+class ApplicationPackageImpactResult(TypedDict):
+    component_ref: Annotated[str, {"pattern": PACKAGE_IMPACT_COMPONENT_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    applications: Annotated[list[ApplicationPackageImpactRow], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationPackageImpactEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationPackageImpactResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+CBSDependencyKind = Literal[
+    "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
+]
+
+
+class ApplicationCBSDependencyImpactRow(ApplicationInstalledImpactRow):
+    admission_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+
+
+class ApplicationCBSDependencyImpactResult(TypedDict):
+    dependency_kind: CBSDependencyKind
+    dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    applications: Annotated[list[ApplicationCBSDependencyImpactRow], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCBSDependencyImpactEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSDependencyImpactResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -417,7 +629,17 @@ def _workspace_project_components(project: Mapping[str, Any]) -> list[dict[str, 
     return components
 
 
-def _application_read_model(value: Mapping[str, Any], *, publishers=None) -> dict[str, Any]:
+def _home_release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
+    model = _release_read_model(value)
+    presentation = value.get("home_presentation")
+    if isinstance(presentation, Mapping):
+        model["home_presentation"] = deepcopy(presentation)
+    elif isinstance(project := value.get("project_release"), Mapping):
+        model["home_presentation"] = release_home_presentation(project)
+    return model
+
+
+def _application_read_model(value: Mapping[str, Any], *, publishers=None, observe_home: bool = False) -> dict[str, Any]:
     model = deepcopy(dict(value))
     application = model.get("application")
     if isinstance(application, dict):
@@ -437,11 +659,15 @@ def _application_read_model(value: Mapping[str, Any], *, publishers=None) -> dic
         "prerelease_release",
     ):
         if isinstance(model.get(field), Mapping):
-            model[field] = _release_read_model(model[field])
+            include_home = observe_home and field in {
+                "installed_release", "local_beta_release", "active_release",
+            }
+            model[field] = (_home_release_read_model if include_home else _release_read_model)(model[field])
     local_beta_releases = model.get("local_beta_releases")
     if isinstance(local_beta_releases, list):
+        read_release = _home_release_read_model if observe_home else _release_read_model
         model["local_beta_releases"] = [
-            _release_read_model(item)
+            read_release(item)
             for item in local_beta_releases
             if isinstance(item, Mapping)
         ]
@@ -477,14 +703,11 @@ def _installation_summary(
         if isinstance(item, Mapping)
     ]
     webspace = str(webspace_id or "").strip()
-    active_runtime = next(
-        (
-            item
-            for item in selections
-            if webspace and str(item.get("webspace_id") or "") == webspace
-        ),
-        selections[0] if selections else {},
-    )
+    placement_here = next((item for item in selections
+                           if webspace and str(item.get("webspace_id") or "") == webspace), None)
+    explicit_edition = "selected_edition" in model and "management_runtime_selection" not in model
+    active_runtime = (dict(model.get("selected_edition") or {}) if explicit_edition
+                      else placement_here or (selections[0] if selections else {}))
     local_trial = str(active_runtime.get("source") or "") == "local_trial"
     active_release = _active_release_for_webspace(
         model, webspace_id=webspace_id, active_runtime=active_runtime
@@ -499,7 +722,7 @@ def _installation_summary(
     else:
         status = "not_installed"
         source = None
-    return {
+    result = {
         "schema": "adaos.application.installation_summary.v1",
         "installed": installed,
         "status": status,
@@ -507,7 +730,7 @@ def _installation_summary(
         "version": active_release.get("version"),
         "release_digest": (
             active_runtime.get("release_digest")
-            if local_trial
+            if local_trial or (explicit_edition and active_runtime)
             else installation.get("installed_release_digest")
             or installed_release.get("release_digest")
         ),
@@ -516,7 +739,8 @@ def _installation_summary(
             if local_trial
             else installation.get("updated_at")
         ),
-        "webspace_id": active_runtime.get("webspace_id") if active_runtime else None,
+        "webspace_id": (placement_here.get("webspace_id") if placement_here else None) if explicit_edition
+                       else active_runtime.get("webspace_id") if active_runtime else None,
         "runtime_root_ref": (
             active_runtime.get("runtime_root_ref") if active_runtime else None
         ),
@@ -525,6 +749,10 @@ def _installation_summary(
         "auto_update_enabled": bool(model.get("auto_update_enabled")),
         "local_beta_active": bool(model.get("local_beta_active")),
     }
+    if explicit_edition:
+        result.update(edition_revision=model.get("edition_revision"),
+                      placements_revision=model.get("placements_revision"), placed_here=placement_here is not None)
+    return result
 
 
 def _active_release_for_webspace(
@@ -541,14 +769,23 @@ def _active_release_for_webspace(
         if isinstance(item, Mapping)
     ]
     webspace = str(webspace_id or "").strip()
-    selected = dict(active_runtime or {}) or next(
-        (
-            item
-            for item in selections
-            if webspace and str(item.get("webspace_id") or "") == webspace
-        ),
-        selections[0] if selections else {},
-    )
+    if active_runtime is not None:
+        selected = dict(active_runtime)
+    elif "management_runtime_selection" in model:
+        # Setup/placement detail deliberately observes the actual host.
+        # Its separately exposed global edition is not a scoped grant.
+        selected = dict(model.get("management_runtime_selection") or {})
+    elif "selected_edition" in model:
+        selected = dict(model.get("selected_edition") or {})
+    else:
+        selected = next(
+            (
+                item
+                for item in selections
+                if webspace and str(item.get("webspace_id") or "") == webspace
+            ),
+            selections[0] if selections else {},
+        )
     selected_digest = str(selected.get("release_digest") or "").strip()
     if str(selected.get("source") or "") == "local_trial" and selected_digest:
         for release in model.get("local_beta_releases") or ():
@@ -560,11 +797,18 @@ def _active_release_for_webspace(
     for field in ("active_release", "installed_release"):
         release = model.get(field)
         if isinstance(release, Mapping):
+            if (selected_digest and ("selected_edition" in model or "management_runtime_selection" in model)
+                    and release.get("release_digest") != selected_digest):
+                continue
             return dict(release)
     return {}
 
 
 def _application_home_aliases(model: Mapping[str, Any]) -> tuple[str, ...]:
+    release = model.get("active_release") or {}
+    presentation = release.get("home_presentation") or {}
+    if presentation.get("status") in {"exact", "invalid"}:
+        return tuple(presentation.get("aliases") or ())
     application = (
         dict(model.get("application") or {})
         if isinstance(model.get("application"), Mapping)
@@ -704,9 +948,11 @@ def _durable_home_snapshot(webspace_id: str) -> WebDesktopSnapshot:
     """
 
     desktop = WebDesktopService()
+    observe = getattr(desktop, "observe_application_home", None)
+    if callable(observe):
+        return observe(webspace_id)
     # Lightweight test doubles and third-party adapters predating durable
-    # overlays may expose only the legacy aggregate read. Core production
-    # services always take the overlay-only branch below.
+    # overlays may expose individual fields or the legacy aggregate read.
     if not hasattr(desktop, "get_installed") or not hasattr(
         desktop, "get_pinned_applications"
     ):
@@ -1149,10 +1395,9 @@ def _workspace_project_read_models(
     """Project manifests remain visible while their Application aggregate is migrated."""
     if projects is None:
         try:
-            projects = ApplicationRegistryProjection(_state_dir()).list_workspace_projects(
-                include_hidden=False,
-                query=str(application_id or "").strip() or None,
-            )
+            projection = ApplicationRegistryProjection(_state_dir())
+            projects = (projection.list_workspace_projects(include_hidden=False) if application_id is None
+                        else projection.workspace_projects_by_ids((application_id,), include_hidden=False))
         except (OSError, RuntimeError, ValueError):
             return []
     claimed = {
@@ -1502,9 +1747,21 @@ def get_current_builder_application(
     }
 
 
-def _local_development_index() -> dict[str, dict[str, Any]]:
-    operations = ApplicationDevelopmentCoordinator(_state_dir()).summaries()
+def _local_development_index(application_id: str | None = None) -> dict[str, dict[str, Any]]:
     local_subnet = _local_subnet_ref().lower()
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    try:
+        ctx = require_ctx("sdk.applications")
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    state = _state_dir()
+    current = ApplicationRegistryProjection(state).navigation.authoring_development_states(local_subnet, application_id)
+    if current is not None:
+        return current
+    operations = ApplicationDevelopmentCoordinator(state,
+        require_addressed=bool(getattr(owner, "application_registry_profile_required", False))).summaries(
+            application_id, subnet_ref=local_subnet)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for operation in operations:
         if str(operation.get("subnet_ref") or "").lower() != local_subnet:
@@ -1612,10 +1869,10 @@ def _application_models(
         publishers = PublisherDirectory(require_ctx('sdk.applications'))
     except SdkRuntimeNotInitialized:
         publishers = None
-    models = [_application_read_model(item, publishers=publishers) for item in values]
+    models = [_application_read_model(item, publishers=publishers, observe_home=True) for item in values]
     if application_id is None:
         models.extend(_workspace_project_read_models(models))
-    else:
+    elif not models:
         models.extend(
             _workspace_project_read_models(models, application_id=application_id)
         )
@@ -1630,6 +1887,13 @@ def _indexed_summary_page(
     exact_project_id: str | None = None,
     include_workspace_compatibility: bool = True,
     after_application_id: str | None = None,
+    marketplace: Mapping[str, Any] | None = None,
+    installed_presentation: Mapping[str, Any] | None = None,
+    candidate_ids: tuple[str, ...] | None = None,
+    enrich: bool = True,
+    catalog_headers_only: bool = False,
+    catalog_cards_only: bool = False,
+    include_home_pin_digest: bool = False,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1641,6 +1905,8 @@ def _indexed_summary_page(
         local_ref = _local_subnet_ref()
     except SdkRuntimeNotInitialized:
         return None
+    address = exact_application_id if not include_workspace_compatibility else None
+    card_cut = {"catalog_cards_only": True} if catalog_cards_only else {}
     for _attempt in range(2):
         page = projection.catalog_candidates(
             installed_only=installed_only, catalog_only=catalog_only,
@@ -1652,6 +1918,10 @@ def _indexed_summary_page(
             exact_project_id=exact_project_id,
             include_workspace_compatibility=include_workspace_compatibility,
             after_application_id=after_application_id,
+            marketplace=marketplace,
+            installed_presentation=installed_presentation,
+            candidate_ids=candidate_ids,
+            **card_cut,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only
@@ -1661,14 +1931,15 @@ def _indexed_summary_page(
                 release_summaries=page.release_summaries,
             )
         except FileNotFoundError as exc:
-            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
+                                                  exact_application_id=address, **card_cut):
                 continue
             raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
         try:
             publishers = PublisherDirectory(require_ctx("sdk.applications"))
         except SdkRuntimeNotInitialized:
             publishers = None
-        models = [_application_read_model(value, publishers=publishers) for value in values]
+        models = [_application_read_model(value, publishers=publishers, observe_home=True) for value in values]
         if page.workspace_projects:
             local_publisher = None
             if page.local_publisher_definition is not None:
@@ -1679,16 +1950,42 @@ def _indexed_summary_page(
             models.extend(_workspace_project_read_models(
                 models, projects=page.workspace_projects, local_publisher=local_publisher,
             ))
-        models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True) if models else []
-        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id):
+        if page.record_order:
+            positions = {application_id: index for index, application_id in enumerate(page.record_order)}
+            models.sort(key=lambda model: positions[model["application"]["application_id"]])
+        home_options = {}
+        pin_digest = None
+        if include_home_pin_digest:
+            if not webspace_id:
+                raise NavigationProjectionUnavailable("workspace_home_pins_unavailable")
+            try:
+                home_snapshot = _durable_home_snapshot(webspace_id)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+                raise NavigationProjectionUnavailable("workspace_home_pins_unavailable") from exc
+            home_options["home_snapshot"] = home_snapshot
+            pin_digest = workspace_index.application_pin_digest(home_snapshot.pinned_applications)
+        if models and catalog_headers_only:
+            _enrich_application_catalog_icons(models)
+            models = [_compact_catalog_output(model) for model in models]
+        elif models and enrich:
+            models = _enrich_application_models(models, development={}, webspace_id=webspace_id,
+                                                compact=True, catalog_cards_only=catalog_cards_only, **home_options)
+        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
+                                          exact_application_id=address, **card_cut):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
-                                      page.change_epoch_id, page.change_sequence)
+                                      page.change_epoch_id, page.change_sequence,
+                                      workspace_project_generation=page.workspace_project_generation,
+                                      home_pin_digest=pin_digest, card_change_sequence=page.card_change_sequence)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
-def _current_catalog_changes(*, after: int, limit: int):
-    """Private current aggregate change read for the authorized registry port."""
-    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit)
+def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
+                             include_workspace_projects: bool = False, catalog_cards_only: bool = False):
+    """Private current catalog change read for the authorized registry port."""
+    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(
+        after=after, limit=limit, installed_only=installed_only, catalog_only=catalog_only,
+        include_workspace_projects=include_workspace_projects, catalog_cards_only=catalog_cards_only,
+    )
 
 
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
@@ -1804,30 +2101,7 @@ def _application_component_inventory(model: Mapping[str, Any]) -> list[dict[str,
     return rows
 
 
-def _enrich_application_models(
-    models: Sequence[dict[str, Any]],
-    *,
-    development: Mapping[str, Mapping[str, Any]],
-    webspace_id: str | None,
-    compact: bool = False,
-) -> list[dict[str, Any]]:
-    webspace = str(webspace_id or "").strip()
-    home_snapshot: Any = None
-    if webspace:
-        try:
-            # Application projections only need durable installed/pinned
-            # identities.  Reading the complete live YDoc here can block an
-            # otherwise local applications.show call behind materialization
-            # ownership and makes the detail pane time out while the eventual
-            # server response is still successful.
-            home_snapshot = _durable_home_snapshot(webspace)
-        except (OSError, RuntimeError, ValueError):
-            home_snapshot = None
-    application_ids = [
-        str((model.get("application") or {}).get("application_id") or "").strip()
-        for model in models
-    ]
-    placements = _execution_placement_index(application_ids)
+def _enrich_application_catalog_icons(models: Sequence[dict[str, Any]]) -> None:
     try:
         project_icons = {
             str(item.get("id") or "").strip(): str(item.get("icon") or "").strip()
@@ -1841,16 +2115,9 @@ def _enrich_application_models(
         }
     except (OSError, RuntimeError, ValueError, AttributeError):
         project_icons = {}
-    enriched: list[dict[str, Any]] = []
     for model in models:
         application = model.get("application") or {}
         application_id = str(application.get("application_id") or "")
-        from adaos.services.contract_evolution.service import ContractEvolutionService
-        release = _active_release_for_webspace(model, webspace_id=webspace_id) or {}
-        model["contract_evolution"] = ContractEvolutionService(_state_dir()).application_projection(
-            "application:" + application_id,
-            consumer_digest=str(release.get("release_digest") or ""), detail=not compact,
-        )
         release_catalogs = [
             (
                 ((model.get(field) or {}).get("project_release") or {}).get("catalog")
@@ -1874,6 +2141,51 @@ def _enrich_application_models(
             model.update(_catalog_icon(str((application.get('display') or {}).get('title') or application_id),
                 release_icon, (application.get('display') or {}).get('icon'),
                 project_icons.get(str(application.get('legacy_project_id') or '').strip(), '')))
+
+
+def _enrich_application_models(
+    models: Sequence[dict[str, Any]],
+    *,
+    development: Mapping[str, Mapping[str, Any]],
+    webspace_id: str | None,
+    compact: bool = False,
+    catalog_cards_only: bool = False,
+    home_snapshot: Any = _HOME_SNAPSHOT_UNSET,
+) -> list[dict[str, Any]]:
+    webspace = str(webspace_id or "").strip()
+    if home_snapshot is _HOME_SNAPSHOT_UNSET:
+        home_snapshot = None
+        if webspace:
+            # Application projections only need durable installed/pinned
+            # identities.  Reading the complete live YDoc here can block an
+            # otherwise local applications.show call behind materialization
+            # ownership and makes the detail pane time out while the eventual
+            # server response is still successful.
+            try:
+                home_snapshot = _durable_home_snapshot(webspace)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                pass
+    application_ids = [
+        str((model.get("application") or {}).get("application_id") or "").strip()
+        for model in models
+    ]
+    placements = _execution_placement_index(application_ids)
+    _enrich_application_catalog_icons(models)
+    from adaos.services.contract_evolution.service import ContractEvolutionService
+
+    posture_addresses = []
+    for application_id, model in zip(application_ids, models, strict=True):
+        release = _active_release_for_webspace(model, webspace_id=webspace_id) or {}
+        posture_addresses.append(("application:" + application_id, str(release.get("release_digest") or "")))
+    postures = (
+        ContractEvolutionService(_state_dir()).application_projections(posture_addresses, detail=not compact)
+        if posture_addresses else []
+    )
+    enriched: list[dict[str, Any]] = []
+    for model, posture in zip(models, postures, strict=True):
+        application = model.get("application") or {}
+        application_id = str(application.get("application_id") or "")
+        model["contract_evolution"] = posture
         local_source = development.get(application_id)
         local = deepcopy(dict(local_source)) if local_source is not None else None
         if compact:
@@ -1919,6 +2231,14 @@ def _enrich_application_models(
             home = _home_projection(model, webspace_id, snapshot=home_snapshot)
             model["home"] = home
             model["pinned"] = bool(home.get("pinned"))
+            if catalog_cards_only:
+                # The Desktop card uses the same conditions and selected release.
+                # Its navigation and installation actions read the addressed Dashboard.
+                conditions = application_condition_projection(model)
+                model["attention"] = conditions["attention"]
+                model["release_cycle"] = conditions["release_cycle"]
+                enriched.append(_compact_catalog_output(model))
+                continue
             model["effective_navigation"] = _effective_navigation(
                 model, webspace_id=webspace_id, home=home
             )
@@ -2134,7 +2454,20 @@ def list_applications(
         if include_development and (not compact or developed_only)
         else {}
     )
-    models = _application_models(installed_only=installed_only, summary=compact)
+    if developed_only and not development:
+        return []
+    development_page = None
+    if compact and developed_only:
+        # Current Development operations identify the candidates before any
+        # Application model is built. Keep the existing filters, update order
+        # and page bounds after this addressed membership read.
+        development_page = _indexed_summary_page(
+            installed_only=installed_only, catalog_only=False, available_only=False,
+            include_projects=True, owner_application_id=None, query=None, offset=0,
+            limit=len(development), candidate_ids=tuple(development), enrich=False,
+        )
+    models = (list(development_page.models) if development_page is not None
+              else _application_models(installed_only=installed_only, summary=compact))
     owner_id = str(owner_application_id or "").strip().lower()
     if owner_id:
         models = [
@@ -2377,6 +2710,29 @@ def read_application_catalog_entry(
 
 
 @public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": federated_release_read_profile(), "registry_operation": "get"},
+)
+def read_federated_application_release(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *,
+    metadata_root_key_id: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> FederatedApplicationReleaseEnvelope:
+    """Read one signed public release and its current cut from the receiving Core."""
+    address = FederatedReleaseAddress(metadata_root_key_id, application_id, release_digest)
+    return _call_application_registry_tool("applications.observe_federated_release", arguments={
+        "application_id": address.application_id, "release_digest": address.release_digest,
+        "metadata_root_key_id": address.metadata_root_key_id, "read": _registry_read_payload(read),
+    })
+
+
+@public_contract(
     capabilities=("applications.read",),
     effects=("root_control_plane_read",),
     errors=(
@@ -2403,9 +2759,14 @@ def read_application_catalog_change_snapshot(
     ] = _DEFAULT_REGISTRY_READ,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
+    installed_only: bool = False,
+    catalog_only: bool = False,
 ) -> ApplicationCatalogPageEnvelope:
-    """Start or continue the unfiltered snapshot consumed by catalog changes.
+    """Start or continue the aggregate snapshot consumed by catalog changes.
 
+    ``installed_only`` follows installed Applications and locally selected Betas.
+    ``catalog_only`` follows public Applications with a Stable release.
+    Choose one of these membership filters for a scoped change snapshot.
     Read all pages at the returned cut before applying the incremental change
     feed. An empty cursor starts the snapshot; after a page with ``has_more``,
     continue with its ``next_cursor`` and exact ``page.cut``.
@@ -2416,13 +2777,19 @@ def read_application_catalog_change_snapshot(
         )
     if not isinstance(cursor, str) or len(cursor) > MAX_REGISTRY_CURSOR_LENGTH:
         raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
+    if type(installed_only) is not bool:
+        raise ValueError("installed_only must be a boolean")
+    if type(catalog_only) is not bool:
+        raise ValueError("catalog_only must be a boolean")
+    if installed_only and catalog_only:
+        raise ValueError("choose one catalog change membership filter")
     return _call_application_registry_tool(
         "applications.list",
         arguments={
             "view": "summary",
             "read": _registry_read_payload(read),
-            "installed_only": False,
-            "catalog_only": False,
+            "installed_only": installed_only,
+            "catalog_only": catalog_only,
             "available_only": False,
             "include_projects": True,
             "limit": limit,
@@ -2454,7 +2821,11 @@ def read_application_catalog_changes(
     *,
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_CHANGE_BATCH_ITEMS}] = DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
 ) -> ApplicationCatalogChangesEnvelope:
-    """Read bounded catalog invalidations after a complete snapshot cut."""
+    """Read bounded catalog invalidations after a complete snapshot cut.
+
+    A filtered catalog batch can advance ``next_cut`` while returning no
+    changes. Continue with the returned cut and follow ``has_more``.
+    """
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
         raise ValueError(
             f"limit must be an integer from 1 through {MAX_REGISTRY_CHANGE_BATCH_ITEMS}"
@@ -2554,7 +2925,11 @@ def get_lifecycle_for_source(source_kind: str, source_id: str, *, webspace_id: s
 
 
 def list_lifecycle_operations(application_id: str, *, limit: int = 50) -> dict[str, Any]:
-    """Read correlated operational, runtime, authoring and publication journals."""
+    """Read correlated operational, runtime, authoring and publication journals.
+
+    On a serving Core, an unprepared addressed owner profile raises
+    NavigationProjectionUnavailable rather than publishing a partial page.
+    """
     from adaos.services.applications.lifecycle import ApplicationLifecycleService
     return ApplicationLifecycleService(require_ctx("sdk.applications.lifecycle")).operations(application_id, limit=limit)
 
@@ -2688,6 +3063,7 @@ def decide_local_candidate(application_id: str, candidate_id: str, *, accepted: 
 
 def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_id: str | None) -> dict[str, Any]:
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     try:
         model["runtime_revisions"] = get_runtime_revisions(token, webspace_id=str(webspace_id or "desktop"))
@@ -2705,6 +3081,8 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
         model["lifecycle"] = {"schema": "adaos.application.lifecycle.v1",
             "application_id": token, "freshness": "unavailable", "reason": type(exc).__name__,
             "summary": "Core lifecycle could not be observed; no action eligibility is asserted."}
+        if isinstance(exc, NavigationProjectionUnavailable) and exc.reason_code == "operation_profile_unprepared":
+            model["lifecycle"]["operation_observation"] = {"status": "preparing", "reason": exc.reason_code}
     if "runtime_revisions" in model:
         model = enrich_application_conditions(model)
     from adaos.services.applications.dashboard import project_application_dashboard
@@ -2850,13 +3228,130 @@ def _publisher_edition_positions(application_id: str, lifecycle: Mapping, *, req
     return positions
 
 
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_summary_read_profile(), "registry_operation": "get"},
+)
+def read_application_cbs_summary(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    *, read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSReadEnvelope:
+    """Read one current Application's five CBS stages and bounded evidence state."""
+    return _call_application_registry_tool("applications.observe_cbs", arguments={
+        "application_id": application_id, "read": _registry_read_payload(read),
+    })
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_requirements_read_profile(), "registry_operation": "query"},
+)
+def list_application_cbs_requirements(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSRequirementPageEnvelope:
+    """Explain a bounded page of requirements for the exact selected release."""
+    arguments = {"application_id": application_id, "release_digest": release_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_cbs_requirements", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": package_impact_read_profile(), "registry_operation": "query"},
+)
+def list_application_package_impact(
+    component_ref: Annotated[str, {"pattern": PACKAGE_IMPACT_COMPONENT_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}],
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationPackageImpactEnvelope:
+    """List installed Applications that deliver or depend on the exact component package."""
+    arguments = {"component_ref": component_ref, "package_digest": package_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_package_impact", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_dependency_impact_read_profile(), "registry_operation": "query"},
+)
+def list_application_cbs_dependency_impact(
+    dependency_kind: CBSDependencyKind,
+    dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSDependencyImpactEnvelope:
+    """List installed releases referencing one exact committed CBS dependency revision."""
+    arguments = {"dependency_kind": dependency_kind, "dependency_digest": dependency_digest, "limit": limit,
+                 "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_cbs_dependency_impact", arguments=arguments)
+
+
+def _get_application_cbs_dependency_impact_page(kind: str, digest: str, *, offset: int, limit: int):
+    from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_installed_cbs_impact(_state_dir(), Path(owner.paths.workspace_dir()), kind, digest,
+                                        offset=offset, limit=limit)
+
+
+def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
+    """Addressed owner read after admission by the Application Registry provider."""
+    from adaos.services.applications.cbs_browser import observe_cbs_browser_summary
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_cbs_browser_summary(owner, _service().store, application_id)
+
+
+def _get_application_cbs_requirement_page(application_id: str, *, release_digest: str, offset: int, limit: int) -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import observe_cbs_browser_requirements
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_cbs_browser_requirements(owner, _service().store, application_id,
+                                            release_digest=release_digest, offset=offset, limit=limit)
+
+
 def get_application(
     application_id: str, *, webspace_id: str | None = None, view: str = "full"
 ) -> dict[str, Any]:
     token = str(application_id or "").strip()
     if view not in {"full", "dashboard", "summary"}:
         raise ValueError("view must be full, dashboard or summary")
-    if view == "summary":
+    if view in {"summary", "dashboard"}:
         from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
         page = _indexed_summary_page(
@@ -2865,19 +3360,26 @@ def get_application(
             webspace_id=webspace_id, exact_application_id=token,
             include_workspace_compatibility=False,
         )
-        if page is None:
-            raise NavigationProjectionUnavailable("registry_profile_unprepared")
-        if not page.models:
-            raise FileNotFoundError(f"Application not found: {token}")
-        return {**page.models[0], "view": "summary"}
-    if view == "dashboard":
-        models = _application_models(installed_only=False, application_id=token, summary=True)
-        item = next((row for row in models if row["application"]["application_id"] == token), None)
-        if item is None:
-            raise FileNotFoundError(f"Application not found: {token}")
+        if view == "summary":
+            if page is None:
+                raise NavigationProjectionUnavailable("registry_profile_unprepared")
+            if not page.models:
+                raise FileNotFoundError(f"Application not found: {token}")
+            return {**page.models[0], "view": "summary"}
+
         # Versions and the header do not need the complete development journal,
         # managed-project inventory, CBS history, access or setup diagnostics.
-        model = _enrich_application_models([item], development={}, webspace_id=webspace_id, compact=True)[0]
+        if page is not None and page.models:
+            model = page.models[0]
+        else:
+            # Older Workspace Projects keep their explicit compatibility view.
+            # A ready Application address uses the prepared summary above.
+            models = (_application_models(installed_only=False, application_id=token, summary=True) if page is None
+                      else _workspace_project_read_models((), application_id=token))
+            item = next((row for row in models if row["application"]["application_id"] == token), None)
+            if item is None:
+                raise FileNotFoundError(f"Application not found: {token}")
+            model = _enrich_application_models([item], development={}, webspace_id=webspace_id, compact=True)[0]
         for field, release_digest in (
             ("installed_release", (model.get("installation") or {}).get("installed_release_digest")),
             ("prerelease_release", (model.get("channels") or {}).get("prerelease")),
@@ -2896,6 +3398,10 @@ def get_application(
                 "exists": True, "version": alpha.get("version"), "updated_at": alpha.get("updated_at"),
                 "builder": {"selected_object_type": kind, "selected_object_id": identifier},
             }
+        if page is not None and page.models and not ApplicationRegistryProjection(_state_dir()).navigation.catalog_cut_current(
+            page.generation, epoch_id=page.epoch_id, exact_application_id=token,
+        ):
+            raise NavigationProjectionUnavailable("catalog_changed_during_read")
         model["view"] = "dashboard"
         return model
     for item in _application_models(
@@ -2905,9 +3411,10 @@ def get_application(
         if item["application"]["application_id"] == token:
             model = _enrich_application_models(
                 [item],
-                development=_local_development_index(),
+                development=_local_development_index(application_id=token),
                 webspace_id=webspace_id,
             )[0]
+            model = _with_application_runtime_facts(model, token, webspace_id)
             local = (
                 dict(model.get("local_development"))
                 if isinstance(model.get("local_development"), Mapping)
@@ -2929,12 +3436,18 @@ def get_application(
 
             try:
                 state_dir = _state_dir()
-                try:
-                    selection = _service().store.get_runtime_selection(
-                        str(webspace_id or "desktop"), token
-                    )
-                    selection_value = selection.to_dict()
-                except FileNotFoundError:
+                # The full model already observes the Application-wide edition.
+                # An unplaced Beta still owns that edition on a new Workspace.
+                edition = model.get("selected_edition")
+                selection_value = dict(edition) if isinstance(edition, Mapping) else None
+                if "selected_edition" not in model:
+                    try:
+                        selection_value = _service().store.get_runtime_selection(
+                            str(webspace_id or "desktop"), token,
+                        ).to_dict()
+                    except FileNotFoundError:
+                        pass
+                if selection_value is None:
                     installation = (
                         dict(model.get("installation") or {})
                         if isinstance(model.get("installation"), Mapping)
@@ -2961,39 +3474,31 @@ def get_application(
                 )
 
                 cbs = ApplicationCBSService(state_dir)
-                canonical_application_ref = f"application:{token}"
-                selected_release = str(
-                    (selection_value or {}).get("release_digest") or ""
-                ).strip()
-                application_ref = (
-                    canonical_application_ref
-                    if cbs.inspect_requirement_source(
-                        canonical_application_ref,
-                        project_release_digest=selected_release or None,
-                    )
-                    is not None
-                    else compatibility_application_ref
-                )
                 workspace_lock = load_workspace_lock(
                     Path(require_ctx("sdk.applications").paths.workspace_dir())
                     / ".adaos"
                     / "workspace.lock.json"
                 )
+                lifecycle = model.get("lifecycle")
+                runtime_admission = lifecycle.get("runtime") if isinstance(lifecycle, Mapping) else None
+                if not isinstance(runtime_admission, Mapping):
+                    runtime_admission = (
+                        {"admission": "unavailable", "reason": "RuntimeObservationUnavailable"}
+                        if isinstance(lifecycle, Mapping) and lifecycle.get("freshness") == "unavailable" else None
+                    )
                 model["cbs_lifecycle"] = cbs.lifecycle_projection(
-                    application_ref,
+                    f"application:{token}",
+                    compatibility_application_ref=compatibility_application_ref,
                     runtime_selection=selection_value,
+                    runtime_admission=runtime_admission,
                     local_development=local,
-                    workspace_lock=(
-                        workspace_lock.to_dict()
-                        if workspace_lock is not None
-                        else None
-                    ),
+                    workspace_lock=workspace_lock,
                 )
             except SdkRuntimeNotInitialized:
                 # Lightweight SDK contract tests may deliberately replace the
                 # Application store without bootstrapping an AgentContext.
                 pass
-            return _with_application_runtime_facts(model, token, webspace_id)
+            return model
     raise FileNotFoundError(f"Application not found: {token}")
 
 
@@ -3012,7 +3517,7 @@ def list_application_components(
 def get_component_application_owner_index(
     component_refs: Iterable[str],
 ) -> dict[str, list[dict[str, str]]]:
-    """Project a bounded set of installed components in one reference scan."""
+    """Find the current Application owners of the requested installed components."""
 
     requested = {
         str(component_ref or "").strip()
@@ -3022,7 +3527,7 @@ def get_component_application_owner_index(
     if not requested:
         return {}
     service = _service()
-    references = service.component_references().get("components") or {}
+    references = service.component_references(component_refs=requested).get("components") or {}
     applications: dict[str, dict[str, str] | None] = {}
     result: dict[str, list[dict[str, str]]] = {}
     for reference in requested:
@@ -4047,6 +4552,80 @@ def update_application_credential(
     }
 
 
+def _application_home_pin_facts(application_id: str, *, webspace_id: str | None = None) -> tuple[tuple[str, ...], bool]:
+    """Resolve Home aliases from the exact selected edition."""
+    from adaos.services.applications.presentation import effective_release_entrypoints
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    try:
+        navigation = ApplicationRegistryProjection(_state_dir()).navigation
+        basis = navigation.desktop_launcher_basis(application_id=application_id, webspace_id=webspace_id or "")
+    except SdkRuntimeNotInitialized:
+        basis = None
+    if basis is None and _application_registry_profile_required():
+        raise NavigationProjectionUnavailable("desktop_pin_basis_preparing")
+    if basis is not None:
+        store = _service().store
+        try:
+            app = store.get_application(application_id)
+        except FileNotFoundError:
+            pass  # The Workspace compatibility profile owns older Projects.
+        else:
+            installation = next((item for item in basis.installations
+                                 if item.status in {"active", "updating", "degraded"}), None)
+            trial = next((item for item in basis.selected_editions if item.source == "local_trial"), None)
+            selected = next(iter(basis.selections), None) or trial
+            digest = selected.release_digest if selected is not None else (
+                installation.installed_release_digest if installation is not None else None
+            )
+            aliases = _application_home_aliases({"application": app.to_dict()})
+            if digest is not None:
+                try:
+                    release = store.get_verified_release_projection(application_id, digest)
+                except FileNotFoundError as exc:
+                    raise NavigationProjectionUnavailable("desktop_pin_release_unavailable") from exc
+                entries = effective_release_entrypoints(
+                    app.entrypoints, status=release["entrypoint_status"], release_entrypoints=release["entrypoints"],
+                )
+                aliases = tuple(dict.fromkeys(entry["presentation_ref"] for entry in entries))
+            if navigation.desktop_catalog_cut(
+                space="workspace", application_id=application_id, webspace_id=webspace_id or "",
+            ) != basis.cut:
+                raise NavigationProjectionUnavailable("desktop_pin_basis_changed")
+            return aliases, installation is not None or trial is not None
+
+    model = get_application(application_id, webspace_id=webspace_id)
+    return _application_home_aliases(model), bool(model.get("installed"))
+
+
+def _application_registry_profile_required() -> bool:
+    try:
+        ctx = require_ctx("sdk.applications")
+    except SdkRuntimeNotInitialized:
+        return False
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return bool(getattr(owner, "application_registry_profile_required", False))
+
+
+def _uses_native_home_pins(application_id: str) -> bool:
+    if not _application_registry_profile_required():
+        return False
+    try:
+        return _service().store.get_application(application_id).kind == "application"
+    except FileNotFoundError:
+        return False
+
+
+def _native_home_pin_result(application_id: str, webspace_id: str, choice: dict) -> dict[str, Any]:
+    result = {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
+              "application_release_digest": choice["application_release_digest"],
+              "application_ref": choice["application_ref"], "webspace_id": webspace_id,
+              "installed": True, "pinnable": True, "pinned": choice["pinned"], "status": "ready"}
+    if "projection_reconciled" in choice:
+        result["projection_reconciled"] = choice["projection_reconciled"]
+    return result
+
+
 def set_home_pinned(
     application_id: str,
     *,
@@ -4058,30 +4637,25 @@ def set_home_pinned(
     webspace = str(webspace_id or "").strip()
     if not webspace:
         raise ValueError("webspace_id is required")
+    token = str(application_id or "").strip()
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal, require_sdk_desktop
+    from adaos.services.desktop_applications import set_desktop_application_pin
     from adaos.services.policy.caller import current_caller
+
+    principal = None
+    delegated = False
     if current_caller() is not None:
-        from adaos.services.desktop_access import DesktopAccessService, require_sdk_desktop
-        from adaos.services.desktop_applications import desktop_application_choices, set_desktop_application_pins
         principal = require_sdk_desktop(webspace, capability="desktop.applications.pin")
-        if not DesktopAccessService().allowed(principal, webspace, administer=True):
-            choices = desktop_application_choices(webspace, principal)
-            choice = next((item for item in choices if item['application_id'] == application_id), None)
-            if choice is None:
-                raise PermissionError("desktop_application_unavailable")
-            selected = {item['application_id'] for item in choices if item['pinned']}
-            if pinned:
-                selected.add(application_id)
-            else:
-                selected.discard(application_id)
-            set_desktop_application_pins(webspace, sorted(selected), principal)
-            return {"schema": "adaos.application.home_projection.v1", "application_id": application_id,
-                    "application_ref": choice['application_ref'], "webspace_id": webspace,
-                    "installed": True, "pinnable": True, "pinned": bool(pinned), "status": "ready"}
+        delegated = not DesktopAccessService().allowed(principal, webspace, administer=True)
+    if delegated or _uses_native_home_pins(token):
+        principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
+        choice = set_desktop_application_pin(webspace, token, pinned=pinned, principal=principal,
+                                              update_icon_order=not delegated)
+        return _native_home_pin_result(application_id, webspace, choice)
     service = WebDesktopService()
     snapshot = _durable_home_snapshot(webspace)
-    token = str(application_id or "").strip()
     try:
-        model = get_application(token, webspace_id=webspace)
+        aliases, installed_model = _application_home_pin_facts(token, webspace_id=webspace)
     except FileNotFoundError:
         known_refs = {
             *snapshot.installed.apps,
@@ -4089,12 +4663,8 @@ def set_home_pinned(
         }
         if token not in known_refs:
             raise
-        model = None
         aliases = (token,)
         installed_model = token in set(snapshot.installed.apps)
-    else:
-        aliases = _application_home_aliases(model)
-        installed_model = bool(model.get("installed"))
     if not installed_model:
         raise ValueError("Only installed Applications can be pinned to Home")
     if not aliases:
@@ -4150,24 +4720,46 @@ def set_home_pinned(
 
 
 def list_home_targets(application_id: str) -> dict[str, Any]:
-    """Return bounded desktop pinning choices for one installed Application."""
+    """Observe the current Home pin choices for one Application."""
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.desktop_applications import observe_delegated_home_pin_targets
+    from adaos.services.policy.caller import current_caller
 
     token = str(application_id or "").strip()
     if not token:
         raise ValueError("application_id is required")
+    actor = current_caller()
+    scoped = None
+    if actor is not None:
+        principal = DesktopPrincipal(actor, actor.id if actor.kind == "session" else None)
+        scoped = observe_delegated_home_pin_targets(token, principal)
+    targets = (_owner_home_targets(token) if scoped is None else
+               [_home_target(row, installed=True, pinned=pinned) for row, pinned in scoped])
+    return {
+        "schema": "adaos.application.home_targets.v1",
+        "application_id": token,
+        "targets": targets,
+        "pinned_webspace_ids": [item["webspace_id"] for item in targets if item["pinned"]],
+    }
+
+
+def _home_target(row: workspace_index.WebspaceManifest, *, installed: bool, pinned: bool) -> dict[str, Any]:
+    webspace_id = str(row.workspace_id or "").strip()
+    return {"id": webspace_id, "webspace_id": webspace_id, "title": str(row.title or webspace_id),
+            "kind": str(row.effective_kind or "desktop"), "installed": installed, "pinned": pinned}
+
+
+def _owner_home_targets(token: str) -> list[dict[str, Any]]:
     try:
-        model = get_application(token)
+        aliases, installed_model = _application_home_pin_facts(token)
     except FileNotFoundError:
-        model = None
         aliases = (token,)
         installed_model = None
-    else:
-        aliases = _application_home_aliases(model)
-        installed_model = bool(model.get("installed"))
     alias_set = set(aliases)
+    manifests = (workspace_index.observe_catalog_manifests() if _application_registry_profile_required()
+                 else workspace_index.list_workspaces())
     targets: list[dict[str, Any]] = []
-    pinned_webspace_ids: list[str] = []
-    for row in workspace_index.list_workspaces():
+    for row in manifests:
         if bool(getattr(row, "is_dev", False)):
             continue
         webspace_id = str(row.workspace_id or "").strip()
@@ -4196,25 +4788,8 @@ def list_home_targets(application_id: str) -> dict[str, Any]:
             if installed_model is not None
             else token in installed_refs
         )
-        pinned = bool(alias_set.intersection(pinned_refs))
-        if pinned:
-            pinned_webspace_ids.append(webspace_id)
-        targets.append(
-            {
-                "id": webspace_id,
-                "webspace_id": webspace_id,
-                "title": str(row.title or webspace_id),
-                "kind": str(row.effective_kind or "desktop"),
-                "installed": installed,
-                "pinned": pinned,
-            }
-        )
-    return {
-        "schema": "adaos.application.home_targets.v1",
-        "application_id": token,
-        "targets": targets,
-        "pinned_webspace_ids": pinned_webspace_ids,
-    }
+        targets.append(_home_target(row, installed=installed, pinned=bool(alias_set.intersection(pinned_refs))))
+    return targets
 
 
 def set_home_pinned_many(
@@ -4240,40 +4815,56 @@ def set_home_pinned_many(
             "Application is not installed for desktops: " + ", ".join(unavailable)
         )
 
-    service = WebDesktopService()
-    before = {
-        str(item["webspace_id"]): _durable_home_snapshot(str(item["webspace_id"]))
-        for item in targets
-    }
-    changed: list[dict[str, Any]] = []
-    try:
-        for item in targets:
-            webspace_id = str(item["webspace_id"])
-            desired = webspace_id in requested
-            if bool(item.get("pinned")) == desired:
-                continue
-            changed.append(
-                set_home_pinned(
-                    application_id,
-                    pinned=desired,
-                    webspace_id=webspace_id,
-                )
-            )
-    except Exception:
-        for webspace_id, snapshot in before.items():
-            service.set_installed_with_live_room(snapshot.installed, webspace_id)
-            service.set_pinned_applications_with_live_room(
-                list(snapshot.pinned_applications), webspace_id
-            )
-        raise
+    desired = set(requested)
+    changes = {workspace_id: workspace_id in desired for workspace_id, item in known.items()
+               if bool(item.get("pinned")) != (workspace_id in desired)}
+    changed = _apply_home_pin_changes(application_id, changes) if changes else []
     return {
         "schema": "adaos.application.home_targets.v1",
         "application_id": str(application_id or "").strip(),
         "pinned_webspace_ids": requested,
         "changed": changed,
-        "targets": list_home_targets(application_id)["targets"],
+        "targets": list_home_targets(application_id)["targets"] if changed else targets,
         "status": "ready",
     }
+
+
+def _apply_home_pin_changes(application_id: str, changes: dict[str, bool]) -> list[dict[str, Any]]:
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal, require_sdk_desktop
+    from adaos.services.desktop_applications import set_desktop_application_pin_states
+    from adaos.services.policy.caller import current_caller
+
+    token = str(application_id or "").strip()
+    principal = None
+    layout_targets = frozenset(changes)
+    if current_caller() is not None:
+        principal = require_sdk_desktop(next(iter(changes)), capability="desktop.applications.pin")
+        policy = DesktopAccessService()
+        layout_targets = frozenset(room for room in changes if policy.allowed(principal, room, administer=True))
+    if len(layout_targets) < len(changes) or _uses_native_home_pins(token):
+        principal = principal or DesktopPrincipal(DesktopAccessService().access.owner)
+        choices = set_desktop_application_pin_states(token, changes, principal, layout_targets=layout_targets)
+        return [_native_home_pin_result(application_id, room, choice) for room, choice in choices.items()]
+
+    # Standalone Projects can still carry legacy scenario aliases without an
+    # Application release. Retain the compatibility writer for those targets.
+    before = {workspace_id: _durable_home_snapshot(workspace_id) for workspace_id in changes}
+    changed: list[dict[str, Any]] = []
+    attempted: list[str] = []
+    try:
+        for webspace_id, pinned in changes.items():
+            attempted.append(webspace_id)
+            changed.append(set_home_pinned(application_id, pinned=pinned, webspace_id=webspace_id))
+    except Exception:
+        service = WebDesktopService()
+        for webspace_id in reversed(attempted):
+            snapshot = before[webspace_id]
+            service.set_installed_with_live_room(snapshot.installed, webspace_id)
+            service.set_pinned_applications_with_live_room(
+                list(snapshot.pinned_applications), webspace_id
+            )
+        raise
+    return changed
 
 
 def reorder_home_application(
@@ -4446,8 +5037,15 @@ def list_releases(application_id: str, *, view: str = "full") -> list[dict[str, 
     if view not in {"full", "summary"}:
         raise ValueError("view must be full or summary")
     token = str(application_id or "").strip()
+    from adaos.sdk.core.errors import SdkRuntimeNotInitialized
     try:
-        releases = _service().list_releases(token)
+        ctx = require_ctx("sdk.applications")
+        owner = getattr(ctx, "authority_context", None) or ctx
+    except SdkRuntimeNotInitialized:
+        owner = None
+    address = {"require_addressed": True} if getattr(owner, "application_registry_profile_required", False) else {}
+    try:
+        releases = _service().list_releases(token, **address)
     except FileNotFoundError:
         projections = _workspace_project_read_models((), application_id=token)
         if not projections:
@@ -4511,6 +5109,19 @@ def get_runtime_selection(
         )
     except FileNotFoundError:
         return None
+
+
+def get_placed_release(webspace_id: str, application_id: str) -> dict[str, Any] | None:
+    """Display the immutable edition selected in one desktop."""
+    store = _service().store
+    try:
+        selection = store.get_runtime_selection(webspace_id, application_id)
+    except FileNotFoundError:
+        return None
+    release = store.get_verified_release_projection(application_id, selection.release_digest)
+    return {"webspace_id": selection.webspace_id, "application_id": selection.application_id,
+            "channel": "stable" if selection.source == "stable_installation" else "beta",
+            "version": release["version"], "release_digest": selection.release_digest}
 
 
 def list_operations(application_id: str | None = None) -> list[dict[str, Any]]:
@@ -4810,7 +5421,7 @@ def request_development_report_resync(
 def get_operation(operation_id: str) -> dict[str, Any]:
     from datetime import datetime, timezone
     from adaos.services.applications.transition_observation import (
-        observed_finalization_task, operation_task, operation_task_action,
+        observed_finalization_task, operation_task, operation_task_action_fields,
     )
 
     service = _service()
@@ -4820,8 +5431,7 @@ def get_operation(operation_id: str) -> dict[str, Any]:
         result['task'] = observed_finalization_task(operation, service.store.state_dir)
     else:
         result['task'] = operation_task(result)
-    if next_action := operation_task_action(result):
-        result['next_action'] = next_action
+    result.update(operation_task_action_fields(result))
     result['observed_at'] = datetime.now(timezone.utc).isoformat()
     return result
 
@@ -5557,30 +6167,36 @@ def assess_updates(
     webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     """Return a bounded, side-effect-free Application update assessment."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
+    max_items = 100
     requested = {
         str(value or "").strip()
         for value in (application_ids or ())
         if str(value or "").strip()
     }
-    if len(requested) > 100:
-        raise ValueError("application_ids cannot contain more than 100 items")
-    models = list_applications(
-        installed_only=True,
-        include_development=False,
-        webspace_id=webspace_id,
-        view="summary",
-    )
+    if len(requested) > max_items:
+        raise ValueError(f"application_ids cannot contain more than {max_items} items")
+    page = None
     if requested:
-        models = [
-            item
-            for item in models
-            if str((item.get("application") or {}).get("application_id") or "")
-            in requested
-        ]
-    if len(models) > 100:
+        page = _indexed_summary_page(
+            installed_only=True, catalog_only=False, available_only=False, include_projects=False,
+            owner_application_id=None, query=None, offset=0, limit=len(requested), webspace_id=webspace_id,
+            candidate_ids=tuple(sorted(requested)),
+        )
+        if page is None and _application_registry_profile_required():
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
+    if page is not None:
+        models = page.models
+    else:
+        models = list_applications(installed_only=True, include_development=False,
+                                   webspace_id=webspace_id, view="summary", limit=None if requested else max_items + 1)
+        if requested:
+            models = [model for model in models
+                      if str((model.get("application") or {}).get("application_id") or "") in requested]
+    if len(models) > max_items:
         raise ValueError(
-            "update assessment is limited to 100 Applications; "
+            f"update assessment is limited to {max_items} Applications; "
             "provide application_ids to narrow the scope"
         )
     items = []
@@ -5589,9 +6205,12 @@ def assess_updates(
         installation = model.get("installation") or {}
         active_release = model.get("active_release") or {}
         effective = model.get("update_offer") or model.get("effective_release") or {}
-        target_release = next((model.get(key) for key in ("prerelease_release", "marketplace_release", "installed_release")
-            if (model.get(key) or {}).get("release_digest") == effective.get("release_digest")),
-            effective.get("release") or {})
+        target_digest = effective.get("release_digest")
+        target_release = effective.get("release") or {}
+        if target_digest:
+            target_release = next((release for key in ("prerelease_release", "marketplace_release", "installed_release")
+                                   if (release := model.get(key)) and release.get("release_digest") == target_digest),
+                                  target_release)
         item = {
             "application_id": str(application.get("application_id") or ""),
             "title": str(
@@ -5601,7 +6220,7 @@ def assess_updates(
             ),
             "installed_version": active_release.get("version"),
             "available_version": target_release.get("version"),
-            "target_release_digest": effective.get("release_digest"),
+            "target_release_digest": target_digest,
             "installation_revision": installation.get("revision"),
             "update_available": bool(model.get("update_available")),
             "eligible": bool(
@@ -5920,8 +6539,8 @@ def plan_remove(
     except FileNotFoundError:
         installation = None
     if installation is None or installation.status == "removed":
-        if any(s.application_id == application_id and s.source == "local_trial"
-               for s in service.store.list_runtime_selections()):
+        edition = service.store.read_application_runtime_channel(application_id).selected_edition
+        if edition is not None and edition.source == "local_trial":
             if data_policy != "retain":
                 raise ValueError("Beta-only uninstall retains isolated data; destructive purge requires a separate reviewed adapter")
             lifecycle = get_lifecycle(application_id)
@@ -6193,7 +6812,10 @@ def simulate_removal(
 
 
 def explain_plan(operation_id: str) -> dict[str, Any]:
+    from adaos.services.applications.execution_outcome import execution_error
+
     operation = _service().store.get_operation(operation_id)
+    error = execution_error(operation.result)
     return {
         "operation_id": operation.operation_id,
         "plan_digest": operation.plan_digest,
@@ -6202,6 +6824,7 @@ def explain_plan(operation_id: str) -> dict[str, Any]:
         "requires_snapshot": bool(
             (operation.plan.get("snapshot") or {}).get("required")
         ),
+        **({"current_blocker": error} if error and error["phase"] == "review" else {}),
     }
 
 
@@ -6231,6 +6854,7 @@ __all__ = [
     "get_operation",
     "get_prerelease_rollout",
     "get_runtime_selection",
+    "get_placed_release",
     "get_runtime_revisions",
     "get_lifecycle",
     "get_lifecycle_for_source",
@@ -6263,6 +6887,11 @@ __all__ = [
     "read_application_catalog_changes",
     "read_application_catalog_entry",
     "read_application_catalog_page",
+    "read_federated_application_release",
+    "read_application_cbs_summary",
+    "list_application_cbs_requirements",
+    "list_application_cbs_dependency_impact",
+    "list_application_package_impact",
     "list_system_application_summaries",
     "list_catalog",
     "list_development_projects",

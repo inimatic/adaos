@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import pytest
 
 from adaos.services.yjs import projection_convergence as convergence
@@ -17,6 +20,98 @@ def isolated_receipts(monkeypatch):
 
 def contract(generation="g1"):
     return {"generation": generation, "scenario_id": "applications", "payload_hash": "hash", "complete": True}
+
+
+@pytest.mark.asyncio
+async def test_selector_writer_does_not_park_room_loop_or_release_its_fence(monkeypatch):
+    from adaos.services.workspaces import index
+
+    desk, old, new = "contested-room", "nav:old", "nav:new"
+    assert convergence.claim_navigation(desk, old, target=convergence.NavigationTarget("applications"))
+    receipt = convergence.confirm_navigation_selection(desk, old, "applications")
+    entered, release = threading.Event(), threading.Event()
+    writes = []
+
+    def held_writer(webspace, scenario, **_):
+        entered.set()
+        assert release.wait(5), "room loop did not make progress while the selector writer was held"
+        writes.append((webspace, scenario))
+
+    monkeypatch.setattr(index, "_set_workspace_current_scenario_overlay", held_writer)
+    writer = asyncio.create_task(asyncio.to_thread(index.apply_navigation_selector_receipt, receipt))
+    contender = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        contender = asyncio.create_task(convergence.navigation_fenced_call(
+            desk, convergence.claim_navigation, desk, new,
+            target=convergence.NavigationTarget("context_chat"),
+        ))
+        # This barrier is on the room loop itself. It must run while the
+        # actual synchronous selector owner still has its original gate.
+        await asyncio.sleep(0.03)
+        assert not contender.done()
+        assert not writes
+        assert convergence.navigation_is_current(desk, old)
+        assert await convergence.navigation_fenced_call(
+            "other-room", convergence.claim_navigation, "other-room", "nav:other",
+        )
+    finally:
+        release.set()
+        observation = await writer
+        if contender is not None:
+            assert await contender
+    assert observation["state"] == "ready"
+    assert writes == [(desk, "applications")]
+    with pytest.raises(convergence.NavigationSuperseded):
+        async with convergence.navigation_commit_async(desk, old):
+            pytest.fail("stale asynchronous commit acquired permission")
+    async with convergence.navigation_commit_async(desk, new):
+        assert convergence.navigation_can_commit(desk, new)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_async_waiter_never_owns_gate_and_refresh_rechecks_after_wait():
+    desk, old, new = "refresh-room", "nav:old", "nav:new"
+    assert convergence.claim_navigation(desk, old)
+    entered, release = threading.Event(), threading.Event()
+
+    def held_owner():
+        with convergence.navigation_commit(desk, old):
+            entered.set()
+            assert release.wait(5)
+            assert convergence.claim_navigation(desk, new)
+
+    writer = asyncio.create_task(asyncio.to_thread(held_owner))
+    cancelled = None
+    refresh = None
+
+    async def observe_refresh():
+        async with convergence.runtime_refresh_status_write_async(desk, old) as current:
+            return current
+
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        cancelled = asyncio.create_task(convergence.navigation_fenced_call(
+            desk, convergence.claim_navigation, desk, "nav:cancelled",
+        ))
+        refresh = asyncio.create_task(observe_refresh())
+        await asyncio.sleep(0.03)
+        assert not cancelled.done() and not refresh.done()
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert convergence.navigation_is_current(desk, old)
+    finally:
+        release.set()
+        await writer
+        if cancelled is not None and not cancelled.done():
+            cancelled.cancel()
+            await asyncio.gather(cancelled, return_exceptions=True)
+    assert refresh is not None and await refresh is False
+    assert convergence.navigation_is_current(desk, new)
+    assert not convergence.navigation_request_known(desk, "nav:cancelled")
+    async with convergence.navigation_commit_async(desk, new):
+        assert convergence.navigation_can_commit(desk, new)
 
 
 def test_delayed_durable_navigation_cannot_restore_the_older_scenario(monkeypatch):
@@ -134,6 +229,38 @@ def test_release_bound_navigation_cannot_change_release_or_publish_wrong_target(
     assert convergence.snapshot("desk")["identity"]["application_release_digest"] == second.release_digest
 
 
+def test_navigation_runtime_witness_binds_post_effect_without_changing_request_identity():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+
+    release = "sha256:" + "a"*64
+    logical = "sha256:" + "b"*64
+    placed = "sha256:" + "c"*64
+    expectation = ApplicationReleaseExpectation("applications", release, logical)
+    target = convergence.NavigationTarget("applications", release_expectation=expectation)
+    assert convergence.claim_navigation("desk", "nav:exact", target=target)
+    def identity(digest):
+        return {"schema": "adaos.materialization.identity.v1", "webspace_id": "desk",
+                "scenario_id": "applications", "application_id": "applications",
+                "application_release_digest": release, "runtime_authority_digest": digest}
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(logical))
+    assert convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", placed) == placed
+    assert convergence.navigation_target("desk", "nav:exact") == target
+    assert convergence.claim_navigation("desk", "nav:exact", target=target)
+    assert convergence.navigation_runtime_authority_digest("desk", "nav:exact") == placed
+    convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(placed))
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.require_navigation_release_identity("desk", "nav:exact", "applications", identity(logical))
+    with pytest.raises(ApplicationReleaseChanged):
+        convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", logical)
+    with pytest.raises(ValueError, match="navigation_request_identity_conflict"):
+        convergence.claim_navigation("desk", "nav:exact", target=convergence.NavigationTarget("applications",
+            release_expectation=ApplicationReleaseExpectation("applications", release, placed)))
+    assert convergence.claim_navigation("desk", "nav:new", target=convergence.NavigationTarget("other"))
+    with pytest.raises(convergence.NavigationSuperseded):
+        convergence.bind_navigation_runtime_authority("desk", "nav:exact", "applications", placed)
+
+
 @pytest.mark.parametrize("application_id,release", [
     (None, "sha256:" + "a" * 64), ("app", None), ("", "sha256:" + "a" * 64),
     ("app", "sha256:invalid"), ("APP", "sha256:" + "a" * 64), ([], "sha256:" + "a" * 64),
@@ -220,6 +347,45 @@ def test_stale_generation_cannot_acknowledge_a_new_projection():
     assert convergence.snapshot("desktop")["state"] == "awaiting_client"
     assert convergence.acknowledge("desktop", "browser", contract())["error"] == "projection_identity_mismatch"
     assert convergence.acknowledge("desktop", "browser", contract("g2"))["ok"]
+
+
+@pytest.mark.parametrize("settlement", ["committed", "refused", "superseded"])
+def test_acknowledgement_of_an_exact_staged_navigation_waits_for_publication(settlement):
+    from adaos.domain.application import ApplicationReleaseExpectation
+
+    room, request = "desktop", "nav:staged"
+    expectation = ApplicationReleaseExpectation("applications", "sha256:" + "a" * 64)
+    target = convergence.NavigationTarget("applications", release_expectation=expectation)
+    convergence.publish(room, contract())
+    assert convergence.claim_navigation(room, request, target=target)
+    staged = contract("g2") | {"navigation_id": request, "identity": {
+        "schema": "adaos.materialization.identity.v1", "webspace_id": room, "scenario_id": target.scenario_id,
+        "application_id": expectation.application_id, "application_release_digest": expectation.release_digest,
+    }}
+    assert convergence.stage_navigation_generation(room, request, staged)
+
+    def acknowledge(receipt):
+        return convergence.acknowledge(room, "browser", receipt)
+
+    assert acknowledge(staged) == {"ok": False, "error": "materialization_rebuilding", "generation": "g2"}
+    for changed in ({"payload_hash": "different"}, {"scenario_id": "other"}, {"generation": "g3"},
+                    {"navigation_id": "nav:other"}, {"complete": False}):
+        assert acknowledge(staged | changed)["error"] == "projection_identity_mismatch"
+    assert convergence.acknowledge("other", "browser", staged)["error"] == "projection_not_published"
+    assert convergence.snapshot(room)["generation"] == "g1"
+    assert not convergence.snapshot(room)["clients"]
+
+    if settlement == "committed":
+        convergence.publish(room, staged, launch_surfaces=[])
+        assert acknowledge(staged) == {"ok": True, "state": "applied", "generation": "g2"}
+        assert convergence.snapshot(room)["state"] == "applied"
+    else:
+        if settlement == "refused":
+            assert convergence.fail_navigation_commit(room, request)
+        else:
+            assert convergence.claim_navigation(room, "nav:latest", target=target)
+        assert acknowledge(staged)["error"] == "projection_identity_mismatch"
+        assert not convergence.snapshot(room)["clients"]
 
 
 def test_idempotent_publish_keeps_ack_and_storage_is_bounded():
@@ -412,11 +578,62 @@ def test_failed_commit_is_terminal_and_never_certifies_a_previous_or_late_projec
     assert convergence.current_navigation_projection("failed")["reason"] == "navigation_in_progress"
 
 
+def test_registry_preflight_failure_cannot_retire_a_pending_native_selector():
+    webspace, previous, rejected = "cold", "nav:previous", "nav:startup"
+    assert convergence.claim_navigation(webspace, previous, target=convergence.NavigationTarget("applications"))
+    receipt = convergence.confirm_navigation_selection(webspace, previous, "applications")
+    assert convergence.mark_navigation_selector_persistence(receipt, "deferred", reason="sqlite_locked")
+    assert convergence.claim_navigation(webspace, rejected, target=convergence.NavigationTarget("web_desktop"))
+    assert convergence.reject_navigation_before_materialization(webspace, rejected, registry_unavailable=True)
+    assert not convergence.navigation_can_commit(webspace, rejected)
+    assert not convergence.workspace_selection_can_retire_navigation(webspace, rejected)
+
+
 def test_persisted_ready_navigation_can_complete_after_core_restart():
     assert convergence.claim_navigation('cold', 'nav:reopen')
     assert convergence.complete_retained_navigation('cold', 'nav:reopen', 'site-studio')
     assert convergence.current_navigation_projection('cold')['scenario_id'] == 'site-studio'
     assert convergence.snapshot('cold')['state'] == 'unpublished'
+
+
+def test_restored_projection_origin_wait_is_exact_and_does_not_grant_launch():
+    from adaos.domain.invocation import InvocationAdmissionError
+
+    webspace, scenario = "cold-origin", "applications"
+    restored = contract("restored") | {
+        "navigation_id": "nav:before-restart",
+        "identity": {"schema": "adaos.materialization.identity.v1", "webspace_id": webspace,
+                     "scenario_id": scenario, "user_id": "guest"},
+    }
+
+    def assert_refused(generation, reason):
+        with pytest.raises(InvocationAdmissionError) as failure:
+            convergence.invocation_surface(webspace, generation, scenario)
+        assert failure.value.reason == reason
+
+    convergence.publish(webspace, restored)
+    assert_refused("restored", "materialization_origin_unqualified")
+    with convergence.restore_projection_origin(webspace, scenario) as basis:
+        assert basis == convergence.runtime_refresh_basis(webspace)
+        assert_refused("restored", "materialization_rebuilding")
+        # A concurrent attach shares the same resolver observation.
+        with convergence.restore_projection_origin(webspace, scenario) as concurrent:
+            assert concurrent is None
+        convergence.publish(webspace, restored)
+        assert_refused("restored", "materialization_rebuilding")
+        convergence.publish(webspace, {**restored, "generation": "other", "payload_hash": "different"})
+        assert_refused("other", "materialization_origin_unqualified")
+    assert_refused("other", "materialization_origin_unqualified")
+
+    convergence.publish(webspace, restored)
+    with convergence.restore_projection_origin(webspace, scenario) as basis:
+        assert basis["navigation_fence"] == "nav:before-restart"
+        convergence.publish(webspace, restored, launch_surfaces=[])
+        observed = convergence.invocation_surface(webspace, "restored", scenario)
+        assert observed.generation == "restored"
+        assert convergence.current_navigation_fence(webspace) == "nav:before-restart"
+    with convergence.restore_projection_origin(webspace, scenario) as unnecessary:
+        assert unnecessary is None
 
 
 def test_obsolete_read_is_fenced_without_cancelling_a_business_operation():

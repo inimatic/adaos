@@ -158,6 +158,47 @@ def test_permission_callback_on_retry_is_not_serialized_into_frozen_source_ident
     assert attempts[0]['release_validation_evidence'] == attempts[-1]['release_validation_evidence']
 
 
+def test_trial_checks_the_reviewed_manifest_before_creating_a_source_checkpoint(trial):
+    owner, args, remote, live, calls, _ = trial
+    manifest = live.parents[3] / "projects/demo/project.yaml"
+    reviewed = "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()
+    payload = yaml.safe_load(manifest.read_bytes())
+    payload["permission_profile"] = {
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [{"id": "workspace.read", "purpose": "Read the selected fixture"}],
+        "data_practices": {"retention": "7 days"},
+    }
+    manifest.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    with pytest.raises(SourceSyncError, match="Project manifest differs from the access review"):
+        owner.prepare_project_candidate("demo", **args, permission_decision={
+            "approved": True, "reviewed_project_manifest_digest": reviewed,
+        })
+
+    assert remote.writes == 0
+    assert not any(row[0] == "prepare" for row in calls)
+
+
+def test_retained_trial_uses_its_reviewed_manifest_after_authoring_changes(trial):
+    owner, args, remote, live, calls, _ = trial
+    manifest = live.parents[3] / "projects/demo/project.yaml"
+    reviewed = "sha256:" + hashlib.sha256(manifest.read_bytes()).hexdigest()
+    decision = {"approved": True, "reviewed_project_manifest_digest": reviewed}
+    first = owner.prepare_project_candidate("demo", **args, permission_decision=decision)
+    data = manifest.read_bytes() + b"\n# Later authoring revision\n"
+    manifest.write_bytes(data)
+
+    replay = owner.prepare_project_candidate("demo", **args, permission_decision=decision)
+    assert replay["candidate"] == first["candidate"]
+    assert replay["source_checkpoint"] == first["source_checkpoint"]
+    different_review = {**decision, "reviewed_project_manifest_digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+    with pytest.raises(SourceSyncError, match="Project manifest differs from the access review"):
+        owner.prepare_project_candidate("demo", **args, permission_decision=different_review)
+
+    assert remote.writes == 1
+    assert len([row for row in calls if row[0] == "prepare"]) == 2
+
+
 def test_legacy_trial_source_prefers_the_release_already_frozen_for_this_checkpoint(trial):
     owner, args, _, _, _, publication = trial
     sync = owner.project_source_sync()

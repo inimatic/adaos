@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://adaos.dev/abi/invocation.attempt.v1.schema.json",
-  "title": "AdaOS private local InvocationAttempt snapshot",
+  "title": "AdaOS private InvocationAttempt snapshot",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -55,6 +55,11 @@
       "type": "number",
       "exclusiveMinimum": 0
     },
+    "dispatched_at": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "member_link_ref": {"type": "string", "pattern": "^member-link:[a-f0-9]{32}$"},
     "accepted_at": {
       "anyOf": [
         {
@@ -118,6 +123,7 @@
       ]
     }
   },
+  "dependentRequired": {"dispatched_at": ["member_link_ref"], "member_link_ref": ["dispatched_at"]},
   "allOf": [
     {
       "if": {
@@ -141,8 +147,7 @@
           "outcome": {
             "enum": [
               "accepted",
-              "completed",
-              "outcome_unknown"
+              "completed"
             ]
           }
         }
@@ -154,6 +159,15 @@
             "exclusiveMinimum": 0
           }
         }
+      }
+    },
+    {
+      "if": {"properties": {"outcome": {"const": "outcome_unknown"}}},
+      "then": {
+        "anyOf": [
+          {"required": ["dispatched_at"]},
+          {"properties": {"accepted_at": {"type": "number", "exclusiveMinimum": 0}}}
+        ]
       }
     },
     {

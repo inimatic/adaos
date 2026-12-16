@@ -24,6 +24,7 @@ from adaos.domain.capability_binding_state import (
 
 
 _SAFE_TOKEN = re.compile(r"[^A-Za-z0-9._-]+")
+_PRESENTABLE_CLAIM_REF = re.compile(r"evidence-claim:[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 
 
 class EvidenceFreshnessError(ValueError):
@@ -306,7 +307,8 @@ def explain_evidence_assessment(
     if assessment_value["claim_digest"] != claim.digest:
         raise EvidenceFreshnessError("evidence assessment pins another claim digest")
     status = str(assessment_value["status"])
-    reasons = list(assessment_value.get("reasons") or [])
+    # Native assessments retain diagnostic prose from their providers. The
+    # operator projection renders the declared status with a fixed message.
     historically_verified = claim_value["result"] == "verified"
     newly_proven_incompatible = (
         status == "incompatible" and claim_value["result"] == "incompatible"
@@ -318,10 +320,15 @@ def explain_evidence_assessment(
     elif status == "incompatible" and historically_verified:
         message = "Historical verification is currently inadmissible under the active trust policy."
     else:
-        message = EvidenceAssessmentService._message(status, reasons, purpose=purpose)
+        message = EvidenceAssessmentService._message(status, (), purpose=purpose)
+    evaluated_at = assessment_value["evaluated_at"]
+    try:
+        _utc(evaluated_at, field="assessment.evaluated_at")
+    except EvidenceFreshnessError:
+        evaluated_at = None
     return {
         "schema": "adaos.evidence.explanation.v1",
-        "claim_ref": claim.claim_ref,
+        "claim_ref": claim.claim_ref if _PRESENTABLE_CLAIM_REF.fullmatch(claim.claim_ref) else None,
         "claim_digest": claim.digest,
         "claim_kind": claim_value["claim_kind"],
         "status": status,
@@ -331,8 +338,8 @@ def explain_evidence_assessment(
         "requires_reverification": status == "stale",
         "admissible_for_use": status == "admissible",
         "message": message,
-        "reasons": reasons,
-        "evaluated_at": assessment_value["evaluated_at"],
+        "reasons": [],
+        "evaluated_at": evaluated_at,
     }
 
 

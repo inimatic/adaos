@@ -9,6 +9,13 @@ from adaos.sdk.builder import workflow as workflow_sdk
 from adaos.services.builder import semantic_graph
 
 
+def explicit_prototype_execution(module, *, personal=False, **payload):
+    """Exercise the compatibility execution port, not unauthenticated chat ingress."""
+    entry = getattr(module, 'prototype_chatgpt_edit', None) if personal else None
+    entry = entry or getattr(module, '_explicit_prototype_chat', module.chat)
+    return entry(**payload)
+
+
 @pytest.fixture
 def graph_project(tmp_path):
     """Reuse the semantic graph fixture in isolated and combined collection."""
@@ -91,7 +98,7 @@ def test_semantic_intake_does_not_read_the_display_projection(native_label_build
     assert 'compact-intake-user' in state['change']['source_message_ids']
 
 
-def test_chat_reuses_its_authoritative_target_instead_of_resolving_it_twice(native_label_builder, monkeypatch):
+def test_explicit_prototype_execution_reuses_its_authoritative_target(native_label_builder, monkeypatch):
     module, _, _, document = native_label_builder
     monkeypatch.setattr(module, "_resolve_builder_context_for_turn", lambda *a: {"builder_webspace_id": "builder-host"})
     monkeypatch.setattr(module, "_parse_builder_command", lambda *a, **kw: {"intent": ""})
@@ -101,11 +108,11 @@ def test_chat_reuses_its_authoritative_target_instead_of_resolving_it_twice(nati
     monkeypatch.setattr(module, "_safe_emit_chat", lambda *a, **kw: None)
     monkeypatch.setattr(module, "_dialog_state", lambda *a, **kw: {})
     def duplicate_resolution(*args, **kwargs):
-        raise AssertionError("chat already admitted this exact target")
+        raise AssertionError("Prototype execution already admitted this exact target")
     monkeypatch.setattr(module, "update_current_scenario", duplicate_resolution)
     title = next(view["title"]["en"] for view in document["views"] if view["id"] == "work-list")
-    result = module.chat(text=f'Rename view "{title}" to "Work queue" in English', webspace_id="builder-host",
-                         _meta={"message_id": "user-chat-label"})
+    result = explicit_prototype_execution(module, text=f'Rename view "{title}" to "Work queue" in English',
+        webspace_id="builder-host", _meta={"message_id": "user-chat-label"})
     assert result["status"] == "semantic_label_applied"
     assert "routing_ms" in result["message_meta"]["builder_d0_turn_timing"]
     assert set(result["message_meta"]["builder_d0_turn_timing"]["routing_stages_ms"]) == {
@@ -130,8 +137,22 @@ def test_selected_project_and_conversation_mismatch_cannot_realign_or_mutate(nat
         raise AssertionError("mismatch must stop before resolving or changing the Builder binding")
     monkeypatch.setattr(module, "_resolve_builder_context_for_turn", forbidden)
     before = (root / "webui.json").read_bytes(), workflow.describe("scenario", "semantic_labels")["generation"]
-    result = module.chat(text='Rename view "Work" to "Queue"', _meta={
+    result = explicit_prototype_execution(module, text='Rename view "Work" to "Queue"', _meta={
         "builder_selected_target": {"object_type": "scenario", "object_id": "semantic_labels"},
         "thread_id": "prompt-project:scenario:other-project"})
     assert result["status"] == "builder_target_mismatch" and result["model_calls"] == 0
     assert ((root / "webui.json").read_bytes(), workflow.describe("scenario", "semantic_labels")["generation"]) == before
+
+
+def test_ordinary_chat_does_not_authorize_an_edit_from_serialized_tool_metadata(native_label_builder, monkeypatch):
+    module, workflow, root, _ = native_label_builder
+    if not hasattr(module, '_explicit_prototype_chat'):
+        pytest.skip('Declared package predates the separate verified conversation ingress')
+    monkeypatch.setattr(module, '_explicit_prototype_chat', lambda **_: pytest.fail('Raw metadata cannot authorize execution'))
+    before = (root / 'semantic.webui.json').read_bytes(), workflow.lifecycle_state('scenario', root.name)['generation']
+    result = module.chat(text='Rename view "Work" to "Queue"', webspace_id='builder-host', _meta={
+        'source_message_id': 'not-a-durable-owner-turn', 'reviewed_native_edit': True,
+        'builder_semantic_edit_mode': 'bounded_ops', 'builder_semantic_write_ref': 'view:work-list',
+        'builder_semantic_write_property': 'title.en'})
+    assert result['status'] == 'builder_turn_unavailable' and result['effects'] == []
+    assert ((root / 'semantic.webui.json').read_bytes(), workflow.lifecycle_state('scenario', root.name)['generation']) == before

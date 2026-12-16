@@ -72,19 +72,28 @@ def test_sdk_follow_active_revision_schedules_owner_reconciliation(monkeypatch):
 async def test_owner_reconciles_only_the_current_follow_active_revision(
     monkeypatch, revision, follow, scenario, stage, accepted,
 ):
+    from types import SimpleNamespace
+
+    from adaos.services.agent_context import get_ctx, use_ctx
     from adaos.services.builder import workbench
+    node = SimpleNamespace()
+    trial = SimpleNamespace(authority_context=node)
     calls = []
     class Workbench:
         def get_workspace_binding(self, source):
             assert source == 'owned-host'
+            assert get_ctx() is node
             return {'preview_target': {'object_type': 'project', 'object_id': 'owner',
                 'scenario_id': 'primary', 'revision': '005', 'follow_active': follow, 'stage': stage}}
         async def ensure_dev_webspace(self, source, **kwargs):
+            assert get_ctx() is node
             calls.append((source, kwargs))
     monkeypatch.setattr(workbench, 'BuilderWorkbenchService', Workbench)
-    await workbench._on_builder_preview_selected({'source_webspace_id': 'owned-host',
-        'object_type': 'scenario', 'scenario_id': scenario, 'revision': revision,
-        'reason': 'builder_follow_active_revision'})
+    with use_ctx(trial):
+        await workbench._on_builder_preview_selected({'source_webspace_id': 'owned-host',
+            'object_type': 'scenario', 'scenario_id': scenario, 'revision': revision,
+            'reason': 'builder_follow_active_revision'})
+        assert get_ctx() is trial
     assert bool(calls) is accepted
     if accepted:
         assert calls[0][0] == 'owned-host'

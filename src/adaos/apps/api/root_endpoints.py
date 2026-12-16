@@ -29,6 +29,7 @@ from adaos.services.join_codes import (
     create as create_join_code,
 )
 from adaos.services.root_mcp.service import (
+    discovery_scope_profile,
     foundation_snapshot,
     get_descriptor,
     get_managed_target,
@@ -39,10 +40,13 @@ from adaos.services.root_mcp.service import (
     visible_tool_contracts,
     recent_audit_events,
 )
+from adaos.services.root_mcp_errors import RootMcpToolError
 from adaos.services.root_mcp.audit import append_audit_event
 from adaos.services.root_mcp.codex_bridge import (
     CodexBridgeProfile,
     CodexRootMcpBridge,
+    CurrentBridgeCatalog,
+    current_bridge_catalog,
 )
 from adaos.services.skill_factory_mcp import task_scope_enabled_tools
 from adaos.services.root_mcp.model import RootMcpAuditEvent, RootMcpSurface
@@ -443,15 +447,14 @@ def _root_mcp_http_bridge(
 ) -> CodexRootMcpBridge:
     bearer = _authorization_bearer(authorization)
     target_ids = _allowed_target_ids(auth)
-    target_id = target_ids[0] if target_ids else None
-    subnet_id = str(scope.get("subnet_id") or auth.get("subnet_id") or "").strip() or None
-    if target_id is None and subnet_id:
-        target_id = f"hub:{subnet_id}"
+    # A verified allowed-target restriction is not an ordering relation.
+    # Only one allowed target can provide an implicit argument binding.
+    target_id = target_ids[0] if len(target_ids) == 1 else None
     profile = CodexBridgeProfile(
         root_url=_request_root_base_url(request),
         target_id=target_id,
-        subnet_id=None,
-        zone=None,
+        subnet_id=str(scope.get("subnet_id") or auth.get("subnet_id") or "").strip() or None,
+        zone=str(scope.get("zone") or auth.get("zone") or "").strip() or None,
         bootstrap_mode=str(auth.get("method") or "remote_mcp"),
         session_id=str(auth.get("mcp_session_id") or "").strip() or None,
         task_id=str(auth.get("task_id") or "").strip() or None,
@@ -471,7 +474,19 @@ def _root_mcp_http_bridge(
             else None
         ),
     )
-    return CodexRootMcpBridge(profile)
+    def current_visibility() -> CurrentBridgeCatalog:
+        context = _mcp_discovery_context(auth, scope)
+        contracts = visible_tool_contracts(**context)
+        def allows_direct(capability: str) -> bool:
+            return evaluate_direct_access(
+                capability, actor=context["actor"], auth_method=context["auth_method"],
+                auth_context=auth,
+            ).allowed
+        return current_bridge_catalog(contracts, allows_direct)
+    # Discovery performs no self-HTTP call and does not create a new
+    # execution grant. Known alias invocation still passes independently
+    # through its existing Root HTTP/dispatcher authority.
+    return CodexRootMcpBridge(profile, current_tool_visibility=current_visibility)
 
 
 def _allowed_target_ids(auth: dict[str, Any]) -> list[str]:
@@ -1475,7 +1490,8 @@ async def subnet_join_code_create(
         deprecated_fields.append("hub_url")
     if payload.token:
         deprecated_fields.append("token")
-    info = create_join_code(
+    info = await asyncio.to_thread(
+        create_join_code,
         subnet_id=str(payload.subnet_id).strip(),
         ttl_seconds=int(payload.ttl_minutes) * 60,
         length=int(payload.length),
@@ -1520,7 +1536,7 @@ async def subnet_join_consume(req: Request, payload: RootSubnetJoinRequest) -> R
         raise HTTPException(status_code=422, detail="code is required")
 
     try:
-        rec = consume_join_code_any(code=code, ctx=get_ctx())
+        rec = await asyncio.to_thread(consume_join_code_any, code=code, ctx=get_ctx())
     except JoinCodeNotFound:
         raise HTTPException(status_code=404, detail="join-code not found") from None
     except JoinCodeExpired:
@@ -2269,8 +2285,22 @@ async def hub_memory_profile_artifacts(
     }
 
 
+def _mcp_discovery_context(auth: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+    return {"actor": str(auth.get("actor") or "root:unknown"),
+            "auth_method": str(auth.get("method") or "unknown"),
+            "auth_context": auth, "scope": scope}
+
+
+def _mcp_discovery_http_error(error: RootMcpToolError) -> HTTPException:
+    status = (403 if error.code in {"target_forbidden", "scope_mismatch", "zone_mismatch"} else
+              404 if error.code == "target_not_found" else
+              409 if error.code == "target_discovery_changed" else 400)
+    return HTTPException(status_code=status, detail={"code": error.code, "message": str(error)})
+
+
 @root_router.get("/mcp/foundation")
 async def root_mcp_foundation(
+    target_id: str | None = None,
     authorization: str | None = Header(default=None),
     owner_token: str | None = Header(default=None, alias="X-Owner-Token"),
     subnet_id: str | None = Header(default=None, alias="X-AdaOS-Subnet-Id"),
@@ -2279,11 +2309,15 @@ async def root_mcp_foundation(
     auth = _require_root_access_auth(authorization=authorization, owner_token=owner_token)
     scope = _effective_mcp_scope(auth=auth, subnet_id=subnet_id, zone=zone)
     _enforce_mcp_capability("development.read.foundation", auth=auth)
+    try:
+        foundation = foundation_snapshot(discovery_context=_mcp_discovery_context(auth, scope), target_id=target_id)
+    except RootMcpToolError as exc:
+        raise _mcp_discovery_http_error(exc) from None
     return {
         "ok": True,
         "auth": {"method": auth.get("method")},
         "scope": scope,
-        "foundation": foundation_snapshot(),
+        "foundation": foundation,
     }
 
 
@@ -2291,6 +2325,7 @@ async def root_mcp_foundation(
 async def root_mcp_contracts(
     surface: str | None = None,
     plane_id: str | None = None,
+    target_id: str | None = None,
     authorization: str | None = Header(default=None),
     owner_token: str | None = Header(default=None, alias="X-Owner-Token"),
     subnet_id: str | None = Header(default=None, alias="X-AdaOS-Subnet-Id"),
@@ -2299,22 +2334,22 @@ async def root_mcp_contracts(
     auth = _require_root_access_auth(authorization=authorization, owner_token=owner_token)
     scope = _effective_mcp_scope(auth=auth, subnet_id=subnet_id, zone=zone)
     _enforce_mcp_capability("development.read.contracts" if str(surface or "").strip().lower() != "operations" else "operations.read.contracts", auth=auth)
-    contracts = [
-        item.to_dict()
-        for item in visible_tool_contracts(
-            actor=str(auth.get("actor") or "root:unknown"),
-            auth_method=str(auth.get("method") or "unknown"),
-            auth_context=auth,
-            scope=scope,
-            surface=surface,
-            plane_id=plane_id,
-        )
-    ]
+    try:
+        contracts = [
+            item.to_dict()
+            for item in visible_tool_contracts(
+                **_mcp_discovery_context(auth, scope), surface=surface, plane_id=plane_id, target_id=target_id,
+            )
+        ]
+        discovery_profile = discovery_scope_profile(target_id, scope, auth)
+    except RootMcpToolError as exc:
+        raise _mcp_discovery_http_error(exc) from None
     return {
         "ok": True,
         "auth": {"method": auth.get("method")},
         "scope": scope,
         "contracts": contracts,
+        **({"discovery_scope": discovery_profile} if discovery_profile else {}),
     }
 
 
@@ -2519,6 +2554,7 @@ async def root_mcp_descriptor(
     purpose: str = "authoring",
     if_none_match: str | None = None,
     since_digest: str | None = None,
+    target_id: str | None = None,
     authorization: str | None = Header(default=None),
     owner_token: str | None = Header(default=None, alias="X-Owner-Token"),
     subnet_id: str | None = Header(default=None, alias="X-AdaOS-Subnet-Id"),
@@ -2539,7 +2575,11 @@ async def root_mcp_descriptor(
             purpose=purpose,
             if_none_match=if_none_match,
             since_digest=since_digest,
+            discovery_context=_mcp_discovery_context(auth, scope),
+            target_id=target_id,
         )
+    except RootMcpToolError as exc:
+        raise _mcp_discovery_http_error(exc) from None
     except KeyError:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": f"Descriptor '{descriptor_id}' was not found."}) from None
     etag = str(descriptor.get("etag") or "").strip()

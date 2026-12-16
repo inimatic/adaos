@@ -158,6 +158,7 @@ _SUMMARY_WEBUI_ITEM_FIELDS = {
         "resource": "string?",
         "applications": "array<object>",
         "applications_label": "string?",
+        "application_owners_observation": "object?",
         "primary_application_id": "string?",
         "occurred_at": "datetime?",
         "source": "string?",
@@ -636,15 +637,24 @@ def _typed_ref(value: Any) -> str:
     return f"{kind}:{identifier}" if kind and identifier else ""
 
 
+def _audit_resource(value: Mapping[str, Any]) -> str:
+    metadata = value.get("metadata")
+    decision = value.get("decision")
+    resource = metadata.get("resource") if isinstance(metadata, Mapping) else None
+    return str(resource or (decision.get("resource") if isinstance(decision, Mapping) else None) or "")
+
+
+def _audit_component_ref(resource: str, scope_ref: str) -> str:
+    return next((ref for ref in (resource, scope_ref) if ref.startswith(("skill:", "scenario:"))), "")
+
+
 def _audit_projection(
     value: Mapping[str, Any],
     *,
-    application_cache: dict[str, list[dict[str, str]]] | None = None,
+    application_cache: dict[str, list[dict[str, str]] | None] | None = None,
 ) -> dict[str, Any]:
     decision = value.get("decision")
     decision = decision if isinstance(decision, Mapping) else {}
-    metadata = value.get("metadata")
-    metadata = metadata if isinstance(metadata, Mapping) else {}
     timestamp = value.get("ts")
     occurred_at = ""
     if isinstance(timestamp, (int, float)) and timestamp > 0:
@@ -654,16 +664,10 @@ def _audit_projection(
     elif timestamp:
         occurred_at = str(timestamp)
     scope_ref = _typed_ref(value.get("scope"))
-    resource = str(metadata.get("resource") or decision.get("resource") or "")
-    component_ref = next(
-        (
-            candidate
-            for candidate in (resource, scope_ref)
-            if candidate.startswith(("skill:", "scenario:"))
-        ),
-        "",
-    )
+    resource = _audit_resource(value)
+    component_ref = _audit_component_ref(resource, scope_ref)
     applications: list[dict[str, str]] = []
+    owners_unavailable = False
     if component_ref:
         cache = application_cache if application_cache is not None else {}
         if component_ref not in cache:
@@ -672,8 +676,10 @@ def _audit_projection(
                     component_ref
                 )
             except (FileNotFoundError, OSError, RuntimeError, ValueError):
-                cache[component_ref] = []
-        applications = deepcopy(cache[component_ref])
+                cache[component_ref] = None
+        owners = cache[component_ref]
+        owners_unavailable = owners is None
+        applications = deepcopy(owners or [])
     return {
         "audit_id": str(value.get("audit_id") or ""),
         "event_type": str(value.get("event_type") or ""),
@@ -688,6 +694,9 @@ def _audit_projection(
         },
         "resource": resource,
         "applications": applications,
+        **({"application_owners_observation": {
+            "state": "unavailable", "reason": "application_registry_unavailable",
+        }} if owners_unavailable else {}),
         "applications_label": ", ".join(
             str(item.get("title") or item.get("application_id") or "")
             for item in applications
@@ -698,6 +707,21 @@ def _audit_projection(
         "occurred_at": occurred_at,
         "source": str(value.get("source") or ""),
     }
+
+
+def _audit_rows(items: Any) -> list[dict[str, Any]]:
+    rows = [item for item in items if isinstance(item, Mapping)]
+    refs = {_audit_component_ref(_audit_resource(item), _typed_ref(item.get("scope"))) for item in rows}
+    refs.discard("")
+    cache: dict[str, list[dict[str, str]] | None] = {}
+    if refs:
+        try:
+            cache.update(applications_sdk.get_component_application_owner_index(refs))
+        except (FileNotFoundError, OSError, RuntimeError, ValueError):
+            # A failed batch can contain a single pending component. Each
+            # remaining reference gets at most one addressed observation.
+            pass
+    return [_audit_projection(item, application_cache=cache) for item in rows]
 
 
 def _handle_summary(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
@@ -711,24 +735,6 @@ def _handle_summary(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
     service = _service()
     if requested == {"audit"}:
         audit = service.admin_audit(actor=_actor(arguments), audit_limit=audit_limit)
-        component_refs = {
-            candidate
-            for item in audit
-            if isinstance(item, Mapping)
-            for candidate in (
-                str((item.get("metadata") or {}).get("resource") or "")
-                if isinstance(item.get("metadata"), Mapping)
-                else "",
-                _typed_ref(item.get("scope")),
-            )
-            if candidate.startswith(("skill:", "scenario:"))
-        }
-        try:
-            application_cache = applications_sdk.get_component_application_owner_index(
-                component_refs
-            )
-        except (FileNotFoundError, OSError, RuntimeError, ValueError):
-            application_cache = {}
         return {
             "users_access": {
                 "schema": "adaos.users_access.surface.v1",
@@ -737,13 +743,7 @@ def _handle_summary(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
                     "source": "personalization_metadata",
                 },
             },
-            "administration": {
-                "audit": [
-                    _audit_projection(item, application_cache=application_cache)
-                    for item in audit
-                    if isinstance(item, Mapping)
-                ]
-            },
+            "administration": {"audit": _audit_rows(audit)},
         }
     directory = service.admin_summary(
         actor=_actor(arguments),
@@ -789,17 +789,12 @@ def _handle_summary(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, An
         if key in {"schema", "diagnostics"} or key in requested
     }
     administration = {}
-    application_cache: dict[str, list[dict[str, str]]] = {}
     for key in ("memberships", "grants", "invites", "recovery_actions", "audit"):
         if key not in requested:
             continue
         items = directory.get(key) or []
         administration[key] = (
-            [
-                _audit_projection(item, application_cache=application_cache)
-                for item in items
-                if isinstance(item, Mapping)
-            ]
+            _audit_rows(items)
             if key == "audit"
             else [_invite_projection(item) for item in items if isinstance(item, Mapping)]
             if key == "invites"

@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
 import threading
-from typing import Any
+from typing import Any, Mapping
 
 import yaml
+from adaos.domain.artifact_release import canonical_json_bytes, sha256_digest
 
 
 READ_ONLY_SIDE_EFFECTS = frozenset({"safe", "none", "read", "read_only", "readonly"})
+_AUTHORED_TOOL_META_FIELDS = (
+    "side_effects", "durable_replay", "continuation_max_ttl_seconds", "read_only",
+    "yjs_governance", "approval_scope", "application_access",
+)
+_MAX_PREPARED_TOOL_POLICY_BYTES = 32 * 1024
 _LEGACY_SIDE_EFFECT_PERMISSIONS = {
     "safe": "workspace.read",
     "none": "workspace.read",
@@ -323,6 +330,83 @@ def declared_tool_contract(
 
 def tool_contract_from_manifest(manifest: dict[str, Any], public_tool: str) -> dict[str, Any]:
     return _contract_from_spec(tool_spec_from_manifest(manifest, public_tool))
+
+
+def authored_tool_policy_fields(manifest: Mapping[str, Any], tool: Mapping[str, Any]) -> dict[str, Any]:
+    """The policy-bearing fields of the existing resolved skill tool spec.
+
+    Preserve the established authored permission fallback. Runtime
+    preparation and exact package verification use this same compiler,
+    with no slot paths, caller, grant or effect admission here.
+    """
+    return {
+        "permissions": tool.get("permissions") or manifest.get("permissions") or manifest.get("capabilities"),
+        **{key: tool[key] for key in _AUTHORED_TOOL_META_FIELDS if key in tool},
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSkillToolPolicy:
+    """Immutable semantic declaration prepared from the verified package.
+
+    Contains the existing tool contract, not a policy decision or a physical
+    executor binding. The exact executor must independently match it.
+    """
+    encoded: bytes
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.encoded, bytes) or not 1 <= len(self.encoded) <= _MAX_PREPARED_TOOL_POLICY_BYTES:
+            raise ValueError("prepared tool policy is outside its bound")
+        value = json.loads(self.encoded)
+        if not isinstance(value, dict) or set(value) != {
+            "side_effects", "approval_scope", "permissions", "application_access", "permissions_source",
+        }:
+            raise ValueError("prepared tool policy shape changed")
+        permissions = value["permissions"]
+        access = value["application_access"]
+        if (
+            not isinstance(value["side_effects"], str)
+            or not isinstance(value["approval_scope"], dict)
+            or not isinstance(permissions, list)
+            or any(not isinstance(item, str) or not item or item != item.strip().lower() for item in permissions)
+            or permissions != sorted(set(permissions))
+            or not isinstance(access, dict)
+            or set(access) - {"permission", "capability", "resource_argument", "provider_argument"}
+            or any(not isinstance(item, str) or not item or item != item.strip().lower() for item in access.values())
+            or value["permissions_source"] not in ("resolved_manifest", "undeclared")
+            or self.encoded != canonical_json_bytes(value)
+        ):
+            raise ValueError("prepared tool policy is not canonical")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "PreparedSkillToolPolicy":
+        return cls(canonical_json_bytes(dict(value)))
+
+    @property
+    def digest(self) -> str:
+        return sha256_digest(self.encoded)
+
+    def to_dict(self) -> dict[str, Any]:
+        return json.loads(self.encoded)
+
+    def runtime_contract(self) -> dict[str, Any]:
+        value = self.to_dict()
+        value["permissions"] = tuple(value["permissions"])
+        return value
+
+
+def prepare_authored_tool_policy(manifest: Mapping[str, Any], tool: Mapping[str, Any]) -> PreparedSkillToolPolicy | None:
+    """Build only the portable exact declaration; unsupported legacy values
+    remain unprepared rather than changing immutable package acceptance.
+    """
+    spec = authored_tool_policy_fields(manifest, tool)
+    # Modern runtime preparation always includes the capabilities field, so
+    # the normal tool_spec extractor does not infer legacy side-effect grants.
+    contract = tool_contract_from_manifest({"capabilities": [], "tools": {"tool": spec}}, "tool")
+    try:
+        return PreparedSkillToolPolicy.from_mapping(contract)
+    except (TypeError, ValueError, UnicodeError):
+        return None
 
 
 def _contract_from_spec(spec: dict[str, Any]) -> dict[str, Any]:

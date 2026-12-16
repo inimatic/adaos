@@ -62,8 +62,21 @@
     "fieldValue": {
       "anyOf": [
         { "$ref": "#/$defs/scalar" },
-        { "type": "array", "maxItems": 20, "items": { "type": "string" } }
+        { "type": "array", "maxItems": 20, "items": { "type": "string" } },
+        { "$ref": "#/$defs/audioTimelineValue" }
       ]
+    },
+    "audioTimelineValue": {
+      "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms", "peaks"],
+      "properties": {
+        "start_ms": { "type": "integer" },
+        "end_ms": { "type": "integer" },
+        "peaks": { "type": "array", "items": { "type": "number" } },
+        "markers": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+          "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
+        } }
+      }
     },
     "localizedText": {
       "type": "object",
@@ -123,7 +136,7 @@
         "label": { "$ref": "#/$defs/localizedText" },
         "help_text": { "anyOf": [{ "$ref": "#/$defs/localizedText" }, { "type": "null" }] },
         "placeholder": { "anyOf": [{ "$ref": "#/$defs/localizedText" }, { "type": "null" }] },
-        "value_type": { "type": "string", "enum": ["short_text", "long_text", "markdown", "number", "date", "boolean", "choice", "multi_choice", "attachment", "attachments"] },
+        "value_type": { "type": "string", "enum": ["short_text", "long_text", "markdown", "number", "date", "boolean", "choice", "multi_choice", "attachment", "attachments", "audio_timeline"] },
         "required": { "type": "boolean" },
         "editable": { "type": "boolean" },
         "options": { "type": "array", "maxItems": 24, "items": { "$ref": "#/$defs/option" } },

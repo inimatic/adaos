@@ -1,5 +1,6 @@
 import json
 import sys
+import psutil
 import pytest
 
 from adaos import builder_worker_bootstrap as bootstrap
@@ -16,6 +17,7 @@ def test_cold_builder_imports_start_after_a_truthful_booting_handshake(tmp_path,
         assert marker['status'] == 'booting'  # No execution readiness or task claim is invented.
         assert marker['session_id'] == 'session-1'
         assert marker['pid'] == bootstrap.os.getpid()
+        assert marker['create_time'] == psutil.Process().create_time()
         assert marker['core_identity'] == worker_core_identity()
         assert marker['runtime_identity']['python_executable'] == sys.executable
         calls.append((module, run_name, list(sys.argv)))

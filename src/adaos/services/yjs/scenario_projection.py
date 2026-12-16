@@ -40,6 +40,49 @@ def set_effective_branch(doc: Any, txn: Any, root: str, key: str, value: Any) ->
     return True
 
 
+def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
+    """Apply the current export rule to every generated catalog before sync."""
+    from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+    data = doc.get_map("data")
+    direct = data.get("catalog")
+    if isinstance(direct, Y.YMap):
+        direct = json.loads(direct.to_json())
+    if isinstance(direct, Mapping):
+        catalog = shared_workspace_launcher_catalog(direct)
+        if catalog != direct:
+            set_map_value_if_changed(data, txn, "catalog", catalog)
+    elif direct is not None:
+        data.pop(txn, "catalog")
+    ui = doc.get_map("ui")
+    projections = ui.get(PROJECTIONS_KEY)
+    if not isinstance(projections, Y.YMap):
+        return
+    _, active = active_projection(ui)
+    active_scenario = ui.get("current_scenario") if active is not None else None
+    for scenario_id, node in projections.items():
+        if not isinstance(node, Y.YMap):
+            continue
+        stored = node.get("data.catalog")
+        if stored is None:
+            continue
+        retained = decode_projection_branch(stored)
+        if isinstance(retained, Y.YMap):
+            retained = json.loads(retained.to_json())
+        if isinstance(retained, Mapping):
+            catalog = shared_workspace_launcher_catalog(retained)
+            if catalog == retained or not write_projection_branch(node, txn, "data.catalog", catalog):
+                continue
+        else:
+            # A catalog that cannot be read within the projection decoder's
+            # limits cannot be qualified for the shared first sync.
+            node.pop(txn, "data.catalog")
+        if scenario_id == active_scenario:
+            notify_projection_write(doc, txn, node)
+        else:
+            _save_projection_size(node, txn)
+
+
 def has_effective_branch(doc: Any, root: str, key: str) -> bool:
     target, name = effective_branch_target(doc, root, key)
     if target is None:
@@ -143,6 +186,7 @@ def open_projection(
 
 def retained_projection_matches(
     node: Y.YMap, payload_hash: str, branches: Mapping[str, Any],
+    *, prepared: Mapping[str, Any] | None = None,
 ) -> bool:
     """Verify the resident branches against the freshly admitted payload."""
     if node.get("private") or node.get("payload_hash") != payload_hash:
@@ -153,7 +197,14 @@ def retained_projection_matches(
             return False
         existing, expected = node.get(path), branches[path]
         if isinstance(existing, str) and existing.startswith(_COMPRESSED_PREFIX):
-            if _projection_branch_bytes(existing) != _encode_branch(expected):
+            # The request-local worker verified the exact canonical content
+            # of this compressed value (or produced it). Compare the actual
+            # resident value again on its owner; a changed value is not
+            # certified by the earlier observation.
+            if prepared is not None:
+                if existing != prepared[path]:
+                    return False
+            elif _projection_branch_bytes(existing) != _encode_branch(expected):
                 return False
         elif existing != expected:
             return False
@@ -164,13 +215,62 @@ def _encode_branch(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-def write_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
+def _projection_branch_wire_value(value: Any, existing: Any) -> Any:
     plain = _encode_branch(value)
+    # Retaining exact canonical content does not require recompressing it on
+    # the YDoc owner loop. Qualify the actual stored bytes, not a payload hash
+    # or an unverified compression marker; malformed/changed content is
+    # still replaced by the ordinary encoder below.
+    if (1024 < len(plain) <= _MAX_DECODED_BYTES
+            and isinstance(existing, str) and len(existing) < len(plain) and existing.startswith(_COMPRESSED_PREFIX)
+            and _projection_branch_bytes(existing) == plain):
+        return existing
     if 1024 < len(plain) <= _MAX_DECODED_BYTES:
         packed = base64.b64encode(gzip.compress(plain, compresslevel=1, mtime=0)).decode("ascii")
         if len(packed) + len(_COMPRESSED_PREFIX) < len(plain):
             value = _COMPRESSED_PREFIX + packed
-    if node.get(path) == value:
+    return value
+
+
+def observe_resident_projection_encodings(doc: Any, scenario_id: str) -> dict[str, str]:
+    """Capture only plain strings on the actual YDoc owner, not native maps."""
+    projections = doc.get_map("ui").get(PROJECTIONS_KEY)
+    node = projections.get(scenario_id) if isinstance(projections, Y.YMap) else None
+    if not isinstance(node, Y.YMap):
+        return {}
+    values: dict[str, str] = {}
+    for path in PROJECTED_BRANCHES:
+        value = node.get(path)
+        if isinstance(value, str) and value.startswith(_COMPRESSED_PREFIX):
+            values[path] = value
+    return values
+
+
+def prepare_projection_branch_values(
+    branches: Mapping[str, Any], resident_encodings: Mapping[str, str],
+) -> dict[str, Any]:
+    """Encode one actual detached materialization off the owner loop.
+
+    The result is request-local wire data, not a cache or a publication
+    witness. Previously compressed bytes are used only after their bounded
+    decoded content equals the desired canonical bytes.
+    """
+    return {path: _projection_branch_wire_value(branches[path], resident_encodings.get(path))
+            for path in PROJECTED_BRANCHES}
+
+
+def write_prepared_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
+    existing = node.get(path)
+    if existing == value:
+        return False
+    node.set(txn, path, value)
+    return True
+
+
+def write_projection_branch(node: Y.YMap, txn: Any, path: str, value: Any) -> bool:
+    existing = node.get(path)
+    value = _projection_branch_wire_value(value, existing)
+    if existing == value:
         return False
     node.set(txn, path, value)
     return True

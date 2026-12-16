@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .model import RootMcpToolContract
+from .model import RootMcpManagedTarget, RootMcpToolContract
 from .targets import get_managed_target
 
 
@@ -756,6 +756,42 @@ class RootMcpPolicyDecision:
         }
 
 
+_TARGET_UNOBSERVED = object()
+
+
+def observe_managed_target_scope(
+    target_id: str, *, actor: str, auth_context: dict[str, Any], scope: dict[str, Any],
+    observed_target: RootMcpManagedTarget | None | object = _TARGET_UNOBSERVED,
+) -> tuple[RootMcpManagedTarget | None, RootMcpPolicyDecision | None]:
+    """The existing exact target-address/scope law, separate from grants.
+
+    Discovery may share one actual owner observation across its candidate
+    contracts and re-observe before disclosure. A command uses a fresh
+    observation; request metadata is never a target record.
+    """
+    def deny(code: str, message: str, **meta):
+        return None, RootMcpPolicyDecision(allowed=False, code=code, message=message,
+            policy_decision="deny", target_id=target_id, meta=meta)
+
+    allowed_target_ids = _normalize_target_ids(auth_context.get("allowed_target_ids") or [])
+    if allowed_target_ids and target_id not in allowed_target_ids:
+        return deny("target_forbidden", f"Actor '{actor}' is not allowed to access target '{target_id}'.",
+                    allowed_target_ids=allowed_target_ids)
+    target = get_managed_target(target_id) if observed_target is _TARGET_UNOBSERVED else observed_target
+    if target is None or (observed_target is not _TARGET_UNOBSERVED and (
+            not isinstance(target, RootMcpManagedTarget) or target.target_id != target_id)):
+        return deny("target_not_found", f"Managed target '{target_id}' is not registered on root.")
+    scope_subnet = str(scope.get("subnet_id") or "").strip()
+    if scope_subnet and target.subnet_id and scope_subnet != target.subnet_id:
+        return deny("scope_mismatch", f"Target '{target_id}' is outside the requested subnet scope.",
+                    scope_subnet_id=scope_subnet, target_subnet_id=target.subnet_id)
+    scope_zone = str(scope.get("zone") or "").strip()
+    if scope_zone and target.zone and scope_zone != target.zone:
+        return deny("zone_mismatch", f"Target '{target_id}' is outside the requested zone scope.",
+                    scope_zone=scope_zone, target_zone=target.zone)
+    return target, None
+
+
 def evaluate_direct_access(
     required_capability: str,
     *,
@@ -796,6 +832,7 @@ def evaluate_tool_access(
     auth_method: str,
     scope: dict[str, Any] | None = None,
     auth_context: dict[str, Any] | None = None,
+    observed_target: RootMcpManagedTarget | None | object = _TARGET_UNOBSERVED,
 ) -> RootMcpPolicyDecision:
     context = dict(auth_context or {})
     grants = _parse_capabilities(",".join(str(item) for item in context.get("capabilities") or []))
@@ -821,59 +858,12 @@ def evaluate_tool_access(
         )
 
     if target_id:
-        allowed_target_ids = _normalize_target_ids(context.get("allowed_target_ids") or [])
-        if allowed_target_ids and target_id not in allowed_target_ids:
-            return RootMcpPolicyDecision(
-                allowed=False,
-                code="target_forbidden",
-                message=f"Actor '{actor}' is not allowed to access target '{target_id}'.",
-                policy_decision="deny",
-                required_capability=required_capability,
-                granted_capabilities=grants,
-                grant_source=grant_source,
-                target_id=target_id,
-                meta={"allowed_target_ids": allowed_target_ids},
-            )
-        target = get_managed_target(target_id)
-        if target is None:
-            return RootMcpPolicyDecision(
-                allowed=False,
-                code="target_not_found",
-                message=f"Managed target '{target_id}' is not registered on root.",
-                policy_decision="deny",
-                required_capability=required_capability,
-                granted_capabilities=grants,
-                grant_source=grant_source,
-                target_id=target_id,
-            )
-
-        scope_subnet = str(effective_scope.get("subnet_id") or "").strip()
-        if scope_subnet and target.subnet_id and scope_subnet != target.subnet_id:
-            return RootMcpPolicyDecision(
-                allowed=False,
-                code="scope_mismatch",
-                message=f"Target '{target_id}' is outside the requested subnet scope.",
-                policy_decision="deny",
-                required_capability=required_capability,
-                granted_capabilities=grants,
-                grant_source=grant_source,
-                target_id=target_id,
-                meta={"scope_subnet_id": scope_subnet, "target_subnet_id": target.subnet_id},
-            )
-
-        scope_zone = str(effective_scope.get("zone") or "").strip()
-        if scope_zone and target.zone and scope_zone != target.zone:
-            return RootMcpPolicyDecision(
-                allowed=False,
-                code="zone_mismatch",
-                message=f"Target '{target_id}' is outside the requested zone scope.",
-                policy_decision="deny",
-                required_capability=required_capability,
-                granted_capabilities=grants,
-                grant_source=grant_source,
-                target_id=target_id,
-                meta={"scope_zone": scope_zone, "target_zone": target.zone},
-            )
+        target, denied = observe_managed_target_scope(target_id, actor=actor, auth_context=context,
+            scope=effective_scope, observed_target=observed_target)
+        if denied is not None:
+            return replace(denied, required_capability=required_capability,
+                           granted_capabilities=grants, grant_source=grant_source)
+        assert target is not None
 
         environment_scope = str(contract.metadata.get("environment_scope") or "").strip().lower()
         if contract.side_effects == "write" and environment_scope == "test-only" and target.environment != "test":

@@ -632,6 +632,26 @@ def context(
     )
 
 
+def resolve_builder_topic(
+    *,
+    webspace_id: str | None = None,
+    active_draft_id: str | None = None,
+    scenario_id: str | None = None,
+    dev_webspace_id: str | None = None,
+    project_id: str | None = None,
+) -> dict[str, Any]:
+    """Address existing Builder chat without preparing its storage."""
+    from adaos.services.conversation_links import resolve_builder_topic as resolve
+
+    return resolve(
+        webspace_id,
+        active_draft_id=active_draft_id,
+        scenario_id=scenario_id,
+        dev_webspace_id=dev_webspace_id,
+        project_id=project_id,
+    )
+
+
 def ensure_builder_topic(
     *,
     webspace_id: str | None = None,
@@ -820,6 +840,7 @@ __all__ = [
     "current",
     "delete",
     "ensure_builder_topic",
+    "resolve_builder_topic",
     "export",
     "get",
     "get_development_change",

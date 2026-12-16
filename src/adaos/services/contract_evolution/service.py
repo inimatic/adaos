@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
 
@@ -272,7 +272,7 @@ class ContractEvolutionService:
         self.store.path.parent.mkdir(parents=True, exist_ok=True)
         with mutation_lock(self.store.path.parent / ".ticket.lock", timeout_s=30):
             tickets = DevelopmentTicketService(state_dir=self.state_dir)
-            linked = self.store.ticket_links().get(assessment_id)
+            linked = self.store.ticket_links((assessment_id,)).get(assessment_id)
             if linked:
                 return tickets.get_ticket(linked)
             target_ref = assessment["consumer_ref"]
@@ -314,23 +314,47 @@ class ContractEvolutionService:
 
     def application_projection(self, application_ref: str, *, consumer_digest: str | None = None,
                                environment_ref: str = "profile:local/default", detail: bool = True) -> dict[str, Any]:
+        return self.application_projections(((application_ref, consumer_digest),),
+                                            environment_ref=environment_ref, detail=detail)[0]
+
+    def application_projections(self, addresses: Sequence[tuple[str, str | None]], *,
+                                environment_ref: str = "profile:local/default", detail: bool = True) -> list[dict[str, Any]]:
+        """Use one current contract lineage and evidence clock for an Application page."""
+        if not addresses:
+            return []
         try:
-            assessments = self.store.list(ASSESSMENT, application_ref=application_ref, consumer_digest=consumer_digest, current=True)
             target_changes = {item["change_id"] for item in self.current_changes()}
         except EvolutionQueryLimitError as exc:
-            return {"schema": "adaos.application.contract_posture.v1", "application_ref": application_ref,
-                    "consumer_digest": consumer_digest, "posture": "unknown", "assessments": [],
-                    "assessment_count": 0, "action_required_count": 0, "stale_evidence_count": 0,
-                    "tickets": [], "ticket_count": 0, "last_evaluated_at": None,
-                    "coverage_complete": False, "reason": "AssessmentQueryLimitExceeded", "message": str(exc)}
+            return [self._unknown_application_posture(app, release, exc) for app, release in addresses]
+        now = datetime.now(timezone.utc)
+        return [self._project_application_posture(app, release, target_changes=target_changes,
+                                                  now=now, environment_ref=environment_ref, detail=detail)
+                for app, release in addresses]
+
+    @staticmethod
+    def _unknown_application_posture(application_ref: str, consumer_digest: str | None,
+                                     error: EvolutionQueryLimitError) -> dict[str, Any]:
+        return {"schema": "adaos.application.contract_posture.v1", "application_ref": application_ref,
+                "consumer_digest": consumer_digest, "posture": "unknown", "assessments": [],
+                "assessment_count": 0, "action_required_count": 0, "stale_evidence_count": 0,
+                "tickets": [], "ticket_count": 0, "last_evaluated_at": None,
+                "coverage_complete": False, "reason": "AssessmentQueryLimitExceeded", "message": str(error)}
+
+    def _project_application_posture(self, application_ref: str, consumer_digest: str | None, *,
+                                     target_changes: set[str], now: datetime, environment_ref: str,
+                                     detail: bool) -> dict[str, Any]:
+        try:
+            assessments = self.store.list(ASSESSMENT, application_ref=application_ref, consumer_digest=consumer_digest, current=True)
+        except EvolutionQueryLimitError as exc:
+            return self._unknown_application_posture(application_ref, consumer_digest, exc)
         latest = {}
         for item in assessments:
             if item["environment_ref"] == environment_ref and item["change_id"] in target_changes:
                 latest.setdefault((item["change_id"], item["consumer_digest"]), item)
         rows = list(latest.values())
         missing = target_changes - {item["change_id"] for item in rows}
-        links = self.store.ticket_links() if rows else {}
-        ticket_ids = sorted({links[item["assessment_id"]] for item in rows if item["action_required"] and item["assessment_id"] in links})
+        links = self.store.ticket_links(tuple(item["assessment_id"] for item in rows if item["action_required"]))
+        ticket_ids = sorted(set(links.values()))
         tickets = []
         if ticket_ids:
             from adaos.services.development_tickets import DevelopmentTicketService
@@ -340,7 +364,7 @@ class ContractEvolutionService:
                 if ticket and ticket["status"] not in TERMINAL_TICKETS:
                     tickets.append({"ticket_id": identity, "status": ticket["status"], "summary": ticket["summary"]})
         stale = [item for item in rows if item["evidence_expires_at"] and
-                 instant(item["evidence_expires_at"]) <= datetime.now(timezone.utc)]
+                 instant(item["evidence_expires_at"]) <= now]
         statuses = {item["compatibility"] for item in rows}
         posture = "unknown" if not rows else "aligned"
         if any(item["action_required"] for item in rows):

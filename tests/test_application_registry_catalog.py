@@ -1,6 +1,9 @@
 """Bounded catalog candidate page through the existing SDK consumer."""
+from contextlib import closing
 from dataclasses import replace
+import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +13,7 @@ from adaos.services.application_registry_projection import ApplicationRegistryPr
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.service import ApplicationService
 from adaos.services.applications.store import ApplicationStore
-from test_application_registry_navigation import application, installation, release, selection
+from test_application_registry_navigation import application, digest, installation, release, selection
 from test_application_registry_projection import _project, _write_project
 
 
@@ -69,6 +72,213 @@ def identities(rows):
     ) for value in rows]
 
 
+def _development_membership(monkeypatch, application_ids):
+    development = {
+        identity: {"exists": True, "updated_at": f"2026-12-15T00:00:{ordinal:02d}+00:00"}
+        for ordinal, identity in enumerate(application_ids)
+    }
+    monkeypatch.setattr(sdk, "_local_development_index", lambda: development)
+
+    def enrich(models, *, development, **options):
+        for model in models:
+            model["local_development"] = development.get(model["application"]["application_id"])
+        return models
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", enrich)
+
+
+@pytest.mark.parametrize("options", ({}, {"installed_only": True}, {"include_projects": True, "offset": 1, "limit": 2}))
+def test_development_catalog_addresses_only_its_current_applications(catalog, monkeypatch, options):
+    store, projection, service = catalog
+    _development_membership(monkeypatch, ("alpha", "legacy_a", "claimed_legacy", "trial_app", "managed"))
+    request = {"view": "summary", "developed_only": True, **options}
+    ready(projection, False)
+    expected = identities(sdk.list_applications(**request))
+    assert expected
+    ready(projection, True)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("development read enumerated the catalog"))
+    read = store.get_application
+    definition_ids = []
+
+    def observe(identity):
+        definition_ids.append(identity)
+        return read(identity)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    assert identities(sdk.list_applications(**request)) == expected
+    assert set(definition_ids) == ({"alpha", "trial_app"} if options.get("installed_only")
+                                   else {"alpha", "trial_app", "managed"})
+
+
+def test_development_catalog_fences_pending_claims_at_compatibility_addresses(catalog, monkeypatch):
+    _, projection, _ = catalog
+    _development_membership(monkeypatch, ("legacy_a",))
+    navigation = projection.navigation
+    unrelated = application("unrelated", "unrelated_screen")
+    navigation.begin_definition(unrelated.application_id, unrelated)
+    assert [row[0] for row in identities(sdk.list_applications(view="summary", developed_only=True))] == ["legacy_a"]
+
+    claimant = replace(application("claimant", "claimant_screen"), legacy_project_id="legacy_a")
+    navigation.begin_definition(claimant.application_id, claimant)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.list_applications(view="summary", developed_only=True)
+
+
+def test_update_assessment_observes_only_requested_installed_applications(catalog, monkeypatch):
+    store, projection, service = catalog
+    alpha = store.get_application("alpha")
+    update = release(alpha, "alpha_screen", version="1.1.0")
+    store.put_release(update)
+    previous_digest = store.get_channels("alpha")["channels"]["stable"]
+    store.set_channel("alpha", "stable", update.release_digest, expected_release_digest=previous_digest)
+    request = {"application_ids": (" alpha ", "trial_app", "legacy_a", "alpha", "missing"), "webspace_id": "desktop"}
+
+    ready(projection, False)
+    expected = sdk.assess_updates(**request)
+    ready(projection, True)
+    assert {item["application_id"] for item in expected["items"]} == {"alpha", "trial_app", "legacy_a"}
+    assert expected["items"][0]["target_release_digest"] == update.release_digest
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("addressed assessment enumerated the catalog"))
+    addresses = []
+    original = store.get_application
+
+    def observe(identity):
+        addresses.append(identity)
+        return original(identity)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    projection.navigation.begin_definition("unrelated", application("unrelated", "unrelated_screen"))
+    assert sdk.assess_updates(**request) == expected
+    assert set(addresses) == {"alpha", "trial_app"}
+
+    projection.navigation.begin_definition("alpha", alpha)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.assess_updates(**request)
+    ready(projection, False)
+    monkeypatch.setattr(sdk, "require_ctx", lambda _: SimpleNamespace(application_registry_profile_required=True))
+    with pytest.raises(NavigationProjectionUnavailable, match="registry_profile_unprepared"):
+        sdk.assess_updates(**request)
+
+
+def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_path):
+    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, WORKSPACE_PROJECT_SOURCE_KIND
+    from adaos.services.applications.registry_catalog import catalog_candidates
+
+    with closing(sqlite3.connect(":memory:")) as con:
+        ApplicationRegistryProjection(tmp_path)._ensure_schema(con)
+        records = []
+        for ordinal in range(500):
+            project = f"project_{ordinal:04d}"
+            direct = ordinal % 2 == 0
+            native = project if direct else f"application_{ordinal:04d}"
+            legacy = "" if direct else project
+            records.extend((
+                (APPLICATION_STORE_SOURCE_KIND, native, native, "application", native, native, legacy,
+                 int(direct), int(ordinal % 4 == 1), json.dumps({"application_id": native})),
+                (WORKSPACE_PROJECT_SOURCE_KIND, project, project, "project", project, project, project,
+                 0, 0, json.dumps({"id": project})),
+            ))
+        con.executemany(
+            """INSERT INTO application_index(source_kind,application_id,source_ref,kind,title,title_folded,
+               legacy_project_id,installed,local_beta,payload_json,validation_status,visibility,
+               description,search_text,payload_digest,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'valid','private','','','','')""",
+            records,
+        )
+        progress_ticks = 0
+
+        def measure_progress():
+            nonlocal progress_ticks
+            progress_ticks += 1
+            return 0
+
+        con.set_progress_handler(measure_progress, 1000)
+        result = catalog_candidates(
+            con, generation=1, installed_only=True, catalog_only=False, available_only=False,
+            include_projects=True, owner_application_id="", query="", offset=0, limit=6,
+            local_publisher_ref="subnet:fixture", installed_presentation={"title": "project_", "sort": "application"},
+        )
+        con.set_progress_handler(None, 0)
+        assert result.record_order == (
+            "project_0000", "project_0002", "project_0003", "project_0004", "project_0006", "project_0007",
+        )
+        assert [row["id"] for row in result.workspace_projects] == ["project_0003", "project_0007"]
+        assert progress_ticks < 120, "Workspace aliases must probe the two owner indexes without ANALYZE"
+
+
+def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
+    store, projection, _ = catalog
+
+    def search_rows():
+        with projection.navigation._read() as con:
+            if not projection._get_meta(con, "fts5_available", False):
+                pytest.skip("SQLite build does not provide FTS5")
+            rows = con.execute("""SELECT a.source_kind,a.application_id,f.title,f.search_text,a.search_text
+                FROM application_index a LEFT JOIN application_index_fts f ON f.rowid=a.rowid
+                ORDER BY a.source_kind,a.application_id""").fetchall()
+            assert all(row[3] == row[4] for row in rows)
+            assert len({row[0] for row in rows}) == 2
+            return {(row[0], row[1]): row[2] for row in rows}
+
+    previous = search_rows()
+    app = store.get_application("alpha")
+    store.save_application(replace(app, revision=app.revision + 1, display={"title": "Refreshed Alpha"}),
+                           expected_revision=app.revision)
+    expected = {**previous, ("application_store", "alpha"): "Refreshed Alpha"}
+    assert search_rows() == expected
+    assert projection.navigation.rebuild(store)["catalog_headers_written"] == 4
+    assert search_rows() == expected
+
+
+def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_authority(catalog):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    store, projection, service = catalog
+    channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    for summary in (False, True):
+        model = service.get_model("trial_app", summary=summary)
+        assert model["installed"] and model["local_beta_active"]
+        assert model["runtime_selections"] == []
+        assert model["selected_edition"] == snapshot.selected_edition.to_dict()
+        assert model["active_release"]["release_digest"] == snapshot.selected_edition.release_digest
+        projected = sdk._installation_summary(model, webspace_id="desktop")
+        assert projected["status"] == "beta_active" and projected["webspace_id"] is None
+        assert projected["placed_here"] is False
+        assert projected["edition_revision"] == snapshot.edition_revision
+        assert "trial_app" in {row["application"]["application_id"]
+                               for row in service.list_models(installed_only=True, summary=summary)}
+    management = service.get_management_target("trial_app", webspace_id="desktop")
+    assert management["selected_edition"] == snapshot.selected_edition.to_dict()
+    assert not management["installed"] and management["management_runtime_selection"] is None
+    assert management["active_release"] is None
+    assert sdk._active_release_for_webspace(management, webspace_id="desktop") == {}
+
+
+def test_catalog_models_reuse_the_native_pending_cut(catalog, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+
+    store, _, service = catalog
+    channel = ApplicationRuntimeChannel(store.state_dir, "trial_app")
+    snapshot = channel.read_snapshot()
+    target = snapshot.selected_edition
+    # A failed reviewed transition retains its source and recovery fence.
+    with pytest.raises(RuntimeChannelConflict):
+        ApplicationRuntimeTransition(channel).run("catalog-pending",
+            contract_digest=digest("catalog-contract"), expected=snapshot.placements,
+            expected_channel=snapshot.review_payload(), target=target,
+            steps=[TransitionStep("verify", lambda _: {"ok": False})])
+    monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions",
+                        lambda *_: pytest.fail("model reopened the transition journal"))
+    for summary in (False, True):
+        single = service.get_model("trial_app", summary=summary)
+        assert single["runtime_admission"]["reason"] == "RuntimeTransitionPending"
+        models = service.list_models(summary=summary)
+        selected = next(item for item in models if item["application"]["application_id"] == "trial_app")
+        assert selected["runtime_admission"] == single["runtime_admission"]
+
+
 @pytest.mark.parametrize("filters", [
     {},
     {"installed_only": True},
@@ -124,6 +334,39 @@ def test_page_reuses_only_its_prepared_release_summaries_on_the_membership_cut(c
     assert prepared == [("alpha", stable)]
 
 
+def test_dashboard_reuses_one_exact_registry_summary_and_keeps_project_fallback(catalog, monkeypatch):
+    store, projection, _ = catalog
+    monkeypatch.setattr(sdk, "get_runtime_revisions", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(sdk, "get_lifecycle", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(sdk, "_publisher_channels", lambda *_args, **_kwargs: {
+        name: {"state": "unavailable"} for name in ("stable", "prerelease")
+    })
+    ready(projection, 0)
+    legacy_model = sdk.get_application("alpha", view="dashboard")
+    ready(projection, 1)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("addressed dashboard reopened the legacy collection or the prepared release")
+
+    monkeypatch.setattr(store, "get_release_summary", forbidden)
+    monkeypatch.setattr(ApplicationRegistryProjection, "list_workspace_projects", forbidden)
+    assert sdk.get_application("alpha", view="dashboard") == legacy_model
+    project = sdk.get_application("legacy_a", view="dashboard")
+    assert project["application"]["application_id"] == "legacy_a"
+    assert project["application"]["aggregate_backed"] is False
+
+    native = sdk._with_application_runtime_facts
+
+    def change_during_hydration(model, token, webspace_id):
+        current = store.get_application(token)
+        store.save_application(replace(current, revision=current.revision + 1), expected_revision=current.revision)
+        return native(model, token, webspace_id)
+
+    monkeypatch.setattr(sdk, "_with_application_runtime_facts", change_during_hydration)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_changed_during_read"):
+        sdk.get_application("alpha", view="dashboard")
+
+
 def test_page_can_recover_one_missing_prepared_summary_by_exact_id(catalog, monkeypatch):
     store, projection, _ = catalog
     stable = store.get_channels("alpha")["channels"]["stable"]
@@ -152,6 +395,60 @@ def test_channel_and_installation_change_page_membership_without_rebuild(catalog
     store.set_channel("alpha", "stable", stable, expected_release_digest=None)
     assert identities(sdk.list_applications(view="summary", limit=10, catalog_only=True))[0][0] == "alpha"
     assert projection.navigation.diagnostics()["pending_intents"] == 0
+
+
+def test_exact_application_summary_survives_unrelated_writes_during_hydration(catalog, monkeypatch):
+    store, _, service = catalog
+    read_models = service.list_summary_models_for_ids
+    calls = []
+
+    def hydrate(ids, **options):
+        calls.append(ids)
+        models = read_models(ids, **options)
+        other = store.get_application("beta")
+        store.save_application(replace(other, revision=other.revision + 1), expected_revision=other.revision)
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    result = sdk.get_application("alpha", view="summary")
+    assert result["application"]["application_id"] == "alpha"
+    assert calls == [("alpha",)]
+
+
+def test_exact_application_summary_retries_a_committed_channel_round_trip(catalog, monkeypatch):
+    store, _, service = catalog
+    read_models = service.list_summary_models_for_ids
+    stable = store.get_channels("alpha")["channels"]["stable"]
+    calls = []
+
+    def hydrate(ids, **options):
+        calls.append(ids)
+        models = read_models(ids, **options)
+        if len(calls) == 1:
+            store.set_channel("alpha", "stable", None, expected_release_digest=stable)
+            store.set_channel("alpha", "stable", stable, expected_release_digest=None)
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    assert sdk.get_application("alpha", view="summary")["channels"]["stable"] == stable
+    assert calls == [("alpha",), ("alpha",)]
+
+
+def test_exact_application_summary_rejects_its_pending_owner_effect_during_hydration(catalog, monkeypatch):
+    store, projection, service = catalog
+    read_models = service.list_summary_models_for_ids
+    navigation = projection.navigation
+
+    def hydrate(ids, **options):
+        models = read_models(ids, **options)
+        current = store.get_installation("alpha")
+        navigation.begin_installation(replace(current, revision=current.revision + 1, status="removed"))
+        return models
+
+    monkeypatch.setattr(service, "list_summary_models_for_ids", hydrate)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.get_application("alpha", view="summary")
+    assert navigation.recover_pending(store, older_than_seconds=0)["recovered"] == 1
 
 
 def test_dirty_catalog_cut_is_not_an_empty_page(catalog):

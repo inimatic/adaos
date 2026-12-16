@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from time import monotonic
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -14,10 +17,16 @@ from adaos.domain.application import (
     ApplicationRelease,
     ApplicationSubscription,
     RuntimeSelection,
+    SelectedRuntimeEdition,
     utc_now,
 )
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
-from adaos.domain.application_access import classify_access_profile_diff
+from adaos.domain.application_access import (
+    ApplicationPermissionProfile,
+    access_profile_update_requires_review,
+    classify_access_profile_diff,
+    normalize_application_roles,
+)
 from adaos.services.artifact_pipeline.releases import normalize_version_spec
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.trial_activation import (
@@ -25,8 +34,9 @@ from adaos.services.artifact_pipeline.trial_activation import (
 )
 from adaos.services.mutation_lock import mutation_lock
 
-from .store import ApplicationStore
-from .runtime_channel import ApplicationRuntimeChannel
+from .lifecycle_contract import INSTALL_ACCESS_REVIEW_REASON
+from .store import ApplicationStore, ApplicationStoreError, ReleaseAccessDeclarations
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
 
 
@@ -50,7 +60,8 @@ ApplicationOperationPublisher = Callable[[Mapping[str, Any]], Any]
 # release. Bump this only when the same immutable update intent can produce a
 # materially different reviewed plan (for example after adding native CBS
 # rebinding evidence). Existing operations remain immutable audit records.
-APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding.v2"
+APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v5"
+_OPERATION_LEASE_TIMEOUT = 900.0
 
 
 def _require_authority(
@@ -122,10 +133,7 @@ class ApplicationService:
             installation = None
         if installation is not None and installation.status != "removed":
             return True
-        return any(
-            item.application_id == application_id
-            for item in self.store.list_runtime_selections()
-        )
+        return self.store.read_application_runtime_channel(application_id).selected_edition is not None
 
     def _present_managed_projects(
         self, owner_application_id: str
@@ -163,6 +171,26 @@ class ApplicationService:
                     + project_ids
                 )
 
+    def _local_install_owner(self, subnet: str) -> str | None:
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.personalization_runtime import current_subnet_id, current_user_id
+
+        try:
+            ctx = get_ctx()
+        except RuntimeError:
+            return None
+        owner = getattr(ctx, "authority_context", None) or ctx
+        state = getattr(ctx, "authority_state_dir", None) or owner.paths.state_dir()
+        local_subnet = (
+            getattr(getattr(owner, "config", None), "subnet_id_value", None) or current_subnet_id(owner)
+        )
+        if (
+            Path(state).resolve() != self.store.state_dir.resolve()
+            or str(local_subnet).removeprefix("subnet:") != subnet
+        ):
+            return None
+        return f"user:{current_user_id(owner)}"
+
     def ensure_install_access(
         self,
         application_id: str,
@@ -183,6 +211,12 @@ class ApplicationService:
         """
 
         release = self.store.get_release(application_id, release_digest)
+        return self._ensure_install_access(release, subnet_ref=subnet_ref, issuer_ref=issuer_ref,
+                                           reviewed_permissions=reviewed_permissions)
+
+    def _ensure_install_access(self, release: ApplicationRelease, *, subnet_ref: str, issuer_ref: str,
+                               reviewed_permissions: Iterable[str]) -> dict[str, Any]:
+        application_id, release_digest = release.application_id, release.release_digest
         declarations = (
             *release.permission_profile.required,
             *release.permission_profile.optional,
@@ -208,37 +242,35 @@ class ApplicationService:
             raise ApplicationServiceError(
                 "subnet_ref is required for install-time Application access"
             )
-        subject_ref = issuer if issuer.startswith("user:") else f"user:{subnet}"
-        # Only a concrete user can turn a reviewed plan into durable personal
-        # authority. System reconciliation remains limited to declarations
-        # that explicitly opt into grant_on_install.
-        if issuer.startswith("user:"):
+        human_review = issuer.startswith("user:")
+        local_owner = self._local_install_owner(subnet) if not human_review and install_permissions else None
+        subject_ref = issuer if human_review else local_owner or f"user:{subnet}"
+        if local_owner is not None:
+            # Automation can install opt-in defaults for this node's owner.
+            # Its review cannot approve a sensitive permission.
+            install_permissions.difference_update(item.permission_id for item in declarations if item.sensitive)
+        subject_grants = ()
+        if human_review:
             install_permissions.update(reviewed)
             # Updating an unchanged permission profile must not revoke the
             # user's already-reviewed authority merely because the update UI
             # only asks about the delta. Carry the prior ceiling forward, but
             # never beyond permissions declared by the target release.
-            for prior in self.store.list_application_access_grants(
-                application_id,
-                subject_ref=subject_ref,
-            ):
+            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            for prior in subject_grants:
                 if prior.status == "active":
                     install_permissions.update(
                         set(prior.permission_ceiling).intersection(declared)
                     )
-        permissions = tuple(
-            sorted(
-                install_permissions
-            )
-        )
+        permissions = tuple(sorted(install_permissions))
+        result = {
+            "schema": "adaos.application.install_access.v1",
+            "application_id": application_id,
+            "release_digest": release_digest,
+            "permissions": list(permissions),
+        }
         if not permissions:
-            return {
-                "schema": "adaos.application.install_access.v1",
-                "status": "not_required",
-                "application_id": application_id,
-                "release_digest": release_digest,
-                "permissions": [],
-            }
+            return {**result, "status": "not_required"}
         owner_roles = tuple(
             sorted(
                 role.role_id
@@ -246,33 +278,29 @@ class ApplicationService:
                 if role.default_for.get("owner") == role.role_id
             )
         )
-        # A reviewed install performed by an authenticated user must grant the
-        # declared install-time permissions to that user.  The old subnet
-        # surrogate (user:<subnet-id>) was never the browser subject and left
-        # owners facing an unfulfillable approval prompt immediately after a
-        # successful install.  System callers retain the surrogate fallback;
-        # bootstrap resolves the actual local owner before calling us.
-        for grant in self.store.list_application_access_grants(
-            application_id,
-            subject_ref=subject_ref,
-        ):
+        result["application_roles"] = list(owner_roles)
+        if not human_review:
+            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+        profile_digest = release.permission_profile.digest
+        if local_owner is not None and subject_grants:
+            # Use the same current grant as runtime access. In particular, a
+            # later unattended update must not reissue an owner's revoked grant.
+            current_grant = next(
+                (grant for grant in subject_grants if grant.reviewed_permission_profile_digest == profile_digest),
+                subject_grants[0],
+            )
+            subject_grants = (current_grant,)
+        for grant in subject_grants:
             if (
                 grant.status == "active"
-                and grant.reviewed_permission_profile_digest
-                == release.permission_profile.digest
+                and grant.reviewed_permission_profile_digest == profile_digest
                 and set(permissions).issubset(grant.permission_ceiling)
                 and set(owner_roles).issubset(grant.application_roles)
+                and (local_owner is None or not set(permissions).intersection(grant.explicit_denies))
             ):
-                return {
-                    "schema": "adaos.application.install_access.v1",
-                    "status": "ready",
-                    "application_id": application_id,
-                    "release_digest": release_digest,
-                    "permissions": list(permissions),
-                    "application_roles": list(owner_roles),
-                    "grant": grant.to_dict(),
-                    "created": False,
-                }
+                return {**result, "status": "ready", "grant": grant.to_dict(), "created": False}
+        if local_owner is not None and subject_grants:
+            return {**result, "status": "review_required", "reason": INSTALL_ACCESS_REVIEW_REASON}
 
         from .access import ApplicationAccessService
 
@@ -294,12 +322,8 @@ class ApplicationService:
             },
         )
         return {
-            "schema": "adaos.application.install_access.v1",
+            **result,
             "status": "ready",
-            "application_id": application_id,
-            "release_digest": release_digest,
-            "permissions": list(permissions),
-            "application_roles": list(owner_roles),
             "grant": grant.to_dict(),
             "created": True,
         }
@@ -377,11 +401,14 @@ class ApplicationService:
             value, expected_revision=current.revision if current else 0
         )
 
-    def list_releases(self, application_id: str) -> list[dict[str, Any]]:
+    def list_releases(self, application_id: str, *, require_addressed: bool = False) -> list[dict[str, Any]]:
         from .development import ApplicationDevelopmentCoordinator
         from .release_notes import publication_notes
         application = self.store.get_application(application_id)
-        notes = publication_notes(ApplicationDevelopmentCoordinator(self.store.state_dir).list(application_id),
+        notes = publication_notes(ApplicationDevelopmentCoordinator(
+            self.store.state_dir, require_addressed=require_addressed).list(
+            application_id, actions=("publish_to_registry", "publish_stable_source", "publish_prerelease"),
+            statuses=("succeeded",)),
             application_id=application_id, publisher_ref=application.publisher_ref)
         channels = self.store.get_channels(application_id).get("channels") or {}
         return [
@@ -604,6 +631,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         capability: str,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> RuntimeSelection:
         _require_authority(
             actor_ref=actor_ref,
@@ -640,8 +668,36 @@ class ApplicationService:
                 runtime_root_ref=runtime_root_ref,
             )
         return self.store.save_runtime_selection(
-            value, expected_revision=expected_revision
+            value, expected_revision=expected_revision,
+            **({"expected_channel": expected_channel} if expected_channel is not None else {}),
         )
+
+    def reconcile_installed_runtime_edition(
+        self, application_id: str, release_digest: str, *,
+        expected_channel: Mapping[str, Any], actor_ref: str, subnet_ref: str,
+        allow_exact_trial_transition: bool = False,
+    ) -> SelectedRuntimeEdition:
+        """Reconcile verified installed code to an existing logical edition."""
+        _require_authority(actor_ref=actor_ref, subnet_ref=subnet_ref,
+                           capability="applications.apply", required_capability="applications.apply")
+        self.store.get_release(application_id, release_digest)
+        installed = self.store.get_installation(application_id)
+        if installed.status != "active" or installed.installed_release_digest != release_digest:
+            raise ApplicationServiceError("Exact installed release required for edition reconciliation")
+        cut = self.store.read_application_runtime_channel(application_id)
+        current = cut.selected_edition
+        if cut.review_payload() != dict(expected_channel) or current is None:
+            raise ApplicationServiceError("Application channel changed before edition reconciliation")
+        if current.source != "stable_installation" and not (
+                allow_exact_trial_transition and current.release_digest == release_digest
+                and current.runtime_root_ref.startswith("trial:")):
+            raise ApplicationServiceError("Retained Trial requires its reviewed lifecycle cutover")
+        changed = (current.source, current.runtime_root_ref, current.release_digest) != (
+            "stable_installation", "workspace", release_digest)
+        value = SelectedRuntimeEdition(application_id, "stable_installation", release_digest, "workspace",
+                                       cut.edition_revision + int(changed))
+        return self.store.save_installed_runtime_edition(value, expected=cut,
+            expected_installation_revision=installed.revision)
 
     @staticmethod
     def _native_admission_status(
@@ -734,6 +790,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         workspace_activation: Mapping[str, Any] | None = None,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         native, reason = self._native_admission_status(
             application_id=application_id,
@@ -762,7 +819,17 @@ class ApplicationService:
                 raise ApplicationServiceError("exact completed Workspace activation is required")
             native = True
             authority_digest = lock.to_dict()["lock_digest"]
+        target_kind = str(runtime_target.get("kind") or "placement")
+        cut = self.store.read_application_runtime_channel(application_id)
+        edition = cut.selected_edition
+        if target_kind == "preserve_edition":
+            if expected_channel is None or cut.review_payload() != dict(expected_channel) or edition is None:
+                raise ApplicationServiceError("Selected edition changed during baseline restoration")
+            return {"status": "selected_edition_preserved", "changed": False,
+                    "admission_digest": authority_digest, "selected_edition": edition.to_dict()}
         if not native:
+            if expected_channel is not None and cut.review_payload() != dict(expected_channel):
+                raise ApplicationServiceError("Application channel changed after installation review")
             return {
                 "status": "compatibility_runtime",
                 "changed": False,
@@ -778,15 +845,34 @@ class ApplicationService:
                 "native CBS runtime target revision is invalid"
             ) from exc
         if (
-            not webspace_id
+            target_kind not in {"placement", "edition"}
+            or (target_kind == "placement" and not webspace_id)
             or source != "stable_installation"
             or runtime_root_ref != "workspace"
         ):
             raise ApplicationServiceError("native CBS runtime target is invalid")
-        try:
-            current = self.store.get_runtime_selection(webspace_id, application_id)
-        except FileNotFoundError:
-            current = None
+        if target_kind == "edition":
+            if edition is None:
+                raise ApplicationServiceError("Reviewed selected edition is no longer present")
+            requested = str(runtime_target.get("requested_webspace_id") or "")
+            if (edition.source, edition.release_digest, edition.runtime_root_ref) == (
+                    "stable_installation", release_digest, "workspace"):
+                placement = cut.placement(requested) if requested else None
+                return {"status": "current", "changed": False, "admission_digest": authority_digest,
+                        "selected_edition": edition.to_dict(), "selection": placement.to_dict() if placement else None}
+            if (expected_channel is None or cut.review_payload() != dict(expected_channel)
+                    or edition.revision != expected_revision):
+                raise ApplicationServiceError("native CBS runtime target changed after plan review")
+            edition = self.reconcile_installed_runtime_edition(application_id, release_digest,
+                expected_channel=expected_channel, actor_ref=actor_ref, subnet_ref=subnet_ref,
+                allow_exact_trial_transition=runtime_target.get("allow_exact_trial_transition") is True)
+            after = self.store.read_application_runtime_channel(application_id)
+            if after.selected_edition != edition:
+                raise ApplicationServiceError("Installed edition changed after reconciliation")
+            placement = after.placement(requested) if requested else None
+            return {"status": "activated", "changed": True, "admission_digest": authority_digest,
+                    "selected_edition": edition.to_dict(), "selection": placement.to_dict() if placement else None}
+        current = cut.placement(webspace_id)
         if (
             current is not None
             and current.source == "stable_installation"
@@ -800,7 +886,9 @@ class ApplicationService:
                 "selection": current.to_dict(),
             }
         observed_revision = current.revision if current is not None else 0
-        if observed_revision != expected_revision:
+        if (observed_revision != expected_revision
+                or (expected_channel is not None and cut.review_payload() != dict(expected_channel))
+                or (expected_channel is None and edition is not None and not cut.placements)):
             raise ApplicationServiceError(
                 "native CBS runtime target changed after plan review"
             )
@@ -814,6 +902,7 @@ class ApplicationService:
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
             capability="applications.apply",
+            expected_channel=expected_channel,
         )
         return {
             "status": "activated",
@@ -832,6 +921,7 @@ class ApplicationService:
         actor_ref: str,
         subnet_ref: str,
         allow_exact_trial_transition: bool = False,
+        expected_channel: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Adopt an already installed exact native release without overriding Trial."""
 
@@ -841,10 +931,10 @@ class ApplicationService:
             or installation.installed_release_digest != release_digest
         ):
             return {"status": "not_current", "changed": False}
-        try:
-            current = self.store.get_runtime_selection(webspace_id, application_id)
-        except FileNotFoundError:
-            current = None
+        cut = self.store.read_application_runtime_channel(application_id)
+        current = cut.selected_edition
+        if expected_channel is not None and cut.review_payload() != dict(expected_channel):
+            raise ApplicationServiceError("Application channel changed before native reconciliation")
         if current is not None and current.source != "stable_installation":
             if not (
                 allow_exact_trial_transition
@@ -854,20 +944,25 @@ class ApplicationService:
                 return {
                     "status": "trial_active",
                     "changed": False,
-                    "selection": current.to_dict(),
+                    "selected_edition": current.to_dict(),
+                    "selection": cut.placement(webspace_id).to_dict() if cut.placement(webspace_id) else None,
                 }
         return self._activate_native_runtime(
             application_id=application_id,
             release_digest=release_digest,
             admission=admission,
             runtime_target={
-                "webspace_id": webspace_id,
+                "kind": "edition" if current else "placement",
+                "webspace_id": None if current else webspace_id,
+                "requested_webspace_id": webspace_id,
                 "source": "stable_installation",
                 "runtime_root_ref": "workspace",
                 "expected_revision": current.revision if current is not None else 0,
+                "allow_exact_trial_transition": allow_exact_trial_transition,
             },
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
+            expected_channel=cut.review_payload(),
         )
 
     def reconcile_runtime_selection(
@@ -907,13 +1002,35 @@ class ApplicationService:
             "result": result,
         }
 
-    def component_references(self) -> dict[str, Any]:
+    def _installed_component_owners(self, component_refs: frozenset[str]) -> tuple[ApplicationInstallation, ...]:
+        if not component_refs:
+            return ()
+        installations = self.store.addressed_component_installations(component_refs)
+        if installations is None:
+            return self.store.list_installations()
+        return installations
+
+    def _other_component_installations(
+        self, application_id: str, components: Sequence[Mapping[str, Any]],
+    ) -> tuple[ApplicationInstallation, ...]:
+        refs = frozenset(item["component_ref"] for item in components)
+        return tuple(
+            installation for installation in self._installed_component_owners(refs)
+            if installation.application_id != application_id and installation.status != "removed"
+        )
+
+    def component_references(self, *, component_refs: Iterable[str] | None = None) -> dict[str, Any]:
+        requested = frozenset(component_refs) if component_refs is not None else None
+        installations = (self.store.list_installations() if requested is None
+                         else self._installed_component_owners(requested))
         references: dict[str, list[dict[str, Any]]] = {}
-        for installation in self.store.list_installations():
+        for installation in installations:
             if installation.status == "removed":
                 continue
             for component in installation.component_refs:
                 key = str(component["component_ref"])
+                if requested is not None and key not in requested:
+                    continue
                 references.setdefault(key, []).append(
                     {
                         "application_id": installation.application_id,
@@ -982,35 +1099,28 @@ class ApplicationService:
             for item in composition.project_dependencies
         )
 
+    @staticmethod
     def _shared_component_materialization(
-        self,
-        application_id: str,
         components: list[dict[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
         *,
         allow_reuse: bool,
     ) -> list[dict[str, Any]]:
-        references = self.component_references()["components"]
+        providers: dict[tuple[str, str], set[str]] = {}
+        for installation in other_installations:
+            for component in installation.component_refs:
+                identity = (component["component_ref"], component["package_digest"])
+                providers.setdefault(identity, set()).add(installation.application_id)
         result: list[dict[str, Any]] = []
-        for raw in components:
-            item = dict(raw)
-            providers = [
-                ref
-                for ref in references.get(item["component_ref"], ())
-                if ref.get("application_id") != application_id
-                and ref.get("package_digest") == item["package_digest"]
-            ]
-            reusable = bool(
-                allow_reuse and item.get("lifecycle") == "shared" and providers
-            )
-            item["materialization"] = "reuse" if reusable else "activate"
-            item["reused_from_application_ids"] = sorted(
-                {
-                    str(ref.get("application_id") or "")
-                    for ref in providers
-                    if str(ref.get("application_id") or "")
-                }
-            )
-            result.append(item)
+        for component in components:
+            identity = (component["component_ref"], component["package_digest"])
+            provider_ids = sorted(providers.get(identity, ()))
+            reusable = allow_reuse and component["lifecycle"] == "shared" and provider_ids
+            result.append({
+                **component,
+                "materialization": "reuse" if reusable else "activate",
+                "reused_from_application_ids": provider_ids,
+            })
         return result
 
     def _release_package_refs(
@@ -1074,10 +1184,10 @@ class ApplicationService:
                     missing.remove(package.key)
         return result
 
+    @staticmethod
     def _component_conflicts(
-        self,
-        application_id: str,
-        components: list[dict[str, Any]],
+        components: Sequence[Mapping[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
         *,
         admitted_rebindings: tuple[Mapping[str, Any], ...] = (),
     ) -> list[dict[str, Any]]:
@@ -1092,12 +1202,7 @@ class ApplicationService:
             for item in admitted_rebindings
         }
         conflicts: list[dict[str, Any]] = []
-        for installation in self.store.list_installations():
-            if (
-                installation.application_id == application_id
-                or installation.status == "removed"
-            ):
-                continue
+        for installation in other_installations:
             for current in installation.component_refs:
                 requested = target.get(current["component_ref"])
                 if requested and requested != current["package_digest"]:
@@ -1128,6 +1233,7 @@ class ApplicationService:
         application_id: str,
         release: ApplicationRelease,
         components: list[dict[str, Any]],
+        other_installations: Sequence[ApplicationInstallation],
     ) -> tuple[dict[str, Any], ...]:
         """Find consumers that can follow a compatible provider release.
 
@@ -1137,6 +1243,20 @@ class ApplicationService:
         version range must admit the provider's target version and its current
         local binding must still point at the provider's active package.
         """
+
+        target_by_ref = {item["component_ref"]: item["package_digest"] for item in components}
+        consumer_changes: list[tuple[ApplicationInstallation, tuple[Mapping[str, Any], ...]]] = []
+        for installation in other_installations:
+            changes = tuple(
+                current for current in installation.component_refs
+                if current["lifecycle"] == "shared"
+                and current["component_ref"] in target_by_ref
+                and current["package_digest"] != target_by_ref[current["component_ref"]]
+            )
+            if changes:
+                consumer_changes.append((installation, changes))
+        if not consumer_changes:
+            return ()
 
         try:
             provider_installation = self.store.get_installation(application_id)
@@ -1162,19 +1282,11 @@ class ApplicationService:
         target_project_digest = str(target_project.release_digest or "")
         if not current_project_digest or not target_project_digest:
             return ()
-        target_by_ref = {
-            item["component_ref"]: item["package_digest"] for item in components
-        }
         current_packages = self._release_package_refs(provider_release)
         target_packages = self._release_package_refs(release)
         provider_ref = f"project:{target_project.project_id}"
         result: list[dict[str, Any]] = []
-        for installation in self.store.list_installations():
-            if (
-                installation.application_id == application_id
-                or installation.status == "removed"
-            ):
-                continue
+        for installation, changes in consumer_changes:
             try:
                 consumer_release = self.store.get_release(
                     installation.application_id,
@@ -1215,18 +1327,12 @@ class ApplicationService:
                 item.key: item
                 for item in consumer_release.project_release.resolved_dependencies
             }
-            for current in installation.component_refs:
+            for current in changes:
                 component_ref = str(current["component_ref"])
-                requested = target_by_ref.get(component_ref)
+                requested = target_by_ref[component_ref]
                 dependency = resolved.get(component_ref)
                 current_package = current_packages.get(component_ref)
                 target_package = target_packages.get(component_ref)
-                if (
-                    not requested
-                    or requested == current["package_digest"]
-                    or current["lifecycle"] != "shared"
-                ):
-                    continue
                 project_compatible = False
                 if (
                     immutable_lock is not None
@@ -1487,11 +1593,18 @@ class ApplicationService:
             ),
         }
 
-    @staticmethod
+    def _assigned_removed_roles(self, application_id: str, removed_roles: Iterable[str]) -> list[str]:
+        removed = set(removed_roles)
+        if not removed:
+            return []
+        grants = self.store.list_application_access_grants(application_id)
+        return sorted({role for grant in grants for role in grant.application_roles if role in removed})
+
     def _permission_review(
+        self,
         release: ApplicationRelease,
         *,
-        previous_release: ApplicationRelease | None = None,
+        previous_declarations: ReleaseAccessDeclarations | None = None,
     ) -> dict[str, Any]:
         profile = release.permission_profile
         items = [
@@ -1503,14 +1616,24 @@ class ApplicationService:
             for item in declarations
         ]
         diff = None
+        previous = None
         approval_permissions = list(profile.flat_permissions)
-        if previous_release is not None:
+        approval_required = bool(approval_permissions)
+        if previous_declarations is not None:
+            previous = {
+                "profile_digest": previous_declarations.permission_profile.digest,
+                "role_model_digest": canonical_payload_digest(
+                    [role.to_dict() for role in previous_declarations.application_roles]
+                ),
+            }
             diff = classify_access_profile_diff(
-                previous_release.permission_profile,
+                previous_declarations.permission_profile,
                 profile,
-                old_roles=previous_release.application_roles,
+                old_roles=previous_declarations.application_roles,
                 new_roles=release.application_roles,
             )
+            roles = diff["role_changes"]
+            roles["remap_required"] = self._assigned_removed_roles(release.application_id, roles["removed"])
             changes = diff["permission_changes"]
             approval_permissions = sorted(
                 {
@@ -1518,13 +1641,16 @@ class ApplicationService:
                     *changes.get("elevated", ()),
                 }
             )
+            approval_required = access_profile_update_requires_review(diff)
         return {
             "schema": "adaos.application.permission_review.v1",
             "profile_digest": profile.digest,
+            "role_model_digest": release.role_model_digest,
+            **({"previous": previous} if previous is not None else {}),
             "items": items,
             "required": [item.permission_id for item in profile.required],
             "optional": [item.permission_id for item in profile.optional],
-            "approval_required": bool(approval_permissions),
+            "approval_required": approval_required,
             "approval_permissions": approval_permissions,
             "diff": diff,
         }
@@ -1732,7 +1858,7 @@ class ApplicationService:
         conflicts: list[dict[str, Any]] = []
         shared_dependency_rebindings: tuple[dict[str, Any], ...] = ()
         compatibility: dict[str, Any] = {}
-        previous_release: ApplicationRelease | None = None
+        previous_declarations: ReleaseAccessDeclarations | None = None
         if operation_kind in {"install", "update"}:
             if not release_digest:
                 effective = self.effective_release(
@@ -1769,25 +1895,24 @@ class ApplicationService:
                     raise ApplicationServiceError(
                         "Trial access redemption does not authorize this installation"
                     )
+            components = self._release_components(release)
+            other_installations = self._other_component_installations(application_id, components)
             components = self._shared_component_materialization(
-                application_id,
-                self._release_components(release),
-                allow_reuse=operation_kind == "install",
+                components, other_installations, allow_reuse=operation_kind == "install",
             )
             if operation_kind == "update":
                 shared_dependency_rebindings = self._shared_dependency_rebindings(
-                    application_id, release, components
+                    application_id, release, components, other_installations,
                 )
             conflicts = self._component_conflicts(
-                application_id,
-                components,
+                components, other_installations,
                 admitted_rebindings=shared_dependency_rebindings,
             )
             compatibility = self._compatibility_summary(release)
             if operation_kind == "update" and current is not None:
-                previous_release = self.store.get_release(
-                    application_id, current.installed_release_digest
-                )
+                previous_declarations = (ReleaseAccessDeclarations.from_release(release)
+                    if current.installed_release_digest == release.release_digest
+                    else self.store.get_release_access_declarations(application_id, current.installed_release_digest))
         removal = (
             self.simulate_removal(application_id, data_policy=data_policy)
             if operation_kind == "remove"
@@ -1836,18 +1961,28 @@ class ApplicationService:
             else None,
         }
         runtime_target = None
+        runtime_channel = (self.store.read_application_runtime_channel(application_id)
+                           if operation_kind in {"install", "update", "remove"} else None)
         if operation_kind in {"install", "update"}:
             selected_webspace = str(webspace_id or "").strip()
             if not selected_webspace:
                 raise ApplicationServiceError("webspace_id is required")
-            try:
-                current_runtime = self.store.get_runtime_selection(
-                    selected_webspace, application_id
-                )
-            except FileNotFoundError:
-                current_runtime = None
+            current_runtime = runtime_channel.selected_edition
+            preserve_edition = False
+            if current_runtime is not None and current_runtime.source != "stable_installation":
+                # Repairing the exact installed baseline may retain a
+                # selected Beta. Installing/upgrading different Workspace
+                # code cannot silently deselect its isolated data edition.
+                preserve_edition = (operation_kind == "update" and current is not None
+                                    and current.installed_release_digest == release_digest
+                                    and data_policy == "retain")
+                if not preserve_edition:
+                    raise ApplicationServiceError(
+                        "Select or restore Stable through the reviewed lifecycle before installing/updating Workspace code")
             runtime_target = {
-                "webspace_id": selected_webspace,
+                "kind": "preserve_edition" if preserve_edition else "edition" if current_runtime is not None else "placement",
+                "webspace_id": None if current_runtime is not None else selected_webspace,
+                "requested_webspace_id": selected_webspace,
                 "source": "stable_installation",
                 "release_digest": release_digest,
                 "runtime_root_ref": "workspace",
@@ -1863,6 +1998,8 @@ class ApplicationService:
                     else None
                 ),
             }
+        restores_baseline = (previous_declarations is not None and current is not None and release is not None
+                             and current.installed_release_digest == release.release_digest)
         plan = {
             "schema": "adaos.application.operation_plan.v1",
             "application_id": application_id,
@@ -1878,13 +2015,12 @@ class ApplicationService:
             "release_digest": release_digest,
             "review_summary": (
                 f"Restore the installed release of Application {application_id}; its version will not change."
-                if previous_release and release and previous_release.release_digest == release.release_digest
+                if restores_baseline
                 else f"Review {operation_kind} for Application {application_id}."
             ),
-            "purpose": "restore_runtime" if previous_release and release
-                and previous_release.release_digest == release.release_digest else operation_kind,
+            "purpose": "restore_runtime" if restores_baseline else operation_kind,
             "can_apply": not conflicts,
-            "source_version": previous_release.project_release.version if previous_release is not None else None,
+            "source_version": previous_declarations.version if previous_declarations is not None else None,
             "target_version": release.project_release.version if release is not None else None,
             "required_apply_capability": "applications.apply",
             "permissions": (
@@ -1893,7 +2029,7 @@ class ApplicationService:
             "permission_review": (
                 self._permission_review(
                     release,
-                    previous_release=previous_release,
+                    previous_declarations=previous_declarations,
                 )
                 if release is not None
                 else None
@@ -1910,8 +2046,9 @@ class ApplicationService:
             "subscription_change": subscription_change,
             "subscription_default": subscription_default,
             "runtime_target": runtime_target,
-            "expected_runtime_selections": [s.to_dict() for s in self.store.list_runtime_selections()
-                if s.application_id == application_id] if operation_kind == "remove" else None,
+            **({"expected_channel": runtime_channel.review_payload()} if runtime_channel is not None else {}),
+            "expected_runtime_selections": [s.to_dict() for s in sorted(runtime_channel.placements,
+                key=lambda item: item.webspace_id)] if operation_kind == "remove" else None,
             "placement_change": placement_change,
             "installation_revision": installation_revision,
             "access": {
@@ -2057,7 +2194,7 @@ class ApplicationService:
             raise ApplicationServiceError("Use the Core lifecycle apply boundary for this reviewed operation")
         token = hashlib.sha256(operation.application_id.encode("utf-8")).hexdigest()
         lease = self.store.root / "operation-leases" / f"{token}.lock"
-        with mutation_lock(lease, timeout_s=900.0):
+        with mutation_lock(lease, timeout_s=_OPERATION_LEASE_TIMEOUT):
             return self._apply_operation_locked(
                 operation_id,
                 plan_digest=plan_digest,
@@ -2111,6 +2248,99 @@ class ApplicationService:
         conflicts = list(operation.plan.get("conflicts") or [])
         if conflicts:
             raise ApplicationPlanConflict(conflicts)
+
+        with self.component_effect_lease(operation):
+            return self._apply_reviewed_operation(operation)
+
+    @contextmanager
+    def component_effect_lease(self, operation: ApplicationOperation, *,
+                               timeout_s: float = _OPERATION_LEASE_TIMEOUT) -> Iterator[None]:
+        """Keep the shared component review current through one local effect."""
+        refs = {item["component_ref"] for item in operation.plan.get("components") or ()}
+        placement = operation.plan.get("placement_change") or {}
+        if placement.get("component_ref"):
+            refs.add(placement["component_ref"])
+        if operation.kind in {"update", "remove"}:
+            try:
+                previous = self.store.get_installation(operation.application_id)
+            except FileNotFoundError:
+                pass  # the operation's revision check will report the missing installation
+            else:
+                refs.update(item["component_ref"] for item in previous.component_refs)
+
+        deadline = monotonic() + timeout_s
+        with ExitStack() as locks:
+            for ref in sorted(refs):
+                identity = hashlib.sha256(ref.encode("utf-8")).hexdigest()
+                lease = self.store.root / "operation-leases" / f"component-{identity}.lock"
+                locks.enter_context(mutation_lock(lease, timeout_s=max(0.0, deadline - monotonic())))
+            yield
+
+    def _reject_review_change(self, operation: ApplicationOperation, reason: str,
+                              **details: Any) -> ApplicationOperation:
+        return self._transition_operation(operation, "failed", recovery_reason=reason,
+            result={"ok": False, "status": "blocked", "error": reason, "effects_started": False, **details})
+
+    def _removal_review_blockers(self, operation: ApplicationOperation) -> list[dict[str, Any]]:
+        removal = operation.plan.get("removal") or {}
+        reviewed = {item["component_ref"]: item.get("remove_package", True) for item in removal.get("components") or ()}
+        current = self.simulate_removal(operation.application_id)
+        return [item for item in current["components"]
+                if reviewed.get(item["component_ref"], True) and not item["remove_package"]]
+
+    def _recheck_component_review(self, operation: ApplicationOperation) -> ApplicationOperation | None:
+        if operation.kind == "remove":
+            retained = self._removal_review_blockers(operation)
+            if retained:
+                return self._reject_review_change(operation, "component_removal_review_changed", components=retained)
+            return None
+        if operation.kind not in {"install", "update"}:
+            return None
+
+        components = list(operation.plan.get("components") or ())
+        other_installations = self._other_component_installations(operation.application_id, components)
+        rebindings = tuple(operation.plan.get("shared_dependency_rebindings") or ())
+        conflicts = self._component_conflicts(components, other_installations, admitted_rebindings=rebindings)
+        if conflicts:
+            return self._reject_review_change(operation, "component_conflicts_review_changed", conflicts=conflicts)
+
+        reused = [item for item in components if item.get("materialization") == "reuse"]
+        if reused:
+            current = self._shared_component_materialization(reused, other_installations, allow_reuse=True)
+            unavailable = [item for item in current if item["materialization"] != "reuse"]
+            if unavailable:
+                return self._reject_review_change(operation, "component_reuse_review_changed", components=unavailable)
+        if rebindings:
+            try:
+                self._prepare_shared_dependency_rebindings(rebindings)
+            except (ApplicationServiceError, FileNotFoundError, ValueError):
+                return self._reject_review_change(operation, "shared_dependency_rebinding_review_changed",
+                    consumer_application_ids=sorted({item["consumer_application_id"] for item in rebindings}))
+        return None
+
+    @staticmethod
+    def _access_declarations_match_review(release: ApplicationRelease, review: Mapping[str, Any]) -> bool:
+        profile_digest = review.get("profile_digest")
+        role_digest = review.get("role_model_digest")
+        if profile_digest is not None and role_digest is not None:
+            return (profile_digest, role_digest) == (release.permission_profile_digest, release.role_model_digest)
+
+        # Older plans omit one or both declaration digests. The exact
+        # ProjectRelease supplies the declarations it bound at review time.
+        project = release.project_release
+        composition = project.composition_lock
+        if profile_digest is None:
+            profile = ApplicationPermissionProfile.from_mapping(
+                composition.permission_profile if composition else None, legacy_permissions=project.permissions,
+            )
+            profile_digest = profile.digest
+        if role_digest is None:
+            roles = normalize_application_roles(composition.application_roles if composition else (),
+                                                known_permissions=project.permissions)
+            role_digest = canonical_payload_digest([role.to_dict() for role in roles])
+        return (profile_digest, role_digest) == (release.permission_profile_digest, release.role_model_digest)
+
+    def _apply_reviewed_operation(self, operation: ApplicationOperation) -> ApplicationOperation:
         if operation.kind in {"install", "update", "remove"}:
             try:
                 current_installation = self.store.get_installation(
@@ -2132,11 +2362,31 @@ class ApplicationService:
                 )
         application = self.store.get_application(operation.application_id)
         self._assert_management_preconditions(application, operation.kind)
-        if operation.kind == "remove" and operation.plan.get("expected_runtime_selections") is not None:
-            observed = [s.to_dict() for s in self.store.list_runtime_selections()
-                        if s.application_id == operation.application_id]
-            if observed != operation.plan["expected_runtime_selections"]:
-                raise ApplicationServiceError("Selected Application runtime changed; review a new uninstall plan")
+        if operation.kind in {"install", "update", "remove"}:
+            observed = self.store.read_application_runtime_channel(operation.application_id)
+            review = operation.plan.get("expected_channel")
+            if review is not None:
+                matches = observed.review_payload() == review
+            elif operation.kind == "remove":
+                expected = tuple(RuntimeSelection.from_mapping(item)
+                                 for item in operation.plan.get("expected_runtime_selections") or ())
+                matches = observed.matches_review(expected, None)
+            else:
+                # Old unstarted operation plans cannot identify an unplaced
+                # edition or prove an empty post-retirement cut.
+                target = operation.plan.get("runtime_target") or {}
+                placement = observed.placement(str(target.get("webspace_id") or ""))
+                matches = (bool(observed.placements) or not (observed.edition_revision or observed.placements_revision))
+                matches = matches and (observed.selected_edition is None
+                                       or observed.selected_edition.source == "stable_installation")
+                matches = matches and (
+                    (placement.revision if placement else 0) == target.get("expected_revision")
+                    and (placement.source if placement else None) == target.get("previous_source")
+                    and (placement.release_digest if placement else None) == target.get("previous_release_digest"))
+            if not matches:
+                if operation.kind == "remove":
+                    raise ApplicationServiceError("Selected Application runtime changed; review a new uninstall plan")
+                return self._reject_review_change(operation, "runtime_channel_review_changed")
         if operation.kind == "select_track":
             raw_subscription = operation.plan.get("subscription_change")
             if not isinstance(raw_subscription, Mapping):
@@ -2156,23 +2406,42 @@ class ApplicationService:
             raise ApplicationServiceError(
                 "Application operation executor is not configured"
             )
+        changed_review = self._recheck_component_review(operation)
+        if changed_review is not None:
+            return changed_review
         if operation.kind == "remove":
             from .aggregate_removal import apply_reviewed_removal
             return apply_reviewed_removal(self, operation)
         install_access = None
         if operation.kind in {"install", "update"}:
-            permission_review = operation.plan.get("permission_review")
-            reviewed_permissions = (
-                tuple(permission_review.get("approval_permissions") or ())
-                if isinstance(permission_review, Mapping)
-                else ()
-            )
-            install_access = self.ensure_install_access(
-                operation.application_id,
-                release_digest=str(operation.plan.get("release_digest") or ""),
+            review = operation.plan.get("permission_review")
+            permission_review = review if isinstance(review, Mapping) else {}
+            target_digest = str(operation.plan.get("release_digest") or "")
+            try:
+                release = self.store.get_release(operation.application_id, target_digest)
+                declarations_match = self._access_declarations_match_review(release, permission_review)
+                if declarations_match and operation.kind == "update" and current_installation is not None:
+                    baseline_digest = current_installation.installed_release_digest
+                    baseline = (release if baseline_digest == target_digest
+                                else self.store.get_release(operation.application_id, baseline_digest))
+                    declarations_match = self._access_declarations_match_review(
+                        baseline, permission_review.get("previous") or {},
+                    )
+            except (OSError, ValueError, ApplicationStoreError):
+                return self._reject_review_change(operation, "application_release_access_unavailable")
+            if not declarations_match:
+                return self._reject_review_change(operation, "application_permission_review_changed")
+            if operation.kind == "update":
+                roles = (permission_review.get("diff") or {}).get("role_changes") or {}
+                remap = set(self._assigned_removed_roles(operation.application_id, roles.get("removed") or ()))
+                if (remap.difference(roles.get("remap_required") or ())
+                        or ((remap or roles.get("elevated")) and not permission_review.get("approval_required"))):
+                    return self._reject_review_change(operation, "application_role_review_changed")
+            install_access = self._ensure_install_access(
+                release,
                 subnet_ref=operation.subnet_ref,
                 issuer_ref=operation.actor_ref,
-                reviewed_permissions=reviewed_permissions,
+                reviewed_permissions=tuple(permission_review.get("approval_permissions") or ()),
             )
         applying = self._transition_operation(operation, "applying")
         try:
@@ -2379,51 +2648,33 @@ class ApplicationService:
                     result=result,
                     recovery_reason="installation_revision_changed_after_execution",
                 )
-        if operation.kind in {"install", "update"}:
-            if executor_materialized_installation:
-                assert current is not None
-                installation = current
-            else:
-                installation = ApplicationInstallation(
-                    installation_id=current.installation_id
-                    if current
-                    else f"installation:{operation.application_id}",
-                    application_id=operation.application_id,
-                    installed_release_digest=str(operation.plan["release_digest"]),
-                    component_refs=tuple(operation.plan.get("components") or ()),
-                    shared_project_bindings=self._release_shared_project_bindings(
-                        self.store.get_release(
-                            operation.application_id,
-                            str(operation.plan["release_digest"]),
-                        )
-                    ),
-                    data_policy=str(operation.plan.get("data_policy") or "retain"),
-                    status="active",
-                    revision=observed_revision + 1,
-                    legacy_deployment_id=current.legacy_deployment_id
-                    if current
-                    else None,
-                    snapshot_ref=snapshot_ref,
-                    created_at=current.created_at if current else utc_now(),
-                    updated_at=utc_now(),
-                )
-        else:
+        if operation.kind not in {"install", "update"}:
+            raise ApplicationServiceError("Unexpected operation after aggregate effect dispatch")
+        if executor_materialized_installation:
             assert current is not None
-            legacy_selections = tuple(
-                item
-                for item in self.store.list_runtime_selections()
-                if item.application_id == operation.application_id
-            )
-            ApplicationRuntimeChannel(
-                self.store.state_dir, operation.application_id
-            ).retire(legacy=legacy_selections)
-            installation = replace(
-                current,
-                status="removed",
-                data_policy=str(
-                    operation.plan.get("data_policy") or current.data_policy
+            installation = current
+        else:
+            installation = ApplicationInstallation(
+                installation_id=current.installation_id
+                if current
+                else f"installation:{operation.application_id}",
+                application_id=operation.application_id,
+                installed_release_digest=str(operation.plan["release_digest"]),
+                component_refs=tuple(operation.plan.get("components") or ()),
+                shared_project_bindings=self._release_shared_project_bindings(
+                    self.store.get_release(
+                        operation.application_id,
+                        str(operation.plan["release_digest"]),
+                    )
                 ),
-                revision=current.revision + 1,
+                data_policy=str(operation.plan.get("data_policy") or "retain"),
+                status="active",
+                revision=observed_revision + 1,
+                legacy_deployment_id=current.legacy_deployment_id
+                if current
+                else None,
+                snapshot_ref=snapshot_ref,
+                created_at=current.created_at if current else utc_now(),
                 updated_at=utc_now(),
             )
         shared_rebindings: tuple[ApplicationInstallation, ...] = ()
@@ -2519,10 +2770,11 @@ class ApplicationService:
                         else None
                     ),
                     runtime_target=raw_runtime_target,
-                    actor_ref=actor_ref,
-                    subnet_ref=subnet_ref,
+                    actor_ref=operation.actor_ref,
+                    subnet_ref=operation.subnet_ref,
                     workspace_activation=(result.get("workspace_activation")
                         if isinstance(result.get("workspace_activation"), Mapping) else None),
+                    expected_channel=operation.plan.get("expected_channel"),
                 )
             except Exception as exc:
                 return self._transition_operation(
@@ -2579,7 +2831,9 @@ class ApplicationService:
         self, application_id: str, *, data_policy: str = "retain"
     ) -> dict[str, Any]:
         installation = self.store.get_installation(application_id)
-        index = self.component_references()["components"]
+        index = self.component_references(
+            component_refs=(item["component_ref"] for item in installation.component_refs),
+        )["components"]
         components: list[dict[str, Any]] = []
         for component in installation.component_refs:
             others = [
@@ -2615,16 +2869,14 @@ class ApplicationService:
             "data_outcome": data_policy,
         }
 
-    def _runtime_admission(self, runtime_selections, installation):
-        from types import SimpleNamespace
-        from .lifecycle import observe_runtime_admission
+    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None):
+        from .lifecycle import observe_effective_runtime_admission
 
-        selected = next(iter(runtime_selections), None)
-        if selected is None and installation is not None and installation.status == "active":
-            selected = SimpleNamespace(source="stable_installation", application_id=installation.application_id,
-                                       release_digest=installation.installed_release_digest)
         try:
-            return observe_runtime_admission(self.store.state_dir, selected, store=self.store)
+            return observe_effective_runtime_admission(
+                self.store.state_dir, application_id, selected, installation, store=self.store,
+                transition_pending=transition_pending,
+            )
         except (OSError, ValueError, RuntimeError):
             return {"admission": "unavailable", "reason": "InvalidAdmissionMetadata",
                     "expires_at": None, "remaining_seconds": None}
@@ -2635,19 +2887,18 @@ class ApplicationService:
         *,
         installation: ApplicationInstallation | None,
         subscription: ApplicationSubscription | None,
-        runtime_selections: list[RuntimeSelection],
+        runtime_channel: RuntimeChannelSnapshot,
         operation: ApplicationOperation | None,
         subscriber_subnet_ref: str | None,
+        transition_pending: bool | None = None,
     ) -> dict[str, Any]:
         channels = dict(
             self.store.get_channels(application.application_id).get("channels") or {}
         )
-        local_beta = any(item.source == "local_trial" for item in runtime_selections)
-        local_beta_digests = {
-            item.release_digest
-            for item in runtime_selections
-            if item.source == "local_trial"
-        }
+        runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        edition = runtime_channel.selected_edition
+        local_beta = bool(edition and edition.source == "local_trial")
+        local_beta_digests = {edition.release_digest} if local_beta else set()
         effective_installed = installation is not None or local_beta
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
@@ -2681,14 +2932,15 @@ class ApplicationService:
         local_beta_release = (
             local_beta_releases[0] if len(local_beta_releases) == 1 else None
         )
-        active_release = local_beta_release or installed_release
+        active_release = (local_beta_release if local_beta else
+                          installed_release if edition is None or (
+                              installation is not None and installation.installed_release_digest == edition.release_digest)
+                          else release_for(edition.release_digest))
 
         return {
             "application": application.to_dict(),
-            # An active local Trial exclusively supplies this Application in at
-            # least one Webspace.  It is therefore installed from the user's
-            # perspective even though it deliberately has no Stable
-            # ApplicationInstallation record yet.
+            # An active local Trial is the selected logical edition, even
+            # if no Workspace currently presents it and no Stable is installed.
             "installed": effective_installed,
             "installation": installation.to_dict() if installation else None,
             "available": bool(channels.get("stable"))
@@ -2699,8 +2951,12 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(runtime_selections, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
+                                                        transition_pending=transition_pending),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
+            "selected_edition": edition.to_dict() if edition else None,
+            "edition_revision": runtime_channel.edition_revision,
+            "placements_revision": runtime_channel.placements_revision,
             "auto_update_enabled": bool(
                 subscription.update_policy == "auto_compatible"
                 if subscription is not None
@@ -2729,21 +2985,20 @@ class ApplicationService:
         *,
         installation: ApplicationInstallation | None,
         subscription: ApplicationSubscription | None,
-        runtime_selections: list[RuntimeSelection],
+        runtime_channel: RuntimeChannelSnapshot,
         operation: Mapping[str, Any] | None,
         subscriber_subnet_ref: str | None,
         channels: Mapping[str, Any],
         prepared_release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        transition_pending: bool | None = None,
     ) -> dict[str, Any]:
         """Build one bounded catalog row without expanding release closures."""
 
         channels = dict(channels)
-        local_beta = any(item.source == "local_trial" for item in runtime_selections)
-        local_beta_digests = {
-            item.release_digest
-            for item in runtime_selections
-            if item.source == "local_trial"
-        }
+        runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
+        edition = runtime_channel.selected_edition
+        local_beta = bool(edition and edition.source == "local_trial")
+        local_beta_digests = {edition.release_digest} if local_beta else set()
         effective_installed = installation is not None or local_beta
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
@@ -2841,8 +3096,12 @@ class ApplicationService:
             "prerelease_following": prerelease_following,
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
-            "runtime_admission": self._runtime_admission(runtime_selections, installation),
+            "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
+                                                        transition_pending=transition_pending),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
+            "selected_edition": edition.to_dict() if edition else None,
+            "edition_revision": runtime_channel.edition_revision,
+            "placements_revision": runtime_channel.placements_revision,
             "auto_update_enabled": bool(
                 subscription.update_policy == "auto_compatible"
                 if subscription is not None
@@ -2854,7 +3113,7 @@ class ApplicationService:
             "installed_release": installed_release,
             "local_beta_release": local_beta_release,
             "local_beta_releases": local_beta_releases,
-            "active_release": local_beta_release or installed_release,
+            "active_release": release_for(edition.release_digest) if edition is not None else installed_release,
             "marketplace_release": release_for(channels.get("stable")),
             "prerelease_release": release_for(channels.get("prerelease")),
             "effective_release": effective,
@@ -2877,10 +3136,14 @@ class ApplicationService:
             except FileNotFoundError:
                 installation = None
         with read_phase("management_selection"):
-            try:
-                selection = self.store.get_runtime_selection(webspace_id, application_id)
-            except FileNotFoundError:
-                selection = None
+            native = ApplicationRuntimeChannel(self.store.state_dir, application_id).read_snapshot()
+            if native is not None:
+                selection = native.placement(webspace_id)
+            else:
+                try:
+                    selection = self.store.get_runtime_selection(webspace_id, application_id)
+                except FileNotFoundError:
+                    selection = None
         with read_phase("management_release"):
             installed_digest = installation.installed_release_digest if installation else None
             digest = selection.release_digest if selection else installed_digest
@@ -2894,6 +3157,12 @@ class ApplicationService:
             "installation": installation.to_dict() if installation else None,
             "runtime_selections": [selection.to_dict()] if selection else [],
             "management_runtime_selection": selection.to_dict() if selection else None,
+            # Separate global observation; Setup's effective release above
+            # remains bound to its actual host selection, not this header.
+            "selected_edition": native.selected_edition.to_dict() if native and native.selected_edition else None,
+            "edition_revision": native.edition_revision if native else None,
+            "placements_revision": native.placements_revision if native else None,
+            "placed_here": selection is not None,
             "active_release": release if selection or installation else None,
             "installed_release": release if digest == installed_digest else None,
             "local_beta_releases": [release] if local_beta and release else [],
@@ -2920,10 +3189,22 @@ class ApplicationService:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        addressed_selections = getattr(self.store, "list_application_runtime_selections", None)
-        runtime_selections = list(addressed_selections(application_id)) if callable(addressed_selections) else [
-            item for item in self.store.list_runtime_selections() if item.application_id == application_id
-        ]
+        observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
+        transition_pending = None
+        if callable(observe_channel):
+            observation = observe_channel(application_id)
+            runtime_channel = observation.snapshot
+            transition_pending = observation.transition_pending
+        else:
+            # Explicit historical adapter, not the native selected-edition path.
+            read_channel = getattr(self.store, "read_application_runtime_channel", None)
+            if callable(read_channel):
+                runtime_channel = read_channel(application_id)
+            else:
+                addressed = getattr(self.store, "list_application_runtime_selections", None)
+                values = addressed(application_id) if callable(addressed) else [
+                    item for item in self.store.list_runtime_selections() if item.application_id == application_id]
+                runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         if summary and _operation_summaries is not None:
             operation = _operation_summaries.get(application_id)
         else:
@@ -2938,9 +3219,10 @@ class ApplicationService:
             application,
             installation=installation,
             subscription=subscription,
-            runtime_selections=runtime_selections,
+            runtime_channel=runtime_channel,
             operation=operation,
             subscriber_subnet_ref=subscriber_subnet_ref,
+            transition_pending=transition_pending,
             **reader_options,
         )
         if summary:
@@ -3007,9 +3289,19 @@ class ApplicationService:
         subscriptions = {
             item.application_id: item for item in self.store.list_subscriptions()
         }
-        selections: dict[str, list[RuntimeSelection]] = {}
-        for selection in self.store.list_runtime_selections():
-            selections.setdefault(selection.application_id, []).append(selection)
+        read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
+        pending_application_ids = (set() if callable(getattr(self.store, "observe_application_runtime_channel", None))
+                                   else None)
+        if callable(read_channels):
+            snapshots, _ = read_channels(include_pending=False,
+                **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}))
+            channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
+        else:
+            legacy: dict[str, list[RuntimeSelection]] = {}
+            for selection in self.store.list_runtime_selections():
+                legacy.setdefault(selection.application_id, []).append(selection)
+            channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
+                               for identity, values in legacy.items()}
         operations: dict[str, Any] = {}
         if summary:
             operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
@@ -3021,8 +3313,8 @@ class ApplicationService:
         if installed_only:
             # The installed view already has exact identities. Do not hydrate
             # every unrelated catalog/managed-project declaration first.
-            identities = set(installations) | {identity for identity, values in selections.items()
-                if any(item.source == "local_trial" for item in values)}
+            identities = set(installations) | {identity for identity, snapshot in channels_by_app.items()
+                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
             applications = []
             for identity in sorted(identities):
                 try:
@@ -3034,11 +3326,13 @@ class ApplicationService:
         for application in applications:
             installation = installations.get(application.application_id)
             subscription = subscriptions.get(application.application_id)
-            runtime_selections = selections.get(application.application_id, [])
+            runtime_channel = channels_by_app.get(application.application_id) or RuntimeChannelSnapshot.from_legacy(
+                application.application_id, (),
+            )
             if (
                 installed_only
                 and installation is None
-                and not any(item.source == "local_trial" for item in runtime_selections)
+                and not (runtime_channel.selected_edition and runtime_channel.selected_edition.source == "local_trial")
             ):
                 continue
             reader = self._read_summary_model if summary else self._read_model
@@ -3053,9 +3347,11 @@ class ApplicationService:
                     application,
                     installation=installation,
                     subscription=subscription,
-                    runtime_selections=runtime_selections,
+                    runtime_channel=runtime_channel,
                     operation=operations.get(application.application_id),
                     subscriber_subnet_ref=subscriber_subnet_ref,
+                    transition_pending=(application.application_id in pending_application_ids
+                                        if pending_application_ids is not None else None),
                     **reader_kwargs,
                 )
             )

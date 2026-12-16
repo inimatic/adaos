@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import types
+
+import pytest
 
 from adaos.services.distributed_runtime import membership_supervisor as membership_module
 
@@ -33,6 +36,48 @@ if "ypy_websocket" not in sys.modules:
     sys.modules["ypy_websocket"] = pkg
 
 from adaos.services.subnet import link_manager as mod  # noqa: E402
+
+
+def test_addressed_deployment_snapshot_requires_current_physical_link(monkeypatch):
+    manager = mod.HubLinkManager()
+    monkeypatch.setattr(mod, "_HUB_MANAGER", manager)
+    first = mod.HubMemberLink(node_id="node-first", websocket=object())
+    snapshot = {"node_id": "node-first", "subnet_id": "home", "ready": True,
+                "captured_at": 123.0, "deployment": {"protocols": {"distributed_runtime": "1"}, "capabilities": []},
+                "desktop_catalog": {"not_a_deployment_fact": True}}
+    first.node_snapshot = snapshot
+    first.last_snapshot_at = 123.0
+    mod._record_deployment_snapshot(first, snapshot)
+    manager._links[first.node_id] = first
+    manager._member_snapshots[first.node_id] = dict(snapshot)
+    def fail_inventory():
+        raise AssertionError("addressed snapshot enumerated the whole member inventory")
+    monkeypatch.setattr(manager, "snapshot", fail_inventory)
+    observed = mod.peek_member_deployment_snapshot(first.node_id)
+    assert observed["node_id"] == first.node_id and observed["connected"]
+    assert observed["node_snapshot"]["deployment"] == snapshot["deployment"]
+    assert "desktop_catalog" not in observed["node_snapshot"]
+    assert mod.peek_member_deployment_snapshot("unrelated") is None
+    # Retained old reports are not current on another physical link.
+    replacement = mod.HubMemberLink(node_id=first.node_id, websocket=object())
+    manager._links[first.node_id] = replacement
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
+    # A new partial report may populate the legacy merged UI snapshot,
+    # but cannot inherit its previous physical link's deployment.
+    replacement.node_snapshot = dict(snapshot)
+    replacement.last_snapshot_at = 123.5
+    mod._record_deployment_snapshot(replacement, {"node_id": first.node_id, "ready": True, "captured_at": 123.5})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
+    replacement.node_snapshot = {**snapshot, "ready": False}
+    replacement.last_snapshot_at = 124.0
+    mod._record_deployment_snapshot(replacement, replacement.node_snapshot)
+    assert mod.peek_member_deployment_snapshot(first.node_id)["node_snapshot"]["ready"] is False
+    mod._record_deployment_snapshot(replacement, {"desktop_catalog": {}, "captured_at": 125.0})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is not None
+    mod._record_deployment_snapshot(replacement, {"ready": True, "captured_at": 126.0})
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
+    manager._links.pop(first.node_id)
+    assert mod.peek_member_deployment_snapshot(first.node_id) is None
 
 
 class _FakeBus:
@@ -333,7 +378,7 @@ def test_generic_member_rpc_preserves_method_and_payload() -> None:
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],
@@ -348,6 +393,123 @@ def test_generic_member_rpc_preserves_method_and_payload() -> None:
     assert request["method"] == "project.deployment.phase"
     assert request["params"]["schema"] == "adaos.project.remote_component_phase.v1"
     assert result == {"schema": "result.v1"}
+
+
+@pytest.mark.parametrize("cancel_send", [False, True])
+def test_member_rpc_releases_reply_waiter_when_send_does_not_finish(monkeypatch, cancel_send):
+    async def run():
+        manager = mod.HubLinkManager()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        started = asyncio.Event()
+        waiters = []
+
+        async def send(message):
+            waiters.append(link.pending_rpc[message["id"]])
+            started.set()
+            if cancel_send:
+                await asyncio.Future()
+            raise ConnectionError("test send closed")
+
+        monkeypatch.setattr(websocket, "send_json", send)
+        task = asyncio.create_task(manager.rpc_call(link.node_id, method="test.read", params={}, timeout=1.0))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if cancel_send:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(ConnectionError, match="test send closed"):
+                await task
+        assert not link.pending_rpc
+        assert not link.send_pending
+        assert waiters[0].cancelled()
+
+    asyncio.run(run())
+
+
+def test_member_rpc_ignores_reply_from_replaced_physical_link():
+    async def run():
+        manager = mod.HubLinkManager()
+        previous = mod.HubMemberLink(node_id="member-1", websocket=_FakeWebSocket())
+        current = mod.HubMemberLink(node_id=previous.node_id, websocket=_FakeWebSocket())
+        manager._links[current.node_id] = current
+        waiter = asyncio.get_running_loop().create_future()
+        current.pending_rpc["request-1"] = waiter
+        message = {"id": "request-1", "ok": True, "result": {"observed": True}}
+
+        assert not await manager.handle_rpc_response(previous, message)
+        assert current.pending_rpc["request-1"] is waiter
+        assert not waiter.done()
+        assert await manager.handle_rpc_response(current, message)
+        assert await waiter == {"observed": True}
+
+    asyncio.run(run())
+
+
+def test_member_rpc_deadline_includes_outbound_queue(monkeypatch):
+    async def run():
+        manager = mod.HubLinkManager()
+        manager._owner_loop = asyncio.get_running_loop()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        finished = asyncio.Event()
+        send_json = link.send_json
+
+        async def observe_send(message):
+            try:
+                await send_json(message)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(link, "send_json", observe_send)
+        async with link.send_lock:
+            with pytest.raises(TimeoutError, match="member_link_rpc_ack_timeout"):
+                await asyncio.wait_for(
+                    asyncio.to_thread(manager.rpc_call_sync, link.node_id, method="test.read", params={},
+                                      timeout=0.25, end_to_end_timeout=True),
+                    timeout=2,
+                )
+            await asyncio.wait_for(finished.wait(), timeout=1)
+        assert not link.pending_rpc
+        assert not link.send_pending
+        assert not websocket.messages
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("require_current_link", [False, True])
+def test_member_rpc_accepts_observed_result_only_on_current_link_when_bounded(monkeypatch, require_current_link):
+    async def run():
+        manager = mod.HubLinkManager()
+        sent = asyncio.Event()
+        websocket = _FakeWebSocket()
+        link = mod.HubMemberLink(node_id="member-1", websocket=websocket)
+        manager._links[link.node_id] = link
+        send_json = websocket.send_json
+
+        async def send(message):
+            await send_json(message)
+            sent.set()
+
+        monkeypatch.setattr(websocket, "send_json", send)
+        task = asyncio.create_task(manager.rpc_call(
+            link.node_id, method="test.read", params={}, timeout=1.0,
+            deadline=time.monotonic() + 2.0 if require_current_link else None,
+        ))
+        await asyncio.wait_for(sent.wait(), timeout=1)
+        message = {"id": websocket.messages[0]["id"], "ok": True, "result": {"observed": True}}
+        assert await manager.handle_rpc_response(link, message)
+        manager._links[link.node_id] = mod.HubMemberLink(node_id=link.node_id, websocket=_FakeWebSocket())
+        if require_current_link:
+            with pytest.raises(ConnectionError, match="link_replaced"):
+                await task
+        else:
+            assert await task == {"observed": True}
+
+    asyncio.run(run())
 
 
 def test_tool_rpc_carries_retry_identity_outside_application_arguments() -> None:
@@ -376,7 +538,7 @@ def test_tool_rpc_carries_retry_identity_outside_application_arguments() -> None
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],
@@ -422,7 +584,7 @@ def test_generic_member_rpc_restores_structured_remote_error() -> None:
             await asyncio.sleep(0)
         request = websocket.messages[-1]
         await manager.handle_rpc_response(
-            "member-1",
+            manager._links["member-1"],
             {
                 "t": "rpc.res",
                 "id": request["id"],

@@ -10,6 +10,9 @@
     "message": {"type": "string", "maxLength": 512},
     "ops": {"type": "array", "maxItems": 16, "items": {"anyOf": [
       {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "value"],
+       "properties": {"kind": {"const": "surface.inspection.selection.set"}, "ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9_.-]+$", "maxLength": 250},
+         "value": {"anyOf": [{"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"}, {"type": "null"}]}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "value"],
        "properties": {"kind": {"const": "command.guard.value.set"}, "ref": {"type": "string", "pattern": "^command:[A-Za-z0-9_.-]+$", "maxLength": 250},
          "value": {"type": ["string", "number", "boolean"], "maxLength": 128}}},
       {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "locale", "text"],
@@ -21,7 +24,17 @@
       {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "field_refs"],
        "properties": {"kind": {"const": "view.fields.reorder"}, "ref": {"type": "string", "maxLength": 250},
          "field_refs": {"type": "array", "minItems": 2, "maxItems": 24, "uniqueItems": true,
-           "items": {"type": "string", "minLength": 1, "maxLength": 160}}}}
+           "items": {"type": "string", "minLength": 1, "maxLength": 160}}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "role", "member_refs"],
+       "properties": {"kind": {"const": "activity.moment.members.reorder"},
+         "ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
+         "role": {"enum": ["focal", "supporting"]},
+         "member_refs": {"type": "array", "minItems": 2, "maxItems": 12, "uniqueItems": true,
+           "items": {"type": "string", "pattern": "^(surface|view|group):[a-z][a-z0-9_-]{0,63}$"}}}},
+      {"type": "object", "additionalProperties": false, "required": ["kind", "ref", "locale", "text"],
+       "properties": {"kind": {"const": "activity.moment.advice.set"},
+         "ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
+         "locale": {"enum": ["en", "ru"]}, "text": {"type": "string", "minLength": 1, "maxLength": 240}}}
     ]}}
   }
 }

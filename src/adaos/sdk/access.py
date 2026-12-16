@@ -48,6 +48,10 @@ def invocation() -> dict[str, Any] | None:
     an identifier for a retry or guessing the addressed webspace.
     ``conversation_actor_id`` identifies the author on a verified dialog
     transport when Core can bind the original turn to that author.
+    An admitted experimental logical capability call also carries
+    ``logical_target``: the exact capability, operation, requirement, logical
+    service group and binding digest. This is correlation, not a physical
+    route, execution grant or permission to invoke another operation.
     Outside trusted HTTP, dialog-transport or subnet-RPC ingress this returns None.
     """
 
@@ -200,6 +204,15 @@ def require(capability: str) -> dict[str, Any]:
     handlers. Session/device expiry and revocation use the existing access kernel.
     This facade neither accepts caller identity from arguments nor creates grants.
     """
+    return _require_current(capability, audit_success=True)
+
+
+def _recheck_current(capability: str) -> dict[str, Any]:
+    """Repeat the same current law at the owner boundary, without duplicate allow audit."""
+    return _require_current(capability, audit_success=False)
+
+
+def _require_current(capability: str, *, audit_success: bool) -> dict[str, Any]:
     ctx = require_ctx("sdk.access.require")
     skill = ctx.skill_ctx.get()
     from adaos.services.policy.lifecycle import current_lifecycle_authority
@@ -275,7 +288,7 @@ def require(capability: str) -> dict[str, Any]:
         action=capability,
         scope=ScopeRef("skill", skill.name),
         resource=f"skill:{skill.name}",
-        audit_success=capability != "workspace.read",
+        audit_success=audit_success and capability != "workspace.read",
     )
     if decision.decision != "allow":
         raise CallerAccessDenied(f"caller_access_denied:{decision.reason_code}")

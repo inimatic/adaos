@@ -8,17 +8,20 @@ HTTP lifecycle requests cannot substitute either path.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from typing import Any, Mapping
 
 
 CHECKOUT_SOURCE_MODE = "checkout"
 MANAGED_SLOT_SOURCE_MODE = "managed_slot"
 SOURCE_MODE_ENV = "ADAOS_SUPERVISOR_SOURCE_MODE"
+_LOG = logging.getLogger("adaos.supervisor")
 
 
 class RuntimeOwnershipConflict(RuntimeError):
@@ -38,7 +41,8 @@ from pathlib import Path
 try:
     import aiortc, y_py
     from adaos import build_info
-    from adaos.apps.api.server import app
+    if sys.argv[2] == 'replacement':
+        from adaos.apps.api.server import app
     source = build_info.runtime_source_identity()
     if Path(build_info.__file__).resolve().parent != Path(sys.argv[1]).resolve() / 'src' / 'adaos':
         raise RuntimeError('unexpected_import_root')
@@ -98,6 +102,14 @@ class CheckoutRuntimeSource:
     def identity(self) -> dict[str, str]:
         return {"mode": CHECKOUT_SOURCE_MODE, "repo_root": str(self.repo_root), "python": str(self.python)}
 
+    def runtime_receipt(self, source: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            **self.identity(),
+            "commit": source.get("commit"),
+            "version": source.get("version"),
+            "source_dirty": source.get("source_dirty"),
+        }
+
     def environment(self, base: Mapping[str, str]) -> dict[str, str]:
         env = dict(base)
         for key in (
@@ -119,15 +131,19 @@ class CheckoutRuntimeSource:
         })
         return env
 
-    def preflight(self, *, base_dir: Path, timeout_s: float = 60.0) -> dict[str, Any]:
-        """Verify native dependencies/source import before retiring a live owner.
+    def preflight(self, *, base_dir: Path, timeout_s: float = 60.0,
+                  verify_api_import: bool = True) -> dict[str, Any]:
+        """Verify the checkout and exercise API import before replacing a live owner.
 
-        The imported API receives a disposable base; no serving workspace,
-        updater or realtime process is opened by the preflight.
+        A cold start exercises the API import in the serving child. Its
+        native dependency and checkout identity checks still run here.
+        The running child supplies the build metadata for its boot.
         """
+        started = time.perf_counter()
         resolved = self.resolve(self.repo_root, self.python)
         # A successful import alone does not establish the qualified native
         # wheel. Keep the pre-retirement integrity check on the chosen Python.
+        native_started = time.perf_counter()
         try:
             native = subprocess.run(
                 [str(resolved.python), "-B", str(resolved.repo_root / "tools" / "install_patched_y_py.py"), "--check"],
@@ -138,6 +154,7 @@ class CheckoutRuntimeSource:
             raise RuntimeError("checkout_native_preflight_failed") from exc
         if native.returncode:
             raise RuntimeError("checkout_native_preflight_failed; check the selected interpreter's y_py")
+        native_finished = time.perf_counter()
         state_dir = Path(base_dir) / "state" / "supervisor" / "checkout-preflight"
         state_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="source-", dir=state_dir) as isolated:
@@ -152,7 +169,8 @@ class CheckoutRuntimeSource:
             env.pop("ADAOS_RUNTIME_INSTANCE_ID", None)
             try:
                 completed = subprocess.run(
-                    [str(resolved.python), "-B", "-c", _PREPARED_SOURCE_CODE, str(resolved.repo_root)],
+                    [str(resolved.python), "-B", "-c", _PREPARED_SOURCE_CODE, str(resolved.repo_root),
+                     "replacement" if verify_api_import else "cold"],
                     cwd=resolved.repo_root, env=env, capture_output=True, text=True,
                     encoding="utf-8", errors="replace", timeout=timeout_s,
                 )
@@ -168,12 +186,17 @@ class CheckoutRuntimeSource:
                     break
             source = payload.get("source") or {}
             if (completed.returncode != 0 or payload.get("ok") is not True
-                    or source.get("mode") != CHECKOUT_SOURCE_MODE or not source.get("commit")
+                    or source.get("mode") != CHECKOUT_SOURCE_MODE
                     or source.get("slot") is not None):
                 # Report import provenance without publishing exception text
                 # or any environment/credential values from the child.
                 detail = ":".join(str(payload[key]) for key in ("error_type", "error_module", "error_location")
                                   if payload.get(key))
                 raise RuntimeError("checkout_preflight_failed:" + (detail or "source_identity"))
-            return {**resolved.identity(), "commit": source["commit"],
-                    "version": source.get("version"), "source_dirty": source.get("source_dirty")}
+            finished = time.perf_counter()
+            _LOG.info(
+                "checkout preflight verified api_import=%s native_ms=%.1f probe_ms=%.1f elapsed_ms=%.1f",
+                verify_api_import, (native_finished - native_started) * 1000,
+                (finished - native_finished) * 1000, (finished - started) * 1000,
+            )
+            return resolved.identity()

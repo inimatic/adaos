@@ -14,6 +14,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, List, TypeVar
+from urllib.parse import urlsplit
 
 import nats as _nats
 
@@ -22,7 +23,9 @@ from adaos.services.bootstrap_runtime.hub_route_proxy import (
     _dev_without_supervisor,
     _hub_route_node_status_supervisor_runtime,
 )
-from adaos.services.bootstrap_runtime.route_http_auth import can_reply_inline, local_http_headers
+from adaos.services.bootstrap_runtime.route_http_auth import (
+    ROUTED_MEMBER_CREDENTIAL_HEADER, can_reply_inline, local_http_headers, local_member_link_headers,
+)
 from adaos.services.bootstrap_runtime.status_policy import (
     _bounded_interval_seconds,
     _env_truthy,
@@ -3493,6 +3496,28 @@ class NatsRouteTunnelRuntime:
                         except Exception:
                             ws_bases = _build_hub_route_ws_bases(cfg=None, path=path, ctx=service.ctx)
                             token_local = os.getenv("ADAOS_TOKEN", "") or None
+                        trusted_headers = (data or {}).get("headers") or {}
+                        connect_ws = websockets_mod.connect
+                        connect_options = {}
+                        paired_member_route = (path == "/ws/subnet" and isinstance(trusted_headers, dict)
+                                               and ROUTED_MEMBER_CREDENTIAL_HEADER in trusted_headers)
+                        if paired_member_route:
+                            try:
+                                if subject != f"route.v2.to_hub.{hub_id}.{key}":
+                                    raise ValueError("invalid_member_route")
+                                ws_bases = [base for base in ws_bases if urlsplit(base).hostname in {"127.0.0.1", "::1"}]
+                                if not ws_bases:
+                                    raise ValueError("invalid_member_route")
+                                connect_options["additional_headers"] = local_member_link_headers(
+                                    trusted_headers, token_local=token_local,
+                                )
+                            except ValueError:
+                                route_outcome = "invalid_member_route"
+                                _clear_pending_tunnel_state(key, drop_events=True)
+                                await _route_reply(key, {"t": "close", "code": 1008, "reason": "invalid_member_route"})
+                                return
+                            from adaos.services.subnet.link_client import _connect_paired_member
+                            connect_ws = _connect_paired_member
                         route_diag_state["last_open_base_total"] = len(list(ws_bases or []))
                         _update_route_protocol_runtime()
                         # Translate root-proxy JWT token into local hub token for upstream hub WS auth.
@@ -3505,12 +3530,14 @@ class NatsRouteTunnelRuntime:
                                 q = parse_qs(query[1:], keep_blank_values=True)
                             else:
                                 q = parse_qs(query, keep_blank_values=True)
-                            if token_local:
+                            if paired_member_route:
+                                q.pop("token", None)
+                                q.pop("session_jwt", None)
+                            elif token_local:
                                 q["token"] = [str(token_local)]
                             else:
                                 # If we don't have a local token, do not forward the root session JWT.
                                 q.pop("token", None)
-                            trusted_headers = (data or {}).get("headers") or {}
                             if isinstance(trusted_headers, dict):
                                 q["adaos_routed"] = ["1"]
                                 q["adaos_development_access"] = [
@@ -3561,7 +3588,7 @@ class NatsRouteTunnelRuntime:
                                 t0 = time.monotonic()
                                 try:
                                     ws = await asyncio.wait_for(
-                                        websockets_mod.connect(url, max_size=None),
+                                        connect_ws(url, max_size=None, **connect_options),
                                         timeout=ws_connect_timeout_s,
                                     )
                                     if _route_trace:

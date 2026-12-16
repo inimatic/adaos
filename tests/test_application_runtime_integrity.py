@@ -95,21 +95,26 @@ def test_legacy_installation_and_shared_ownership_remain_exact(tmp_path, monkeyp
         integrity.assert_managed_skill_activation(ctx, "example", "sha256:a")
 
 
-def test_observer_keeps_stable_and_beta_separate_and_selects_by_webspace(tmp_path, monkeypatch):
+def test_observer_keeps_installation_edition_and_placement_separate(tmp_path, monkeypatch):
+    from adaos.domain.application import RuntimeSelection
+    from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
     from adaos.services.applications.trial_runtime import NativeTrialRuntime
 
     ctx = _ctx(tmp_path)
+    beta_digest = "sha256:" + "b" * 64
+    stable_digest = "sha256:" + "a" * 64
     def selection(ws, digest, root):
-        return SimpleNamespace(application_id="example", webspace_id=ws, release_digest=digest,
+        return RuntimeSelection(application_id="example", webspace_id=ws, release_digest=digest,
             runtime_root_ref=root, source="local_trial" if root.startswith("trial:") else "stable_installation",
-            to_dict=lambda: {"webspace_id": ws, "release_digest": digest, "runtime_root_ref": root})
-    rows = [selection("desktop", "beta", "trial:candidate"), selection("other", "stable", "workspace")]
+            revision=1)
+    beta = selection("desktop", beta_digest, "trial:candidate")
+    snapshot = [RuntimeChannelSnapshot.from_legacy("example", (beta,))]
     def release(digest):
         return SimpleNamespace(release_digest=digest, project_release=SimpleNamespace(version=digest))
     store = SimpleNamespace(get_application=lambda _: SimpleNamespace(legacy_project_id="example"),
-        list_application_runtime_selections=lambda _: rows,
-        get_installation=lambda _: SimpleNamespace(status="active", installed_release_digest="stable"),
-        get_release=lambda app, digest: release(digest), get_channels=lambda _: {"channels": {"stable": "stable"}})
+        read_application_runtime_channel=lambda _: snapshot[0],
+        get_installation=lambda _: SimpleNamespace(status="active", installed_release_digest=stable_digest),
+        get_release=lambda app, digest: release(digest), get_channels=lambda _: {"channels": {"stable": stable_digest}})
     monkeypatch.setattr(integrity, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(NativeTrialRuntime, "resolve", lambda *args: SimpleNamespace(root=tmp_path / "isolated"))
     observed_roots = []
@@ -122,23 +127,30 @@ def test_observer_keeps_stable_and_beta_separate_and_selects_by_webspace(tmp_pat
     result = integrity.observe_application_revisions(ctx, "example")
     assert result["status"] == "aligned"
     assert result["stable"]["status"] == "drift"
-    assert result["selection"]["release_digest"] == "beta"
+    assert result["selection"]["release_digest"] == beta_digest
+    assert result["selected_edition"]["release_digest"] == beta_digest
     assert result["beta"][0]["webspace_ids"] == ["desktop"]
     assert result["selected_components"] == [{"component_ref": "skill:example"}]
     assert observed_roots == [tmp_path / "workspace", tmp_path / "isolated"]
     assert result["read_only"] is True
     assert result["placed_here"] is True
 
-    local_stable = integrity.observe_application_revisions(ctx, "example", webspace_id="other")
-    assert local_stable["status"] == "drift"
-    assert local_stable["selection"]["release_digest"] == "stable"
-
-    rows.pop()  # A committed channel has one edition across all its placements.
     unplaced = integrity.observe_application_revisions(ctx, "example", webspace_id="root-desktop")
     assert unplaced["status"] == "aligned"
     assert unplaced["placed_here"] is False
-    assert unplaced["selection"]["release_digest"] == "beta"
+    assert unplaced["selection"]["release_digest"] == beta_digest  # retained actual placement only
     assert unplaced["stable"]["status"] == "drift"
+    snapshot[0] = snapshot[0].with_edition(snapshot[0].selected_edition, ())
+    empty = integrity.observe_application_revisions(ctx, "example", webspace_id="root-desktop")
+    assert empty["status"] == "aligned" and empty["selection"] is None
+    assert empty["selected_edition"]["release_digest"] == beta_digest
+    assert empty["beta"][0]["webspace_ids"] == [] and empty["placed_here"] is False
+    stable = selection("other", stable_digest, "workspace")
+    snapshot[0] = snapshot[0].with_edition(stable, (stable,))
+    local_stable = integrity.observe_application_revisions(ctx, "example", webspace_id="other")
+    assert local_stable["status"] == "drift" and local_stable["placed_here"]
+    assert local_stable["selected_edition"]["release_digest"] == stable_digest
+    assert local_stable["beta"] == []
 
 
 def test_manager_rejects_foreign_package_before_prepare_or_lifecycle(tmp_path, monkeypatch):

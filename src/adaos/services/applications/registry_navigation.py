@@ -16,7 +16,7 @@ authority rebuild; there is no hot-path repair scan.
 """
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -24,30 +24,67 @@ import json
 import logging
 import sqlite3
 from threading import Lock
-from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
+import time
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence, TYPE_CHECKING
 import uuid
 
-from adaos.domain.application import Application, ApplicationInstallation, ApplicationOperation, RuntimeSelection, utc_now
+from adaos.domain.application import (
+    APPLICATION_INSTALLATION_SCHEMA, APPLICATION_SCHEMA, Application, ApplicationInstallation,
+    ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now,
+)
 from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
+    WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
     ApplicationRegistryProjection,
     ApplicationRegistryProjectionError,
+    execute_projection_schema,
 )
 from .release_interface import (
     RELEASE_INTERFACE_COMPILER_VERSION,
     prepare_release_interface,
+    prepared_release_summary_payload,
     valid_prepared_interface,
 )
 from .read_observation import observe_read, read_phase
-from .registry_grants import AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references
+from .runtime_channel import RuntimeChannelConflict, RuntimeChannelSnapshot
+from .registry_grants import (
+    AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references, grant_references_by_application,
+)
+from .registry_owner_operations import (
+    AUTHORING_UPDATED_INDEX,
+    OWNER_OPERATION_FAMILIES,
+    OwnerOperationQuery,
+    advance_owner_operation,
+    apply_owner_operation,
+    authoring_development_states,
+    ensure_owner_operations_schema,
+    owner_for_family,
+    owner_operation_candidates,
+    owner_operation_family,
+    owner_operation_ready,
+    owner_operation_summary,
+    reset_owner_operation_epoch,
+)
+from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
+
+if TYPE_CHECKING:
+    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionFact, LifecycleDefinitionView
+    from .store import ReleaseAccessDeclarations
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 15
+NAVIGATION_PROFILE_VERSION = 21
+_CATALOG_FACTS = ("definition", "installation", "selection", "channels")
+_CARD_CATALOG_INTENTS = """ AND NOT EXISTS (
+    SELECT 1 FROM application_navigation_dirty_ref d
+    WHERE d.application_id=n.application_id AND d.fact=n.fact AND d.view='placement_only')"""
+_NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
+_NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
+_OWNER_OPERATION_PREPARATION_META_PREFIX = "application_navigation.owner_operations_preparation.v1:"
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -67,6 +104,7 @@ class NavigationIntent:
     application_id: str
     fact: str
     token: str
+    placement_webspace_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +112,15 @@ class InstallationCandidate:
     application_id: str
     release_digest: str
     revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class PublisherDefinitionCandidate:
+    application_id: str
+    revision: int
+    updated_at: str
+    legacy_project_id: str
+    title: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +132,33 @@ class ComponentCandidates:
     # Optional expansion for exact scenario Open. None means unrequested;
     # empty means the same owner cut contained no global selected channel.
     runtime_entrypoint_ids: tuple[str, ...] | None = None
+    selected_editions: tuple[SelectedRuntimeEdition, ...] = ()
+    component_ref: str = ""
+    webspace_id: str = ""
+    installed_compatibility: bool = True
+    trial_only: bool = False
+    include_placements: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class MaterializationReadCut:
+    """One derived navigation/launcher observation, not an admission grant."""
+
+    generation: int
+    epoch_id: str | None
+    desktop_cut: str
+    shared_render_cut: str | None = None
+
+    def same_identity(self, other: MaterializationReadCut) -> bool:
+        return (self.generation, self.epoch_id, self.desktop_cut) == (
+            other.generation, other.epoch_id, other.desktop_cut,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ScenarioOpenCandidateBatch:
+    records: tuple[ComponentCandidates, ...]
+    unavailable_refs: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,13 +185,20 @@ class DeliveryCandidates:
         return tuple(item.application_id for item in self.authorities)
 
 
+@dataclass(frozen=True, slots=True)
+class InstalledApplicationImpactPage:
+    epoch_id: str
+    generation: int
+    applications: tuple[dict[str, Any], ...]
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     """Add the navigation profile to APREG; no independent persistence root."""
-    con.executescript(
+    execute_projection_schema(con,
         """
         CREATE TABLE IF NOT EXISTS application_navigation_state(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -171,6 +252,13 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             entrypoint_status TEXT NOT NULL,
             selections_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS application_selected_edition_index(
+            application_id TEXT PRIMARY KEY,
+            edition_revision INTEGER NOT NULL,
+            placements_revision INTEGER NOT NULL,
+            payload_json TEXT,
+            transition_pending INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))
+        );
         CREATE TABLE IF NOT EXISTS application_selected_entrypoint_index(
             presentation_ref TEXT NOT NULL,
             application_id TEXT NOT NULL,
@@ -195,6 +283,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             application_id TEXT NOT NULL,
             webspace_id TEXT NOT NULL,
             revision INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
             PRIMARY KEY(application_id, webspace_id)
         );
         CREATE INDEX IF NOT EXISTS application_selected_placement_scope
@@ -220,6 +309,12 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             ("source_size_bytes", "INTEGER"),
         )),
         ("application_installation_index", (("delivery_status", "TEXT NOT NULL DEFAULT 'unresolved'"),)),
+        # Old rows are not publication-ready. The profile migration below
+        # invalidates them until the ordinary native-owner rebuild finishes.
+        ("application_selected_placement_index", (("payload_json", "TEXT"),)),
+        ("application_selected_edition_index", (
+            ("transition_pending", "INTEGER NOT NULL DEFAULT 0 CHECK(transition_pending IN (0,1))"),
+        )),
     ):
         existing = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
         for name, declaration in columns:
@@ -235,6 +330,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
 
     ensure_catalog_schema(con)
     ensure_operations_schema(con)
+    ensure_owner_operations_schema(con)
     ensure_change_schema(con)
     ensure_grant_schema(con)
     if not con.execute("SELECT 1 FROM application_navigation_state WHERE singleton=1").fetchone():
@@ -245,7 +341,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             (NAVIGATION_PROFILE_VERSION,),
         )
     else:
-        con.execute(
+        migrated = con.execute(
             """UPDATE application_navigation_state
                SET profile_version=?,ready=0,generation=generation+1,
                    operations_ready=0,operation_generation=operation_generation+1,
@@ -253,23 +349,17 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
                WHERE singleton=1 AND profile_version!=?""",
             (NAVIGATION_PROFILE_VERSION, NAVIGATION_PROFILE_VERSION),
         )
-
-
-def reset_navigation_epoch(con: sqlite3.Connection, epoch_id: str) -> None:
-    # Pilot deliberately rebuilds on each runtime start. An older/unclean
-    # projection is never made current by merely opening a new epoch.
-    con.execute(
-        """UPDATE application_navigation_state
-           SET ready=0, epoch_id=?, generation=generation+1,
-               operations_ready=0, operation_generation=operation_generation+1,
-               access_generation=access_generation+1 WHERE singleton=1""",
-        (epoch_id,),
-    )
+        if migrated.rowcount:
+            reset_owner_operation_epoch(con)
 
 
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
     try:
-        row = con.execute("SELECT profile_version FROM application_navigation_state WHERE singleton=1").fetchone()
+        row = con.execute(
+            """SELECT profile_version FROM application_navigation_state WHERE singleton=1
+               AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)""",
+            (AUTHORING_UPDATED_INDEX,),
+        ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):
             return False
@@ -307,6 +397,31 @@ class ApplicationNavigationProjection:
     def __init__(self, registry: ApplicationRegistryProjection) -> None:
         self.registry = registry
 
+    def start_epoch(self, con: sqlite3.Connection, epoch_id: str, *, closed_epoch_id: str | None) -> None:
+        previous = self._state(con)
+        witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY)
+        if (closed_epoch_id and previous["epoch_id"] == closed_epoch_id
+                and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION):
+            if not (isinstance(witness, dict) and witness.get("epoch_id") == closed_epoch_id
+                    and witness.get("generation") == previous["generation"]
+                    and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
+                # The full source digest may predate a normal owner commit.
+                # Keep the settled catalog as a baseline for fresh per-row checks.
+                witness = {}
+            witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1,
+                       "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION}
+        else:
+            witness = None
+        self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, witness)
+        con.execute(
+            """UPDATE application_navigation_state
+               SET ready=0, epoch_id=?, generation=generation+1,
+                   operations_ready=0, operation_generation=operation_generation+1,
+                   access_generation=access_generation+1 WHERE singleton=1""",
+            (epoch_id,),
+        )
+        reset_owner_operation_epoch(con)
+
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
         path = self.registry.db_path
@@ -316,6 +431,7 @@ class ApplicationNavigationProjection:
             # Participate in the existing projection seal/repair barrier.
             # Readers stay on WAL; this lock never covers authority reads.
             with mutation_lock(self.registry.lock_path, timeout_s=_WRITE_TIMEOUT_SEC):
+                self.registry._assert_no_snapshot_replacement()
                 con = sqlite3.connect(path, timeout=_WRITE_TIMEOUT_SEC)
                 con.row_factory = sqlite3.Row
                 if not navigation_schema_current(con):
@@ -345,14 +461,23 @@ class ApplicationNavigationProjection:
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection | None]:
         path = self.registry.db_path
-        if not path.is_file():
-            yield None
-            return
         try:
-            with read_phase("apreg.sqlite_open"):
-                connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
-                                             timeout=_READ_TIMEOUT_SEC)
-            with closing(connection) as con, read_phase("apreg.sqlite_read"):
+            with read_phase("apreg.sqlite_open", measure_thread_cpu=True):
+                try:
+                    connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
+                                                 timeout=_READ_TIMEOUT_SEC)
+                except sqlite3.OperationalError as exc:
+                    # Preserve the unprepared case without a metadata probe on
+                    # every successful addressed read. A present but unusable
+                    # registry still fails the projection read.
+                    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+                    if code != sqlite3.SQLITE_CANTOPEN or path.is_file():
+                        raise
+                    connection = None
+            if connection is None:
+                yield None
+                return
+            with closing(connection) as con, read_phase("apreg.sqlite_read", measure_thread_cpu=True):
                 con.row_factory = sqlite3.Row
                 con.execute("BEGIN")
                 exists = con.execute(
@@ -370,9 +495,18 @@ class ApplicationNavigationProjection:
         return row
 
     @staticmethod
-    def _advance(con: sqlite3.Connection, fact: str) -> None:
+    def _advance(con: sqlite3.Connection, fact: str, *, placement_webspace_id: str | None = None) -> None:
+        if placement_webspace_id is not None:
+            from .registry_catalog import advance_workspace_placement_cut
+
+            advance_workspace_placement_cut(con, placement_webspace_id)
+            return
         # Operation status ticks change an operation observation cut, not
         # the membership/ordering of the Application catalog.
+        family = owner_operation_family(fact)
+        if family is not None:
+            advance_owner_operation(con, family)
+            return
         column = (
             "operation_generation" if fact.startswith("operation:")
             else "access_generation" if fact.startswith("grant:")
@@ -399,13 +533,20 @@ class ApplicationNavigationProjection:
         self, application_id: str, fact: str, *,
         definition_refs: set[str] | None = None, runtime_refs: set[str] | None = None,
         selected_components: set[str] | None = None, installed_components: set[str] | None = None,
-        definition_relations: tuple[str | None, str | None] | None = None,
+        definition_relations: tuple[str | None, str | None, str | None] | None = None,
         delivery_refs: set[str] | None = None,
         access_subject_ref: str | None = None,
         placement_refs: set[str] | None = None,
     ) -> NavigationIntent:
         intent = NavigationIntent(application_id, fact, uuid.uuid4().hex)
         with self._write() as con:
+            native_family = owner_operation_family(fact)
+            if native_family:
+                native_id = fact.split(":", 1)[1]
+                previous = con.execute("""SELECT application_id FROM application_owner_operation_index
+                    WHERE family=? AND operation_id=?""", (native_family, native_id)).fetchone()
+                if previous is not None and previous[0] != application_id:
+                    raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
             current = self._entrypoint_refs(con, application_id) if (
                 definition_refs is not None or runtime_refs is not None) else set()
             # The old and proposed relevant reverse edges are dirty. A
@@ -419,16 +560,20 @@ class ApplicationNavigationProjection:
                     (application_id,),
                 )}
                 affected.extend(("placement", room) for room in old_placements | placement_refs)
+                # An explicitly empty scope is not the absence of a scope
+                # from a legacy writer. Never invent a placement sentinel.
+                affected.append(("placement_scope", "explicit"))
             if definition_refs is not None:
                 affected.extend(("definition", ref) for ref in current | definition_refs)
             if definition_relations is not None:
                 previous_definition = con.execute(
-                    """SELECT legacy_project_id,owner_application_id FROM application_index
+                    """SELECT legacy_project_id,owner_application_id,publisher_ref FROM application_index
                        WHERE source_kind=? AND application_id=?""",
                     (APPLICATION_STORE_SOURCE_KIND, application_id),
                 ).fetchone()
-                old_values = tuple(previous_definition) if previous_definition is not None else (None, None)
-                for view, old, new in zip(("legacy_project", "managed_owner"), old_values, definition_relations):
+                old_values = tuple(previous_definition) if previous_definition is not None else (None, None, None)
+                for view, old, new in zip(("legacy_project", "managed_owner", "definition_publisher"),
+                                          old_values, definition_relations):
                     affected.extend((view, ref) for ref in {old, new} if ref)
             if runtime_refs is not None:
                 affected.extend(
@@ -461,17 +606,33 @@ class ApplicationNavigationProjection:
                 """SELECT view,presentation_ref FROM application_navigation_dirty_ref
                    WHERE application_id=? AND fact=?""", (application_id, fact)
             )]
-            con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
-                        (application_id, fact))
-            con.execute(
-                "INSERT INTO application_navigation_intent(application_id,fact,token,started_at) VALUES(?,?,?,?)",
-                        (application_id, fact, intent.token, utc_now()))
-            con.executemany(
-                "INSERT INTO application_navigation_dirty_ref VALUES(?,?,?,?)",
-                [(application_id, fact, view, ref) for view, ref in sorted(set(affected + previous))],
-            )
-            self._advance(con, fact)
+            if (fact == "selection" and placement_refs is not None
+                    and con.execute("SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='selection'",
+                                    (application_id,)).fetchone()
+                    and not any(view in {"placement", "placement_scope"} for view, _ in previous)):
+                # An unresolved pre-scoped obligation could have changed an
+                # unknown room. Its global fence survives supersession.
+                affected.append(("placement", "*"))
+            if (definition_relations is not None
+                    and not any(view == "definition_publisher" for view, _ in previous)
+                    and con.execute("SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='definition'",
+                                    (application_id,)).fetchone()):
+                # The earlier writer could have affected an unknown publisher.
+                affected.append(("definition_publisher", "*"))
+            self._record_intent(con, intent, affected + [(view, ref) for view, ref in previous
+                                                         if view != "placement_only"])
         return intent
+
+    def _record_intent(self, con: sqlite3.Connection, intent: NavigationIntent, scopes: Sequence[tuple[str, str]]) -> None:
+        application_id, fact = intent.application_id, intent.fact
+        con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
+                    (application_id, fact))
+        con.execute(
+            "INSERT INTO application_navigation_intent(application_id,fact,token,started_at) VALUES(?,?,?,?)",
+            (application_id, fact, intent.token, utc_now()))
+        con.executemany("INSERT INTO application_navigation_dirty_ref VALUES(?,?,?,?)",
+                        [(application_id, fact, view, ref) for view, ref in sorted(set(scopes))])
+        self._advance(con, fact, placement_webspace_id=intent.placement_webspace_id)
 
     @staticmethod
     def _owns_intent(con: sqlite3.Connection, intent: NavigationIntent) -> bool:
@@ -482,6 +643,7 @@ class ApplicationNavigationProjection:
         return row is not None and row[0] == intent.token
 
     def _finish(self, intent: NavigationIntent, apply) -> bool:
+        catalog_views = ()
         try:
             with self._write() as con:
                 if not self._owns_intent(con, intent):
@@ -489,19 +651,30 @@ class ApplicationNavigationProjection:
                 from .registry_catalog import advance_desktop_cut, application_launcher_witness
                 from .registry_changes import append_catalog_change, catalog_header_witness
 
-                launcher_fact = not intent.fact.startswith(("operation:", "grant:"))
-                launcher_before = application_launcher_witness(con, intent.application_id) if launcher_fact else None
+                launcher_fact = (not intent.fact.startswith(("operation:", "grant:"))
+                                 and owner_operation_family(intent.fact) is None)
+                shared_launcher_fact = launcher_fact and intent.placement_webspace_id is None
+                launcher_before = application_launcher_witness(con, intent.application_id) if shared_launcher_fact else None
                 catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
                 apply(con)
-                if launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
+                if shared_launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
                     advance_desktop_cut(con)
                 if launcher_fact:
-                    append_catalog_change(con, intent.application_id, catalog_before,
-                                          catalog_header_witness(con, intent.application_id))
+                    catalog_views = append_catalog_change(con, intent.application_id, catalog_before,
+                                                          catalog_header_witness(con, intent.application_id),
+                                                          placement_only=intent.placement_webspace_id is not None)
+                if intent.fact in _CATALOG_FACTS:
+                    # Preserve a monotonic address even when an owner change
+                    # returns the header payload to its former value.
+                    con.execute(
+                        """UPDATE application_index SET catalog_generation=(
+                               SELECT generation+1 FROM application_navigation_state WHERE singleton=1
+                           ) WHERE source_kind=? AND application_id=?""",
+                        (APPLICATION_STORE_SOURCE_KIND, intent.application_id),
+                    )
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
-                self._advance(con, intent.fact)
-            return True
+                self._advance(con, intent.fact, placement_webspace_id=intent.placement_webspace_id)
         except Exception:
             # The caller has already durably committed its domain effect.
             # Never report it as a failed mutation or clear its dirty intent
@@ -509,16 +682,26 @@ class ApplicationNavigationProjection:
             _log.warning("Application registry projection pending app=%s fact=%s",
                          intent.application_id, intent.fact, exc_info=True)
             return False
+        if catalog_views:
+            from adaos.services.application_launcher_events import publish_application_catalog_changed
+
+            publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        return True
 
     def begin_definition(self, application_id: str, value: Application | None) -> NavigationIntent:
         refs = _definition_refs(value)
         return self._begin(
             application_id, "definition", definition_refs=refs, runtime_refs=refs,
-            definition_relations=(value.legacy_project_id, value.owner_application_id) if value else (None, None),
+            definition_relations=(
+                (value.legacy_project_id, value.owner_application_id, value.publisher_ref)
+                if value else (None, None, None)
+            ),
         )
 
     def _apply_definition(self, con: sqlite3.Connection, application_id: str,
-                          value: Application | None, *, update_catalog: bool = True) -> None:
+                          value: Application | None, *, update_catalog: bool = True,
+                          source_bytes_digest: str | None = None) -> None:
+        payload = None
         if value is None:
             con.execute(
                 "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
@@ -526,18 +709,27 @@ class ApplicationNavigationProjection:
             )
         else:
             payload = value.to_dict()
+            record_digest = canonical_payload_digest(payload)
             self.registry._replace_application_store_entrypoints(
-                con, payload, payload_digest=canonical_payload_digest(payload),
+                con, payload, payload_digest=record_digest,
             )
+            if source_bytes_digest is not None:
+                source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
+                source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest,
+                              binding={"source_record_digest": record_digest, "revision": value.revision})
         if update_catalog:
             from .registry_catalog import update_catalog_definition
 
-            update_catalog_definition(
-                self.registry, con, application_id, value.to_dict() if value is not None else None,
-            )
+            update_catalog_definition(self.registry, con, application_id, payload)
 
-    def finish_definition(self, intent: NavigationIntent, value: Application | None) -> None:
-        self._finish(intent, lambda con: self._apply_definition(con, intent.application_id, value))
+    def finish_definition(self, intent: NavigationIntent, value: Application | None,
+                          source_bytes_digest: str | None = None) -> bool:
+        def apply(con):
+            self._apply_definition(con, intent.application_id, value, source_bytes_digest=source_bytes_digest)
+            if value is None:
+                source = self.current_record_validation_source(intent.application_id, ApplicationRecordFact.DEFINITION)
+                source.record(self.registry, con, status="removed")
+        return self._finish(intent, apply)
 
     def begin_release(self, descriptor: Mapping[str, Any]) -> NavigationIntent:
         return self._begin(str(descriptor["application_id"]), "release:" + str(descriptor["release_digest"]),
@@ -553,14 +745,6 @@ class ApplicationNavigationProjection:
             return None
         return (int(stat.st_mtime_ns), int(stat.st_ctime_ns), int(stat.st_size))
 
-    def _interface_source_matches(self, con: sqlite3.Connection, application_id: str, release_digest: str) -> bool:
-        row = con.execute(
-            """SELECT source_mtime_ns,source_ctime_ns,source_size_bytes FROM application_release_interface
-               WHERE application_id=? AND release_digest=? AND compiler_version=?""",
-            (application_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
-        ).fetchone()
-        return row is not None and self._source_stamp(application_id, release_digest) == tuple(row)
-
     def _put_interface(self, con: sqlite3.Connection, descriptor: Mapping[str, Any]) -> None:
         if not valid_prepared_interface(descriptor):
             raise NavigationProjectionUnavailable("invalid_prepared_interface")
@@ -568,12 +752,15 @@ class ApplicationNavigationProjection:
         stamp = self._source_stamp(app_id, release_digest)
         if stamp is None:
             raise NavigationProjectionUnavailable("release_source_unavailable")
+        payload = _json(descriptor)
         previous = con.execute(
-            """SELECT descriptor_digest,source_mtime_ns,source_ctime_ns,source_size_bytes
+            """SELECT descriptor_digest,source_record_digest,source_mtime_ns,source_ctime_ns,source_size_bytes,payload_json
                FROM application_release_interface WHERE application_id=? AND release_digest=? AND compiler_version=?""",
             (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
         ).fetchone()
-        if previous is not None and tuple(previous) == (descriptor["descriptor_digest"], *stamp):
+        if previous is not None and tuple(previous) == (
+            descriptor["descriptor_digest"], descriptor["source_record_digest"], *stamp, payload,
+        ):
             return
         con.execute(
             """INSERT INTO application_release_interface(
@@ -588,15 +775,14 @@ class ApplicationNavigationProjection:
             (
                 descriptor["application_id"], descriptor["release_digest"],
                 descriptor["compiler_version"], descriptor["descriptor_digest"],
-                descriptor["source_record_digest"], _json(descriptor), *stamp,
+                descriptor["source_record_digest"], payload, *stamp,
             ),
         )
 
-    @staticmethod
-    def _get_interface(con: sqlite3.Connection, application_id: str,
-                       release_digest: str) -> dict[str, Any] | None:
+    def _get_interface(self, con: sqlite3.Connection, application_id: str,
+                       release_digest: str, *, current_source: bool) -> dict[str, Any] | None:
         row = con.execute(
-            """SELECT payload_json,descriptor_digest,source_record_digest
+            """SELECT payload_json,descriptor_digest,source_record_digest,source_mtime_ns,source_ctime_ns,source_size_bytes
                FROM application_release_interface
                WHERE application_id=? AND release_digest=? AND compiler_version=?""",
             (application_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
@@ -614,6 +800,10 @@ class ApplicationNavigationProjection:
                 or value.get("source_record_digest") != row["source_record_digest"]
                 or not valid_prepared_interface(value)):
             raise NavigationProjectionUnavailable("invalid_prepared_interface")
+        if current_source:
+            recorded_stamp = (row["source_mtime_ns"], row["source_ctime_ns"], row["source_size_bytes"])
+            if self._source_stamp(application_id, release_digest) != recorded_stamp:
+                return None
         return value
 
     def release_interface(
@@ -635,10 +825,7 @@ class ApplicationNavigationProjection:
             (application_id, "release:" + release_digest),
         ).fetchone():
             raise NavigationProjectionUnavailable("release_projection_pending")
-        value = self._get_interface(con, application_id, release_digest)
-        if current_source and value is not None and not self._interface_source_matches(con, application_id, release_digest):
-            return None
-        return value
+        return self._get_interface(con, application_id, release_digest, current_source=current_source)
 
     def prepared_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any] | None:
         """Exact display metadata; source stat is not admission integrity proof."""
@@ -649,13 +836,61 @@ class ApplicationNavigationProjection:
             if descriptor is None:
                 return None
             outcome = "indexed"
-            return dict(descriptor["release_summary"])
+            return prepared_release_summary_payload(descriptor)
         except (sqlite3.DatabaseError, ValueError, KeyError, NavigationProjectionUnavailable):
             # The compatible exact-id authority read may still be available.
             return None
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary", outcome)] += 1
+
+    def prepared_release_access_declarations(
+        self, application_id: str, release_digest: str, *, source_bytes_digest: str,
+        source_record_digest: str | None = None, require_ready: bool = True,
+    ) -> ReleaseAccessDeclarations | None:
+        """Use the existing permission and role rows only for the freshly observed native bytes."""
+        from adaos.domain.application_access import ApplicationPermissionProfile, normalize_application_roles
+        from .store import ReleaseAccessDeclarations
+
+        outcome = "exact_authority_fallback"
+        try:
+            with self._read() as con:
+                if con is None or (require_ready and self._current_state(con) is None):
+                    return None
+                address = (APPLICATION_STORE_SOURCE_KIND, application_id, release_digest, release_digest, source_bytes_digest)
+                profile_row = con.execute(
+                    """SELECT permission_profile_digest,payload_json FROM application_permission_profile_index
+                       WHERE source_kind=? AND application_id=? AND release_key=? AND release_digest=?
+                         AND payload_digest=? AND validation_status='valid'""", address,
+                ).fetchone()
+                if profile_row is None:
+                    return None
+                descriptor = self._release_interface_in_cut(con, application_id, release_digest,
+                                                            current_source=source_record_digest is not None)
+                if (descriptor is None or profile_row["permission_profile_digest"] != descriptor["permission_profile_digest"]
+                        or source_record_digest is not None and descriptor["source_record_digest"] != source_record_digest):
+                    return None
+                role_rows = con.execute(
+                    """SELECT role_id,payload_json FROM application_role_index
+                       WHERE source_kind=? AND application_id=? AND release_key=? AND release_digest=?
+                         AND payload_digest=? ORDER BY role_id""", address,
+                ).fetchall()
+                if [row["role_id"] for row in role_rows] != descriptor["role_ids"]:
+                    return None
+            profile = ApplicationPermissionProfile.from_mapping(json.loads(profile_row["payload_json"]))
+            roles = normalize_application_roles((json.loads(row["payload_json"]) for row in role_rows),
+                                                known_permissions=profile.flat_permissions)
+            if (profile.digest != descriptor["permission_profile_digest"]
+                    or canonical_payload_digest([role.to_dict() for role in roles]) != descriptor["role_model_digest"]):
+                return None
+            outcome = "indexed"
+            return ReleaseAccessDeclarations(profile, roles, descriptor["version"])
+        except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, NavigationProjectionUnavailable):
+            return None
+        finally:
+            if require_ready:
+                with _LOOKUP_LOCK:
+                    _LOOKUP_COUNTS[(str(self.registry.db_path), "release_access_declarations", outcome)] += 1
 
     def _replace_selected_edges(self, con: sqlite3.Connection, application_id: str,
                                 release_digest: str, descriptor: Mapping[str, Any] | None) -> None:
@@ -702,18 +937,110 @@ class ApplicationNavigationProjection:
                  application_id),
             )
 
-    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any]) -> None:
-        def apply(con: sqlite3.Connection) -> None:
-            self._put_interface(con, descriptor)
-            self._refresh_referenced_delivery(con, intent.application_id, str(descriptor["release_digest"]), descriptor)
-        self._finish(intent, apply)
+    def _apply_release(self, con: sqlite3.Connection, descriptor: Mapping[str, Any],
+                       release: ApplicationRelease, source_bytes_digest: str) -> None:
+        self._put_interface(con, descriptor)
+        address = {"source_kind": APPLICATION_STORE_SOURCE_KIND, "application_id": release.application_id,
+                   "release_digest": release.release_digest, "release_key": release.release_digest,
+                   "payload_digest": source_bytes_digest}
+        self.registry._insert_permission_profile(con, profile=release.permission_profile, **address)
+        con.execute("DELETE FROM application_role_index WHERE source_kind=? AND application_id=? AND release_key=?",
+                    (APPLICATION_STORE_SOURCE_KIND, release.application_id, release.release_digest))
+        self.registry._insert_application_roles(con, roles=release.application_roles, **address)
+        self._refresh_referenced_delivery(con, release.application_id, release.release_digest, descriptor)
+        source = self.release_validation_source(release.application_id, release.release_digest)
+        self._record_verified_release(con, source, source_bytes_digest, descriptor)
+
+    def finish_release(self, intent: NavigationIntent, descriptor: Mapping[str, Any], *,
+                       release: ApplicationRelease, source_bytes_digest: str) -> bool:
+        return self._finish(intent, lambda con: self._apply_release(con, descriptor, release, source_bytes_digest))
+
+    def release_validation_source(self, application_id: str, release_digest: str) -> NativeSourceValidation:
+        from .store import application_release_record_path
+
+        return NativeSourceValidation(
+            "release", f"application:{application_id}/release:{release_digest}",
+            application_release_record_path(self.registry.state_dir, application_id, release_digest),
+            f"application_release:{RELEASE_INTERFACE_COMPILER_VERSION}",
+            ("descriptor_digest", "permission_profile_digest"),
+        )
+
+    def current_record_validation_source(self, application_id: str, fact: ApplicationRecordFact) -> NativeSourceValidation:
+        from .store import application_definition_record_path, application_installation_record_path
+
+        resource_ref = f"application:{application_id}/{fact}"
+        if fact == ApplicationRecordFact.DEFINITION:
+            return NativeSourceValidation(fact, resource_ref,
+                                          application_definition_record_path(self.registry.state_dir, application_id),
+                                          APPLICATION_SCHEMA)
+        return NativeSourceValidation(fact, resource_ref,
+                                      application_installation_record_path(self.registry.state_dir, application_id),
+                                      APPLICATION_INSTALLATION_SCHEMA, ("installed_release_digest",))
+
+    def record_rejected_source(self, source: NativeSourceValidation, source_bytes_digest: str | None) -> None:
+        with self._read() as con:
+            existing = source.read(con) if con is not None else None
+        status = "missing" if source_bytes_digest is None else "invalid"
+        if existing is not None:
+            if status == "missing" and existing["validation_status"] == "removed":
+                return
+            if (existing["validation_status"] == status and existing["checked_digest"] == source_bytes_digest
+                    and existing["validator_version"] == source.validator_version):
+                return
+        with self._write() as con:
+            source.record(self.registry, con, status=status, checked_digest=source_bytes_digest)
+
+    def observe_source_validation(self, source: NativeSourceValidation,
+                                  current_bytes_digest: str | None) -> dict[str, Any]:
+        with self._read() as con:
+            record = source.read(con) if con is not None else None
+        return source.view(record, current_bytes_digest)
+
+    def _record_verified_release(self, con: sqlite3.Connection, source: NativeSourceValidation,
+                                 source_bytes_digest: str, descriptor: Mapping[str, Any]) -> bool:
+        return source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest, binding={
+            "source_record_digest": descriptor["source_record_digest"],
+            "descriptor_digest": descriptor["descriptor_digest"],
+            "permission_profile_digest": descriptor["permission_profile_digest"],
+        })
+
+    def _reconciled_release_interface(self, con: sqlite3.Connection, release: ApplicationRelease,
+                                      source_bytes_digest: str) -> dict[str, Any] | None:
+        source = self.release_validation_source(release.application_id, release.release_digest)
+        observed = source.view(source.read(con), source_bytes_digest)
+        if observed["status"] != "current":
+            return None
+        try:
+            descriptor = self._get_interface(con, release.application_id, release.release_digest, current_source=True)
+        except NavigationProjectionUnavailable:
+            return None
+        binding = observed["last_known_good_binding"]
+        if (descriptor is None or descriptor["source_record_digest"] != binding["source_record_digest"]
+                or descriptor["descriptor_digest"] != binding["descriptor_digest"]
+                or descriptor["permission_profile_digest"] != binding["permission_profile_digest"]
+                or descriptor["permission_profile_digest"] != release.permission_profile_digest):
+            return None
+        return descriptor
+
+    def retain_verified_release_validation(self, application_id: str, release_digest: str,
+                                           source_bytes_digest: str) -> bool:
+        source = self.release_validation_source(application_id, release_digest)
+        existing = self.observe_source_validation(source, source_bytes_digest)
+        if existing["status"] == "current":
+            return False
+        with self._write() as con:
+            descriptor = self._release_interface_in_cut(con, application_id, release_digest, current_source=True)
+            if descriptor is None:
+                raise NavigationProjectionUnavailable("release_interface_unavailable")
+            return self._record_verified_release(con, source, source_bytes_digest, descriptor)
 
     def prepare_selection_interface(
-        self, application_id: str, selections: Sequence[RuntimeSelection],
+        self, snapshot: RuntimeChannelSnapshot,
     ) -> dict[str, Any] | None:
-        if not selections:
+        edition = snapshot.selected_edition
+        if edition is None:
             return None
-        return self.prepare_release_reference(application_id, selections[0].release_digest)
+        return self.prepare_release_reference(snapshot.application_id, edition.release_digest)
 
     def prepare_release_reference(self, application_id: str, release_digest: str) -> dict[str, Any] | None:
         try:
@@ -734,60 +1061,145 @@ class ApplicationNavigationProjection:
         return prepare_release_interface(release)
 
     def begin_selection(
-        self, application_id: str, descriptor: Mapping[str, Any] | None,
-        *, selections: Sequence[RuntimeSelection],
+        self, snapshot: RuntimeChannelSnapshot, descriptor: Mapping[str, Any] | None,
     ) -> NavigationIntent:
         presentations = _interface_refs(descriptor)
         components = _component_refs(descriptor)
         delivery = set(_delivery_edges(descriptor))
-        if selections and descriptor is None:
+        if snapshot.selected_edition is not None and descriptor is None:
             # Missing exact authority has unknown component membership. It
             # must not be silently interpreted as an installed fallback.
             components.add("*")
             delivery.add("*")
             presentations.add("*")
-        return self._begin(application_id, "selection", runtime_refs=presentations,
+        return self._begin(snapshot.application_id, "selection", runtime_refs=presentations,
                            selected_components=components, delivery_refs=delivery,
-                           placement_refs={item.webspace_id for item in selections})
+                           placement_refs={item.webspace_id for item in snapshot.placements})
 
-    def _apply_selection(self, con: sqlite3.Connection, application_id: str,
-                         selections: Sequence[RuntimeSelection],
-                         descriptor: Mapping[str, Any] | None, *, update_catalog: bool = True) -> None:
+    def begin_placement_change(self, prior: RuntimeChannelSnapshot, webspace_id: str) -> NavigationIntent | None:
+        """Fence one placement when the prepared edition and complete prior cut agree."""
+        edition = prior.selected_edition
+        if edition is None or prior.legacy:
+            return None
+        intent = NavigationIntent(prior.application_id, "selection", uuid.uuid4().hex, placement_webspace_id=webspace_id)
+        with self._write() as con:
+            state = self._state(con)
+            if state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION or con.execute(
+                "SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='selection'",
+                (prior.application_id,),
+            ).fetchone():
+                return None
+            row = con.execute(
+                """SELECT s.release_digest,s.selection_digest,e.edition_revision,e.placements_revision,
+                          e.payload_json,e.transition_pending
+                   FROM application_selected_edition_index e
+                   JOIN application_selected_release_index s ON s.application_id=e.application_id
+                   WHERE e.application_id=? AND s.entrypoint_status IN ('exact','legacy')""", (prior.application_id,),
+            ).fetchone()
+            if row is None or tuple(row) != (
+                edition.release_digest, prior.observation_digest(), prior.edition_revision,
+                prior.placements_revision, _json(edition.to_dict()), 0,
+            ):
+                return None
+            self._record_intent(con, intent, [("placement", webspace_id), ("placement_only", webspace_id)])
+        return intent
+
+    def _apply_placement_change(self, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot, webspace_id: str) -> None:
+        from .registry_catalog import update_catalog_selection
+
+        application_id = snapshot.application_id
+        placement = snapshot.placement(webspace_id)
+        if placement is None:
+            con.execute("DELETE FROM application_selected_placement_index WHERE application_id=? AND webspace_id=?",
+                        (application_id, webspace_id))
+        else:
+            con.execute(
+                """INSERT INTO application_selected_placement_index(application_id,webspace_id,revision,payload_json)
+                   VALUES(?,?,?,?) ON CONFLICT(application_id,webspace_id)
+                   DO UPDATE SET revision=excluded.revision,payload_json=excluded.payload_json""",
+                (application_id, webspace_id, placement.revision, _json(placement.to_dict())),
+            )
+        con.execute("UPDATE application_selected_edition_index SET placements_revision=? WHERE application_id=?",
+                    (snapshot.placements_revision, application_id))
+        con.execute("UPDATE application_selected_release_index SET selection_digest=? WHERE application_id=?",
+                    (snapshot.observation_digest(), application_id))
+        update_catalog_selection(self.registry, con, snapshot)
+
+    @staticmethod
+    def _reconcile_placement_rows(con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot) -> None:
+        """Reconcile the owner's exact set without rewriting unchanged rooms."""
+        application_id = snapshot.application_id
+        existing = {row["webspace_id"]: (row["revision"], row["payload_json"]) for row in con.execute(
+            """SELECT webspace_id,revision,payload_json
+               FROM application_selected_placement_index WHERE application_id=?""", (application_id,),
+        )}
+        desired = {item.webspace_id: (item.revision, _json(item.to_dict())) for item in snapshot.placements}
+        con.executemany(
+            "DELETE FROM application_selected_placement_index WHERE application_id=? AND webspace_id=?",
+            [(application_id, room) for room in sorted(existing.keys() - desired.keys())],
+        )
+        con.executemany(
+            """INSERT INTO application_selected_placement_index(
+                   application_id,webspace_id,revision,payload_json) VALUES(?,?,?,?)
+               ON CONFLICT(application_id,webspace_id) DO UPDATE SET
+                   revision=excluded.revision,payload_json=excluded.payload_json""",
+            [(application_id, room, *value) for room, value in sorted(desired.items())
+             if existing.get(room) != value],
+        )
+
+    def _apply_selection(self, con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot,
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool,
+                         update_catalog: bool = True) -> None:
+        application_id = snapshot.application_id
+        edition = snapshot.selected_edition
         con.execute("DELETE FROM application_selected_entrypoint_index WHERE application_id=?",
                     (application_id,))
         con.execute("DELETE FROM application_selected_release_index WHERE application_id=?",
                     (application_id,))
         self._replace_delivery_edges(con, "selected", application_id, None)
-        con.execute("DELETE FROM application_selected_placement_index WHERE application_id=?",
-                    (application_id,))
-        payload = [value.to_dict() for value in sorted(selections, key=lambda item: item.webspace_id)]
+        self._reconcile_placement_rows(con, snapshot)
+        con.execute("""INSERT INTO application_selected_edition_index(
+            application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
+            ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
+            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json,
+            transition_pending=excluded.transition_pending""",
+            (application_id, snapshot.edition_revision, snapshot.placements_revision,
+             _json(edition.to_dict()) if edition is not None else None, int(transition_pending)))
         if update_catalog:
-            from .registry_catalog import update_catalog_fact
+            from .registry_catalog import update_catalog_selection
 
-            update_catalog_fact(self.registry, con, application_id, "runtime_selections", payload)
-        if not selections:
+            update_catalog_selection(self.registry, con, snapshot)
+        if edition is None:
             return
-        digest = selections[0].release_digest
+        digest = edition.release_digest
         if descriptor is not None:
             if (descriptor["application_id"], descriptor["release_digest"]) != (application_id, digest):
                 raise NavigationProjectionUnavailable("selection_interface_identity_mismatch")
             self._put_interface(con, descriptor)
         # A release import may have committed after selection preparation.
         # Apply the latest prepared exact descriptor in this transaction.
-        current = self._get_interface(con, application_id, digest)
-        if current is not None and not self._interface_source_matches(con, application_id, digest):
-            current = None
+        current = self._get_interface(con, application_id, digest, current_source=True)
+        # The complete owner-cut digest still covers every actual placement.
+        # The former aggregate JSON column is a compatibility schema column,
+        # not another placement payload. Store each row only in its addressed
+        # placement relation.
         con.execute("INSERT INTO application_selected_release_index VALUES(?,?,?,?,?)",
-                    (application_id, digest, canonical_payload_digest(payload), "unresolved", _json(payload)))
-        con.executemany(
-            "INSERT INTO application_selected_placement_index VALUES(?,?,?)",
-            [(application_id, item.webspace_id, item.revision) for item in selections],
-        )
+                    (application_id, digest, snapshot.observation_digest(), "unresolved", "[]"))
         self._replace_selected_edges(con, application_id, digest, current)
 
-    def finish_selection(self, intent: NavigationIntent, selections: Sequence[RuntimeSelection],
-                         descriptor: Mapping[str, Any] | None) -> None:
-        self._finish(intent, lambda con: self._apply_selection(con, intent.application_id, selections, descriptor))
+    def finish_selection(self, intent: NavigationIntent, snapshot: RuntimeChannelSnapshot,
+                         descriptor: Mapping[str, Any] | None, *, transition_pending: bool,
+                         placement_webspace_id: str | None = None) -> None:
+        if snapshot.application_id != intent.application_id:
+            raise NavigationProjectionUnavailable("selection_authority_identity_mismatch")
+        if intent.placement_webspace_id != placement_webspace_id:
+            raise NavigationProjectionUnavailable("selection_placement_scope_mismatch")
+        if placement_webspace_id is not None:
+            self._finish(intent, lambda con: self._apply_placement_change(con, snapshot, placement_webspace_id))
+            return
+        self._finish(intent, lambda con: self._apply_selection(
+            con, snapshot, descriptor, transition_pending=transition_pending,
+        ))
 
     def begin_installation(self, value: ApplicationInstallation,
                             descriptor: Mapping[str, Any] | None = None) -> NavigationIntent:
@@ -802,12 +1214,11 @@ class ApplicationNavigationProjection:
         )
 
     def _apply_installation(self, con: sqlite3.Connection, value: ApplicationInstallation,
-                            *, update_catalog: bool = True) -> None:
+                            *, update_catalog: bool = True, source_bytes_digest: str | None = None) -> None:
         payload = value.to_dict()
-        descriptor = self._get_interface(con, value.application_id, value.installed_release_digest) if (
+        record_digest = canonical_payload_digest(payload)
+        descriptor = self._get_interface(con, value.application_id, value.installed_release_digest, current_source=True) if (
             value.status == "active") else None
-        if descriptor is not None and not self._interface_source_matches(con, value.application_id, value.installed_release_digest):
-            descriptor = None
         delivery_status = ("inactive" if value.status != "active" else
                            "ready" if descriptor is not None else "unresolved")
         con.execute(
@@ -821,8 +1232,13 @@ class ApplicationNavigationProjection:
         self.registry._replace_application_store_components(
             con, {"application_id": value.application_id,
                   "installation": payload if value.status != "removed" else None},
-            payload_digest=canonical_payload_digest(payload),
+            payload_digest=record_digest,
         )
+        if source_bytes_digest is not None:
+            source = self.current_record_validation_source(value.application_id, ApplicationRecordFact.INSTALLATION)
+            source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest,
+                          binding={"source_record_digest": record_digest, "revision": value.revision,
+                                   "installed_release_digest": value.installed_release_digest})
         self._replace_delivery_edges(con, "installed", value.application_id, descriptor)
         if update_catalog:
             from .registry_catalog import update_catalog_fact
@@ -830,12 +1246,12 @@ class ApplicationNavigationProjection:
             update_catalog_fact(self.registry, con, value.application_id, "installation", payload)
 
     def finish_installation(self, intent: NavigationIntent, value: ApplicationInstallation,
-                            descriptor: Mapping[str, Any] | None = None) -> None:
+                            descriptor: Mapping[str, Any] | None = None, source_bytes_digest: str | None = None) -> bool:
         def apply(con):
             if descriptor is not None:
                 self._put_interface(con, descriptor)
-            self._apply_installation(con, value)
-        self._finish(intent, apply)
+            self._apply_installation(con, value, source_bytes_digest=source_bytes_digest)
+        return self._finish(intent, apply)
 
     def begin_channels(self, application_id: str) -> NavigationIntent:
         return self._begin(application_id, "channels")
@@ -853,6 +1269,48 @@ class ApplicationNavigationProjection:
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
         return self._begin(value.application_id, "operation:" + value.operation_id)
 
+    def begin_owner_operation(self, family: str, value: Mapping[str, Any]) -> NavigationIntent:
+        summary = owner_operation_summary(family, value)
+        return self._begin(summary["application_id"], family + ":" + summary["operation_id"])
+
+    def finish_owner_operation(self, intent: NavigationIntent, family: str, value: Mapping[str, Any]) -> None:
+        def apply(con):
+            summary = owner_operation_summary(family, value)
+            if (intent.application_id != summary["application_id"]
+                    or intent.fact != family + ":" + summary["operation_id"]):
+                raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
+            apply_owner_operation(con, family, summary)
+        self._finish(intent, apply)
+
+    @observe_read("application_registry.owner_operation_candidates")
+    def owner_operation_candidates(self, family: str, query: OwnerOperationQuery):
+        if family not in OWNER_OPERATION_FAMILIES:
+            raise ValueError("unknown Application operation owner family")
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if (con is None or self._state(con)["profile_version"] != NAVIGATION_PROFILE_VERSION
+                        or not owner_operation_ready(con, family)):
+                    outcome = "unprepared_fallback"
+                    return None
+                result = owner_operation_candidates(con, family, query)
+                outcome = "indexed_with_pending" if result.pending else "indexed"
+                return result
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable(family + "_operation_projection_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), family + "_operation", outcome)] += 1
+
+    @observe_read("application_registry.authoring_development_states")
+    def authoring_development_states(
+        self, subnet_ref: str, application_id: str | None = None,
+    ) -> dict[str, dict[str, Any]] | None:
+        with self._read() as con:
+            if con is None or not navigation_schema_current(con) or not owner_operation_ready(con, "authoring"):
+                return None
+            return authoring_development_states(con, subnet_ref, application_id)
+
     def begin_access_grant(self, value: ApplicationAccessGrant) -> NavigationIntent:
         return self._begin(
             value.application_id, "grant:" + value.grant_id, access_subject_ref=value.subject_ref,
@@ -862,46 +1320,104 @@ class ApplicationNavigationProjection:
         self._finish(intent, lambda con: apply_grant_reference(con, value))
 
     def access_grant_references(
-        self, application_id: str, subject_ref: str,
+        self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
     ) -> tuple[AccessGrantReference, ...] | None:
-        """One addressed read cut; empty is distinct from unprepared."""
+        """Read one Application's grant references within the supplied subject scope."""
+        if subject_ref is not None:
+            if subject_refs is not None:
+                raise ValueError("choose a single grant subject or a subject set")
+            subject_refs = (subject_ref,)
         outcome = "unavailable"
         try:
             with self._read() as con:
-                if con is None:
+                if self._current_state(con) is None:
                     outcome = "unprepared_fallback"
                     return None
-                state = self._state(con)
-                if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
-                    outcome = "unprepared_fallback"
-                    return None
-                if state["ready"] != 1:
-                    raise NavigationProjectionUnavailable("registry_rebuilding")
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE application_id=? AND view='access_grant_subject'
-                         AND presentation_ref=? LIMIT 1""",
-                    (application_id, subject_ref),
-                ).fetchone():
+                if subject_refs is None:
+                    pending = con.execute(
+                        """SELECT 1 FROM application_navigation_intent
+                           WHERE application_id=? AND fact LIKE 'grant:%' LIMIT 1""",
+                        (application_id,),
+                    ).fetchone()
+                else:
+                    pending = con.execute(
+                        """SELECT 1 FROM application_navigation_dirty_ref
+                           WHERE application_id=? AND view='access_grant_subject'
+                             AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                        (application_id, _json(subject_refs)),
+                    ).fetchone()
+                if pending:
                     raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
                 outcome = "indexed"
-                return grant_references(con, application_id, subject_ref)
+                return grant_references(con, application_id, subject_refs)
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
 
-    @observe_read("application_registry.invocation_launch_profile")
+    @observe_read("application_registry.access_grant_references_by_application")
+    def access_grant_references_by_application(
+        self, application_ids: tuple[str, ...], subject_refs: tuple[str, ...],
+    ) -> dict[str, tuple[AccessGrantReference, ...]]:
+        """Read exact subject scopes and omit changing or unprepared Applications."""
+        if not application_ids or not subject_refs:
+            return {}
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return {}
+            pending = {row[0] for row in con.execute(
+                """SELECT DISTINCT application_id FROM application_navigation_dirty_ref
+                   WHERE view='access_grant_subject'
+                     AND application_id IN (SELECT value FROM json_each(?))
+                     AND presentation_ref IN (SELECT value FROM json_each(?))""",
+                (_json(application_ids), _json(subject_refs)),
+            )}
+            available = tuple(application_id for application_id in application_ids if application_id not in pending)
+            return grant_references_by_application(con, available, subject_refs)
+
+    @observe_read("application_registry.access_grant_application_ids")
+    def access_grant_application_ids(
+        self, subjects: frozenset[str], applications: frozenset[str],
+    ) -> frozenset[str] | None:
+        """Find grant-bearing Applications within the requested subject and Application scopes."""
+        arguments = (_json(sorted(subjects)), _json(sorted(applications)))
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='access_grant_subject'
+                     AND presentation_ref IN (SELECT value FROM json_each(?))
+                     AND application_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                arguments,
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+            return frozenset(row[0] for row in con.execute(
+                """SELECT DISTINCT application_id FROM application_access_grant_ref
+                   WHERE subject_ref IN (SELECT value FROM json_each(?))
+                     AND application_id IN (SELECT value FROM json_each(?))""",
+                arguments,
+            ))
+
     def invocation_launch_profile(
         self, webspace_id: str, scenario_id: str, identity: Mapping[str, Any],
         surfaces: list[dict[str, str]],
     ) -> dict[str, Any] | None:
+        return self.observe_invocation_launch_profile(webspace_id, scenario_id, identity, surfaces)[0]
+
+    @observe_read("application_registry.invocation_launch_profile")
+    def observe_invocation_launch_profile(
+        self, webspace_id: str, scenario_id: str, identity: Mapping[str, Any],
+        surfaces: list[dict[str, str]],
+    ) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
+        """Observe this non-authorizing launch hint and its actual discovery cut."""
         from .registry_launch_profiles import launch_profile
 
         with self._read() as con:
             state = self._current_state(con)
             if state is None:
-                return None
-            return launch_profile(con, webspace_id, scenario_id, identity, surfaces)
+                return None, None
+            cut = (int(state["generation"]), state["epoch_id"]) if state["epoch_id"] else None
+            return launch_profile(con, webspace_id, scenario_id, identity, surfaces), cut
 
     def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation) -> None:
         from .registry_operations import apply_operation_summary, operation_summary_payload
@@ -931,7 +1447,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.operation_record_candidates")
     def operation_record_candidates(
         self, application_id: str | None, *, statuses: Sequence[str] | None, actions: Sequence[str] | None,
-        release_digest: str | None, latest_only: bool,
+        release_digest: str | None, latest_only: bool, recent_limit: int | None = None,
     ):
         from .registry_operations import operation_record_candidates
 
@@ -946,7 +1462,8 @@ class ApplicationNavigationProjection:
                     outcome = "unprepared_fallback"
                     return None
                 result = operation_record_candidates(con, application_id, statuses=statuses, actions=actions,
-                                                     release_digest=release_digest, latest_only=latest_only)
+                                                     release_digest=release_digest, latest_only=latest_only,
+                                                     recent_limit=recent_limit)
                 outcome = "indexed_with_pending" if result.pending else "indexed"
                 return result
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
@@ -965,8 +1482,80 @@ class ApplicationNavigationProjection:
             raise NavigationProjectionUnavailable("registry_rebuilding")
         return state
 
+    @staticmethod
+    def _catalog_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,
+                                    catalog_cards_only: bool = False) -> bool:
+        scope = " AND n.application_id=?" if application_id is not None else ""
+        visible_intents = _CARD_CATALOG_INTENTS if catalog_cards_only else ""
+        params = (*_CATALOG_FACTS, application_id) if application_id is not None else _CATALOG_FACTS
+        return con.execute(
+            "SELECT 1 FROM application_navigation_intent n WHERE n.fact IN (?,?,?,?)"
+            + scope + visible_intents + " LIMIT 1",
+            params,
+        ).fetchone() is not None
+
+    @staticmethod
+    def _installed_catalog_projection_pending(con: sqlite3.Connection, *, catalog_cards_only: bool = False) -> bool:
+        """Fence possible membership changes and edits to current installed-catalog rows."""
+        visible_intents = _CARD_CATALOG_INTENTS if catalog_cards_only else ""
+        return con.execute(f"""
+            SELECT 1 FROM application_navigation_intent n
+            WHERE (n.fact IN ('installation','selection')
+               OR (n.fact IN ('definition','channels') AND (
+                   EXISTS(SELECT 1 FROM application_index a
+                          WHERE a.source_kind=? AND a.application_id=n.application_id
+                            AND (a.installed=1 OR a.local_beta=1))
+                   OR EXISTS(SELECT 1 FROM application_installation_index i
+                             WHERE i.application_id=n.application_id AND i.status!='removed')
+                   OR EXISTS(SELECT 1 FROM application_selected_edition_index e
+                             WHERE e.application_id=n.application_id
+                               AND json_extract(e.payload_json,'$.source')='local_trial'))))
+              {visible_intents}
+            LIMIT 1
+            """, (APPLICATION_STORE_SOURCE_KIND,)).fetchone() is not None
+
+    @staticmethod
+    def _development_catalog_projection_pending(con: sqlite3.Connection, candidate_ids: tuple[str, ...], *,
+                                                installed_only: bool) -> bool:
+        addresses = _json(candidate_ids)
+        if con.execute(
+            """SELECT 1 FROM application_navigation_intent WHERE fact IN (?,?,?,?)
+               AND application_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+            (*_CATALOG_FACTS, addresses),
+        ).fetchone() is not None:
+            return True
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref WHERE view='legacy_project'
+               AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""", (addresses,),
+        ).fetchone() is not None:
+            return True
+        return installed_only and con.execute(
+            """SELECT 1 FROM application_index a
+               JOIN application_navigation_intent i ON i.application_id=a.application_id
+               WHERE a.source_kind=? AND a.legacy_project_id IN (SELECT value FROM json_each(?))
+                 AND i.fact IN ('installation','selection') LIMIT 1""",
+            (APPLICATION_STORE_SOURCE_KIND, addresses),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _catalog_read_cut(con: sqlite3.Connection, state: sqlite3.Row,
+                          exact_application_id: str | None, *, catalog_cards_only: bool = False) -> tuple[int, str]:
+        if exact_application_id is None:
+            generation = int(state["generation"])
+            if catalog_cards_only:
+                generation -= int(state["placement_generation"])
+            return generation, str(state["epoch_id"] or "")
+        row = con.execute(
+            """SELECT catalog_generation FROM application_index
+               WHERE source_kind=? AND application_id=? AND validation_status='valid'""",
+            (APPLICATION_STORE_SOURCE_KIND, exact_application_id),
+        ).fetchone()
+        # A rebuild replaces the address rows. The aggregate epoch also
+        # changes on rebuilds within the same serving runtime epoch.
+        return (int(row[0]) if row is not None else 0), str(state["change_epoch_id"] or "")
+
     @observe_read("application_registry.catalog_candidates")
-    def catalog_candidates(self, **request):
+    def catalog_candidates(self, *, catalog_cards_only: bool = False, **request):
         """Internal bounded catalog page under one committed index cut."""
         from .registry_catalog import catalog_candidates
 
@@ -978,14 +1567,22 @@ class ApplicationNavigationProjection:
                     outcome = "unprepared_fallback"
                     return None
                 exact_id = request.get("exact_application_id")
-                scope_clause = " AND application_id=?" if exact_id is not None else ""
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_intent
-                       WHERE fact IN ('definition','installation','selection','channels')""" + scope_clause + " LIMIT 1",
-                    (exact_id,) if exact_id is not None else (),
-                ).fetchone():
+                candidate_ids = request.get("candidate_ids")
+                include_compatibility = request.get("include_workspace_compatibility", True)
+                if candidate_ids is not None:
+                    pending = self._development_catalog_projection_pending(con, candidate_ids,
+                                                                           installed_only=request["installed_only"])
+                elif exact_id is None and request.get("exact_project_id") is None and request.get("installed_only"):
+                    # In the Installed view, only an installed Application or
+                    # local Beta claims a compatibility Project alias.
+                    pending = self._installed_catalog_projection_pending(con, catalog_cards_only=catalog_cards_only)
+                else:
+                    pending = self._catalog_projection_pending(con, exact_id, catalog_cards_only=catalog_cards_only)
+                if pending:
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
-                result = catalog_candidates(con, generation=int(state["generation"]), **request)
+                address = exact_id if not include_compatibility else None
+                generation, epoch_id = self._catalog_read_cut(con, state, address, catalog_cards_only=catalog_cards_only)
+                result = catalog_candidates(con, generation=generation, **request)
                 # Read all exact display summaries used by this page on this
                 # same WAL cut. Opening one SQLite connection per summary
                 # otherwise overwhelms a small page's useful work.
@@ -996,7 +1593,7 @@ class ApplicationNavigationProjection:
                             con, app_id, release_digest, current_source=True,
                         )
                         if descriptor is not None:
-                            summaries[(app_id, release_digest)] = dict(descriptor["release_summary"])
+                            summaries[(app_id, release_digest)] = prepared_release_summary_payload(descriptor)
                     except (ValueError, KeyError, NavigationProjectionUnavailable):
                         # The existing model builder can read that exact
                         # authority record; no broad fallback is introduced.
@@ -1004,21 +1601,53 @@ class ApplicationNavigationProjection:
                 with _LOOKUP_LOCK:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
+                workspace_generation = (
+                    self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                    if request["installed_only"] and include_compatibility else None
+                )
                 outcome = "indexed"
-                return replace(result, release_summaries=summaries, epoch_id=str(state["epoch_id"] or ""),
+                return replace(result, release_summaries=summaries, epoch_id=epoch_id,
                                change_epoch_id=str(state["change_epoch_id"] or ""),
-                               change_sequence=int(state["change_sequence"]))
+                               change_sequence=int(state["change_sequence"]), workspace_project_generation=workspace_generation,
+                               card_change_sequence=int(state["card_change_sequence"]))
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("registry_catalog_read_failed") from exc
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "catalog", outcome)] += 1
 
-    def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None) -> bool:
+    def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None,
+                            exact_application_id: str | None = None, catalog_cards_only: bool = False) -> bool:
         with self._read() as con:
             state = self._current_state(con)
-            return bool(state is not None and int(state["generation"]) == generation
-                        and (epoch_id is None or state["epoch_id"] == epoch_id))
+            if state is None:
+                return False
+            if exact_application_id is not None and self._catalog_projection_pending(
+                con, exact_application_id, catalog_cards_only=catalog_cards_only,
+            ):
+                return False
+            current_generation, current_epoch = self._catalog_read_cut(con, state, exact_application_id,
+                                                                       catalog_cards_only=catalog_cards_only)
+            return current_generation == generation and (epoch_id is None or current_epoch == epoch_id)
+
+    @staticmethod
+    def _component_generation(state: sqlite3.Row, workspace_placements: int | None) -> int:
+        # Scoped discovery depends on shared Application facts and this room's
+        # placement history. The aggregate cut includes every placement.
+        generation = int(state["generation"])
+        if workspace_placements is not None:
+            generation += workspace_placements - int(state["placement_generation"])
+        return generation
+
+    def component_cut_current(self, generation: int, *, epoch_id: str | None, webspace_id: str) -> bool:
+        from .registry_catalog import workspace_placement_generation
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None or (epoch_id is not None and state["epoch_id"] != epoch_id):
+                return False
+            placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
+            return self._component_generation(state, placements) == generation
 
     def current_generation(self) -> int | None:
         with self._read() as con:
@@ -1052,7 +1681,8 @@ class ApplicationNavigationProjection:
                 return "preparing"
             return "compatibility"
 
-    def catalog_changes(self, *, after: int, limit: int):
+    def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
+                        include_workspace_projects: bool = False, catalog_cards_only: bool = False):
         """One bounded committed aggregate-catalog change slice."""
         from .registry_changes import read_catalog_changes
 
@@ -1060,18 +1690,40 @@ class ApplicationNavigationProjection:
             state = self._current_state(con)
             if state is None:
                 return None
-            if con.execute(
-                """SELECT 1 FROM application_navigation_intent
-                   WHERE fact IN ('definition','installation','selection','channels') LIMIT 1"""
-            ).fetchone():
+            pending = (self._installed_catalog_projection_pending(con, catalog_cards_only=catalog_cards_only)
+                       if installed_only else self._catalog_projection_pending(con, catalog_cards_only=catalog_cards_only))
+            if pending:
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
-            return read_catalog_changes(
-                con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS))
+            batch = read_catalog_changes(
+                con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
+                installed_only=installed_only, catalog_only=catalog_only, catalog_cards_only=catalog_cards_only,
             )
+            if include_workspace_projects:
+                generation = self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                return replace(batch, workspace_project_generation=generation)
+            return batch
 
-    def desktop_catalog_cut(self, *, space: str) -> str | None:
-        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+    @staticmethod
+    def _launcher_cut(con: sqlite3.Connection, state: sqlite3.Row, *, space: str,
+                      application_id: str | None = None, webspace_id: str = "") -> str:
+        from .registry_catalog import (application_launcher_witness, desktop_catalog_cut, desktop_projection_pending,
+                                       workspace_placement_generation)
 
+        if desktop_projection_pending(con, application_id, webspace_id=webspace_id):
+            raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
+        if application_id is None:
+            placements = (webspace_id, workspace_placement_generation(con, webspace_id)) if webspace_id else None
+            return desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION,
+                                       workspace_placement_cut=placements)
+        return canonical_payload_digest({
+            "profile": NAVIGATION_PROFILE_VERSION,
+            "epoch": state["epoch_id"],
+            "application_id": application_id,
+            "launcher": application_launcher_witness(con, application_id),
+        })
+
+    def desktop_catalog_cut(self, *, space: str, application_id: str | None = None,
+                            webspace_id: str = "") -> str | None:
         outcome = "unavailable"
         try:
             with self._read() as con:
@@ -1079,35 +1731,167 @@ class ApplicationNavigationProjection:
                 if state is None:
                     outcome = "unprepared_fallback"
                     return None
-                if desktop_projection_pending(con):
-                    raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-                result = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+                result = self._launcher_cut(con, state, space=space, application_id=application_id, webspace_id=webspace_id)
                 outcome = "indexed"
                 return result
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "desktop_cut", outcome)] += 1
 
-    def desktop_inventory(self):
-        from .registry_catalog import desktop_inventory, desktop_projection_pending
+    def _materialization_cut_in_read(self, con: sqlite3.Connection, state: sqlite3.Row, *, space: str,
+                                     webspace_id: str, include_shared: bool = False) -> MaterializationReadCut:
+        from .registry_catalog import desktop_catalog_cut, workspace_placement_generation
+
+        scope_generation = workspace_placement_generation(con, webspace_id) if webspace_id else None
+        placements = (webspace_id, scope_generation) if scope_generation is not None else None
+        desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION,
+                                      workspace_placement_cut=placements)
+        shared = None
+        if include_shared and space == "workspace":
+            try:
+                shared_desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+                shared = self._shared_render_cut_in_read(con, state, shared_desktop)
+            except (sqlite3.DatabaseError, ValueError):
+                pass  # Shared retention is only an optimization.
+        return MaterializationReadCut(self._component_generation(state, scope_generation), state["epoch_id"], desktop, shared)
+
+    def materialization_cut(self, *, space: str, include_shared: bool = False,
+                            webspace_id: str = "") -> MaterializationReadCut | None:
+        """Read this Workspace's discovery, launcher and optional retention cut together."""
+        from .registry_catalog import desktop_projection_pending
 
         with self._read() as con:
-            if self._current_state(con) is None:
+            state = self._current_state(con)
+            if state is None:
                 return None
-            if desktop_projection_pending(con):
+            if desktop_projection_pending(con, webspace_id=webspace_id):
                 raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-            return desktop_inventory(con)
+            return self._materialization_cut_in_read(con, state, space=space, webspace_id=webspace_id,
+                                                     include_shared=include_shared)
+
+    def materialization_cut_current(self, cut: MaterializationReadCut, *, space: str, webspace_id: str = "") -> bool:
+        current = self.materialization_cut(space=space, webspace_id=webspace_id)
+        return current is not None and cut.same_identity(current)
+
+    def _desktop_launcher_view(self, *, space: str, webspace_id: str, include_inventory: bool,
+                               application_id: str | None = None, include_projects: bool = True):
+        from .registry_catalog import desktop_inventory, desktop_launcher_basis
+
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                cut = self._launcher_cut(con, state, space=space, application_id=application_id, webspace_id=webspace_id)
+                if include_inventory:
+                    return desktop_inventory(con, space=space, webspace_id=webspace_id, cut=cut,
+                                             include_projects=include_projects)
+                return desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut,
+                                              application_id=application_id)
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable("desktop_inventory_inconsistent") from exc
+
+    @observe_read("application_registry.desktop_inventory")
+    def desktop_inventory(self, *, space: str = "workspace", webspace_id: str = "", include_projects: bool = True):
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=True,
+                                           include_projects=include_projects)
+
+    @observe_read("application_registry.desktop_launcher_basis")
+    def desktop_launcher_basis(self, *, space: str = "workspace", webspace_id: str = "",
+                               application_id: str | None = None):
+        """Current candidate membership only; no authority grant or Project hydration."""
+        return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False,
+                                           application_id=application_id)
+
+    def lifecycle_definition_facts(self):
+        view = self.lifecycle_definition_view()
+        return view.facts if view is not None else None
 
     @observe_read("application_registry.lifecycle_definition_facts")
-    def lifecycle_definition_facts(self):
-        from .registry_catalog import lifecycle_definition_facts
+    def lifecycle_definition_view(self, previous: LifecycleDefinitionView | None = None) -> LifecycleDefinitionView | None:
+        """Apply the catalog's committed change cut to the lifecycle observer's definition facts."""
+        from .registry_catalog import LifecycleDefinitionView, lifecycle_definition_facts
+        from .registry_changes import read_catalog_changes
 
         with self._read() as con:
-            if self._current_state(con) is None:
+            state = self._current_state(con)
+            if state is None:
                 return None
             if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
                 raise NavigationProjectionUnavailable("lifecycle_definition_projection_pending")
-            return lifecycle_definition_facts(con)
+            epoch = str(state["change_epoch_id"] or "")
+            sequence = int(state["change_sequence"])
+            if epoch and previous is not None and previous.change_epoch_id == epoch:
+                changes = read_catalog_changes(con, state, after=previous.sequence, limit=MAX_REGISTRY_CHANGE_BATCH_ITEMS)
+                if not changes.resync_required and not changes.has_more:
+                    if not changes.changes:
+                        return previous
+                    affected = {change.application_id: change for change in changes.changes}
+                    upserts = {app_id: change.revision for app_id, change in affected.items() if change.kind == "upsert"}
+                    updated = lifecycle_definition_facts(con, application_ids=tuple(upserts)) if upserts else ()
+                    if {fact.application_id: fact.revision for fact in updated} != upserts:
+                        raise NavigationProjectionUnavailable("lifecycle_definition_projection_inconsistent")
+                    retained = (fact for fact in previous.facts if fact.application_id not in affected)
+                    facts = tuple(sorted((*retained, *updated), key=lambda fact: fact.application_id))
+                    return LifecycleDefinitionView(epoch, sequence, facts)
+            return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
+
+    @observe_read("application_registry.lifecycle_installations")
+    def lifecycle_installation_cut(self) -> tuple[tuple[DesktopInstallationFact, ...], frozenset[str]] | None:
+        """Read compact installation state and its in-flight owner addresses together."""
+        from .registry_catalog import installation_facts
+
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            pending = frozenset(row[0] for row in con.execute(
+                "SELECT application_id FROM application_navigation_intent WHERE fact='installation'",
+            ))
+            return installation_facts(con), pending
+
+    @observe_read("application_registry.lifecycle_deadline_scope")
+    def lifecycle_deadline_scope(
+        self, application_ids: tuple[str, ...],
+    ) -> tuple[tuple[LifecycleDefinitionFact, ...], tuple[DesktopInstallationFact, ...], frozenset[str]] | None:
+        """Read the settled owner inputs for the Applications with a due deadline."""
+        from .registry_catalog import installation_facts, lifecycle_definition_facts
+
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            pending = frozenset(row[0] for row in con.execute(
+                "SELECT application_id FROM application_navigation_intent"
+                " WHERE application_id IN (SELECT value FROM json_each(?)) AND fact IN ('definition','installation')",
+                (json.dumps(application_ids),),
+            ))
+            ready = tuple(application_id for application_id in application_ids if application_id not in pending)
+            return (lifecycle_definition_facts(con, application_ids=ready),
+                    installation_facts(con, application_ids=ready), pending)
+
+    @observe_read("application_registry.workspace_promotion_candidates")
+    def workspace_promotion_candidates(self, publisher_ref: str) -> tuple[str, ...] | None:
+        """Find installed Workspace editions whose completed promotions may need settlement."""
+        try:
+            with self._read() as con:
+                if self._current_state(con) is None:
+                    return None
+                return tuple(row[0] for row in con.execute("""
+                    SELECT a.application_id FROM application_index a
+                    JOIN application_installation_index i ON i.application_id=a.application_id
+                    JOIN application_selected_release_index s
+                      ON s.application_id=i.application_id AND s.release_digest=i.release_digest
+                    JOIN application_selected_edition_index e ON e.application_id=s.application_id
+                    WHERE a.source_kind=? AND a.publisher_ref=? AND a.validation_status='valid'
+                      AND i.status='active' AND a.stable_release_digest IS NOT i.release_digest
+                      AND (a.prerelease_release_digest IS NULL OR a.prerelease_release_digest=i.release_digest)
+                      AND json_extract(e.payload_json,'$.source')='stable_installation'
+                      AND json_extract(e.payload_json,'$.runtime_root_ref')='workspace'
+                      AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
+                                      WHERE n.application_id=a.application_id AND n.fact IN (?,?,?,?))
+                    ORDER BY a.application_id
+                    """, (APPLICATION_STORE_SOURCE_KIND, publisher_ref, *_CATALOG_FACTS)))
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("workspace_promotion_projection_read_failed") from exc
 
     def shared_render_cut(self) -> str | None:
         """Current shared-desktop content/policy fence, not a navigation grant.
@@ -1121,15 +1905,21 @@ class ApplicationNavigationProjection:
 
         with self._read() as con:
             state = self._current_state(con)
-            if state is None or desktop_projection_pending(con) or con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1"
-            ).fetchone():
+            if state is None or desktop_projection_pending(con):
                 return None
-            return canonical_payload_digest({
-                "schema": "adaos.shared_render_cut.v1",
-                "desktop": desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
-                "access_generation": int(state["access_generation"]),
-            })
+            return self._shared_render_cut_in_read(
+                con, state, desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION),
+            )
+
+    @staticmethod
+    def _shared_render_cut_in_read(con: sqlite3.Connection, state: sqlite3.Row, desktop: str) -> str | None:
+        if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'grant:%' LIMIT 1").fetchone():
+            return None
+        return canonical_payload_digest({
+            "schema": "adaos.shared_render_cut.v1",
+            "desktop": desktop,
+            "access_generation": int(state["access_generation"]),
+        })
 
     def definition_ids(self, *, legacy_project_id: str | None = None,
                        owner_application_id: str | None = None) -> tuple[str, ...] | None:
@@ -1158,6 +1948,60 @@ class ApplicationNavigationProjection:
                 (APPLICATION_STORE_SOURCE_KIND, value),
             ))
 
+    def public_publisher_catalog(self, publisher_ref: str) -> tuple[tuple[str, int], ...]:
+        """Membership and definition revisions for one publisher's signed export."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                raise NavigationProjectionUnavailable("registry_profile_unprepared")
+            # A pending new definition or publisher change may change membership.
+            if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
+                raise NavigationProjectionUnavailable("publisher_catalog_projection_pending")
+            rows = con.execute(
+                """SELECT application_id,definition_revision,validation_status FROM application_index
+                   WHERE source_kind=? AND kind='application' AND publisher_ref=?
+                     AND lifecycle='active' AND visibility='public' ORDER BY application_id""",
+                (APPLICATION_STORE_SOURCE_KIND, publisher_ref),
+            ).fetchall()
+            if any(row["validation_status"] != "valid" or type(row["definition_revision"]) is not int for row in rows):
+                raise NavigationProjectionUnavailable("publisher_catalog_definition_invalid")
+            return tuple((row["application_id"], row["definition_revision"]) for row in rows)
+
+    def publisher_definition_page(
+        self, publisher_ref: str, *, offset: int, limit: int | None,
+    ) -> tuple[PublisherDefinitionCandidate, ...] | None:
+        """Definition witnesses for the current publisher's planning scope."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='definition_publisher' AND presentation_ref IN (?, '*')
+                   UNION ALL
+                   SELECT 1 FROM application_navigation_intent i WHERE i.fact='definition'
+                     AND NOT EXISTS(SELECT 1 FROM application_navigation_dirty_ref d
+                       WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='definition_publisher')
+                   LIMIT 1""", (publisher_ref,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("publisher_catalog_projection_pending")
+            rows = con.execute(
+                """SELECT application_id,definition_revision,legacy_project_id,title,validation_status,
+                          CASE WHEN json_valid(payload_json)
+                            THEN json_extract(payload_json,'$.application.updated_at') END AS definition_updated_at
+                   FROM application_index WHERE source_kind=? AND publisher_ref=?
+                   ORDER BY definition_updated_at DESC, application_id DESC LIMIT ? OFFSET ?""",
+                (APPLICATION_STORE_SOURCE_KIND, publisher_ref, -1 if limit is None else limit, min(offset, (1 << 63) - 1)),
+            )
+            result = []
+            for row in rows:
+                if (row["validation_status"] != "valid" or type(row["definition_revision"]) is not int
+                        or not isinstance(row["definition_updated_at"], str) or not row["legacy_project_id"]):
+                    raise NavigationProjectionUnavailable("publisher_catalog_definition_invalid")
+                result.append(PublisherDefinitionCandidate(
+                    row["application_id"], row["definition_revision"], row["definition_updated_at"],
+                    row["legacy_project_id"], row["title"],
+                ))
+            return tuple(result)
+
     def selections_for_application(self, application_id: str) -> tuple[RuntimeSelection, ...] | None:
         """Exact scoped legacy selection candidates; not an execution lease."""
         with self._read() as con:
@@ -1168,11 +2012,41 @@ class ApplicationNavigationProjection:
                 (application_id,),
             ).fetchone():
                 raise NavigationProjectionUnavailable("addressed_projection_pending")
-            row = con.execute(
-                "SELECT selections_json FROM application_selected_release_index WHERE application_id=?",
+            from .registry_catalog import selected_edition_from_row, selected_placement_from_row
+
+            header = con.execute(
+                """SELECT e.application_id,e.edition_revision,e.placements_revision,e.payload_json AS edition_json,
+                          s.release_digest,s.selection_digest
+                   FROM application_selected_edition_index e
+                   LEFT JOIN application_selected_release_index s ON s.application_id=e.application_id
+                   WHERE e.application_id=?""",
                 (application_id,),
             ).fetchone()
-            return tuple(RuntimeSelection.from_mapping(item) for item in json.loads(row[0])) if row else ()
+            rows = con.execute(
+                """SELECT application_id,webspace_id AS placement_webspace_id,revision AS placement_revision,
+                          payload_json AS placement_json
+                   FROM application_selected_placement_index WHERE application_id=? ORDER BY webspace_id""",
+                (application_id,),
+            ).fetchall()
+            if header is None:
+                if rows or con.execute("SELECT 1 FROM application_selected_release_index WHERE application_id=?",
+                                       (application_id,)).fetchone():
+                    raise NavigationProjectionUnavailable("application_selection_projection_incomplete")
+                return ()
+            if header["edition_json"] is None:
+                if rows or header["release_digest"] is not None:
+                    raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
+                return ()
+            edition = selected_edition_from_row(header)
+            placements = tuple(selected_placement_from_row(row, edition) for row in rows)
+            try:
+                snapshot = RuntimeChannelSnapshot(application_id, header["edition_revision"], edition,
+                                                  placements, header["placements_revision"])
+            except RuntimeChannelConflict as exc:
+                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent") from exc
+            if snapshot.observation_digest() != header["selection_digest"]:
+                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
+            return placements
 
     @observe_read("application_registry.workspace_selections")
     def selections_for_webspace(self, webspace_id: str) -> tuple[RuntimeSelection, ...] | None:
@@ -1194,26 +2068,14 @@ class ApplicationNavigationProjection:
                 ).fetchone() or con.execute(
                     """SELECT 1 FROM application_navigation_intent i WHERE i.fact='selection'
                        AND NOT EXISTS(SELECT 1 FROM application_navigation_dirty_ref d
-                           WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement') LIMIT 1""",
+                           WHERE d.application_id=i.application_id AND d.fact=i.fact
+                             AND d.view IN ('placement','placement_scope')) LIMIT 1""",
                 ).fetchone():
                     raise NavigationProjectionUnavailable("workspace_selection_projection_pending")
-                result = []
-                for row in con.execute(
-                    """SELECT p.application_id,p.revision,s.release_digest,s.selections_json
-                       FROM application_selected_placement_index p
-                       LEFT JOIN application_selected_release_index s ON s.application_id=p.application_id
-                       WHERE p.webspace_id=? ORDER BY p.application_id""", (webspace_id,),
-                ):
-                    if row["selections_json"] is None:
-                        raise NavigationProjectionUnavailable("workspace_selection_projection_incomplete")
-                    values = [RuntimeSelection.from_mapping(item) for item in json.loads(row["selections_json"])
-                              if item.get("webspace_id") == webspace_id]
-                    if (len(values) != 1 or values[0].application_id != row["application_id"]
-                            or values[0].revision != row["revision"] or values[0].release_digest != row["release_digest"]):
-                        raise NavigationProjectionUnavailable("workspace_selection_projection_inconsistent")
-                    result.append(values[0])
+                from .registry_catalog import workspace_selection_records
+                result = workspace_selection_records(con, webspace_id)
                 outcome = "indexed"
-                return tuple(result)
+                return result
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("workspace_selection_read_failed") from exc
         finally:
@@ -1238,12 +2100,7 @@ class ApplicationNavigationProjection:
                     return None
                 app_filter = " AND application_id=?" if application_id else ""
                 app_args = (application_id,) if application_id else ()
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE view='delivery' AND presentation_ref IN (?, '*')""" + app_filter + " LIMIT 1",
-                    (component_ref, *app_args),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
+                self._require_current_delivery_edges(con, component_ref, application_id=application_id)
                 selected_scope = (
                     """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
                                     WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
@@ -1300,95 +2157,314 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "delivery", outcome)] += 1
 
+    @staticmethod
+    def _require_current_delivery_edges(con: sqlite3.Connection, component_ref: str, *, application_id: str = "") -> None:
+        app_filter = " AND application_id=?" if application_id else ""
+        args = (component_ref, application_id) if application_id else (component_ref,)
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view='delivery' AND presentation_ref IN (?, '*')""" + app_filter + " LIMIT 1", args,
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+
+    @observe_read("application_registry.installed_package_impact")
+    def installed_package_impact(
+        self, component_ref: str, package_digest: str, *, offset: int, limit: int,
+    ) -> InstalledApplicationImpactPage | None:
+        """Page current installed references from the existing component delivery relation."""
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                self._require_current_delivery_edges(con, component_ref)
+                if con.execute(
+                    """SELECT 1 FROM application_installation_index
+                       WHERE status='active' AND delivery_status='unresolved' LIMIT 1""",
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("active_release_unresolved")
+                # The indexed component relation supplies candidates. Only a
+                # candidate's exact installed descriptor is joined and examined.
+                rows = con.execute(
+                    """SELECT d.application_id,d.relation,i.release_digest,i.revision,
+                              p.descriptor_digest AS interface_digest
+                       FROM application_active_delivery_index d
+                       CROSS JOIN application_installation_index i ON i.application_id=d.application_id
+                       LEFT JOIN application_release_interface p ON p.application_id=i.application_id
+                           AND p.release_digest=i.release_digest AND p.compiler_version=?
+                       WHERE d.component_ref=? AND d.source='installed' AND i.status='active'
+                       AND (p.descriptor_digest IS NULL OR EXISTS(
+                           SELECT 1 FROM json_each(p.payload_json,
+                               CASE d.relation WHEN 'component' THEN '$.components' ELSE '$.dependencies' END) member
+                           WHERE json_extract(member.value,'$.component_ref')=d.component_ref
+                             AND json_extract(member.value,'$.package_digest')=?
+                       ))
+                       ORDER BY d.application_id LIMIT ? OFFSET ?""",
+                    (RELEASE_INTERFACE_COMPILER_VERSION, component_ref, package_digest, limit, offset),
+                ).fetchall()
+                if any(row["interface_digest"] is None for row in rows):
+                    raise NavigationProjectionUnavailable("active_release_unresolved")
+                return InstalledApplicationImpactPage(
+                    state["epoch_id"], int(state["generation"]), tuple({
+                        "application_id": row["application_id"], "release_digest": row["release_digest"],
+                        "installation_revision": row["revision"], "relation": row["relation"],
+                    } for row in rows),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+
+    @observe_read("application_registry.installed_cbs_dependency_impact")
+    def installed_cbs_dependency_impact(
+        self, members: Mapping[str, tuple[str, str]], *, offset: int, limit: int,
+    ) -> InstalledApplicationImpactPage | None:
+        """Join matching committed CBS members with exact active installations."""
+        releases = json.dumps({application_id: value[0] for application_id, value in members.items()})
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None:
+                    return None
+                if members and con.execute(
+                    """SELECT 1 FROM json_each(?) m CROSS JOIN application_navigation_intent n
+                       ON n.application_id=m.key AND n.fact='installation' LIMIT 1""", (releases,),
+                ).fetchone():
+                    raise NavigationProjectionUnavailable("addressed_projection_pending")
+                rows = con.execute(
+                    """SELECT i.application_id,i.release_digest,i.revision
+                       FROM json_each(?) m CROSS JOIN application_installation_index i
+                       ON i.application_id=m.key AND i.release_digest=m.value AND i.status='active'
+                       ORDER BY i.application_id LIMIT ? OFFSET ?""", (releases, limit, offset),
+                ).fetchall() if members else ()
+                return InstalledApplicationImpactPage(
+                    state["epoch_id"], int(state["generation"]), tuple({
+                        "application_id": row["application_id"], "release_digest": row["release_digest"],
+                        "installation_revision": row["revision"], "admission_digest": members[row["application_id"]][1],
+                    } for row in rows),
+                )
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+
+    @observe_read("application_registry.installed_component_candidates")
+    def installed_component_candidates(
+        self, component_refs: frozenset[str],
+    ) -> tuple[tuple[str, InstallationCandidate], ...] | None:
+        """Find current installed references for the requested components."""
+        requested = _json(sorted(component_refs))
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='installed_component'
+                     AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                (requested,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_projection_pending")
+            rows = con.execute(
+                """SELECT c.component_ref,i.application_id,i.release_digest,i.revision
+                   FROM json_each(?) requested
+                   CROSS JOIN application_component_index c
+                     ON c.source_kind=? AND c.component_ref=requested.value
+                   JOIN application_installation_index i ON i.application_id=c.application_id
+                   WHERE i.status<>'removed' ORDER BY c.component_ref,i.application_id""",
+                (requested, APPLICATION_STORE_SOURCE_KIND),
+            )
+            return tuple((row["component_ref"], InstallationCandidate(
+                row["application_id"], row["release_digest"], row["revision"],
+            )) for row in rows)
+
     @observe_read("application_registry.component_candidates")
     def component_candidates(
         self, component_ref: str, *, webspace_id: str = "", installed_compatibility: bool = True,
         trial_only: bool = False, include_runtime_entrypoints: bool = False,
+        include_placements: bool = True,
     ) -> ComponentCandidates | None:
         """Addressed component discovery from one SQLite read cut.
 
         The returned records are candidates, not execution leases or policy
         results. A real consumer rechecks one matching authority before use.
         """
+        from .registry_catalog import workspace_placement_generation
+
         outcome = "unavailable"
         try:
             with self._read() as con:
-                if con is None:
+                state = self._current_state(con)
+                if state is None:
                     outcome = "unprepared_fallback"
                     return None
-                state = self._state(con)
-                if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
-                    outcome = "unprepared_fallback"
-                    return None
-                if state["ready"] != 1:
-                    raise NavigationProjectionUnavailable("registry_rebuilding")
-                if con.execute(
-                    """SELECT 1 FROM application_navigation_dirty_ref
-                       WHERE view='selected_component' AND presentation_ref IN (?, '*') LIMIT 1""",
-                    (component_ref,),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
-                scope = (
-                    """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
-                                    WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
-                    if webspace_id else ""
+                placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
+                result = self._component_candidates_in_cut(
+                    con, state, component_ref, webspace_id=webspace_id,
+                    installed_compatibility=installed_compatibility, trial_only=trial_only,
+                    include_runtime_entrypoints=include_runtime_entrypoints, include_placements=include_placements,
+                    generation=self._component_generation(state, placements),
                 )
-                scope_args = (webspace_id,) if webspace_id else ()
-                unresolved = con.execute(
-                    "SELECT s.selections_json FROM application_selected_release_index s WHERE s.entrypoint_status='unresolved'" +
-                    scope + ("" if trial_only else " LIMIT 1"), scope_args,
-                ).fetchall()
-                if any(
-                    not trial_only or any(item["runtime_root_ref"] != "workspace"
-                                          for item in json.loads(row["selections_json"]))
-                    for row in unresolved
-                ):
-                    raise NavigationProjectionUnavailable("selected_release_unresolved")
-                rows = con.execute(
-                    """SELECT s.selections_json FROM application_active_delivery_index c
-                       JOIN application_selected_release_index s ON s.application_id=c.application_id
-                       WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?""" +
-                    scope + " ORDER BY s.application_id",
-                    (component_ref, *scope_args),
-                ).fetchall()
-                selections = tuple(
-                    RuntimeSelection.from_mapping(item)
-                    for row in rows for item in json.loads(row["selections_json"])
-                    if not webspace_id or item["webspace_id"] == webspace_id
-                    if not trial_only or item["runtime_root_ref"] != "workspace"
-                )
-                installations: tuple[InstallationCandidate, ...] = ()
-                if not selections and installed_compatibility and not trial_only:
-                    if con.execute(
-                        """SELECT 1 FROM application_navigation_dirty_ref
-                           WHERE view='installed_component' AND presentation_ref=? LIMIT 1""",
-                        (component_ref,),
-                    ).fetchone():
-                        raise NavigationProjectionUnavailable("addressed_projection_pending")
-                    installations = tuple(InstallationCandidate(
-                        row["application_id"], row["release_digest"], row["revision"],
-                    ) for row in con.execute(
-                        """SELECT i.application_id,i.release_digest,i.revision
-                           FROM application_component_index c
-                           JOIN application_installation_index i ON i.application_id=c.application_id
-                           WHERE c.source_kind=? AND c.component_ref=? AND i.status='active'
-                           ORDER BY i.application_id""",
-                        (APPLICATION_STORE_SOURCE_KIND, component_ref),
-                    ))
-                runtime_ids = None
-                if include_runtime_entrypoints:
-                    # Open consults the existing global channel only when
-                    # there is no explicit placement in this room. Discover
-                    # both relevant relations in the same transaction.
-                    runtime_ids = () if selections else self._runtime_entrypoint_ids(con, component_ref)
                 outcome = "indexed"
-                return ComponentCandidates(selections, installations, int(state["generation"]),
-                                           state["epoch_id"], runtime_ids)
+                return result
         except (sqlite3.DatabaseError, ValueError, KeyError) as exc:
             raise NavigationProjectionUnavailable("registry_read_failed") from exc
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "component", outcome)] += 1
+
+    @observe_read("application_registry.component_candidates_batch")
+    def scenario_open_candidates(
+        self, component_refs: Sequence[str], *, webspace_id: str, expected_cut: MaterializationReadCut,
+    ) -> ScenarioOpenCandidateBatch:
+        """Observe bounded menu candidates under one exact Workspace owner cut.
+
+        Each returned item has the same scoped discovery law as the ordinary
+        exact Open. An unreadable candidate is not an empty result or a
+        permission. A changed shared cut invalidates the entire observation.
+        """
+        from .registry_catalog import desktop_projection_pending
+
+        refs = tuple(component_refs)
+        if (not webspace_id or not refs or len(refs) > 16
+                or any(not isinstance(ref, str) or not ref.startswith("scenario:") or not ref[9:] for ref in refs)
+                or len(set(refs)) != len(refs)):
+            raise ValueError("bounded addressed scenario candidates are required")
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                state = self._current_state(con)
+                if state is None or desktop_projection_pending(con, webspace_id=webspace_id):
+                    raise NavigationProjectionUnavailable("component_projection_changed")
+                current = self._materialization_cut_in_read(con, state, space="workspace", webspace_id=webspace_id)
+                if not expected_cut.same_identity(current):
+                    raise NavigationProjectionUnavailable("component_projection_changed")
+                records = []
+                unavailable = []
+                for ref in refs:
+                    try:
+                        records.append(self._component_candidates_in_cut(
+                            con, state, ref, webspace_id=webspace_id, installed_compatibility=True,
+                            trial_only=False, include_runtime_entrypoints=True, include_placements=True,
+                            generation=current.generation,
+                        ))
+                    except (NavigationProjectionUnavailable, ValueError, KeyError, TypeError, AttributeError):
+                        unavailable.append(ref)
+                outcome = "indexed" if not unavailable else "indexed_with_unavailable"
+                return ScenarioOpenCandidateBatch(tuple(records), tuple(unavailable))
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "scenario_open_batch", outcome)] += 1
+
+    def _component_candidates_in_cut(
+        self, con: sqlite3.Connection, state: sqlite3.Row, component_ref: str, *,
+        webspace_id: str, installed_compatibility: bool, trial_only: bool,
+        include_runtime_entrypoints: bool, include_placements: bool, generation: int,
+    ) -> ComponentCandidates:
+        """The single addressed discovery implementation, including dirty fences."""
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view='selected_component' AND presentation_ref IN (?, '*') LIMIT 1""",
+            (component_ref,),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        if (webspace_id or include_placements) and con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref d
+               JOIN application_active_delivery_index c ON c.application_id=d.application_id
+               WHERE d.view='placement_only' AND (?='' OR d.presentation_ref=?)
+                 AND c.source='selected' AND c.relation='component' AND c.component_ref=? LIMIT 1""",
+            (webspace_id, webspace_id, component_ref),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        scope = (
+            """ AND EXISTS(SELECT 1 FROM application_selected_placement_index p
+                            WHERE p.application_id=s.application_id AND p.webspace_id=?)"""
+            if webspace_id else ""
+        )
+        scope_args = (webspace_id,) if webspace_id else ()
+        from .registry_catalog import selected_edition_from_row, selected_placement_from_row
+        edition_columns = "s.application_id,s.release_digest,e.edition_revision,e.payload_json AS edition_json"
+        edition_join = " LEFT JOIN application_selected_edition_index e ON e.application_id=s.application_id"
+        unresolved = con.execute(
+            "SELECT " + edition_columns + " FROM application_selected_release_index s"
+            + edition_join + " WHERE s.entrypoint_status='unresolved'" +
+            scope + ("" if trial_only else " LIMIT 1"), scope_args,
+        ).fetchall()
+        if any(
+            not trial_only or selected_edition_from_row(row).runtime_root_ref != "workspace"
+            for row in unresolved
+        ):
+            raise NavigationProjectionUnavailable("selected_release_unresolved")
+        placement_columns = """,p.webspace_id AS placement_webspace_id,
+            p.revision AS placement_revision,p.payload_json AS placement_json"""
+        # Scoped discovery joins the exact room row. Do not fetch or
+        # decode an application-wide placement array on this path.
+        placement_join = (
+            " JOIN application_selected_placement_index p ON p.application_id=s.application_id AND p.webspace_id=?"
+            if webspace_id else ""
+        )
+        rows = con.execute(
+            "SELECT " + edition_columns + (placement_columns if webspace_id else "")
+            + """ FROM application_active_delivery_index c
+               JOIN application_selected_release_index s ON s.application_id=c.application_id"""
+            + edition_join + placement_join + """
+               WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?""" +
+            " ORDER BY s.application_id",
+            (*scope_args, component_ref),
+        ).fetchall()
+        editions = []
+        placement_values = []
+        for row in rows:
+            edition = selected_edition_from_row(row)
+            if trial_only and edition.runtime_root_ref == "workspace":
+                continue
+            editions.append(edition)
+            if webspace_id:
+                placement_values.append(selected_placement_from_row(row, edition))
+        if include_placements and not webspace_id and editions:
+            # A caller explicitly requesting all actual placements
+            # hydrates one header per logical owner and one payload
+            # per room in this same cut. Logical-only reads never
+            # open the placement relation.
+            by_id = {edition.application_id: edition for edition in editions}
+            for row in con.execute(
+                "SELECT p.application_id" + placement_columns + """
+                   FROM application_active_delivery_index c
+                   JOIN application_selected_release_index s ON s.application_id=c.application_id
+                   JOIN application_selected_placement_index p ON p.application_id=s.application_id
+                   WHERE c.source='selected' AND c.relation='component' AND c.component_ref=?
+                   ORDER BY p.application_id,p.webspace_id""", (component_ref,),
+            ):
+                edition = by_id.get(row["application_id"])
+                if edition is not None:  # trial_only may exclude a Workspace edition
+                    placement_values.append(selected_placement_from_row(row, edition))
+        selections = tuple(placement_values)
+        installations: tuple[InstallationCandidate, ...] = ()
+        if not editions and installed_compatibility and not trial_only:
+            if con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE view='installed_component' AND presentation_ref=? LIMIT 1""",
+                (component_ref,),
+            ).fetchone():
+                raise NavigationProjectionUnavailable("addressed_projection_pending")
+            installations = tuple(InstallationCandidate(
+                row["application_id"], row["release_digest"], row["revision"],
+            ) for row in con.execute(
+                """SELECT i.application_id,i.release_digest,i.revision
+                   FROM application_component_index c
+                   JOIN application_installation_index i ON i.application_id=c.application_id
+                   WHERE c.source_kind=? AND c.component_ref=? AND i.status='active'
+                   ORDER BY i.application_id""",
+                (APPLICATION_STORE_SOURCE_KIND, component_ref),
+            ))
+        runtime_ids = None
+        if include_runtime_entrypoints:
+            # Open consults the existing global channel only when
+            # there is no explicit placement in this room. Discover
+            # both relevant relations in the same transaction.
+            runtime_ids = () if editions else self._runtime_entrypoint_ids(con, component_ref)
+        return ComponentCandidates(
+            selections, installations, generation, state["epoch_id"],
+            runtime_ids, tuple(editions), component_ref, webspace_id,
+            installed_compatibility, trial_only, include_placements,
+        )
 
     @observe_read("application_registry.lookup")
     def lookup(self, presentation_ref: str, *, runtime: bool) -> tuple[str, ...] | None:
@@ -1445,7 +2521,10 @@ class ApplicationNavigationProjection:
             """SELECT 1 FROM application_entrypoint_index e
                JOIN application_navigation_intent i ON i.application_id=e.application_id
                WHERE e.source_kind=? AND e.presentation_ref=?
-                 AND (i.fact IN ('definition','selection') OR i.fact LIKE 'release:%') LIMIT 1""",
+                 AND (i.fact='definition' OR i.fact LIKE 'release:%'
+                   OR (i.fact='selection' AND NOT EXISTS (
+                       SELECT 1 FROM application_navigation_dirty_ref d WHERE d.application_id=i.application_id
+                         AND d.fact=i.fact AND d.view='placement_only'))) LIMIT 1""",
             (APPLICATION_STORE_SOURCE_KIND, presentation_ref),
         ).fetchone():
             raise NavigationProjectionUnavailable("addressed_projection_pending")
@@ -1469,7 +2548,8 @@ class ApplicationNavigationProjection:
             raise NavigationProjectionUnavailable("selected_release_unresolved")
         return tuple(row["application_id"] for row in rows)
 
-    def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+    def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False,
+                only_if_unprepared: bool = False, owner_lock_timeout_s: float = 30.0) -> dict[str, Any]:
         """Explicit current-source reconciliation, never invoked by lookup.
 
         File owners are frozen by the existing mutation lock. Channel writes
@@ -1482,57 +2562,143 @@ class ApplicationNavigationProjection:
             if cancelled():
                 raise NavigationProjectionUnavailable("rebuild_cancelled")
 
-        with mutation_lock(store.lock_path, timeout_s=30.0):
+        phases_ms: dict[str, float] = {}
+
+        def finish_phase(name: str, started: float) -> float:
+            now = time.perf_counter()
+            phases_ms[name] = round((now - started) * 1000, 3)
+            return now
+
+        phase = time.perf_counter()
+        with mutation_lock(store.lock_path, timeout_s=owner_lock_timeout_s):
+            phase = finish_phase("owner_lock_wait", phase)
             check_cancelled()
             with self._write() as con:
-                if self._state(con)["ready"] == 1:
+                state = self._state(con)
+                if state["ready"] == 1:
+                    if only_if_unprepared and state["profile_version"] == NAVIGATION_PROFILE_VERSION:
+                        return {"status": "ready", "generation": int(state["generation"]), "reused": True}
                     con.execute(
                         "UPDATE application_navigation_state SET ready=-1,generation=generation+1 WHERE singleton=1"
                     )
                 generation = int(self._state(con)["generation"])
+                witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY) if only_if_unprepared else None
                 pending_releases = [
                     (row["application_id"], row["fact"].removeprefix("release:"))
                     for row in con.execute(
                         "SELECT application_id,fact FROM application_navigation_intent WHERE fact LIKE 'release:%'"
                     )
                 ]
-            definitions = tuple(store.list_applications())
-            installations = tuple(store.list_installations())
-            grants = tuple(store.list_application_access_grants())
+                pending_records = {
+                    (row["application_id"], row["fact"])
+                    for row in con.execute("""SELECT application_id,fact FROM application_navigation_intent
+                                             WHERE fact IN ('definition','installation')""")
+                }
+                reconcile_catalog = (
+                    isinstance(witness, dict) and witness.get("epoch_id") == state["epoch_id"]
+                    and witness.get("generation") == generation
+                    and not con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone()
+                )
+                reusable = (
+                    reconcile_catalog and bool(witness.get("source_digest"))
+                    and isinstance(witness.get("release_refs"), list)
+                    and all(isinstance(ref, list) and len(ref) == 2 and all(isinstance(value, str) for value in ref)
+                            for ref in witness["release_refs"])
+                )
+            phase = finish_phase("initial_projection_cut", phase)
+            if reusable:
+                source_matches = store.navigation_source_digest(witness["release_refs"]) == witness["source_digest"]
+                phase = finish_phase("source_witness_verification", phase)
+                if source_matches:
+                    check_cancelled()
+                    with self._write() as con:
+                        finish_phase("projection_write_wait", phase)
+                        if int(self._state(con)["generation"]) != generation:
+                            raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
+                        self._publish_navigation_generation(
+                            con, source_digest=witness["source_digest"], release_refs=witness["release_refs"],
+                            preparation={"mode": "source_witness_reused", "catalog_headers_written": 0,
+                                         "phases_ms": phases_ms},
+                        )
+                    return {"status": "ready", "generation": generation + 1, "reused": True}
+            native_sources_started = phase
+            definitions, definition_digests = store.read_navigation_definitions()
+            phase = finish_phase("definition_reads", phase)
+            installations, grants, owner_record_digests = store.read_navigation_installations_and_grants()
+            installation_by_id = {item.application_id: item for item in installations}
+            pending_installation_digests = {}
+            for app_id, fact in pending_records:
+                if fact != "installation" or app_id not in installation_by_id:
+                    continue
+                validation = self.current_record_validation_source(app_id, ApplicationRecordFact.INSTALLATION)
+                source, observed = store.observe_current_record(app_id, ApplicationRecordFact.INSTALLATION, validation)
+                if observed != installation_by_id[app_id]:
+                    raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
+                pending_installation_digests[app_id] = source["content_digest"]
+            phase = finish_phase("installation_and_grant_reads", phase)
             channel_sets = store.list_channel_sets()
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
-            grouped: dict[str, list[RuntimeSelection]] = {}
-            for selection in store.list_runtime_selections():
-                if selection.application_id not in by_id:
-                    raise NavigationProjectionUnavailable("selection_definition_missing")
-                grouped.setdefault(selection.application_id, []).append(selection)
+            try:
+                pending_runtime_fences: set[str] = set()
+                snapshots, _ = store.runtime_channel_catalog_snapshot(
+                    include_pending=False, pending_application_ids=pending_runtime_fences,
+                )
+            except RuntimeChannelConflict as exc:
+                raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
+            phase = finish_phase("channel_reads", phase)
+            grouped = {snapshot.application_id: snapshot for snapshot in snapshots}
             descriptors: dict[tuple[str, str], dict[str, Any] | None] = {}
-            for app_id, selections in grouped.items():
-                if len({(item.source, item.release_digest, item.runtime_root_ref) for item in selections}) != 1:
-                    raise NavigationProjectionUnavailable("conflicting_legacy_selections")
-                pending_releases.append((app_id, selections[0].release_digest))
+            pending_release_refs = set(pending_releases)
+            pending_release_values = {}
+            selected = {app_id: snapshot.selected_edition for app_id, snapshot in grouped.items()
+                        if snapshot.selected_edition is not None}
+            for app_id, edition in selected.items():
+                if app_id not in by_id:
+                    raise NavigationProjectionUnavailable("selection_definition_missing")
+                pending_releases.append((app_id, edition.release_digest))
             pending_releases.extend((item.application_id, item.installed_release_digest)
                                     for item in installations if item.status != "removed")
             pending_releases.extend(
                 (app_id, release_digest) for app_id, channel_set in channel_sets.items()
                 for release_digest in (channel_set.get("channels") or {}).values() if release_digest
             )
-            for app_id, release_digest in sorted(set(pending_releases)):
-                check_cancelled()
-                if (not release_digest.startswith("sha256:") or len(release_digest) != 71
-                        or any(char not in "0123456789abcdef" for char in release_digest[7:])):
-                    raise NavigationProjectionUnavailable("invalid_release_identity")
-                # Rebuild verifies the authoritative release, rather than
-                # trusting an immutable row from an unsealed earlier epoch.
-                try:
-                    release = store.get_release(app_id, release_digest)
-                except FileNotFoundError:
+            release_refs = sorted(set(pending_releases))
+            release_record_digests = {}
+            reconciled_interfaces = set()
+            with (self._read() if reconcile_catalog and release_refs else nullcontext()) as prepared:
+                for app_id, release_digest in release_refs:
+                    check_cancelled()
+                    address = (app_id, release_digest)
+                    if (not release_digest.startswith("sha256:") or len(release_digest) != 71
+                            or any(char not in "0123456789abcdef" for char in release_digest[7:])):
+                        raise NavigationProjectionUnavailable("invalid_release_identity")
                     descriptor = None
-                else:
-                    descriptor = prepare_release_interface(release)
-                descriptors[(app_id, release_digest)] = descriptor
+                    try:
+                        release, record_digest = store._verified_release_record(app_id, release_digest)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        release_record_digests[address] = record_digest
+                        if prepared is not None:
+                            descriptor = self._reconciled_release_interface(prepared, release, record_digest)
+                        if descriptor is not None:
+                            reconciled_interfaces.add(address)
+                        else:
+                            descriptor = prepare_release_interface(release)
+                        if address in pending_release_refs:
+                            store._require_release_owner(release)
+                            pending_release_values[address] = release
+                    descriptors[address] = descriptor
+            phase = finish_phase("release_and_interface_reads", phase)
+            source_digest = store.navigation_source_digest(
+                release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
+                release_record_digests=release_record_digests,
+            )
+            phase = finish_phase("source_digest_verification", phase)
+            phases_ms["native_sources"] = round((phase - native_sources_started) * 1000, 3)
             with self._write() as con:
+                phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:
                     raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
@@ -1542,6 +2708,7 @@ class ApplicationNavigationProjection:
                 )
                 con.execute("DELETE FROM application_selected_entrypoint_index")
                 con.execute("DELETE FROM application_selected_release_index")
+                con.execute("DELETE FROM application_selected_edition_index")
                 con.execute("DELETE FROM application_active_delivery_index")
                 con.execute("DELETE FROM application_selected_placement_index")
                 con.execute("DELETE FROM application_installation_index")
@@ -1550,10 +2717,16 @@ class ApplicationNavigationProjection:
                     "DELETE FROM application_component_index WHERE source_kind=?",
                     (APPLICATION_STORE_SOURCE_KIND,),
                 )
-                from .registry_catalog import clear_catalog_headers, write_catalog_header
+                from .registry_catalog import (
+                    clear_catalog_headers, index_catalog_search, prune_catalog_headers, write_catalog_header,
+                )
 
-                clear_catalog_headers(self.registry, con)
+                if reconcile_catalog:
+                    prune_catalog_headers(self.registry, con, by_id.keys())
+                else:
+                    clear_catalog_headers(self.registry, con)
                 for (app_id, release_digest), descriptor in descriptors.items():
+                    address = (app_id, release_digest)
                     if descriptor is None:
                         # A before-effect crash or a missing exact release
                         # cannot inherit a stale prepared descriptor.
@@ -1562,58 +2735,110 @@ class ApplicationNavigationProjection:
                                WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                             (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                         )
-                    else:
+                        if address in pending_release_refs:
+                            validation = self.release_validation_source(*address)
+                            validation.record(self.registry, con, status="missing")
+                    elif address in pending_release_values:
+                        self._apply_release(con, descriptor, pending_release_values[address], release_record_digests[address])
+                    elif address not in reconciled_interfaces:
                         self._put_interface(con, descriptor)
                 for application in definitions:
                     check_cancelled()
-                    self._apply_definition(con, application.application_id, application, update_catalog=False)
+                    app_id = application.application_id
+                    digest = None
+                    if (app_id, "definition") in pending_records:
+                        validation = self.current_record_validation_source(app_id, ApplicationRecordFact.DEFINITION)
+                        digest = "sha256:" + definition_digests[validation.path]
+                    self._apply_definition(con, app_id, application, update_catalog=False, source_bytes_digest=digest)
                 for installation in installations:
                     check_cancelled()
-                    self._apply_installation(con, installation, update_catalog=False)
+                    self._apply_installation(con, installation, update_catalog=False,
+                                             source_bytes_digest=pending_installation_digests.get(installation.application_id))
+                for app_id, fact in pending_records:
+                    current_ids = by_id if fact == "definition" else installation_by_id
+                    if app_id not in current_ids:
+                        validation = self.current_record_validation_source(app_id, ApplicationRecordFact(fact))
+                        validation.record(self.registry, con, status="missing")
                 for grant in grants:
                     check_cancelled()
                     apply_grant_reference(con, grant)
-                for app_id, selections in grouped.items():
+                for snapshot in snapshots:
                     check_cancelled()
-                    self._apply_selection(con, app_id, selections, None, update_catalog=False)
-                installation_by_id = {item.application_id: item for item in installations}
+                    self._apply_selection(con, snapshot, None, update_catalog=False,
+                                          transition_pending=snapshot.application_id in pending_runtime_fences)
+                catalog_writes = 0
                 for application in definitions:
                     check_cancelled()
                     app_id = application.application_id
                     installation_value = installation_by_id.get(app_id)
-                    write_catalog_header(
+                    snapshot = grouped.get(app_id)
+                    if write_catalog_header(
                         self.registry, con, application.to_dict(),
                         installation=installation_value.to_dict() if installation_value else None,
-                        selections=[item.to_dict() for item in grouped.get(app_id, ())],
+                        selections=[item.to_dict() for item in snapshot.placements] if snapshot else (),
+                        selected_edition=(snapshot.selected_edition.to_dict()
+                                          if snapshot and snapshot.selected_edition else None),
+                        edition_revision=snapshot.edition_revision if snapshot else 0,
+                        placements_revision=snapshot.placements_revision if snapshot else 0,
                         channels=(channel_sets.get(app_id) or {}).get("channels"),
-                    )
+                        catalog_cleared=not reconcile_catalog,
+                    ):
+                        catalog_writes += 1
                 check_cancelled()
+                if not reconcile_catalog:
+                    index_catalog_search(self.registry, con)
+                    check_cancelled()
                 # Every definition and selection witness has now been read
                 # under its authority barrier, including every pending
                 # release's exact immutable witness (not its history).
-                con.execute("DELETE FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'")
-                from .registry_changes import reset_change_epoch
-
-                reset_change_epoch(con)
-                con.execute(
-                    """UPDATE application_navigation_state
-                       SET profile_version=?,ready=1,generation=generation+1,
-                           desktop_generation=desktop_generation+1,access_generation=access_generation+1,
-                           epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
-                    (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
+                con.execute("""DELETE FROM application_navigation_intent
+                    WHERE fact NOT LIKE 'operation:%' AND fact NOT LIKE 'authoring:%'
+                    AND fact NOT LIKE 'distribution:%'""")
+                finish_phase("projection_materialization", phase)
+                self._publish_navigation_generation(
+                    con, source_digest=source_digest, release_refs=release_refs,
+                    preparation={"mode": "reconciled_catalog" if reconcile_catalog else "full_rebuild",
+                                 "definitions_checked": len(definitions), "catalog_headers_written": catalog_writes,
+                                 "reused_release_interfaces": len(reconciled_interfaces),
+                                 "phases_ms": phases_ms},
                 )
-                cut = int(self._state(con)["generation"])
             return {
-                "status": "ready", "generation": cut, "definitions": len(definitions),
-                "selected_applications": len(grouped),
+                "status": "ready", "generation": generation + 1, "definitions": len(definitions),
+                "selected_applications": len(selected),
+                "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
                 "access_grants": len(grants),
+                "catalog_headers_written": catalog_writes,
+                "reused_release_interfaces": len(reconciled_interfaces),
                 "prepared_selected_releases": sum(
-                    descriptors[(app_id, selections[0].release_digest)] is not None
-                    for app_id, selections in grouped.items()
+                    descriptors[(app_id, edition.release_digest)] is not None
+                    for app_id, edition in selected.items()
                 ),
                 "prepared_referenced_releases": sum(value is not None for value in descriptors.values()),
             }
+
+    def _publish_navigation_generation(self, con: sqlite3.Connection, *, source_digest: str | None,
+                                       release_refs: Sequence[tuple[str, str]], preparation: Mapping[str, Any]) -> None:
+        from .registry_changes import reset_change_epoch
+
+        reset_change_epoch(con)
+        con.execute(
+            """UPDATE application_navigation_state
+               SET profile_version=?,ready=1,generation=generation+1,
+                   desktop_generation=desktop_generation+1,access_generation=access_generation+1,
+                   epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
+            (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
+        )
+        state = self._state(con)
+        self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, {
+            "epoch_id": state["epoch_id"], "generation": state["generation"],
+            "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION,
+            "source_digest": source_digest, "release_refs": release_refs,
+        } if source_digest is not None else None)
+        self.registry._set_meta(con, _NAVIGATION_PREPARATION_META_KEY, {
+            **preparation, "schema": "adaos.application.navigation_preparation.v1",
+            "epoch_id": state["epoch_id"], "generation": state["generation"], "prepared_at": utc_now(),
+        })
 
     def recover_pending(self, store, *, limit: int = 16, older_than_seconds: float = 2.0,
                         cancelled: Callable[[], bool] = lambda: False) -> dict[str, int]:
@@ -1642,26 +2867,49 @@ class ApplicationNavigationProjection:
             examined += 1
             finished = False
             try:
-                with mutation_lock(store.lock_path, timeout_s=0.25):
+                family = owner_operation_family(intent.fact)
+                # Authoring writes append progress through the Application
+                # owner. Never invert its owner -> Application lock order.
+                native_owner = owner_for_family(store.state_dir, family) if family else None
+                lock_path = native_owner.lock_path if native_owner is not None else store.lock_path
+                with mutation_lock(lock_path, timeout_s=0.25):
                     if cancelled():
                         break
                     app_id = intent.application_id
-                    if intent.fact == "definition":
+                    if native_owner is not None:
+                        operation_id = intent.fact.split(":", 1)[1]
                         try:
-                            definition = store.get_application(app_id)
+                            operation = native_owner.get(operation_id)
                         except FileNotFoundError:
-                            definition = None
+                            operation = None
                         def apply(con):
-                            self._apply_definition(con, app_id, definition)
-                    elif intent.fact == "installation":
-                        try:
-                            installation = store.get_installation(app_id)
-                        except FileNotFoundError:
-                            installation = None
-                        descriptor = self.prepare_release_reference(app_id, installation.installed_release_digest) if (
-                            installation is not None and installation.status != "removed") else None
+                            if operation is None:
+                                existing = con.execute("""SELECT 1 FROM application_owner_operation_index
+                                    WHERE family=? AND operation_id=?""", (family, operation_id)).fetchone()
+                                if existing is not None:
+                                    raise NavigationProjectionUnavailable("owner_operation_source_missing")
+                            else:
+                                summary = owner_operation_summary(family, operation)
+                                if summary["application_id"] != app_id:
+                                    raise NavigationProjectionUnavailable("owner_operation_identity_mismatch")
+                                apply_owner_operation(con, family, summary)
+                    elif intent.fact in ("definition", "installation"):
+                        fact = ApplicationRecordFact(intent.fact)
+                        validation = self.current_record_validation_source(app_id, fact)
+                        source, value = store.observe_current_record(app_id, fact, validation)
+                        source_status = source["status"]
+                        digest = source.get("content_digest")
+                        if source_status == "invalid":
+                            self.record_rejected_source(validation, digest)
+                        if source_status in ("invalid", "unavailable"):
+                            raise NavigationProjectionUnavailable(source["reason"])
+                        descriptor = self.prepare_release_reference(app_id, value.installed_release_digest) if (
+                            isinstance(value, ApplicationInstallation) and value.status != "removed") else None
+
                         def apply(con):
-                            if installation is None:
+                            if fact == ApplicationRecordFact.DEFINITION:
+                                self._apply_definition(con, app_id, value, source_bytes_digest=digest)
+                            elif value is None:
                                 con.execute("DELETE FROM application_installation_index WHERE application_id=?", (app_id,))
                                 con.execute(
                                     "DELETE FROM application_component_index WHERE source_kind=? AND application_id=?",
@@ -1673,28 +2921,35 @@ class ApplicationNavigationProjection:
                             else:
                                 if descriptor is not None:
                                     self._put_interface(con, descriptor)
-                                self._apply_installation(con, installation)
+                                self._apply_installation(con, value, source_bytes_digest=digest)
+                            if source_status == "missing":
+                                previous = validation.read(con)
+                                if previous is None or previous["validation_status"] != "removed":
+                                    validation.record(self.registry, con, status="missing")
                     elif intent.fact == "selection":
                         # For a channel, its exclusive commit has settled
                         # before this read. The legacy lookup is a bounded
                         # recovery-only compatibility path.
-                        selections = store.list_application_runtime_selections(app_id, authority_only=True)
+                        observed = store.observe_application_runtime_channel(app_id, authority_only=True)
+                        snapshot = observed.snapshot
+                        edition = snapshot.selected_edition
                         descriptor = None
-                        if selections:
+                        if edition is not None:
                             try:
-                                release = store.get_release(app_id, selections[0].release_digest)
+                                release = store.get_release(app_id, edition.release_digest)
                             except FileNotFoundError:
                                 pass
                             else:
                                 descriptor = prepare_release_interface(release)
                         def apply(con):
-                            if selections and descriptor is None:
+                            if edition is not None and descriptor is None:
                                 con.execute(
                                     """DELETE FROM application_release_interface
                                        WHERE application_id=? AND release_digest=? AND compiler_version=?""",
-                                    (app_id, selections[0].release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
+                                    (app_id, edition.release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                                 )
-                            self._apply_selection(con, app_id, selections, descriptor)
+                            self._apply_selection(con, snapshot, descriptor,
+                                                  transition_pending=observed.transition_pending)
                     elif intent.fact == "channels":
                         from .registry_catalog import update_catalog_fact
                         try:
@@ -1749,21 +3004,24 @@ class ApplicationNavigationProjection:
                                 or any(char not in "0123456789abcdef" for char in release_digest[7:])):
                             raise NavigationProjectionUnavailable("invalid_release_identity")
                         try:
-                            release = store.get_release(app_id, release_digest)
+                            release, source_digest = store._verified_release_record(app_id, release_digest)
                         except FileNotFoundError:
-                            descriptor = None
-                        else:
-                            descriptor = prepare_release_interface(release)
-                        def apply(con):
-                            if descriptor is None:
+                            def apply(con):
                                 con.execute(
                                     """DELETE FROM application_release_interface
                                        WHERE application_id=? AND release_digest=? AND compiler_version=?""",
                                     (app_id, release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
                                 )
-                            else:
-                                self._put_interface(con, descriptor)
-                            self._refresh_referenced_delivery(con, app_id, release_digest, descriptor)
+                                address = (APPLICATION_STORE_SOURCE_KIND, app_id, release_digest)
+                                con.execute("""DELETE FROM application_permission_profile_index
+                                               WHERE source_kind=? AND application_id=? AND release_key=?""", address)
+                                con.execute("""DELETE FROM application_role_index
+                                               WHERE source_kind=? AND application_id=? AND release_key=?""", address)
+                                self._refresh_referenced_delivery(con, app_id, release_digest, None)
+                        else:
+                            descriptor = prepare_release_interface(release)
+                            def apply(con):
+                                self._apply_release(con, descriptor, release, source_digest)
                     else:
                         continue
                     if not cancelled() and self._finish(intent, apply):
@@ -1796,11 +3054,14 @@ class ApplicationNavigationProjection:
             if state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
                 return "unprepared"
             if con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%' LIMIT 1"
+                """SELECT 1 FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'
+                   AND fact NOT LIKE 'authoring:%' AND fact NOT LIKE 'distribution:%' LIMIT 1"""
             ).fetchone():
                 return "pending"
             if state["operations_ready"] != 1:
                 return "operations_unprepared"
+            if any(not owner_operation_ready(con, family) for family in OWNER_OPERATION_FAMILIES):
+                return "owner_operations_unprepared"
             if con.execute("SELECT 1 FROM application_navigation_intent LIMIT 1").fetchone():
                 return "pending"
             return "ready"
@@ -1839,6 +3100,62 @@ class ApplicationNavigationProjection:
                 )
             return {"status": "ready", "operations_examined": examined, "latest_operations": len(latest)}
 
+    def unprepared_owner_operation_families(self) -> tuple[str, ...]:
+        with self._read() as con:
+            if con is None or self._state(con)["profile_version"] != NAVIGATION_PROFILE_VERSION:
+                return OWNER_OPERATION_FAMILIES
+            return tuple(family for family in OWNER_OPERATION_FAMILIES if not owner_operation_ready(con, family))
+
+    def rebuild_owner_operations(self, store, family: str, *,
+                                 cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+        """Explicit preparation under the native owner barrier, not a read miss."""
+        owner = owner_for_family(store.state_dir, family)
+        started = time.perf_counter()
+        with mutation_lock(owner.lock_path, timeout_s=30.0):
+            locked = time.perf_counter()
+
+            def check_cancelled():
+                if cancelled():
+                    raise NavigationProjectionUnavailable("rebuild_cancelled")
+            check_cancelled()
+            # An explicit repair of a formerly prepared family fences its
+            # reads until the replacement is committed. Other cuts stay ready.
+            with self._write() as con:
+                con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
+                advance_owner_operation(con, family)
+            records = []
+            source_started = time.perf_counter()
+            with closing(owner.authoritative_operation_summaries()) as summaries:
+                for summary in summaries:
+                    check_cancelled()
+                    records.append(summary)
+            source_finished = time.perf_counter()
+            with self._write() as con:
+                projection_started = time.perf_counter()
+                check_cancelled()
+                con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
+                for summary in records:
+                    check_cancelled()
+                    apply_owner_operation(con, family, summary)
+                con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
+                con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
+                advance_owner_operation(con, family)
+                projection_finished = time.perf_counter()
+                preparation = {
+                    "schema": "adaos.application.registry_owner_operation_preparation.v1",
+                    "epoch_id": self._state(con)["epoch_id"], "prepared_at": utc_now(),
+                    "operations_examined": len(records),
+                    "phases_ms": {
+                        "owner_lock_wait": round((locked - started) * 1000, 3),
+                        "projection_fence": round((source_started - locked) * 1000, 3),
+                        "native_source": round((source_finished - source_started) * 1000, 3),
+                        "projection_acquire": round((projection_started - source_finished) * 1000, 3),
+                        "projection_rows": round((projection_finished - projection_started) * 1000, 3),
+                    },
+                }
+                self.registry._set_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family, preparation)
+            return {"status": "ready", "operations_examined": len(records)}
+
     def invalidate_for_repair(self) -> bool:
         """Fence current reads while an explicit legacy repair rewrites rows."""
         with self._write() as con:
@@ -1869,26 +3186,44 @@ class ApplicationNavigationProjection:
                           count(*) AS count,min(started_at) AS oldest
                    FROM application_navigation_intent GROUP BY family ORDER BY family"""
             ).fetchall()
+            owner_operations = {}
+            for row in con.execute("""SELECT s.family,s.ready,s.generation,
+                (SELECT count(*) FROM application_owner_operation_index o
+                 WHERE o.family=s.family) AS current_records
+                FROM application_owner_operation_state s ORDER BY s.family"""):
+                family = row["family"]
+                summary: dict[str, Any] = {"ready": row["ready"] == 1, "generation": row["generation"],
+                                           "current_records": row["current_records"]}
+                preparation = self.registry._get_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family)
+                if isinstance(preparation, dict) and preparation.get("epoch_id") == state["epoch_id"]:
+                    summary["last_preparation"] = preparation
+                owner_operations[family] = summary
             return {
                 "status": {1: "ready", 0: "unprepared"}.get(state["ready"], "rebuilding"),
                 "profile_version": state["profile_version"],
                 "generation": state["generation"],
                 "epoch_id": state["epoch_id"],
+                "last_preparation": self.registry._get_meta(con, _NAVIGATION_PREPARATION_META_KEY),
                 "pending_intents": sum(row["count"] for row in pending),
                 "pending_by_family": {row["family"]: row["count"] for row in pending},
                 "oldest_pending_at": min((row["oldest"] for row in pending), default=None),
                 "prepared_release_interfaces": con.execute("SELECT count(*) FROM application_release_interface").fetchone()[0],
                 "selected_entrypoint_edges": con.execute("SELECT count(*) FROM application_selected_entrypoint_index").fetchone()[0],
+                "pending_runtime_fences": con.execute(
+                    "SELECT count(*) FROM application_selected_edition_index WHERE transition_pending=1"
+                ).fetchone()[0],
                 "active_delivery_edges": con.execute("SELECT count(*) FROM application_active_delivery_index").fetchone()[0],
                 "operations_ready": bool(state["operations_ready"]),
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
                 "current_operation_records": con.execute("SELECT count(*) FROM application_operation_index").fetchone()[0],
                 "operation_generation": state["operation_generation"],
+                "owner_operations": owner_operations,
                 "access_generation": state["access_generation"],
                 "access_grant_references": con.execute("SELECT count(*) FROM application_access_grant_ref").fetchone()[0],
                 "desktop_generation": state["desktop_generation"],
                 "desktop_dev_generation": state["desktop_dev_generation"],
                 "change_epoch_id": state["change_epoch_id"],
                 "change_sequence": state["change_sequence"],
+                "card_change_sequence": state["card_change_sequence"],
                 "process_lookup_counts": counts,
             }

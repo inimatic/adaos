@@ -18,15 +18,16 @@ import json
 import re
 import sqlite3
 
-from adaos.domain.application import RuntimeSelection
+from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
 from adaos.domain.relational_storage import RelationalMigration
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from .configuration import ApplicationConfigurationStore, ConfigurationConflict, _digest
 from .blob_data_transition import BlobDataTransition
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
-from .runtime_transition import ApplicationRuntimeTransition, TransitionStep
-from .sqlite_data_transition import SQLiteDataTransition
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, decode_runtime_target, same_runtime_selections
+from .runtime_transition import ApplicationRuntimeTransition, TransitionStep, reviewed_source_channel
+from .sqlite_data_transition import SQLiteDataTransition, _MAX_MIGRATION_GROWTH_BYTES
 from .recovery_storage import ApplicationRecoveryStorage, recovery_access
+from .recovery_budget import reserve_recovery, tree_bytes
 
 
 class StableDataDiverged(RuntimeChannelConflict):
@@ -134,14 +135,15 @@ class _SkillMemoryTransition:
             if destination.exists():
                 raise ValueError("Unrecognized skill-memory staging file requires explicit recovery")
             payload, digest = _bounded_json_bytes(source)
-            atomic_write_bytes(destination, payload)
             receipt = {
                 "ok": True,
                 "identity": identity,
                 "digest": digest,
                 "bytes": len(payload),
             }
-            atomic_write_json(receipt_path, receipt)
+            with reserve_recovery(ApplicationRecoveryStorage(self.root), destination, len(payload) + 65536):
+                atomic_write_bytes(destination, payload)
+                atomic_write_json(receipt_path, receipt)
             return receipt
 
     @recovery_access
@@ -218,14 +220,15 @@ class _StateFileTransition:
             if destination.exists():
                 raise ValueError("Unrecognized state-file staging data requires explicit recovery")
             payload, digest = _bounded_state_file_bytes(source, contract)
-            atomic_write_bytes(destination, payload)
             receipt = {
                 "ok": True,
                 "identity": identity,
                 "digest": digest,
                 "bytes": len(payload),
             }
-            atomic_write_json(receipt_path, receipt)
+            with reserve_recovery(ApplicationRecoveryStorage(self.root), destination, len(payload) + 65536):
+                atomic_write_bytes(destination, payload)
+                atomic_write_json(receipt_path, receipt)
             return receipt
 
     @recovery_access
@@ -259,6 +262,13 @@ def automation_data_contract() -> dict[str, Any]:
             "example": {"capabilities": ["storage.relational", "configuration.read", "configuration.write"]},
         },
         "declaration": {"schema": "adaos.skill.data_lifecycle.v1", "execution": "native_tools", "databases": [], "state_files": [], "coordination_files": [], "operational_evidence_files": [], "reconstructible_directories": []},
+        "background_owner_cutover": {
+            "lifecycle": {"drain": "drain", "rehydrate": "rehydrate"},
+            "declaration": "For a local background data owner, declare the native_tools data lifecycle with its databases list and reference both declared tools from skill.yaml lifecycle.",
+            "drain": "Stop accepting work that writes owner data and reach a persisted safe point before acknowledging the cutover.",
+            "rehydrate": "Open the selected owner's persisted data and reconcile eligible work after activation.",
+            "acceptance": "Prove the declared hooks on both sides of a real data cutover. Qualify interrupted execution and Core restart separately.",
+        },
         "database_fields": {"path": "relative SQLite filename under this skill's SDK data root",
             "migrations": "full ordered list of {version: positive integer, name: string, statements: SQL string[]}"},
         "state_file_fields": {
@@ -296,7 +306,7 @@ def automation_data_contract() -> dict[str, Any]:
             "Core snapshots accepted Stable and runs the pinned chain for each new Beta; Stable acceptance adopts Beta writes. Do not implement channel copying/resetting in handlers.",
             "Use adaos.sdk.data.configuration for declared non-secret settings; DEV is isolated and lifecycle inherits/adopts real settings. Secrets are separate scoped bindings.",
             "For new secret slots declare configuration.credentials.<name>.purpose and secrets.read/write, then use sdk.data.secrets. Values stay in the node vault; this adapter currently admits only the verified local owner, not delegated/background callers.",
-            "Local storage.blob attachments use the verified Core content-addressed adapter. Background services, shared mutable stores, remote blob providers and credential files require qualified adapters; report a platform gap instead of claiming migration support.",
+            "Local storage.blob attachments use the verified Core content-addressed adapter. For a local background owner use background_owner_cutover. Shared mutable stores, remote blob providers and credential files require provider-specific adapters.",
             "Use legacy_adoption: core_managed_only only for an explicit pre-lifecycle bridge whose old bucket contains Core skill memory and Core quarantine evidence, and whose target declares the skill_memory adapter. Any other file fails closed."
         ],
     }
@@ -714,7 +724,11 @@ def require_native_tools(manifest: Mapping[str, Any]) -> None:
         and rehydrate_tool in _declared_tool_names(manifest)
     )
     if not native_lifecycle:
-        raise ValueError("Background/lifecycle execution requires a verified owner drain adapter before data cutover")
+        raise ValueError(
+            "Background data cutover requires a verified owner drain. "
+            "Set data_lifecycle.execution=native_tools with a databases list. "
+            "Declare the drain and rehydrate tools and reference them in lifecycle."
+        )
 
     # Validate the complete store declaration before a lifecycle receipt can
     # authorize any data movement. Runtime inventory later proves that no
@@ -1072,40 +1086,102 @@ class LocalApplicationDataLifecycle:
             atomic_write_json(marker, intent)
         self.skill_memory.install(staged, target, staged_digest=digest)
 
-    def _run(self, mode: str, webspace_id: str, steps, *, allow_beta_data_reset=False):
+    def _recovery_growth(self, mode: str) -> int:
+        def size(path):
+            try:
+                return path.stat().st_size
+            except FileNotFoundError:
+                return 0
+
+        estimate = 256 * 1024
+        for component in self.components:
+            roots = (component.stable_root, component.beta_source_root if mode == "beta" else component.beta_root)
+            databases = self._databases(component)
+            if mode == "beta":
+                estimate += sum(_MAX_MIGRATION_GROWTH_BYTES for migrations in databases.values() if migrations)
+            for root in filter(None, roots):
+                for name in databases:
+                    database = root / name
+                    estimate += 2 * (size(database) + size(database.with_name(database.name + "-wal"))) + 65536
+                for name in self.state_file_contracts[component.component_ref]:
+                    estimate += size(root / name) + 65536
+                if self.skill_memory_contracts[component.component_ref]:
+                    estimate += size(root / _SKILL_MEMORY_PATH) + 65536
+                if self.blob_contracts[component.component_ref]:
+                    estimate += tree_bytes(root / "files") + 65536
+        return estimate
+
+    def _run(self, mode: str, webspace_id: str | None, steps, *, allow_beta_data_reset=False):
         path = (self.stable_recovery if mode == "stable" else self.recovery) / f"{mode}.intent.json"
-        with mutation_lock(path.with_suffix(".lock")):
+        operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
+        from .publication_attempts import current_publication_channel_review
+        reviewed = current_publication_channel_review(self.application_id, self.candidate_id) if mode == "stable" else None
+        prior = ApplicationRuntimeTransition(self.channel).get(operation_id)
+        storage = ApplicationRecoveryStorage(self.private)
+        if self.recovery.parent == storage.logical_root and storage.rotation_stage(self.recovery.name) == "purged":
+            target = (prior or {}).get("intent", {}).get("target", {})
+            if (not prior or not prior.get("completed") or prior["intent"]["contract_digest"] != self._contract()
+                    or target.get("webspace_id") != webspace_id):
+                raise RuntimeChannelConflict("The recovery payload of this Candidate was retired")
+            return self._cutover_result(operation_id, True, webspace_id)
+        reservation = (nullcontext() if prior and prior.get("completed") else
+                       reserve_recovery(storage, self.recovery, self._recovery_growth(mode)))
+        with reservation, mutation_lock(path.with_suffix(".lock")):
             contract = self._contract()
             if path.exists():
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 if saved["contract"] != contract or saved["webspace_id"] != webspace_id:
                     raise RuntimeChannelConflict("Retained migration intent differs from requested candidate")
             else:
-                expected = self.channel.read() or ()
-                current = next((value for value in expected if value.webspace_id == webspace_id), None)
-                if current is None and (expected or mode != "beta" or self.stable_digest):
+                from .store import ApplicationStore
+                cut = ApplicationStore(self.state).read_application_runtime_channel(self.application_id)
+                if reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload()):
+                    raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
+                expected, edition = cut.placements, cut.selected_edition
+                current = cut.placement(webspace_id) if webspace_id else None
+                if (current is None and expected
+                        or edition is None and (mode != "beta" or self.stable_digest)
+                        or mode == "beta" and not webspace_id):
                     raise RuntimeChannelConflict("Data cutover requires an explicitly selected Application installation")
-                if mode == "beta" and current and current.runtime_root_ref == "workspace" and current.release_digest != self.stable_digest:
+                if mode == "beta" and edition and edition.runtime_root_ref == "workspace" and edition.release_digest != self.stable_digest:
                     raise RuntimeChannelConflict("Selected Stable release differs from the migration base")
-                if mode == "beta" and current and current.runtime_root_ref.startswith("trial:"):
+                if mode == "beta" and edition and edition.runtime_root_ref.startswith("trial:"):
                     if self.beta_source_ref:
-                        if (current.runtime_root_ref, current.release_digest) != self.beta_source_ref:
+                        if (edition.runtime_root_ref, edition.release_digest) != self.beta_source_ref:
                             raise RuntimeChannelConflict("Selected Beta differs from the retained upgrade source")
                     elif not allow_beta_data_reset:
                         raise RuntimeChannelConflict("Replacing Beta working data requires explicit data-loss acknowledgement and recovery protection")
-                if mode == "beta" and self.beta_source_ref and (not current or (current.runtime_root_ref, current.release_digest) != self.beta_source_ref):
+                if mode == "beta" and self.beta_source_ref and (not edition or (edition.runtime_root_ref, edition.release_digest) != self.beta_source_ref):
                     raise RuntimeChannelConflict("Selected Beta differs from the retained upgrade source")
-                if mode == "stable" and (current.runtime_root_ref != f"trial:{self.candidate_id}" or current.release_digest != self.release_digest):
+                if mode == "stable" and (edition.runtime_root_ref != f"trial:{self.candidate_id}" or edition.release_digest != self.release_digest):
                     raise RuntimeChannelConflict("Accept only the exact selected Beta")
                 source, root = ("local_trial", f"trial:{self.candidate_id}") if mode == "beta" else ("stable_installation", "workspace")
-                target = (current.advance(expected_revision=current.revision, source=source,
+                target = (SelectedRuntimeEdition(self.application_id, source, self.release_digest, root,
+                                                cut.edition_revision + 1)
+                          if mode == "stable" and not expected else
+                          current.advance(expected_revision=current.revision, source=source,
                                           release_digest=self.release_digest, runtime_root_ref=root)
                           if current else RuntimeSelection(webspace_id=webspace_id, application_id=self.application_id,
                               source=source, release_digest=self.release_digest, runtime_root_ref=root, revision=1))
                 saved = {"contract": contract, "webspace_id": webspace_id,
-                         "expected": [value.to_dict() for value in expected], "target": target.to_dict()}
+                         "expected": [value.to_dict() for value in expected], "target": target.to_dict(),
+                         "expected_channel": cut.review_payload()}
                 atomic_write_json(path, saved)
-            operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
+            expected = tuple(RuntimeSelection.from_mapping(value) for value in saved["expected"])
+            expected_channel = saved.get("expected_channel")
+            if reviewed is not None:
+                if (not same_runtime_selections(expected, reviewed.placements)
+                        or expected_channel is not None and expected_channel != reviewed.review_payload()):
+                    raise RuntimeChannelConflict("Retained migration intent differs from the reviewed channel")
+                if expected_channel is None:
+                    # Do not change a pre-header retained journal's effect
+                    # keys. A saved but not-started intent can use the exact
+                    # newly reviewed cut without modifying its old file.
+                    retained = ApplicationRuntimeTransition(self.channel).get(operation_id)
+                    if retained is None or "expected_channel" in retained["intent"]:
+                        expected_channel = reviewed.review_payload()
+                    elif not reviewed.placements:
+                        raise RuntimeChannelConflict("Legacy migration intent cannot name an unplaced selected edition")
             from adaos.services.node_maintenance.recovery import register_point
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id, status="pending")
@@ -1114,13 +1190,22 @@ class LocalApplicationDataLifecycle:
                 review = {key: self._stable_attempt[key] for key in
                     ("review_id", "previous_operation_id", "recovery_digest")}
             result = ApplicationRuntimeTransition(self.channel).run(operation_id, contract_digest=contract,
-                expected=tuple(RuntimeSelection.from_mapping(value) for value in saved["expected"]),
-                target=RuntimeSelection.from_mapping(saved["target"]), steps=steps, publication_review=review)
+                expected=expected, expected_channel=expected_channel,
+                target=decode_runtime_target(saved["target"]), steps=steps, publication_review=review)
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id,
                 status="completed" if result["completed"] else "pending")
-            return {"ok": True, "operation_id": operation_id, "completed": result["completed"],
-                    "runtime_selection": next(value for value in self.channel.read() if value.webspace_id == webspace_id).to_dict()}
+            if result["completed"] and (not prior or not prior.get("completed")):
+                storage.note_transition(self.recovery)
+            return self._cutover_result(operation_id, result["completed"], webspace_id)
+
+    def _cutover_result(self, operation_id, completed, webspace_id):
+        observed = self.channel.read_snapshot()
+        placement = observed.placement(webspace_id) if webspace_id else None
+        return {"ok": True, "operation_id": operation_id, "completed": completed,
+                "runtime_selection": placement.to_dict() if placement else None,
+                "selected_edition": observed.selected_edition.to_dict() if observed.selected_edition else None,
+                "runtime_channel_cut": observed.review_payload()}
 
     @recovery_access
     def prepare_beta(self, *, webspace_id: str, activate: Callable[[str], Mapping[str, Any]], allow_beta_data_reset=False,
@@ -1284,7 +1369,7 @@ class LocalApplicationDataLifecycle:
             store.deactivate_beta(candidate_id=self.candidate_id, expected_revision=state["revision"])
 
     @recovery_access
-    def accept_beta(self, *, webspace_id: str, publish: Callable[[str], Mapping[str, Any]],
+    def accept_beta(self, *, webspace_id: str | None, publish: Callable[[str], Mapping[str, Any]],
                     prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None):
         def transfer(key):
             if prepare_core_state is not None and prepare_core_state(key).get('ok') is not True:
@@ -1508,9 +1593,10 @@ class LocalApplicationDataLifecycle:
         operation = f"application-beta:{self.application_id}:{self.candidate_id}"
         record = runner.get(operation)
         source_ref = self.beta_source_ref or ("workspace", self.stable_digest)
+        source = reviewed_source_channel(self.application_id, record["intent"]).selected_edition if record else None
         if (not record or record["intent"]["target"]["runtime_root_ref"] != f"trial:{self.candidate_id}"
-                or any((item["runtime_root_ref"], item["release_digest"]) != source_ref
-                       for item in record["intent"]["expected"])):
+                or (source is not None and (source.runtime_root_ref, source.release_digest) != source_ref)
+                or (source is None and source_ref[1] is not None)):
             raise RuntimeChannelConflict("Only a failed preparation from the pinned source can be cancelled")
         if runner.get(self.stable_operation_id):
             raise RuntimeChannelConflict("Stable data adoption has started; recover that exact publication instead")
@@ -1520,9 +1606,11 @@ class LocalApplicationDataLifecycle:
                 self._restore_configuration_after_beta(component)
             return {"ok": True, "overrides_retained": True}
 
-        return runner.abort(operation, contract_digest=self._contract(), steps=[
+        result = runner.abort(operation, contract_digest=self._contract(), steps=[
             TransitionStep("deactivate_configuration", configure), TransitionStep("verify_source", verify_source)],
             source_guard=source_guard)
+        ApplicationRecoveryStorage(self.private).note_transition(self.recovery)
+        return result
 
     @recovery_access
     def abort_stable_adoption_before_effects(
@@ -1591,18 +1679,18 @@ class LocalApplicationDataLifecycle:
         )
 
     @recovery_access
-    def reject_beta(self, *, webspace_id: str,
+    def reject_beta(self, *, webspace_id: str | None,
                     verify_source: Callable[[str], Mapping[str, Any]],
                     source_guard: Callable = nullcontext,
                     verify_idle: Callable[[str], Mapping[str, Any]] | None = None,
                     restore_source: bool = True,
-                    expected_current=None, restored_source=None):
+                    expected_current=None, expected_current_channel=None, restored_source=None):
         """Deselect a reviewed Beta while retaining its isolated data evidence."""
         runner = ApplicationRuntimeTransition(self.channel)
         operation = f"application-beta:{self.application_id}:{self.candidate_id}"
         record = runner.get(operation)
         if (not record or not record["completed"]
-                or expected_current is None and record["intent"]["target"]["webspace_id"] != webspace_id
+                or expected_current is None and record["intent"]["target"].get("webspace_id") != webspace_id
                 or record["intent"]["target"]["runtime_root_ref"] != f"trial:{self.candidate_id}"):
             raise RuntimeChannelConflict("Reject only the exact completed Beta selection")
         stable = runner.get(self.stable_operation_id)
@@ -1624,8 +1712,10 @@ class LocalApplicationDataLifecycle:
             return {"ok": True, "overrides_retained": True}
 
         steps = [TransitionStep("verify_idle_jobs", verify_idle)] if verify_idle else []
-        return runner.reject_completed(operation, contract_digest=self._contract(), steps=steps + [
+        result = runner.reject_completed(operation, contract_digest=self._contract(), steps=steps + [
             TransitionStep("deactivate_configuration", configure),
             TransitionStep("verify_source", verify_source),
         ], source_guard=source_guard, restore_source=restore_source, expected_current=expected_current,
-            restored_source=restored_source)
+            expected_current_channel=expected_current_channel, restored_source=restored_source)
+        ApplicationRecoveryStorage(self.private).note_transition(self.recovery)
+        return result

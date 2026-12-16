@@ -141,18 +141,16 @@ def _projection_has_runtime_start(startup_trust: Mapping[str, Any]) -> bool:
 
 def _projection_requires_trusted_runtime_start(
     registry: Any,
-) -> tuple[bool, dict[str, Any]]:
+) -> bool:
     startup_trust = registry.runtime_start_snapshot_trust_state()
     if _projection_has_runtime_start(startup_trust):
-        return True, dict(startup_trust)
+        return True
     snapshot_trust = registry.snapshot_trust_state()
     reason = str(snapshot_trust.get("reason") or "").strip()
-    if (
+    return (
         not bool(snapshot_trust.get("trusted_snapshot"))
         and reason not in _ABSENT_PROJECTION_REASONS
-    ):
-        return True, dict(startup_trust)
-    return False, dict(startup_trust)
+    )
 
 
 def rebuild_registry_projection(
@@ -168,21 +166,72 @@ def rebuild_registry_projection(
     )
 
 
+def _registry_manifest_source(project_id: str, *, workspace: bool):
+    if not workspace:
+        return resolve_root(project_id, required=False) / "project.yaml", _parse_project
+
+    from adaos.services.project_install import _parse_workspace_project
+
+    ctx = require_ctx("sdk.developer.compositions")
+    projects = Path(ctx.paths.workspace_dir()).resolve() / "projects"
+    root = projects / project_id
+    manifest_path = root / "project.yaml"
+    if root.resolve() != root or manifest_path.resolve() != manifest_path:
+        raise ProjectCompositionError("Project path escapes its Workspace source address")
+    return manifest_path, _parse_workspace_project
+
+
+def inspect_registry_project_source(project_id: str, *, workspace: bool = False) -> dict[str, Any]:
+    """Observe validation and projection freshness for one Project source."""
+    token = _project_id(project_id)
+    manifest_path, parser = _registry_manifest_source(token, workspace=workspace)
+    registry = _registry_projection()
+    inspect = registry.inspect_workspace_project_source if workspace else registry.inspect_development_project_source
+    observation = inspect(manifest_path, parser=parser, schema_bytes=_schema_path().read_bytes())
+    return {**observation, "project_ref": f"project:{token}"}
+
+
+def recover_registry_project_source(project_id: str, *, workspace: bool = False) -> dict[str, Any]:
+    """Refresh one corrected manifest through the shared projection owner."""
+    import sqlite3
+
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection, ApplicationRegistryProjectionError
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        raise ProjectCompositionError("Shared Application repair denied in this runtime.")
+    token = _project_id(project_id)
+    ctx = require_ctx("sdk.developer.compositions")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    registry = ApplicationRegistryProjection(Path(owner.paths.state_dir()))
+    manifest_path, parser = _registry_manifest_source(token, workspace=workspace)
+    refresh = registry.refresh_workspace_manifest if workspace else registry.refresh_development_manifest
+    inspect = registry.inspect_workspace_project_source if workspace else registry.inspect_development_project_source
+    schema_bytes = _schema_path().read_bytes()
+    result = {"schema": "adaos.application.registry_project_source_recovery.v1", "project_ref": f"project:{token}"}
+    try:
+        with source_write_admission(manifest_path.parent.parent):
+            refresh(manifest_path, parser=parser, schema_bytes=schema_bytes)
+            observation = inspect(manifest_path, parser=parser, schema_bytes=schema_bytes)
+    except (ApplicationRegistryProjectionError, ProjectCompositionError, SourceAdmissionError, ValueError, yaml.YAMLError) as exc:
+        return {**result, "status": "rejected", "detail": str(exc)[:2000]}
+    except (OSError, sqlite3.DatabaseError) as exc:
+        return {**result, "status": "unavailable", "detail": str(exc)[:2000]}
+    if observation["projection"]["status"] != "current" or observation["source"]["status"] != "valid":
+        return {**result, "status": "superseded", "detail": "Project source or projection changed after recovery",
+                "observation": observation}
+    return {**result, "status": "recovered", "observation": observation}
+
+
 def _ensure_registry_projection():
     registry = _registry_projection()
     parent = _root_parent()
-    require_trust, startup_trust = _projection_requires_trusted_runtime_start(registry)
-    if not registry.development_projects_ready(
+    registry.prepare_development_catalog(
         parent,
-        require_trusted_runtime_start=require_trust,
-    ):
-        registry.rebuild_development_projects(
-            parent,
-            parser=_parse_project,
-            schema_bytes=_schema_path().read_bytes(),
-            allow_reuse=not require_trust
-            or bool(startup_trust.get("trusted_snapshot")),
-        )
+        parser=_parse_project,
+        read_schema=lambda: _schema_path().read_bytes(),
+        require_trusted_runtime_start=_projection_requires_trusted_runtime_start(registry),
+    )
     return registry
 
 
@@ -297,19 +346,20 @@ def _validate_project(value: Mapping[str, Any], schema_bytes: bytes) -> dict[str
     return payload
 
 
-def normalized_definition(value: Mapping[str, Any]) -> dict[str, Any]:
+def normalized_definition(value: Mapping[str, Any], *, schema_bytes: bytes | None = None) -> dict[str, Any]:
     """Return the compatibility-significant Project definition.
 
     Defaults are expanded only for release locking. Source manifests are never
     rewritten, so legacy Project digests and Builder receipts remain stable.
     """
 
-    payload = validate(
+    payload = _validate_project(
         {
             key: item
             for key, item in value.items()
             if key not in {"ref", "manifest_digest", "source_path"}
-        }
+        },
+        _schema_path().read_bytes() if schema_bytes is None else schema_bytes,
     )
     members = []
     for raw in payload["components"]["owned"]:
@@ -1429,6 +1479,8 @@ __all__ = [
     "prepare_candidate",
     "project_for_component",
     "rebuild_registry_projection",
+    "inspect_registry_project_source",
+    "recover_registry_project_source",
     "release_versions",
     "review_composition",
     "resolve_presentation",

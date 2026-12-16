@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any, Mapping
 import typer
 
 from adaos.apps.cli.commands import project as project_cli
+from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.registry_source_validation import ApplicationRecordFact
 from adaos.services.artifact_pipeline.project_build import project_source_snapshot
 from adaos.services.semver import bump_version
 from adaos.sdk.developer import compositions
@@ -76,6 +78,24 @@ def _application_registry_owner():
 
     state = _shared_registry_state()
     return ApplicationRegistryProjection(state).navigation, ApplicationStore(state)
+
+
+def _registry_release_target(application_id: str | None, release_digest: str | None,
+                             application_fact: ApplicationRecordFact | None,
+                             project_id: str | None) -> ApplicationReleaseExpectation | None:
+    if application_fact is not None:
+        if not application_id or release_digest is not None or project_id is not None:
+            raise typer.BadParameter("Specify an Application ID and one Application fact.",
+                                     param_hint="--application-id / --application-fact")
+        return None
+    try:
+        target = ApplicationReleaseExpectation.optional(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise typer.BadParameter("Specify an Application ID and its sha256 release digest together.",
+                                 param_hint="--application-id / --release-digest") from exc
+    if target is not None and project_id is not None:
+        raise typer.BadParameter("Choose one Project or one Application release.")
+    return target
 
 
 def _dev_workspace_root(service: BuilderWorkspaceService) -> Path:
@@ -209,41 +229,108 @@ def registry_rebuild(
         return
 
     if application_profile:
+        from adaos.services.applications.registry_cbs_dependencies import rebuild_current_cbs_dependencies
+
         navigation, store = _application_registry_owner()
         result = {"navigation": navigation.rebuild(store), "operations": navigation.rebuild_operations(store)}
+        try:
+            ctx = get_ctx()
+            owner = getattr(ctx, "authority_context", None) or ctx
+            workspace_dir = getattr(owner.paths, "workspace_dir", None)
+            result["cbs_dependencies"] = (rebuild_current_cbs_dependencies(store.state_dir, Path(workspace_dir()))
+                                          if workspace_dir is not None else {"status": "not_configured"})
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+            result["cbs_dependencies"] = {"status": "unavailable", "error_type": type(exc).__name__}
         if json_output:
             _echo(result, json_output=True)
         else:
             typer.echo(f"navigation={result['navigation']['status']} definitions={result['navigation']['definitions']} "
-                       f"operations={result['operations']['status']} latest={result['operations']['latest_operations']}")
+                       f"operations={result['operations']['status']} latest={result['operations']['latest_operations']} "
+                       f"cbs_dependencies={result['cbs_dependencies']['status']}")
         return
 
     result = compositions.rebuild_registry_projection()
     if json_output:
         _echo(result, json_output=True)
-        return
-    typer.echo(
-        " ".join(
-            str(item)
-            for item in (
-                result.get("status"),
-                f"scanned={result.get('scanned', 0)}",
-                f"indexed={result.get('indexed', 0)}",
-                f"invalid={result.get('invalid', 0)}",
+    else:
+        typer.echo(
+            " ".join(
+                str(item)
+                for item in (
+                    result.get("status"),
+                    f"scanned={result.get('scanned', 0)}",
+                    f"indexed={result.get('indexed', 0)}",
+                    f"invalid={result.get('invalid', 0)}",
+                )
             )
         )
-    )
+    if result.get("status") == "superseded":
+        raise typer.Exit(1)
 
 
 @app.command("registry-recover")
 def registry_recover(
     limit: int = typer.Option(16, "--limit", min=1, max=100),
     json_output: bool = typer.Option(False, "--json"),
+    project_id: str | None = typer.Option(None, "--project-id", help="Recover the projection of one corrected Project manifest."),
+    workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
+    application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
+    release_digest: str | None = typer.Option(None, "--release-digest", help="Recover the prepared view of one verified release."),
+    application_fact: ApplicationRecordFact | None = typer.Option(None, "--application-fact", help="Recover one current native record."),
 ) -> None:
     """Reconcile exact pending Application registry obligations, not effects."""
+    if workspace and project_id is None:
+        raise typer.BadParameter("Specify an exact --project-id for Workspace recovery.", param_hint="--workspace")
+    target = _registry_release_target(application_id, release_digest, application_fact, project_id)
+    if project_id is not None:
+        try:
+            recovered = compositions.recover_registry_project_source(project_id, workspace=workspace)
+        except compositions.ProjectCompositionError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if json_output:
+            _echo(recovered, json_output=True)
+        elif recovered["status"] == "recovered":
+            typer.echo(f"{recovered['project_ref']} projection=recovered")
+        else:
+            typer.echo(f"{recovered['project_ref']} recovery={recovered['status']} {recovered['detail']}")
+        if recovered["status"] != "recovered":
+            raise typer.Exit(1)
+        return
+
     navigation, store = _application_registry_owner()
     if navigation.work_state() == "unprepared":
         raise typer.BadParameter("Prepare the profile with registry-rebuild --application-profile first.")
+    if target is not None or application_fact is not None and application_id is not None:
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+        from adaos.services.applications.store import ApplicationStoreError
+        from adaos.services.mutation_lock import MutationLockTimeout
+
+        try:
+            if target is not None:
+                changed = store.recover_release_projection(target)
+                result = {"status": "recovered", "application_id": target.application_id,
+                          "release_digest": target.release_digest, "changed": changed}
+            else:
+                result = store.recover_current_record_projection(application_id, application_fact)
+        except FileNotFoundError:
+            result = {"status": "rejected", "reason": "application_release_source_unavailable"}
+        except (ApplicationStoreError, ValueError):
+            result = {"status": "rejected", "reason": "application_release_source_invalid"}
+        except NavigationProjectionUnavailable as exc:
+            result = {"status": "unavailable", "reason": exc.reason_code}
+        except MutationLockTimeout:
+            result = {"status": "unavailable", "reason": "application_owner_busy"}
+        if json_output:
+            _echo(result, json_output=True)
+        elif result["status"] == "recovered":
+            address = f"release={target.release_digest}" if target is not None else f"fact={application_fact}"
+            typer.echo(f"application={result['application_id']} {address} changed={result['changed']}")
+        else:
+            typer.echo(f"recovery={result['status']} reason={result['reason']}")
+        if result["status"] != "recovered":
+            raise typer.Exit(1)
+        return
+
     result = navigation.recover_pending(store, limit=limit, older_than_seconds=0)
     diagnostics = navigation.diagnostics()
     if json_output:
@@ -253,11 +340,117 @@ def registry_recover(
                    f"pending_total={diagnostics.get('pending_intents', 0)}")
 
 
+@app.command("registry-discard-snapshot")
+def registry_discard_snapshot(
+    epoch_id: str = typer.Option(..., "--epoch-id", help="Exact closed epoch from registry-diagnostics."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Require a rebuild on next start while retaining the registry records."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    if not epoch_id.strip():
+        raise typer.BadParameter("An exact projection epoch id is required.", param_hint="--epoch-id")
+    registry = ApplicationRegistryProjection(_shared_registry_state())
+    result = registry.discard_snapshot(epoch_id.strip())
+    if json_output:
+        _echo(result, json_output=True)
+    elif result["status"] == "discarded":
+        typer.echo(f"snapshot=discarded epoch={result['epoch_id']} changed={result['changed']}")
+    else:
+        typer.echo(f"snapshot={result['status']} epoch={result['epoch_id']} reason={result['reason']}")
+    if result["status"] != "discarded":
+        raise typer.Exit(1)
+
+
+@app.command("registry-preserve-invalid-snapshot")
+def registry_preserve_invalid_snapshot(
+    record_id: str = typer.Option(..., "--record-id", help="Exact snapshot failure record from registry-diagnostics."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Preserve the diagnosed invalid snapshot in private recovery storage."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_snapshot_evidence import preserve_invalid_registry_snapshot
+
+    try:
+        result = preserve_invalid_registry_snapshot(ApplicationRegistryProjection(_shared_registry_state()), record_id)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        _echo(result, json_output=True)
+    else:
+        typer.echo(f"snapshot={result['status']} record={result['record_id']} recovery={result['recovery_path']}")
+
+
+@app.command("registry-replace-invalid-snapshot")
+def registry_replace_invalid_snapshot(
+    record_id: str = typer.Option(..., "--record-id", help="Exact snapshot failure record from registry-diagnostics."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Retain the corrupt snapshot and rebuild from native owners on the next start."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_snapshot_evidence import replace_invalid_registry_snapshot
+
+    state = _shared_registry_state()
+    ctx = get_ctx()
+    owner = getattr(ctx, "authority_context", None) or ctx
+    config = owner.config
+    try:
+        result = replace_invalid_registry_snapshot(
+            ApplicationRegistryProjection(state), record_id,
+            node_id=str(config.node_id), subnet_id=str(config.subnet_id or ""),
+        )
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        _echo(result, json_output=True)
+    else:
+        typer.echo(f"snapshot={result['status']} record={result['record_id']} recovery={result['recovery_path']}")
+
+
 @app.command("registry-diagnostics")
 def registry_diagnostics(
     json_output: bool = typer.Option(False, "--json"),
+    project_id: str | None = typer.Option(None, "--project-id", help="Observe one Project manifest and its validation report."),
+    workspace: bool = typer.Option(False, "--workspace", help="Address a Project in the node's Workspace."),
+    application_id: str | None = typer.Option(None, "--application-id", help="Application that owns the exact release."),
+    release_digest: str | None = typer.Option(None, "--release-digest", help="Observe one verified release and its validation report."),
+    application_fact: ApplicationRecordFact | None = typer.Option(None, "--application-fact", help="Observe one current native record."),
 ) -> None:
     """Show private Application registry projection diagnostics."""
+    if workspace and project_id is None:
+        raise typer.BadParameter("Specify an exact --project-id for Workspace diagnostics.", param_hint="--workspace")
+    target = _registry_release_target(application_id, release_digest, application_fact, project_id)
+    if target is not None or application_fact is not None and application_id is not None:
+        from adaos.services.applications.store import ApplicationStore
+
+        ctx = get_ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+        store = ApplicationStore(Path(owner.paths.state_dir()))
+        if target is not None:
+            result = store.inspect_release_validation(target)
+            address = f"release={target.release_digest}"
+        else:
+            result = store.inspect_current_record_validation(application_id, application_fact)
+            address = f"fact={application_fact}"
+        if json_output:
+            _echo(result, json_output=True)
+        else:
+            typer.echo(f"application={result['application_id']} {address} "
+                       f"source={result['source']['status']} projection={result['projection']['status']}")
+        return
+    if project_id is not None:
+        try:
+            result = compositions.inspect_registry_project_source(project_id, workspace=workspace)
+        except compositions.ProjectCompositionError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if json_output:
+            _echo(result, json_output=True)
+        else:
+            source, projection = result["source"], result["projection"]
+            typer.echo(f"{result['project_ref']} source={source['status']} projection={projection['status']}")
+            for error in source.get("errors", ()):
+                typer.echo(error)
+        return
 
     result = _registry_diagnostics()
     if json_output:

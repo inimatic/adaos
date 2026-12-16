@@ -26,6 +26,7 @@ ACCESS_LINK_FORMAT_ENV = "ADAOS_ACCESS_LINK_FORMAT_TRANSITION"
 ACCESS_LINK_FORMAT_MARKER = "src/adaos/abi/access-link-store-format.v1.json"
 ACCESS_LINK_FORMAT_INDEXED = "indexed-v1"
 _LEGACY_BUCKETS = {"browser": "browsers", "member": "members", "redevice": "redevices"}
+MEMBER_LINK_CREDENTIAL_FIELD = "_member_link_credential"
 _PRESENCE_FIELDS = frozenset({
     "updated_at", "last_seen_at", "online", "connection_state", "last_webspace_id",
     "browser_family", "browser_origin", "browser_zone", "browser_page_id",
@@ -106,6 +107,10 @@ class AccessLinkTransaction:
     def put(self, kind: str, entry_id: str, entry: Mapping[str, Any]) -> None:
         facts = {k: v for k, v in entry.items() if k not in _PRESENCE_FIELDS}
         presence = {k: v for k, v in entry.items() if k in _PRESENCE_FIELDS}
+        if kind == "member" and MEMBER_LINK_CREDENTIAL_FIELD not in facts:
+            previous = self.facts(kind, entry_id) or {}
+            if MEMBER_LINK_CREDENTIAL_FIELD in previous:
+                facts[MEMBER_LINK_CREDENTIAL_FIELD] = previous[MEMBER_LINK_CREDENTIAL_FIELD]
         self._con.execute(
             """INSERT INTO access_link_facts(kind,entry_id,facts_json) VALUES(?,?,?)
             ON CONFLICT(kind,entry_id) DO UPDATE SET facts_json=excluded.facts_json
@@ -117,6 +122,16 @@ class AccessLinkTransaction:
             ON CONFLICT(kind,entry_id) DO UPDATE SET presence_json=excluded.presence_json
             WHERE access_link_presence.presence_json<>excluded.presence_json""",
             (kind, entry_id, _json(presence)),
+        )
+
+    def set_member_link_credential(self, entry_id: str, credential: Mapping[str, str]) -> None:
+        facts = self.facts("member", entry_id)
+        if facts is None:
+            raise ValueError("member_link_missing")
+        facts[MEMBER_LINK_CREDENTIAL_FIELD] = dict(credential)
+        self._con.execute(
+            "UPDATE access_link_facts SET facts_json=? WHERE kind='member' AND entry_id=?",
+            (_json(facts), entry_id),
         )
 
     def delete(self, kind: str, entry_id: str) -> None:

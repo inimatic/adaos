@@ -958,7 +958,8 @@ def test_legacy_compact_status_has_only_observed_stages_of_its_task(tmp_path: Pa
     path.parent.mkdir(parents=True, exist_ok=True)
     task = {"task_id": "task.1", "status": "completed", "attempts": 1,
             "created_at": "2026-01-01T10:00:00Z", "assigned_at": "2026-01-01T10:00:02Z"}
-    path.write_text(json.dumps({"current_task_id": "task.1", "task": task}), encoding="utf-8")
+    identity = {"object_type": "scenario", "object_id": "recipes", "session_id": "automation.scenario.recipes"}
+    path.write_text(json.dumps({**identity, "current_task_id": "task.1", "task": task}), encoding="utf-8")
     compact.write_text(json.dumps({"session": {"current_task_id": "task.1"}}), encoding="utf-8")
     def observed():
         return service._read_compact_status("scenario", "recipes")["session"]["execution_stages"]
@@ -966,7 +967,7 @@ def test_legacy_compact_status_has_only_observed_stages_of_its_task(tmp_path: Pa
     assert first[0]["elapsed_ms"] == 2000
     first.clear()
     assert [row["stage"] for row in observed()] == ["queued", "assigned"]
-    path.write_text(json.dumps({"current_task_id": "task.2", "task": task}), encoding="utf-8")
+    path.write_text(json.dumps({**identity, "current_task_id": "task.2", "task": task}), encoding="utf-8")
     assert observed() == []
 
 
@@ -5268,6 +5269,112 @@ def test_retry_after_validation_stop_revalidates_without_reapplying_edits(tmp_pa
     assert result["model_started"] is False and result["retried_unchanged_request"] is True
 
 
+@pytest.mark.parametrize("mixed_failure", [False, True])
+@pytest.mark.parametrize("reuse_profile", [False, True])
+def test_retry_prefers_exact_packaged_timeout_report_over_generic_classification(
+    tmp_path, monkeypatch, mixed_failure, reuse_profile
+):
+    service = _service(tmp_path)
+    task = "task.packaged-timeout"
+    path = "scenarios/recipes/tests"
+    message = f"Generated project validation failed: {path}: packaged pytest timed out after 60 seconds:"
+    classification = {"schema": "adaos.builder.failure_classification.v1",
+                      "candidate_checkpoint_ready": True, "model_rerun_required": True}
+    failure = {"stage": "deterministic_validation", "failure_class": "application_failure",
+               "message": message, "details": {"classification": classification}}
+    run = service.runs_root / task
+    (run / "runtime").mkdir(parents=True)
+    (run / "output").mkdir()
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status": "failed", "stage": "deterministic_validation", "error": message,
+        "classification": classification}), encoding="utf-8")
+    checks = [{"path": path, "kind": "pytest.packaged", "status": "timeout",
+               "ok": False, "timeout_seconds": 60}]
+    errors = [f"{path}: packaged pytest timed out after 60 seconds:"]
+    if mixed_failure:
+        checks.append({"kind": "source.contract", "path": "scenarios/recipes/webui.json", "ok": False})
+        errors.append("source contract changed")
+    (run / "output" / "test_report.json").write_text(json.dumps({
+        "ok": False, "checks": checks, "errors": errors}), encoding="utf-8")
+    profile = {"model": "retained-model", "reasoning_effort": "medium"}
+    observed = {"status": "failed", "current_task_id": task, "last_failure": failure,
+                "last_execution_brief": "Approved scope", "agent_profile": profile}
+    monkeypatch.setattr(type(service), "get_session", lambda *_: observed)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _, value: value)
+    monkeypatch.setattr(type(service), "_workflow", lambda _:
+                        SimpleNamespace(describe=lambda *_: {"active_phase": "automation"}))
+    monkeypatch.setattr(type(service), "_save_session", lambda *_: None)
+    validation, repair = [], []
+    monkeypatch.setattr(type(service), "validate_preserved_candidate",
+                        lambda _, **kwargs: validation.append(kwargs) or {"status": "automation_queued", "model_policy": "forbid"})
+    monkeypatch.setattr(type(service), "submit_turn",
+                        lambda _, **kwargs: repair.append(kwargs) or {"status": "automation_queued"})
+    result = service.retry_failed(object_type="scenario", object_id="recipes",
+                                  agent_profile=profile if reuse_profile else None)
+    if mixed_failure:
+        assert not validation and len(repair) == 1
+        assert repair[0]["text"] == _UNCHANGED_RETRY_INSTRUCTION
+    else:
+        assert not repair and validation == [{"object_type": "scenario", "object_id": "recipes", "source_task_id": task}]
+        assert result["model_started"] is False and result["model_policy"] == "forbid"
+
+
+def test_attended_repeat_checks_offer_binds_exact_candidate_and_never_falls_through(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    task, failure_id = "task.reviewed", "failure.reviewed"
+    path = "scenarios/recipes/tests"
+    message = f"Generated project validation failed: {path}: packaged pytest timed out after 60 seconds:"
+    classification = {"schema": "adaos.builder.failure_classification.v1",
+                      "candidate_checkpoint_ready": True, "model_rerun_required": True}
+    failure = {"stage": "deterministic_validation", "failure_class": "application_failure",
+               "message": message, "task_id": task, "failure_id": failure_id,
+               "details": {"classification": classification}}
+    run = service.runs_root / task
+    (run / "runtime").mkdir(parents=True)
+    (run / "output").mkdir()
+    (run / "runtime" / "state.json").write_text(json.dumps({
+        "status":"failed", "stage":"deterministic_validation", "error":message,
+        "classification":classification}), encoding="utf-8")
+    (run / "output" / "test_report.json").write_text(json.dumps({
+        "ok":False,"checks":[{"kind":"pytest.packaged","path":path,"ok":False,"status":"timeout","timeout_seconds":60}],
+        "errors":[f"{path}: packaged pytest timed out after 60 seconds:"]}),encoding="utf-8")
+    session = {"status":"failed","session_id":"automation.scenario.recipes","iteration":2,
+        "object_type":"scenario","object_id":"recipes","current_task_id":task,"last_failure":failure,
+        "execution_budget":{"max_wall_seconds":600}}
+    checkpoint = {"model_policy":"forbid","source_task_id":task,"failure_id":failure_id,
+        "candidate_digest":"sha256:"+"a"*64,"source_snapshot_digest":"sha256:"+"b"*64,
+        "preflight_digest":"sha256:"+"c"*64}
+    monkeypatch.setattr(type(service), "preflight_preserved_candidate", lambda *_args, **kwargs: {
+        "session_id":session["session_id"],"iteration":session["iteration"],
+        "preflight":{"eligible":True,"checkpoint":checkpoint}})
+    monkeypatch.setattr(type(service), "get_session", lambda *_: session)
+    monkeypatch.setattr(type(service), "refresh_session", lambda _, value:value)
+    offer = service.validation_retry_offer(session)
+    schema = json.loads((Path(__file__).resolve().parents[1]/"src/adaos/abi/builder.validation_retry_offer.v1.schema.json").read_text("utf-8"))
+    Draft202012Validator(schema).validate(offer)
+    assert offer["timeout_seconds"] == 60 and offer["next_timeout_seconds"] == 300
+    assert service.validation_retry_offer({**session,"status":"running"}) is None
+    assert service.validation_retry_offer({**session,"execution_budget":{"max_wall_seconds":60}}) is None
+    calls = []
+    monkeypatch.setattr(type(service), "validate_preserved_candidate", lambda _self, **kwargs:
+        calls.append(kwargs) or {"ok":True,"status":"automation_queued","model_policy":"forbid"})
+    monkeypatch.setattr(type(service), "submit_turn", lambda *_args, **kwargs: pytest.fail("No model retry"))
+    for invalid in ({**offer,"candidate_digest":"sha256:"+"d"*64}, {**offer,"iteration":1}):
+        with pytest.raises(ValueError, match="offer changed"):
+            service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=invalid)
+    with pytest.raises(ValueError, match="cannot replace"):
+        service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer,
+                             execution_budget={"max_wall_seconds":900})
+    assert not calls
+    result = service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer)
+    assert result["model_started"] is False
+    assert calls == [{"object_type":"scenario","object_id":"recipes","source_task_id":task,"validation_timeout_seconds":300}]
+    checkpoint["candidate_digest"]="sha256:"+"e"*64
+    with pytest.raises(ValueError, match="offer changed"):
+        service.retry_failed(object_type="scenario",object_id="recipes",expected_validation_retry=offer)
+    assert len(calls)==1
+
+
 def test_retry_after_typed_source_failure_does_not_select_validation_only(tmp_path, monkeypatch):
     service = _service(tmp_path)
     classification = {
@@ -7212,6 +7319,22 @@ def test_followup_in_automation_phase_uses_iteration_without_reacceptance(
     assert result["status"] == "automation_queued"
     assert transitions == ["automation_iteration_started"]
     assert service.get_session("scenario", "recipes")["iteration"] == 2
+
+
+def test_execute_keeps_the_reviewed_prototype_binding(tmp_path: Path, monkeypatch) -> None:
+    service = _service(tmp_path)
+    workflow = SimpleNamespace(
+        describe=lambda *_args: {"prototype": {"acceptance_required": True}},
+        require_current_prototype_acceptance=lambda *_args: {"digest": "sha256:" + "a" * 64},
+    )
+    monkeypatch.setattr(BuilderAutomationService, "_workflow", lambda self: workflow)
+    monkeypatch.setattr(BuilderAutomationService, "_submit", lambda *_args, **_kw: pytest.fail("stale approval submitted"))
+    with pytest.raises(ValueError, match="Prototype approval changed"):
+        service.start_from_execute(
+            object_type="scenario", object_id="recipes", implementation_brief="Implement the reviewed menu.",
+            expected_prototype_acceptance_digest="sha256:" + "b" * 64,
+        )
+    assert service.get_session("scenario", "recipes") is None
 
 
 def test_initial_automation_preflights_acceptance_before_session_mutation(
@@ -10728,8 +10851,10 @@ def test_finalize_prepares_materialized_runtime_then_notifies(
 
         async def ensure_dev_webspace(self, source_webspace_id, **kwargs):  # noqa: ARG002
             calls.append("ensure")
+            assert kwargs["wait_for_rebuild"] is False and kwargs["prepare_runtime"] is False
             return {
                 "dev_webspace_id": "desktop-dev",
+                "dev_webspace": {"ok": True, "id": "desktop-dev", "kind": "dev"},
                 "runtime": {"ok": True, "webspace_id": "desktop-dev"},
             }
 
@@ -12727,7 +12852,9 @@ def test_completed_workflow_reconciliation_backfills_aprobation_trial(
                 {"execution_mode": "surgical_dev_ticket_repair", "policy": {}}
             ),
             "completion_readiness": {
-                "vcs_checkpoints": [{"ok": True, "commit": "commit.1"}],
+                "vcs_checkpoints": [{"ok": True, "kind": "skill", "name": "subscription_status_skill",
+                                     "commit": "commit.1", "source_revision": "commit.1",
+                                     "package_digest": "sha256:" + "1" * 64}],
             },
         }
     )
@@ -15120,7 +15247,8 @@ def test_finalize_compensates_failed_follow_active_preview_after_workflow_comple
     monkeypatch.setattr(
         BuilderAutomationService,
         "_checkpoint_completed_artifacts",
-        lambda self, session: [{"ok": True, "commit": "forge-1"}],
+        lambda self, session: [{"ok": True, "kind": "scenario", "name": "recipes", "commit": "forge-1",
+                                "source_revision": "forge-1", "package_digest": "sha256:" + "1" * 64}],
     )
 
     class FakeWorkbench:
@@ -15682,11 +15810,13 @@ def test_checkpoint_reconciliation_reuses_change_id_for_partially_committed_pair
         ("tests", "activation"),
     ],
 )
+@pytest.mark.parametrize("coverage", ["qualified", "unqualified"])
 def test_validated_result_recovery_reuses_completed_task_after_live_readiness_failure(
     tmp_path: Path,
     monkeypatch,
     failure_stage,
     readiness_stage,
+    coverage,
 ) -> None:
     service = _service(tmp_path)
     session = {
@@ -15705,7 +15835,9 @@ def test_validated_result_recovery_reuses_completed_task_after_live_readiness_fa
             "ok": False,
             "task_id": "task.1",
             "stage": readiness_stage,
-            "vcs_checkpoints": [{"ok": True, "kind": "scenario", "commit": "forge-1"}],
+            "vcs_checkpoints": [{"ok": True, "kind": "scenario", "commit": "forge-1",
+                                 **({"name": "recipes", "source_revision": "forge-1",
+                                     "package_digest": "sha256:" + "1" * 64} if coverage == "qualified" else {})}],
         },
     }
     service._save_session(session)
@@ -15736,7 +15868,7 @@ def test_validated_result_recovery_reuses_completed_task_after_live_readiness_fa
     assert result["ok"] is True
     assert result["worker"]["reused_validated_result"] is True
     assert finalized[0]["status"] == "commit_ready"
-    assert finalized[0]["reuse_confirmed_checkpoints"] is True
+    assert finalized[0].get("reuse_confirmed_checkpoints", False) is (coverage == "qualified")
 
 
 def test_background_validated_recovery_acknowledges_before_finalization(tmp_path, monkeypatch):

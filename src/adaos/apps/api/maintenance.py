@@ -20,6 +20,15 @@ class ApplyPlan(BaseModel):
     plan_digest: str = Field(pattern="^[a-f0-9]{64}$")
 
 
+class RecoveryHold(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+    until: str | None = Field(default=None, max_length=40)
+
+
+class RecoveryRotationSettings(BaseModel):
+    automatic: bool
+
+
 class CampaignPlan(BaseModel):
     suite_id: str = Field(min_length=1, max_length=160)
     node_id: str = Field(min_length=1, max_length=160)
@@ -42,6 +51,31 @@ def _call(function, *args, **kwargs):
 @router.get("")
 def snapshot(section: str = "storage"):
     return _call(from_context().snapshot, section=section)
+
+
+@router.get("/recovery/rotation")
+def recovery_rotation_status():
+    return _call(from_context().recovery_rotation.status)
+
+
+@router.post("/recovery/rotation/review")
+def review_recovery_rotation():
+    return _call(from_context().recovery_rotation.review)
+
+
+@router.post("/recovery/rotation/apply")
+def apply_recovery_rotation(body: ApplyPlan):
+    return _call(from_context().recovery_rotation.apply, body.plan_digest, actor="user:local")
+
+
+@router.post("/recovery/rotation/settings")
+def set_recovery_rotation(body: RecoveryRotationSettings):
+    return _call(from_context().recovery_rotation.set_automatic, body.automatic)
+
+
+@router.post("/recovery/rotation/points/{point_id}/hold")
+def hold_recovery_point(point_id: str, body: RecoveryHold):
+    return _call(from_context().recovery_rotation.hold, point_id, actor="user:local", **body.model_dump())
 
 
 @router.post("/locations/plan")

@@ -738,6 +738,73 @@ def test_workbench_review_keeps_the_workflow_and_replays_both_choices(
     assert service.latest("scenario:towns")["approved_projection"] == accepted
 
 
+@pytest.mark.parametrize("case", ["builder", "pm"])
+def test_conversation_workbench_explores_only_existing_pane_proportions(studio, case):
+    service, source = studio
+    fixtures = Path(__file__).resolve().parents[1] / "src/adaos/integrations/adaos-client/src/app/testing/fixtures/composable-workspaces"
+    base = json.loads((fixtures / f"{case}.compiled.webui.json").read_text(encoding="utf-8"))
+    (source / "webui.json").write_text(json.dumps(base), encoding="utf-8")
+    page = _page_for_assertion(base)
+    main = next(widget["id"] for widget in page["widgets"] if widget["area"] == "result")
+    chat = f"{case}-dialogue"
+    intent = {
+        **_intent(),
+        "profile_ref": "conversation_workbench.v1",
+        "goal": {"kind": "operate", "statement": "Explore the dialogue and result proportions.", "primary_ref": f"view:{main}"},
+        "views": [
+            {"ref": f"view:{main}", "widget_id": main, "role": "primary", "priority": 100},
+            {"ref": f"view:{chat}", "widget_id": chat, "role": "support", "priority": 80},
+        ],
+        "relations": [{"id": "co-visible", "kind": "co_visible", "source_refs": [f"view:{main}"],
+                       "target_refs": [f"view:{chat}"], "strength": "hard"}],
+    }
+    experiment = service.create_experiment(intent)
+    assert [row["option_id"] for row in experiment["options"] if row["evaluation"]["passed"]] == ["result", "dialogue"]
+    assert experiment["base_revision"] == "001"
+    with pytest.raises(BuilderUIStudioError, match="existing result and one dialogue"):
+        service.create_experiment({**intent, "relations":[{**intent["relations"][0],"kind":"filters"}]})
+    chosen = experiment["experiment_id"]
+    for option, delta in (("result", -60), ("dialogue", 120)):
+        actual = service.candidate(chosen, option)
+        expected = copy.deepcopy(base)
+        layout = _page_for_assertion(expected)["layout"]
+        for shape in (layout, *layout["variants"]):
+            for region in shape["regions"]:
+                if region["id"] == "dialogue" and "result" in {row["id"] for row in shape["regions"]}:
+                    size = region["size"]
+                    size["preferredPx"] = max(size["minPx"], min(size.get("maxPx", 1600), size["preferredPx"] + delta))
+        assert actual == expected
+        staged = service.stage(chosen, option)
+        assert service.read_staged_revision("towns", staged["revision"])["after_webui"] == expected
+        assert (source / "ui_revisions/current.txt").read_text().strip() == "001"
+        assert json.loads((source / "webui.json").read_text(encoding="utf-8")) == base
+    with pytest.raises(BuilderUIStudioError, match="semantic layout"):
+        service.approve_projection(chosen, "cards")
+    # A new underlying source cannot accidentally reuse the staged EXP.
+    (source / "ui_revisions/current.txt").write_text("002\n")
+    with pytest.raises(BuilderUIStudioError, match="base changed"):
+        service.read_staged_revision("towns", staged["revision"])
+
+    def submit(**request):
+        context = json.loads(request["messages"][1]["content"])
+        assert context["selected_profile"]["profile_ref"] == "conversation_workbench.v1"
+        assert request["text"]["format"]["schema"]["properties"]["profile_ref"]["enum"] == ["conversation_workbench.v1"]
+        return {"job_id": "job-conversation-workbench"}
+
+    proposal = {"status": "proposed", "message": "", "profile_ref": "conversation_workbench.v1",
+        "goal_kind": "operate", "primary_widget_id": main,
+        "views": [{**{k: view[k] for k in ("widget_id", "role", "priority")}, "field_refs": []}
+                  for view in intent["views"]], "relations": []}
+    service.submit = submit
+    service.wait = lambda *_args, **_kwargs: {"status":"succeeded","output_text":json.dumps(proposal)}
+    result = service.propose(project_ref="scenario:towns", prompt="Explore dialogue and result.", model="gpt-5")
+    assert [row["option_id"] for row in result["experiment"]["options"] if row["evaluation"]["passed"]] == ["result", "dialogue"]
+
+
+def _page_for_assertion(webui):
+    return webui["ui"]["application"]["desktop"]["pageSchema"]
+
+
 def test_inventory_is_bounded_even_when_widget_content_is_large() -> None:
     webui = _webui()
     webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"][0]["inputs"][

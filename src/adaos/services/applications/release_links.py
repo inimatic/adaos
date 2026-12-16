@@ -287,8 +287,7 @@ class ApplicationReleaseLinks:
                              or existing.kind != "application" or existing.lifecycle != "active"
                              or existing.protection.get("system_application")):
                 raise ReleaseLinkError("An Application with this identity already belongs to this Hub.")
-            if any(other.application_id != app.application_id and other.legacy_project_id == app.legacy_project_id
-                   for other in store.list_applications()):
+            if store._project_already_mapped(app):
                 raise ReleaseLinkError("An installed or retained Application already uses this Project identity.")
             for name, package in packages.items():
                 self.packages.put(archive.read(name), expected_digest=package.digest)

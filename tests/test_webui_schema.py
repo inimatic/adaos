@@ -18,6 +18,18 @@ def _load_schema() -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def test_large_form_attachments_require_qualified_skill_storage():
+    schema = _load_schema()
+    fields = Draft202012Validator({"$ref": "#/$defs/formField", "$defs": schema["$defs"]})
+    upload = {"id": "audio", "type": "fileUpload", "maxBytes": 3_000_000_000}
+    binding = {"uploadTarget": "meeting.upload", "readTarget": "meeting.read"}
+    assert fields.is_valid({**upload, **binding, "fileStorage": "skill"})
+    assert not fields.is_valid({**upload, **binding, "fileStorage": "prototype"})
+    assert not fields.is_valid({**upload, "fileStorage": "skill", "uploadTarget": "meeting.upload"})
+    assert not fields.is_valid(upload)
+    assert not fields.is_valid({**upload, **binding, "fileStorage": "skill", "maxBytes": 3_000_000_001})
+
+
 def _layout(
     *regions: tuple[str, str],
     pattern: str = "document",
@@ -59,6 +71,19 @@ def _layout_variant(
     if default:
         value["default"] = True
     return value
+
+
+def test_decision_labels_and_conditional_primary_are_presentation_only_admitted_properties():
+    schema=_load_schema()
+    validator=Draft202012Validator({"$ref":"#/$defs/actionsInputs","$defs":schema["$defs"]})
+    value={"variant":"autoOverflow","labelPolicy":"complete","buttons":[{"id":"review","kind":"primary",
+        "primaryWhen":"$state.current === 'review'","overflow":"never","label":"Review the exact edition"}]}
+    assert validator.is_valid(value)
+    assert not validator.is_valid({**value,"variant":"tabs"})
+    assert not validator.is_valid({**value,"compactIconOnly":True})
+    assert not validator.is_valid({**value,"buttons":[{**value['buttons'][0],"kind":"danger"}]})
+    assert not validator.is_valid({**value,"buttons":[{**value['buttons'][0],"primaryWhen":""}]})
+    assert validator.is_valid({"variant":"autoOverflow","buttons":[{"id":"review","kind":"primary"}]})
 
 
 @pytest.mark.parametrize("definition", ["widgetConfig", "widgetCatalogEntry"])
@@ -109,6 +134,14 @@ def test_standalone_toggle_preserves_supported_state_binding(value, valid):
         {"$ref": "#/$defs/toggleInputs", "$defs": schema["$defs"]}
     )
     assert validator.is_valid({"value": value}) is valid
+
+
+@pytest.mark.parametrize("value,valid", [(True, True), (False, False), ("yes", False), (1, False)])
+def test_details_status_strip_is_explicit_presentation(value, valid):
+    schema = _load_schema()
+    validator = Draft202012Validator({"$ref": "#/$defs/detailsInputs", "$defs": schema["$defs"]})
+    assert validator.is_valid({"statusStrip": value, "stateBindings": {"phase": "phase"}}) is valid
+    assert validator.is_valid({"presentation": "header"})  # Existing raw details remain valid.
 
 
 def test_action_button_supports_client_localized_tooltip():

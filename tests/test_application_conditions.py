@@ -82,6 +82,19 @@ def test_summary_inventory_uses_the_same_release_and_selection_evidence():
     assert application_condition_projection(model)['attention']['status']=='degraded'
 
 
+def test_workspace_attachment_cannot_supersede_a_failed_operation():
+    model = _model(
+        operation={"status": "failed", "release_digest": "failed", "updated_at": "2026-12-16T11:00:00Z"},
+        active_release={"release_digest": "current"},
+        selected_edition={"release_digest": "current", "updated_at": "2026-12-16T10:00:00Z"},
+    )
+    model["runtime_selections"] = [{"release_digest": "current", "updated_at": "2026-12-16T12:00:00Z"}]
+    assert application_condition_projection(model)["attention"]["reason"] == "OperationFailed"
+
+    model["selected_edition"]["updated_at"] = "2026-12-16T12:00:00Z"
+    assert application_condition_projection(model)["attention"]["status"] == "current"
+
+
 def test_unknown_authoritative_lifecycle_is_visible_ahead_of_update_available():
     projection = application_condition_projection(_model(update_available=True, lifecycle={
         "operation": {"status": "unknown", "revision": 4,

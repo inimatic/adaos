@@ -11,14 +11,16 @@ from contextlib import closing, contextmanager
 from functools import wraps
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import threading
 import time
 
-from adaos.services.artifact_pipeline.storage import mutation_lock
-from adaos.services.node_maintenance.storage import read, volume
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.node_maintenance.storage import now, read, volume
 from .publication_readiness import PublicationPreconditionFailed
+from .recovery_history import POINT_ID, archived_document
 
 
 ROLE = "application_recovery"
@@ -31,10 +33,58 @@ class ApplicationRecoveryStorage:
         self.private = Path(private_root).resolve()
         self.logical_root = self.private / "recovery/applications"
         self.state = self.private / "state/maintenance"
+        self.rotation = self.state / "application-recovery-rotation"
 
     def _gate(self):
         from adaos.services.node_maintenance.migration import gate_paths
         return gate_paths(self.logical_root)
+
+    def _assert_open(self, gate):
+        record = read(gate, {})
+        if record and record.get("status") not in {"completed", "cancelled"}:
+            raise PublicationPreconditionFailed("RecoveryRelocationInProgress")
+
+    @contextmanager
+    def maintenance(self):
+        gate, lock = self._gate()
+        with mutation_lock(lock, timeout_s=2):
+            self._assert_open(gate)
+            with self.exclusive():
+                yield
+
+    def rotation_stage(self, point):
+        stage = self.rotation_record(point).get("stage")
+        if stage in {"quarantining", "quarantined"}:
+            from .recovery_rotation import RecoveryRotation
+            gate, lock = self._gate()
+            with mutation_lock(lock, timeout_s=2):
+                self._assert_open(gate)
+                return RecoveryRotation(self.private).restore_for_use(point)
+        return stage
+
+    def rotation_record(self, point):
+        if not POINT_ID.fullmatch(point):
+            return {}
+        return read(self.rotation / "points" / f"{point}.json", {})
+
+    def replay_document(self, path):
+        document = read(path)
+        if document is not None or not path.is_relative_to(self.logical_root):
+            return document
+        relative = path.relative_to(self.logical_root)
+        if len(relative.parts) > 1:
+            saved = self.rotation_record(relative.parts[0])
+            if saved.get("stage") == "purged" and saved.get("history"):
+                return archived_document(self.rotation, relative, saved["history"])
+        return None
+
+    def note_transition(self, point: Path):
+        if point.parent != self.logical_root:
+            return
+        try:
+            atomic_write_json(self.state / "application-recovery-rotation/transition.json", {"observed_at": now()})
+        except OSError:
+            logging.getLogger(__name__).warning("Could not notify recovery rotation of a committed transition", exc_info=True)
 
     def _connection(self):
         self.state.mkdir(parents=True, exist_ok=True)
@@ -73,9 +123,7 @@ class ApplicationRecoveryStorage:
             return
         gate, lock = self._gate()
         with mutation_lock(lock, timeout_s=2):
-            record = read(gate, {})
-            if record and record.get("status") not in {"completed", "cancelled"}:
-                raise PublicationPreconditionFailed("RecoveryRelocationInProgress")
+            self._assert_open(gate)
             connection = self._connection()
             try:
                 connection.execute("BEGIN")
@@ -157,6 +205,10 @@ class ApplicationRecoveryStorage:
             raise ValueError("Application data path escaped its private owner root")
         if not relative.parts or absolute.resolve() != physical / relative:
             raise ValueError("Application recovery path used a nested link or escaped its owner")
+        if relative.parts[0] == ".rotation-quarantine":
+            raise ValueError("The recovery quarantine is owned by Application rotation")
+        if self.rotation_stage(relative.parts[0]) in {"purging", "purged"}:
+            raise ValueError("Application recovery point payload has been retired")
         return self.logical_root / relative
 
 
@@ -164,7 +216,12 @@ def recovery_access(method):
     @wraps(method)
     def admitted(self, *args, **kwargs):
         root = self.private if hasattr(self, "private") else self.root
-        with ApplicationRecoveryStorage(root).access():
+        storage = ApplicationRecoveryStorage(root)
+        with storage.access():
+            area = getattr(self, "recovery", None)
+            if area is not None and area.parent == storage.logical_root:
+                if storage.rotation_stage(area.name) == "purging":
+                    raise ValueError("Application recovery point is being purged")
             return method(self, *args, **kwargs)
     admitted._adaos_recovery_adapter_version = ADAPTER_VERSION
     return admitted

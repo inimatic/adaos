@@ -179,6 +179,169 @@ def test_quoted_associations_and_search_instructions_are_not_initial_record_link
     assert [row['kind'] for row in rows['atoms']]==['visible_text']
 
 
+def notice_example(statement):
+    task_text = "Build a directory.\n" + statement
+    intent = capture_intent(task_text, project_ref="project:notice-examples")
+    task = compile_task_spec(intent, compile_prototype_brief(intent))
+    value = {"schema": "adaos.builder.task_interpretation.v1", "source_digest": intent["digest"],
+             "clause_roles": [{"clause_id": "clause:001", "roles": ["product"]},
+                              {"clause_id": "clause:002", "roles": ["design"]}],
+             "requirements": [{"id": "directory", "clause_ids": ["clause:001"], "statement": "Build a directory.",
+                               "kind": "ui", "operation": None, "verification_family": "layout", "supersedes": []}],
+             "facts": [], "transitions": [], "constraints": [], "questions": [], "design_freedom": [statement]}
+    return intent, task, value
+
+
+@pytest.mark.parametrize(("statement", "sample"), [
+    ('For example, show a notice "Sample data only".', "Sample data only"),
+    ('E.g. show a notice "Sample data only".', "Sample data only"),
+    ('You could show a notice "Sample data only".', "Sample data only"),
+    ('Show a notice "Sample data only", optional.', "Sample data only"),
+    ('Например, покажи пояснение «Данные для примера».', "Данные для примера"),
+])
+def test_illustrative_notice_does_not_add_a_prototype_or_automation_obligation(statement, sample):
+    import json
+    from adaos.services.builder.task_interpretation import interpretation_messages
+
+    intent, task, value = notice_example(statement)
+    evidence = inventory(intent["statement"], intent["digest"])
+    assert not evidence["atoms"] and not evidence["unresolved"]
+    [optional] = evidence["contextual_notices"]
+    assert optional["reason"] == "illustrative_display_copy" and optional["values"] == [sample]
+    request = json.loads(interpretation_messages(task)[-1]["content"])["interpretation_request"]
+    assert request["source_obligation_inventory"] == evidence
+    assert "reversible design" in evidence["contextual_notice_policy"]
+    original = copy.deepcopy(value)
+    _, brief = admit_interpretation(task, value, intent)
+    assert value == original and len(brief["task_contract"]["requirements"]) == 1
+    assert not brief["task_contract"]["constraints"] and not brief["task_contract"]["facts"] and not brief["operations"]
+    value["constraints"] = [{"clause_ids": ["clause:002"], "kind": "visible_text", "subject": "", "values": [sample]}]
+    with pytest.raises(TaskInterpretationRejected) as caught:
+        admit_interpretation(task, value, intent)
+    assert [row["code"] for row in caught.value.findings] == ["task.illustrative_notice_not_an_obligation"]
+    value["constraints"] = []
+    value["requirements"].append({**value["requirements"][0], "id": "invented",
+                                   "clause_ids": ["clause:002"], "statement": statement})
+    with pytest.raises(TaskInterpretationRejected) as caught:
+        admit_interpretation(task, value, intent)
+    assert "task.illustrative_notice_not_an_obligation" in {row["code"] for row in caught.value.findings}
+
+
+@pytest.mark.parametrize("statement", [
+    'Please do not show a notice "Sample data only".',
+    'Show a notice "Sample data only" only if the selected entry has no source.',
+    'Если данные недоступны, покажи пояснение «Только примеры».',
+])
+def test_guarded_notice_remains_meaning_to_resolve_not_unconditional_ui(statement):
+    intent, task, value = notice_example(statement)
+    evidence = inventory(intent["statement"], intent["digest"])
+    assert not evidence["atoms"]
+    [guarded] = evidence["contextual_notices"]
+    assert guarded["reason"] == "display_notice_scope_unresolved"
+    with pytest.raises(TaskInterpretationRejected) as caught:
+        admit_interpretation(task, value, intent)
+    assert [row["code"] for row in caught.value.findings] == ["task.source_obligation_scope_unresolved"]
+
+
+def test_explicit_same_literal_is_still_owned_by_its_actual_source_clause():
+    statement = 'For example, show a notice "Do not use".\nCould you show a notice "Do not use".'
+    source = "source:two-notices"
+    [direct] = inventory(statement, source)["atoms"]
+    assert direct["clause_ids"] == ["clause:002"]
+    row = {"kind": "visible_text", "subject": "", "values": ["Do not use"], "clause_ids": direct["clause_ids"]}
+    assert interpretation_findings(statement, source, {"constraints": [row]}) == []
+    misleading = {**row, "clause_ids": ["clause:001"]}
+    assert {item["code"] for item in interpretation_findings(statement, source, {"constraints": [misleading]})} == {
+        "task.source_disclosure_unextracted", "task.illustrative_notice_not_an_obligation"}
+
+
+def test_requesting_an_explicit_example_panel_is_not_an_example_of_a_request():
+    statement = 'Show an example warning "Sample data only".'
+    [notice] = inventory(statement, "source:explicit-example")["atoms"]
+    assert notice["values"] == ["Sample data only"]
+    assert interpretation_findings(statement, "source:explicit-example", {"constraints": []})[0]["code"] == (
+        "task.source_disclosure_unextracted")
+
+
+def test_prior_sealed_notice_remains_an_accepted_assertion_not_an_automatic_migration():
+    from adaos.services.builder.source_obligations import contract_obligation_findings, effective_constraints
+
+    text = 'Optionally show a notice "Sample data only".'
+    old_claim = {"kind": "visible_text", "subject": "", "values": ["Sample data only"], "clause_ids": ["clause:001"]}
+    sealed = {"source": {"statement": text, "digest": "source:old-authority"}, "constraints": [old_claim]}
+    assert contract_obligation_findings(sealed) == []
+    assert effective_constraints(sealed) == [old_claim]
+
+
+def test_candidate_replay_preserves_a_prior_sealed_display_assertion_but_not_its_missing_realization():
+    from adaos.services.builder.task_acceptance import task_acceptance_receipt
+    from adaos.services.builder.task_spec import seal
+
+    phrase = 'Optionally show a notice "Sample data only".'
+    intent, task, proposal = notice_example(phrase)
+    _, basis = admit_interpretation(task, proposal, intent)
+    old_claim = {"kind": "visible_text", "subject": "", "values": ["Sample data only"], "clause_ids": ["clause:002"]}
+    legacy = seal({**basis, "task_contract": {**basis["task_contract"], "constraints": [old_claim]}},
+                  id_key="brief_id", prefix="brief:")
+    exact = {"title": {"en": "Directory"}, "views": [
+        {"id": "directory", "title": {"en": "Directory — Sample data only"}}]}
+    snapshot = copy.deepcopy(legacy)
+    assert task_acceptance_receipt(exact, legacy)["static_status"] == "passed"
+    missing = {**exact, "views": [{**exact["views"][0], "title": {"en": "Directory"}}]}
+    failures = task_acceptance_receipt(missing, legacy)["findings"]
+    assert [row["code"] for row in failures] == ["task.disclosure_text_missing"]
+    assert legacy == snapshot
+    with pytest.raises(TaskInterpretationRejected) as caught:
+        admit_interpretation(task, {**proposal, "constraints": [old_claim]}, intent)
+    assert [row["code"] for row in caught.value.findings] == ["task.illustrative_notice_not_an_obligation"]
+
+
+def test_closed_two_stage_intake_passes_illustration_as_context_not_candidate_acceptance(tmp_path, monkeypatch):
+    import json
+    from jsonschema import Draft202012Validator
+    from adaos.services.builder.task_pipeline import prepare_generation_request
+    from test_builder_display_authority_delivery import MODE, wire
+    from test_builder_task_pipeline import Provider
+
+    sample = 'For example, show a notice "Sample data only".'
+    intent, _task, value = notice_example(sample)
+
+    class ClosedNoticeProvider(Provider):
+        def wait(self, job_id, **_options):
+            self.observations.append(job_id)
+            settings = self.submissions[-1][1]["text"]["format"]
+            payload = wire(self.proposal)
+            Draft202012Validator(settings["schema"]).validate(payload)
+            return {"job_id": job_id, "status": "succeeded", "output_text": json.dumps(payload)}
+
+    request = {"output_mode": "semantic_v2", "prototype_brief": {}, "base_request": {},
+               "dynamic_request": {"instruction": intent["statement"], "scenario_id": "notice-examples"}}
+    metadata = {"builder_task_pipeline": "1", "builder_ai_resource_ref": "ai-resource:personal-chatgpt",
+                "prototype_intent": intent}
+    monkeypatch.setenv("ADAOS_BUILDER_INTERPRETATION_OUTPUT_MODE", MODE)
+    closed = ClosedNoticeProvider(value)
+
+    def run(provider, path):
+        return prepare_generation_request(request, metadata=metadata, model="isolated-notice-witness",
+            reasoning={"effort": "low"}, provider=provider, journal_dir=path)
+
+    accepted = run(closed, tmp_path / "accepted")
+    assert accepted["generation_plan"]["route"] == "two_stage"
+    contract = accepted["prototype_brief"]["task_contract"]
+    assert len(contract["requirements"]) == 1 and not contract["constraints"] and not contract["facts"]
+    assert run(closed, tmp_path / "accepted") == accepted
+    assert len(closed.submissions) == 1 and closed.observations == ["same-job"]
+
+    promoted = copy.deepcopy(value)
+    promoted["constraints"].append({"kind": "visible_text", "subject": "", "values": ["Sample data only"],
+                                    "clause_ids": ["clause:002"]})
+    rejected = ClosedNoticeProvider(promoted)
+    with pytest.raises(TaskInterpretationRejected) as refused:
+        run(rejected, tmp_path / "rejected")
+    assert [row["code"] for row in refused.value.findings] == ["task.illustrative_notice_not_an_obligation"]
+    assert len(rejected.submissions) == 1 and rejected.observations == ["same-job"]
+
+
 def test_ambiguous_timestamp_target_is_explicit_not_a_guessed_field():
     statement='Copy C1: created_at 2026-10-29, checked_at 2026-10-30. This is creation date, not verification date.'
     result=inventory(statement,'source:test')

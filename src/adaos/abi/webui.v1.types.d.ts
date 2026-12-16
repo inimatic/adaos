@@ -412,13 +412,18 @@ export interface WebUiListMetaField {
   falseLabel?: string
 }
 
-export type WebUiActionButtonKind = 'primary' | 'secondary' | 'danger'
+export type WebUiActionButtonKind = 'primary' | 'secondary' | 'warning' | 'danger'
 export type WebUiActionButtonFill = 'solid' | 'outline' | 'clear'
 
+export type WebUiI18nDataValue = string | number | boolean | { translations: Readonly<Record<string, string>> }
+export type WebUiI18nDataParameter =
+  | { source: 'literal'; value: WebUiI18nDataValue }
+  | { source: 'state' | 'record'; path: string; fallback: WebUiI18nDataValue }
 export type WebUiI18nTextSpec = string | {
   key?: string
   fallback?: string
   params?: Readonly<Record<string, unknown>>
+  dataParams?: Readonly<Record<string, WebUiI18nDataParameter>>
   translations?: Readonly<Record<string, string>>
 }
 
@@ -487,7 +492,15 @@ export interface WebUiActionsInputs {
 }
 
 export interface WebUiListInputs {
-  variant?: 'list' | 'cards'
+  variant?: 'list' | 'cards' | 'steps'
+  itemIdKey?: string
+  selectedStateKey?: string
+  currentKey?: string
+  completedKey?: string
+  statusKey?: string
+  disabledKey?: string
+  /** Steps only: null local cursor displays the observed current identity. */
+  defaultCurrent?: boolean
   titleKey?: string
   subtitleKey?: string
   previewKey?: string
@@ -511,6 +524,61 @@ export interface WebUiListInputs {
   cardImageRatio?: string
   emptyText?: string
   [key: string]: unknown
+}
+
+export interface WebUiStepInputs {
+  variant: 'steps'
+  itemIdKey: string
+  titleKey: string
+  subtitleKey?: string
+  currentKey: string
+  completedKey: string
+  disabledKey: string
+  statusKey: string
+  selectedStateKey: string
+  defaultCurrent?: boolean
+  collectionKey?: string
+  hideTitle?: boolean
+  emptyText?: string
+  loadingText?: string
+  errorText?: string
+  staleText?: string
+  refreshMs?: number
+}
+
+export interface WebUiGroupInputs {
+  layout?: 'row' | 'stack' | 'grid' | 'section' | 'disclosure'
+  gap?: 'none' | 'xs' | 'sm' | 'md' | 'lg'
+  columns?: number
+  minItemWidthPx?: number
+  wrap?: boolean
+  expanded?: boolean
+  expandedStateKey?: string
+  headingLevel?: 1 | 2 | 3 | 4 | 5 | 6
+  headingSize?: 'compact' | 'section' | 'page'
+  surface?: 'plain' | 'outlined' | 'card' | 'emphasized'
+  description?: string
+  description_i18n?: WebUiI18nTextSpec
+  layoutGroup?: string
+}
+
+export type WebUiActivityMomentStatus = 'completed' | 'working' | 'ready' | 'waiting' | 'blocked' | 'failed' | 'unknown' | 'not_started'
+
+/** Read-only observation scoped to an exact owner subject and generation. */
+export interface WebUiActivityObservation {
+  schema: 'adaos.ui.activity_observation.v1'
+  subject_ref: string
+  generation: number | null
+  state: 'ready' | 'unavailable'
+  current_ref: string | null
+  moments: Record<string, {
+    status: WebUiActivityMomentStatus
+    status_label: string
+    status_label_i18n: { translations: { en?: string; ru?: string } }
+    current: boolean
+    completed: boolean
+    disabled: boolean
+  }>
 }
 
 export interface WebUiOutlineInputs {
@@ -540,6 +608,8 @@ export interface WebUiOutlineInputs {
 
 export interface WebUiDetailsInputs {
   selectedStateKey?: string
+  selectionMatch?: 'exact'
+  itemIdKey?: string
   stateKey?: string
   fields?: readonly Record<string, unknown>[]
   imageKey?: string
@@ -598,6 +668,7 @@ export interface WebUiLayoutRegion {
   optional?: boolean
   priority?: number
   scroll?: 'page' | 'region' | 'none'
+  placement?: { band: 'top' | 'body' | 'bottom'; order: number }
   size?: {
     minPx?: number
     preferredPx?: number
@@ -618,6 +689,11 @@ export interface WebUiLayout {
   maxContentWidthPx?: number
   scroll?: 'page' | 'regions'
   regions: readonly WebUiLayoutRegion[]
+  compactPeers?: {
+    id: string
+    regionIds: readonly string[]
+    defaultRegionId: string
+  }
   interaction?: {
     selection?: 'none' | 'single' | 'multiple'
     rowActivation?: 'none' | 'select' | 'open-detail'
@@ -637,16 +713,18 @@ export interface WebUiConversationSurface {
   version: 1
   owner: string
   label?: string
+  displayLabel?: string
   agent: { mode: 'fixed' | 'select'; id?: string; label?: string; icon?: string; source?: Record<string, unknown> }
   history?: { mode?: 'auto' | 'manual'; allAgents?: boolean; defaultAll?: boolean; maxMessages?: number }
   voice?: boolean
   attachments?: { uploadTarget: string; readTarget: string; accept: string[]; maxFiles: number; maxBytes: number }
-  model?: { source: Record<string, unknown>; valuePath: string; optionsPath: string; label?: string }
+  model?: { source: Record<string, unknown>; valuePath: string; optionsPath: string; label?: string; profilePath?: string; revisionPath?: string; visibleIf?: string }
   presentation?: { floating?: boolean }
 }
 
 export interface WebUiChatInputs {
   conversation?: WebUiConversationSurface
+  draftOnly?: true
   invalidateOnMessages?: string[]
   multiline?: boolean
   composerRows?: number
@@ -666,7 +744,7 @@ export interface WebUiWidgetConfig {
   area?: string
   title?: string
   dataSource?: Record<string, unknown>
-  inputs?: WebUiFormInputs | WebUiListInputs | WebUiOutlineInputs | WebUiDetailsInputs | WebUiChatInputs | WebUiActionsInputs | Record<string, unknown>
+  inputs?: WebUiFormInputs | WebUiListInputs | WebUiStepInputs | WebUiGroupInputs | WebUiOutlineInputs | WebUiDetailsInputs | WebUiChatInputs | WebUiActionsInputs | Record<string, unknown>
   actions?: readonly WebUiAction[]
   [key: string]: unknown
 }

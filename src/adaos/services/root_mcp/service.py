@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 from adaos.build_info import BUILD_INFO
 from adaos.services.agent_context import get_ctx
 from adaos.services.id_gen import new_id
+from adaos.services.builder.ticket_progress import work_progress_schema
 
 from .audit import (
     append_audit_event,
@@ -57,11 +58,13 @@ from .memory_reports import (
     list_memory_profile_artifacts,
     list_memory_profile_reports,
 )
-from .policy import evaluate_tool_access
+from .policy import _normalize_target_ids, evaluate_tool_access, observe_managed_target_scope
 from .registry import (
     descriptor_registry_summary,
     get_descriptor_set,
     list_descriptor_sets,
+    plane_registry_payload,
+    scoped_plane_registry_descriptor,
 )
 from .reports import control_report_registry_summary, list_control_reports
 from .sessions import (
@@ -247,10 +250,9 @@ def _root_host_summary() -> dict[str, Any]:
 
 
 def plane_registry() -> dict[str, Any]:
-    descriptor = get_descriptor_set("mcp_plane_registry")
-    payload = (
-        descriptor.get("payload") if isinstance(descriptor.get("payload"), dict) else {}
-    )
+    # Internal catalog projection does not publish another portable descriptor
+    # snapshot. Both raw publication and scoped discovery use the same owner.
+    payload = plane_registry_payload()
     planes = payload.get("planes") if isinstance(payload.get("planes"), list) else []
     return {
         "available": bool(payload.get("available", True)),
@@ -292,10 +294,11 @@ def _contract_plane_id(contract: RootMcpToolContract) -> str:
     return "foundation"
 
 
-def _foundation_summary() -> dict[str, Any]:
+def _foundation_summary(*, visible_contracts: list[RootMcpToolContract] | None = None,
+                        visible_planes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     managed_targets = list_target_descriptors()
-    contracts = list_tool_contracts()
-    plane_items = _plane_items()
+    contracts = list_tool_contracts() if visible_contracts is None else visible_contracts
+    plane_items = _plane_items() if visible_planes is None else visible_planes
     return {
         "id": "root-mcp-foundation",
         "status": "experimental",
@@ -464,6 +467,8 @@ def _mcp_plane_registry_response_schema() -> dict[str, Any]:
                     "type": "array",
                     "items": _mcp_plane_item_schema(),
                 },
+                "discovery_scope": _mcp_discovery_scope_schema(),
+                "page": _mcp_discovery_page_schema("planes"),
             },
             required=["available", "kind", "planes"],
         )
@@ -473,7 +478,7 @@ def _mcp_plane_registry_response_schema() -> dict[str, Any]:
 def _mcp_plane_response_schema() -> dict[str, Any]:
     return root_mcp_response_schema(
         schema_object(
-            properties={"plane": _mcp_plane_item_schema()},
+            properties={"plane": _mcp_plane_item_schema(), "discovery_scope": _mcp_discovery_scope_schema()},
             required=["plane"],
         )
     )
@@ -494,6 +499,7 @@ def _mcp_contract_list_response_schema() -> dict[str, Any]:
                 "offset": {"type": "integer", "minimum": 0},
                 "has_more": {"type": "boolean"},
                 "next_offset": {"type": ["integer", "null"], "minimum": 0},
+                "discovery_scope": _mcp_discovery_scope_schema(),
             },
             required=[
                 "contracts",
@@ -508,6 +514,33 @@ def _mcp_contract_list_response_schema() -> dict[str, Any]:
     )
 
 
+def _mcp_discovery_scope_schema() -> dict[str, Any]:
+    return schema_object(properties={
+        "mode": {"const": "current_target"},
+        "target_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "target_independent": {"const": "capability_only"},
+        "execution_authority": {"const": False},
+    }, required=["mode", "target_id", "target_independent", "execution_authority"])
+
+
+def _mcp_discovery_page_schema(field: str) -> dict[str, Any]:
+    return schema_object(properties={
+        "field": {"const": field},
+        "count": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": _COLLECTION_PAGE_MAX},
+        "offset": {"type": "integer", "minimum": 0},
+        "has_more": {"type": "boolean"},
+        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "source_limit_reached": {"type": "boolean"},
+        "next_cursor": {"type": ["string", "null"]},
+    }, required=["field", "count", "limit", "offset", "has_more", "digest", "source_limit_reached", "next_cursor"])
+
+
+def _discovery_target_input() -> dict[str, Any]:
+    return {"type": "string", "minLength": 1, "maxLength": 200,
+            "description": "Optional exact managed target; current target scope/surface filters target-addressed contracts."}
+
+
 def _implemented_tool_contracts() -> list[RootMcpToolContract]:
     return [
         RootMcpToolContract(
@@ -515,7 +548,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             title="Describe Root MCP Foundation",
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Return root-hosted MCP foundation summary and current surface status.",
-            input_schema=schema_object(),
+            input_schema=schema_object(properties={"target_id": _discovery_target_input()}),
             output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
             required_capability="development.read.foundation",
             metadata={"published_by": "root", "handler": "describe_foundation"},
@@ -532,6 +565,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
                         "enum": [item.value for item in RootMcpSurface],
                     },
                     "plane_id": {"type": "string"},
+                    "target_id": _discovery_target_input(),
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
@@ -550,7 +584,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             title="List MCP planes",
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Return the published Root MCP plane registry over descriptive and operational planes.",
-            input_schema=schema_object(),
+            input_schema=schema_object(properties={"target_id": _discovery_target_input()}),
             output_schema=_mcp_plane_registry_response_schema(),
             required_capability="development.read.descriptors",
             metadata={"published_by": "root", "handler": "list_planes"},
@@ -561,7 +595,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Return one published Root MCP plane descriptor and its current catalog hints.",
             input_schema=schema_object(
-                properties={"plane_id": {"type": "string"}}, required=["plane_id"]
+                properties={"plane_id": {"type": "string"}, "target_id": _discovery_target_input()}, required=["plane_id"]
             ),
             output_schema=_mcp_plane_response_schema(),
             required_capability="development.read.descriptors",
@@ -590,6 +624,7 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             input_schema=schema_object(
                 properties={
                     "descriptor_id": {"type": "string"},
+                    "target_id": _discovery_target_input(),
                     "level": {"type": "string", "enum": ["mini", "std", "rich"]},
                     "query": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 64},
@@ -1115,12 +1150,16 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             id="dev_ticket.show",
             title="Show Dev Ticket",
             surface=RootMcpSurface.DEVELOPMENT,
-            summary="Return one Dev Ticket with its evidence refs, relations, comments, and linked Builder work refs.",
+            summary="Return one Dev Ticket, or its bounded current/retained linked Builder attempt without DEV or task output hydration.",
             input_schema=schema_object(
-                properties={"ticket_id": {"type": "string"}},
+                properties={"ticket_id": {"type": "string"},
+                            "projection": {"type": "string", "enum": ["full", "work_progress"], "default": "full"}},
                 required=["ticket_id"],
             ),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            output_schema=root_mcp_response_schema({"oneOf": [
+                schema_object(properties={"ticket": {"type": "object"}}, required=["ticket"]),
+                work_progress_schema(),
+            ]}),
             required_capability="development.read.tickets",
             metadata={"published_by": "plane:adaos_dev", "handler": "dev_ticket_show"},
         ),
@@ -2301,8 +2340,13 @@ def _implemented_tool_contracts() -> list[RootMcpToolContract]:
             title="List operational contracts",
             surface=RootMcpSurface.OPERATIONS,
             summary="Return the current operational contract catalog for managed targets and root-routed pilot operations.",
-            input_schema=schema_object(),
-            output_schema=deepcopy(ROOT_MCP_RESPONSE_SCHEMA),
+            input_schema=schema_object(properties={"target_id": _discovery_target_input()}),
+            output_schema=root_mcp_response_schema(schema_object(properties={
+                "contracts": {"type": "array", "items": _mcp_tool_contract_schema()},
+                "managed_targets": {"type": "object"},
+                "discovery_scope": _mcp_discovery_scope_schema(),
+                "page": _mcp_discovery_page_schema("contracts"),
+            }, required=["contracts", "managed_targets"])),
             required_capability="operations.read.contracts",
             metadata={"published_by": "root", "handler": "list_operational_contracts"},
         ),
@@ -2809,6 +2853,57 @@ def list_tool_contracts(
     return items
 
 
+_TARGET_DISCOVERY_CONTRACTS = frozenset({
+    "development.describe_foundation", "development.list_contracts",
+    "development.list_planes", "development.get_plane", "development.get_descriptor_set",
+    "operations.list_contracts",
+})
+
+
+def _selected_discovery_target(requested: str | None, scope: Mapping[str, Any],
+                               auth_context: Mapping[str, Any] | None = None) -> str | None:
+    if requested is not None and (not isinstance(requested, str) or not requested.strip() or len(requested) > 200):
+        raise RootMcpToolError("invalid_discovery_target", "An exact managed target id is required.")
+    target = _text_or_none(requested)
+    fixed = _text_or_none(scope.get("target_id"))
+    if fixed and target and target != fixed:
+        raise RootMcpToolError("target_forbidden", "Requested discovery target is outside the current task scope.")
+    if target or fixed:
+        return target or fixed
+    # A Builder task's allowed targets constrain future tool arguments. The
+    # task may be preparing a not-yet-registered node and still needs
+    # target-independent authoring descriptors. It has not selected a
+    # current target solely by possessing this task lease.
+    if (auth_context or {}).get("method") == "skill_factory_task_lease":
+        return None
+    allowed = _normalize_target_ids((auth_context or {}).get("allowed_target_ids") or [])
+    # A single authenticated target scope is exact. A multi-target task is
+    # not silently assigned its first target or an inferred subnet hub.
+    return allowed[0] if len(allowed) == 1 else None
+
+
+def discovery_scope_profile(target_id: str | None, scope: Mapping[str, Any] | None = None,
+                            auth_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    selected = _selected_discovery_target(target_id, scope or {}, auth_context)
+    return ({"mode": "current_target", "target_id": selected,
+             "target_independent": "capability_only", "execution_authority": False} if selected else {})
+
+
+def _target_addressed_contract(contract: RootMcpToolContract) -> bool:
+    properties = contract.input_schema.get("properties")
+    return (contract.id not in _TARGET_DISCOVERY_CONTRACTS and isinstance(properties, Mapping)
+            and "target_id" in properties)
+
+
+def _target_policy_facts(target) -> tuple:
+    # Exactly the target fields used by the existing target policy. Changes
+    # to a report timestamp or display title alone do not alter this view.
+    return (target.target_id, target.environment, target.subnet_id, target.zone,
+            json.dumps(target.operational_surface or {}, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"), default=str),
+            bool((target.meta or {}).get("report_verified")))
+
+
 def visible_tool_contracts(
     *,
     actor: str,
@@ -2817,27 +2912,47 @@ def visible_tool_contracts(
     scope: Mapping[str, Any] | None = None,
     surface: str | None = None,
     plane_id: str | None = None,
+    target_id: str | None = None,
 ) -> list[RootMcpToolContract]:
     """Return contract metadata the current Root MCP principal can address.
 
     This is descriptive visibility, not admission. ``invoke_tool`` still
     re-evaluates the exact contract with its actual arguments on every call.
-    Target and task scopes are not compiled into this catalog projection.
+    Optional exact target selection shares one authorized current owner
+    observation for target-addressed contracts; target-independent
+    contracts keep their capability-only visibility.
     """
     context = dict(auth_context or {})
     effective_scope = dict(scope or {})
+    selected = _selected_discovery_target(target_id, effective_scope, context)
+    observed = None
+    facts = None
+    if selected:
+        observed, denied = observe_managed_target_scope(selected, actor=actor,
+            auth_context=context, scope=effective_scope)
+        if denied is not None or observed is None:
+            raise RootMcpToolError(denied.code if denied else "target_not_found",
+                                   "Requested discovery target is not available in the current scope.")
+        facts = _target_policy_facts(observed)
     visible: list[RootMcpToolContract] = []
     for contract in list_tool_contracts(surface=surface, plane_id=plane_id):
+        addressed = bool(selected and _target_addressed_contract(contract))
         decision = evaluate_tool_access(
             contract,
-            arguments={},
+            arguments={"target_id": selected} if addressed else {},
             actor=actor,
             auth_method=auth_method,
             scope=effective_scope,
             auth_context=context,
+            **({"observed_target": observed} if addressed else {}),
         )
         if decision.allowed:
             visible.append(contract)
+    if selected:
+        current, denied = observe_managed_target_scope(selected, actor=actor,
+            auth_context=context, scope=effective_scope)
+        if denied is not None or current is None or _target_policy_facts(current) != facts:
+            raise RootMcpToolError("target_discovery_changed", "Current target scope or surface changed during discovery.")
     return visible
 
 
@@ -2851,8 +2966,21 @@ def get_tool_contract(tool_id: str) -> RootMcpToolContract | None:
     return None
 
 
-def foundation_snapshot() -> dict[str, Any]:
-    return _foundation_summary()
+def foundation_snapshot(*, discovery_context: Mapping[str, Any] | None = None,
+                        target_id: str | None = None) -> dict[str, Any]:
+    if discovery_context is None:
+        if target_id is not None:
+            raise RootMcpToolError("discovery_context_required", "Target discovery requires current caller context.")
+        return _foundation_summary()
+    arguments = {"_mcp_context": discovery_context, "target_id": target_id}
+    contracts = _visible_contracts_for_discovery(arguments)
+    catalog = _project_visible_plane_catalog(contracts)
+    result = _foundation_summary(visible_contracts=contracts, visible_planes=catalog["planes"])
+    # Other foundation registry summaries remain the existing separately
+    # admitted descriptive profile; this projection is not a new grant.
+    profile = _discovery_profile_for_arguments(arguments)
+    result["discovery_visibility"] = profile or {"mode": "capability_only", "execution_authority": False}
+    return result
 
 
 def list_descriptor_registry() -> list[dict[str, Any]]:
@@ -2872,7 +3000,19 @@ def get_descriptor(
     since_digest: str | None = None,
     purpose: str = "authoring",
     consumer: str | None = None,
+    discovery_context: Mapping[str, Any] | None = None,
+    target_id: str | None = None,
 ) -> dict[str, Any]:
+    if discovery_context is not None and str(descriptor_id or "").strip().lower() == "mcp_plane_registry":
+        if cursor:
+            raise RootMcpToolError("descriptor_current_scope_cursor_unsupported",
+                                   "The current plane view has no retained cursor.")
+        payload = _visible_plane_catalog({"_mcp_context": discovery_context, "target_id": target_id})
+        return scoped_plane_registry_descriptor(payload, level=level,
+                                                if_none_match=if_none_match, since_digest=since_digest)
+    if target_id is not None:
+        raise RootMcpToolError("descriptor_target_profile_unsupported",
+                               "Exact target discovery is supported for the plane registry descriptor.")
     return get_descriptor_set(
         descriptor_id,
         level=level,
@@ -2980,7 +3120,8 @@ def get_target_operational_timeline(
 def _handle_describe_foundation(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
-    return foundation_snapshot()
+    context = _discovery_context(arguments)
+    return foundation_snapshot(discovery_context=context or None, target_id=arguments.get("target_id"))
 
 
 def _discovery_context(arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -3001,12 +3142,19 @@ def _visible_contracts_for_discovery(
         scope=scope if isinstance(scope, Mapping) else {},
         surface=surface,
         plane_id=plane_id,
+        target_id=arguments.get("target_id"),
     )
 
 
-def _visible_plane_catalog(arguments: Mapping[str, Any]) -> dict[str, Any]:
+def _discovery_profile_for_arguments(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    context = _discovery_context(arguments)
+    scope, auth_context = context.get("scope"), context.get("auth_context")
+    return discovery_scope_profile(arguments.get("target_id"), scope if isinstance(scope, Mapping) else {},
+                                   auth_context if isinstance(auth_context, Mapping) else {})
+
+
+def _project_visible_plane_catalog(contracts: list[RootMcpToolContract]) -> dict[str, Any]:
     catalog = plane_registry()
-    contracts = _visible_contracts_for_discovery(arguments)
     visible_ids: dict[str, set[str]] = {}
     for contract in contracts:
         visible_ids.setdefault(_contract_plane_id(contract), set()).add(contract.id)
@@ -3029,6 +3177,12 @@ def _visible_plane_catalog(arguments: Mapping[str, Any]) -> dict[str, Any]:
             ]
         planes.append(plane)
     return {**catalog, "planes": planes}
+
+
+def _visible_plane_catalog(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    catalog = _project_visible_plane_catalog(_visible_contracts_for_discovery(arguments))
+    profile = _discovery_profile_for_arguments(arguments)
+    return {**catalog, **({"discovery_scope": profile} if profile else {})}
 
 
 def _handle_list_contracts(
@@ -3058,6 +3212,7 @@ def _handle_list_contracts(
         page.append(entry)
         chars += entry_chars
     has_more = offset + len(page) < len(contracts)
+    profile = _discovery_profile_for_arguments(arguments)
     return {
         "contracts": page,
         "count": len(page),
@@ -3066,6 +3221,7 @@ def _handle_list_contracts(
         "offset": offset,
         "has_more": has_more,
         "next_offset": offset + len(page) if has_more else None,
+        **({"discovery_scope": profile} if profile else {}),
     }
 
 
@@ -3077,17 +3233,18 @@ def _handle_get_plane(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, 
     plane_id = str(arguments.get("plane_id") or "").strip()
     if not plane_id:
         raise ValueError("plane_id is required")
+    catalog = _visible_plane_catalog(arguments)
     plane = next(
         (
             item
-            for item in _visible_plane_catalog(arguments).get("planes", [])
+            for item in catalog.get("planes", [])
             if str(item.get("plane_id") or "").strip().lower() == plane_id.lower()
         ),
         None,
     )
     if plane is None:
         raise KeyError(plane_id)
-    return {"plane": plane}
+    return {"plane": plane, **({"discovery_scope": catalog["discovery_scope"]} if "discovery_scope" in catalog else {})}
 
 
 def _handle_list_descriptor_sets(
@@ -3128,6 +3285,8 @@ def _handle_get_descriptor_set(
             since_digest=_text_or_none(arguments.get("since_digest")),
             purpose=_text_or_none(arguments.get("purpose")) or "authoring",
             consumer=_text_or_none(arguments.get("consumer")),
+            discovery_context=_discovery_context(arguments) or None,
+            target_id=arguments.get("target_id"),
         )
     }
 
@@ -4240,10 +4399,12 @@ def _handle_operational_contracts(
 ) -> dict[str, Any]:
     items = [
         item.to_dict()
-        for item in list_tool_contracts(surface=RootMcpSurface.OPERATIONS.value)
+        for item in _visible_contracts_for_discovery(arguments, surface=RootMcpSurface.OPERATIONS.value)
     ]
+    profile = _discovery_profile_for_arguments(arguments)
     return {
         "contracts": items,
+        **({"discovery_scope": profile} if profile else {}),
         "managed_targets": {
             "first_target": "test hub",
             "publication_model": "skill-mediated",
@@ -5394,6 +5555,14 @@ def _handle_dev_ticket_show(
     ticket_id = str(arguments.get("ticket_id") or "").strip()
     if not ticket_id:
         raise ValueError("ticket_id is required")
+    projection = arguments.get("projection", "full")
+    if projection == "work_progress":
+        observed = _development_ticket_sdk().get_ticket_work_progress(ticket_id)
+        if observed is None:
+            raise KeyError(ticket_id)
+        return observed
+    if projection != "full":
+        raise ValueError("Unknown Dev Ticket projection")
     ticket = _development_ticket_sdk().get_ticket(ticket_id)
     if ticket is None:
         raise KeyError(ticket_id)
@@ -6337,9 +6506,15 @@ def invoke_tool(
             meta=scope_meta,
         )
     else:
+        # A discovery target selects a descriptive view, not one command at
+        # that target. Admit the discovery capability here; the view itself
+        # checks the selected scope/current owner and shares that observation.
+        # Do not attach an unrelated target's unfiltered surface as policy
+        # metadata to an otherwise filtered discovery response.
+        policy_arguments = ({} if contract.id in _TARGET_DISCOVERY_CONTRACTS else payload_arguments)
         policy_decision = evaluate_tool_access(
             contract,
-            arguments=payload_arguments,
+            arguments=policy_arguments,
             actor=actor,
             auth_method=auth_method,
             scope=scope_meta,

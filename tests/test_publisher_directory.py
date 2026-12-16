@@ -46,6 +46,31 @@ def test_one_identity_read_per_catalog_scope_and_fresh_name_on_next_read(monkeyp
     assert len(calls) == 2
 
 
+def test_catalog_scope_reads_each_remote_profile_once_and_keeps_release_fallbacks(monkeypatch):
+    calls = []
+    remote_ref = 'subnet:sn_other'
+    missing_ref = 'subnet:sn_missing'
+    profiles = {remote_ref: {'publisher_ref': remote_ref, 'display_name': 'Directory name'}}
+
+    def read(_namespace, ref):
+        calls.append(ref)
+        return profiles.get(ref)
+
+    monkeypatch.setattr(module, 'durable_state_get', read)
+    owner = SimpleNamespace(config=SimpleNamespace(subnet_id='sn_home'))
+    directory = module.PublisherDirectory(owner)
+    for index in range(500):
+        snapshot = {'display_name': f'Release name {index}', 'release_key_fingerprint': 'exact-key'}
+        assert directory.resolve(remote_ref, snapshot) == {
+            **snapshot, 'publisher_ref': remote_ref, 'display_name': 'Directory name'}
+        assert directory.resolve(missing_ref, snapshot) == {**snapshot, 'publisher_ref': missing_ref}
+    assert calls == [remote_ref, missing_ref]
+
+    profiles[remote_ref] = {'publisher_ref': remote_ref, 'display_name': 'Renamed'}
+    assert module.PublisherDirectory(owner).resolve(remote_ref)['display_name'] == 'Renamed'
+    assert calls == [remote_ref, missing_ref, remote_ref]
+
+
 def test_sdk_catalog_shares_the_publisher_read_scope(monkeypatch):
     from adaos.sdk import applications as sdk
     calls = []

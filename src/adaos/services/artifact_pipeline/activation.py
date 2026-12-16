@@ -8,7 +8,7 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from adaos.domain.artifact_release import (
     ArtifactPackageRef,
@@ -198,6 +198,54 @@ class WorkspaceActivationManager:
             return WorkspaceLock.from_mapping(payload)
         except ArtifactReleaseContractError as exc:
             raise ActivationError(f"invalid WorkspaceLock: {exc}") from exc
+
+    def retire_project_slot(
+        self,
+        project_id: str,
+        release_digest: str,
+        *,
+        removable_packages: Mapping[str, str],
+        retire_cbs: Callable[[WorkspaceLock], Mapping[str, Any]] | None = None,
+    ) -> tuple[WorkspaceLock | None, WorkspaceLock | None]:
+        """Retire the exact local Application slot after verified deployment removal."""
+        with mutation_lock(self.writer_lock_path):
+            current = self.load_lock()
+            if current is None:
+                return None, None
+            slot = next((item for item in current.slots if item.slot_id == project_id), None)
+            if slot is None:
+                return current, current
+            if slot.project_id != project_id or slot.release_digest != release_digest:
+                raise ActivationConflictError("Workspace slot changed before Application retirement")
+
+            components = {item.key: item for item in current.components}
+            bindings_by_consumer = self._bindings_by_consumer(current.bindings)
+            retired_roots = self._slot_package_roots(slot, components)
+            retired_closure = self._reachable_workspace_packages(retired_roots, components, bindings_by_consumer)
+            slots = tuple(item for item in current.slots if item.slot_id != project_id)
+            retained_roots = {
+                key for key, package in components.items()
+                if key not in retired_closure or removable_packages.get(key) != package.digest
+            }
+            for remaining in slots:
+                retained_roots.update(self._slot_package_roots(remaining, components))
+            retained = self._reachable_workspace_packages(retained_roots, components, bindings_by_consumer)
+            cbs = current.cbs
+            if cbs is not None:
+                if retire_cbs is None:
+                    raise ActivationError("CBS-managed Workspace slot retirement requires the CBS owner")
+                cbs = retire_cbs(current)
+            desired = WorkspaceLock(
+                lock_revision=current.lock_revision + 1,
+                previous_lock_revision=current.lock_revision,
+                updated_at=_now_iso(),
+                slots=slots,
+                components=tuple(package for package in current.components if package.key in retained),
+                bindings=tuple(binding for binding in current.bindings if binding.consumer in retained),
+                cbs=cbs,
+            )
+            self._write_lock(desired)
+            return current, desired
 
     def operation_path(self, operation_id: str) -> Path:
         token = str(operation_id or "").strip().lower()
@@ -1224,9 +1272,38 @@ class WorkspaceActivationManager:
                     raise WorkspaceSlotPackageConflict(slot, component, active)
                 roots.add(component.key)
 
-        bindings_by_consumer: dict[str, list[Any]] = {}
-        for binding in bindings.values():
-            bindings_by_consumer.setdefault(binding.consumer, []).append(binding)
+        reachable = self._reachable_workspace_packages(roots, components, self._bindings_by_consumer(bindings.values()))
+        components = {key: package for key, package in components.items() if key in reachable}
+        bindings = {
+            key: binding
+            for key, binding in bindings.items()
+            if binding.consumer in reachable and binding.dependency in reachable
+        }
+        return tuple(slots.values()), tuple(components.values()), tuple(bindings.values())
+
+    def _slot_package_roots(self, slot: WorkspaceSlot, components: Mapping[str, ArtifactPackageRef]) -> set[str]:
+        release = self._load_release(slot.release_digest)
+        if release is None or release.project_id != slot.project_id:
+            raise ActivationError(f"cannot verify Workspace slot release: {slot.slot_id}")
+        for component in release.components:
+            active = components.get(component.key)
+            if active != component:
+                raise WorkspaceSlotPackageConflict(slot, component, active)
+        return {component.key for component in release.components}
+
+    @staticmethod
+    def _bindings_by_consumer(bindings: Iterable[DependencyBinding]) -> dict[str, list[DependencyBinding]]:
+        by_consumer: dict[str, list[DependencyBinding]] = {}
+        for binding in bindings:
+            by_consumer.setdefault(binding.consumer, []).append(binding)
+        return by_consumer
+
+    @staticmethod
+    def _reachable_workspace_packages(
+        roots: set[str],
+        components: Mapping[str, ArtifactPackageRef],
+        bindings_by_consumer: Mapping[str, list[DependencyBinding]],
+    ) -> set[str]:
         reachable: set[str] = set()
         pending = list(sorted(roots))
         while pending:
@@ -1243,14 +1320,7 @@ class WorkspaceActivationManager:
                         f"binding for {key} selects an unavailable package {binding.dependency}"
                     )
                 pending.append(binding.dependency)
-
-        components = {key: package for key, package in components.items() if key in reachable}
-        bindings = {
-            key: binding
-            for key, binding in bindings.items()
-            if binding.consumer in reachable and binding.dependency in reachable
-        }
-        return tuple(slots.values()), tuple(components.values()), tuple(bindings.values())
+        return reachable
 
     def _write_lock(self, lock: WorkspaceLock) -> None:
         atomic_write_json(self.lock_path, lock.to_dict())

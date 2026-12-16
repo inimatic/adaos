@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
 
 from adaos.apps.api.auth import require_token
@@ -805,13 +805,79 @@ def get_workbench_binding(
 
 @router.get("/workbench/review-preview")
 def get_review_preview(
-    source_webspace_id: str, operation_id: str,
+    request: Request, source_webspace_id: str, operation_id: str,
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
+    """Read the exact selected Preview; scoped credentials confer no new grant."""
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    principal = getattr(request.state, "adaos_desktop_principal", None)
+    policy = DesktopAccessService() if principal is not None else None
     try:
-        return {"ok": True, **service.review_preview_destination(source_webspace_id, operation_id)}
+        if policy is not None:
+            policy.require(principal, source_webspace_id, administer=True)
+            policy.require_attachment(principal, source_webspace_id)
+        result = service.review_preview_destination(source_webspace_id, operation_id)
+        if policy is not None:
+            policy.require_attachment(principal, result["preview_webspace_id"])
+        return {"ok": True, **result}
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="review_preview_access_denied") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
+
+
+class PrototypeViewportRequest(BaseModel):
+    preview_webspace_id: str = Field(min_length=1, max_length=128)
+    revision: str = Field(min_length=1, max_length=128)
+    ui_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    operation_id: str | None = Field(default=None, max_length=128)
+    width: int = Field(strict=True, ge=240, le=10000)
+    height: int = Field(strict=True, ge=240, le=10000)
+
+
+def _prototype_views(request: Request, preview_webspace_id: str, revision: str, ui_digest: str,
+                     operation_id: str | None, *, width: int | None = None, height: int | None = None) -> dict:
+    from adaos.services.builder.human_review import owner_observation, review_viewports, reviewable_preview
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    actor = request.state.adaos_verified_caller
+    if actor.kind != "user":
+        raise HTTPException(status_code=403, detail="prototype_reviewer_required")
+    principal = getattr(request.state, "adaos_desktop_principal", None) or DesktopPrincipal(actor)
+    workbench, workflow = _get_workbench_service(), _get_workflow_service()
+    try:
+        policy = DesktopAccessService()
+        relation = workbench.relationships.require_preview_target(preview_webspace_id)
+        source = relation.source_webspace_id
+        policy.require(principal, source, administer=True)
+        policy.require_attachment(principal, source)
+        policy.require_attachment(principal, preview_webspace_id)
+        preview, plan = reviewable_preview(workbench, workflow, source)
+        evidence = preview["evidence"]
+        if (preview["preview_webspace_id"] != preview_webspace_id or evidence["revision"] != revision
+                or evidence["ui_digest"] != ui_digest or operation_id and evidence["operation_id"] != operation_id):
+            raise ValueError("The Prototype Preview changed. Open the reviewed edition again")
+        observations = review_viewports(workflow.state_dir, source, owner_observation(preview), plan, actor.ref(),
+                                        width=width, height=height)
+        return {"ok": True, "review": observations}
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="prototype_review_access_denied") from exc
+    except (ValueError, BuilderWorkflowError) as exc:
+        raise HTTPException(status_code=409, detail={"code": "prototype_review_unavailable", "message": str(exc)}) from exc
+
+
+@router.get("/workbench/prototype-views")
+def get_reviewed_prototype_views(request: Request, preview_webspace_id: str, revision: str,
+                                 ui_digest: str, operation_id: str | None = None) -> dict:
+    return _prototype_views(request, preview_webspace_id, revision, ui_digest, operation_id)
+
+
+@router.post("/workbench/prototype-views")
+def record_reviewed_prototype_view(request: Request, body: PrototypeViewportRequest) -> dict:
+    return _prototype_views(request, **body.model_dump())
 
 
 @router.get("/workbench/context-inspector")
@@ -832,7 +898,7 @@ def get_workbench_context_inspector(
 
 
 @router.get("/workbench/projects")
-async def list_workbench_projects(
+def list_workbench_projects(
     kind: str | None = None,
     query: str | None = None,
     limit: int = 200,
@@ -842,6 +908,8 @@ async def list_workbench_projects(
     include_archived: bool = False,
     service: BuilderProjectCatalogService = Depends(_get_project_catalog_service),
 ) -> list[dict[str, Any]]:
+    from adaos.services.application_registry_projection import DevelopmentCatalogPreparing
+
     try:
         return service.list_projects(
             kind=kind,
@@ -852,6 +920,10 @@ async def list_workbench_projects(
             webspace_id=webspace_id,
             include_archived=include_archived,
         )
+    except DevelopmentCatalogPreparing as exc:
+        raise HTTPException(
+            status_code=409, detail={"code": exc.reason_code, "retryable": True},
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -945,6 +1017,36 @@ def ui_studio_inventory(
             **service.inventory(f"{object_type.rstrip('s')}:{object_id}"),
         }
     except (BuilderUIStudioError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class BuilderUIStudioActivityAddress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    project_ref: str = Field(pattern=r"^scenario:[A-Za-z0-9_.-]{1,128}$")
+    publication_ref: str = Field(pattern=r"^prototype-publication:[0-9a-f]{24}$")
+    revision: str = Field(min_length=1, max_length=128)
+    semantic_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    webui_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+
+
+@router.get("/ui-studio/activity-layout")
+def ui_studio_activity_layout_offer(
+    object_type: str, object_id: str, service: BuilderUIStudioService = Depends(_get_ui_studio_service),
+) -> dict[str, Any]:
+    try:
+        return {"ok": True, "offer": service.activity_layout_offer(f"{object_type.rstrip('s')}:{object_id}")}
+    except (BuilderWorkflowError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/ui-studio/activity-layout/experiments")
+def create_ui_studio_activity_layout_experiment(
+    address: BuilderUIStudioActivityAddress, service: BuilderUIStudioService = Depends(_get_ui_studio_service),
+) -> dict[str, Any]:
+    try:
+        return {"ok": True, "experiment": service.create_activity_layout_experiment(address.model_dump()), "model_calls": 0}
+    except (BuilderWorkflowError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

@@ -320,6 +320,11 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.list",
         "applications.changes",
         "applications.show",
+        "applications.observe_federated_release",
+        "applications.observe_cbs",
+        "applications.list_cbs_requirements",
+        "applications.list_package_impact",
+        "applications.list_cbs_dependency_impact",
         "applications.assess_updates",
         "applications.plan_updates",
         "applications.get_update_batch",
@@ -445,6 +450,26 @@ def test_root_mcp_response_preserves_empty_application_collections() -> None:
     )
 
     assert response.to_dict()["result"] == {"applications": [], "page": {}}
+
+
+def test_install_access_outcome_has_the_same_mcp_apply_and_observation_contract() -> None:
+    from jsonschema import Draft202012Validator
+
+    contracts = {item.id: item for item in applications_plane.contracts()}
+    schemas = [contracts[tool].output_schema["properties"]["result"]["properties"]["operation"]
+               ["properties"]["result"] for tool in ("applications.apply", "applications.get_operation")]
+    assert schemas[0] == schemas[1]
+    outcome = Draft202012Validator(schemas[0])
+    assert outcome.is_valid({})
+    review = {"schema": "adaos.application.install_access.v1", "status": "review_required",
+              "application_id": "app_recipes", "release_digest": "sha256:" + "a" * 64,
+              "permissions": ["workspace.read"]}
+    assert not outcome.is_valid({"install_access": review})
+    assert outcome.is_valid({"install_access": {**review, "reason": "existing_owner_grant_requires_review"}})
+    operation = contracts["applications.get_operation"].output_schema["properties"]["result"]["properties"]["operation"]
+    plan = Draft202012Validator(operation["properties"]["plan"])
+    assert plan.is_valid({"runtime_target": {"kind": "edition", "webspace_id": None,
+                                             "requested_webspace_id": "desktop"}})
 
 
 def test_application_catalog_contracts_publish_exact_records_and_cas_paths() -> None:
@@ -747,6 +772,26 @@ def test_applications_plane_exposes_reviewed_bulk_update_flow(monkeypatch) -> No
     assert stub.calls[1][2]["actor_ref"] == "user:owner"
     assert stub.calls[1][2]["subnet_ref"] == "subnet:sn_home"
     assert stub.calls[2][2]["capability"] == "applications.apply"
+
+
+@pytest.mark.parametrize("tool", ("applications.assess_updates", "applications.plan_updates"))
+def test_bulk_update_tools_report_an_addressed_registry_obligation(tool, monkeypatch):
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    def pending(**kwargs):
+        assert kwargs["application_ids"] == ("app_recipes",)
+        raise NavigationProjectionUnavailable("catalog_projection_pending")
+
+    sdk = SimpleNamespace(assess_updates=pending, plan_available_updates=pending)
+    monkeypatch.setattr(applications_plane, "_sdk", lambda: sdk)
+    with pytest.raises(RootMcpToolError) as error:
+        applications_plane.handlers()[tool](
+            {"application_ids": ["app_recipes"], "idempotency_key": "pending-plan", "_mcp_context": _context()},
+            dry_run=False,
+        )
+    assert error.value.code == "application_registry_unavailable"
+    assert error.value.details == {"reason_code": "catalog_projection_pending", "retryable": True}
 
 
 def test_applications_plane_lists_component_inventory(monkeypatch) -> None:
@@ -1475,8 +1520,12 @@ def test_applications_contract_descriptor_and_capability_profile_are_published()
     schemas = descriptor["payload"]["schemas"]
     capabilities = {item["capability"] for item in list_capability_classes()}
 
-    assert len(schemas) == 17
-    assert "application.lifecycle.v1.schema.json" in schemas
+    assert len(schemas) == 19
+    assert {
+        "application.lifecycle.v1.schema.json",
+        "application.selected-runtime-edition.v1.schema.json",
+        "application.runtime-channel-cut.v1.schema.json",
+    } <= schemas.keys()
     assert schemas["application.v1.schema.json"]["title"] == "AdaOS Application v1"
     assert schemas["application.release-evidence-bundle.v1.schema.json"]["title"] == (
         "AdaOS Application Release Evidence Bundle v1"

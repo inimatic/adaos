@@ -17,7 +17,28 @@
     "freshness": {"enum": ["observed", "unavailable"]},
     "reason": {"type": "string"},
     "installation": {"type": "object", "required": ["present", "beta_only", "stable_baseline_present", "stable_release_digest"]},
-    "runtime": {"type": "object", "required": ["selected", "source", "release_digest", "version", "runtime_root_ref", "webspace_ids", "admission", "reason", "expires_at", "remaining_seconds", "integrity"]},
+    "runtime": {
+      "type": "object",
+      "required": ["selected", "source", "release_digest", "version", "runtime_root_ref", "webspace_ids", "admission", "reason", "expires_at", "remaining_seconds", "integrity"],
+      "properties": {
+        "selected_edition": {"type": ["object", "null"], "required": ["schema", "application_id", "source", "release_digest", "runtime_root_ref", "revision", "updated_at"], "properties": {"schema": {"const": "adaos.application.selected_runtime_edition.v1"}}},
+        "edition_revision": {"type": "integer", "minimum": 0},
+        "placements_revision": {"type": "integer", "minimum": 0},
+        "placed_here": {"type": "boolean"},
+        "channel_cut": {
+          "type": "object", "additionalProperties": false,
+          "required": ["schema", "application_id", "edition_revision", "selected_edition", "placements_revision", "observation_digest"],
+          "properties": {
+            "schema": {"const": "adaos.application.runtime_channel_cut.v1"},
+            "application_id": {"type": "string", "minLength": 1},
+            "edition_revision": {"type": "integer", "minimum": 0},
+            "selected_edition": {"$ref": "#/properties/runtime/properties/selected_edition"},
+            "placements_revision": {"type": "integer", "minimum": 0},
+            "observation_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+          }
+        }
+      }
+    },
     "candidate": {"type": "object", "required": ["candidate_id", "candidate_digest", "package_digest", "release_digest", "status", "accepted", "reason"]},
     "retained_betas": {"type": "array", "items": {"type": "object", "required": ["candidate_id", "release_digest", "version", "availability", "admission_kind"]}},
     "stable_candidate": {"type": ["object", "null"]},

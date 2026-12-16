@@ -311,6 +311,14 @@ def _annotation_schema(annotation: Any) -> dict[str, Any]:
             for name, value in hints.items()
             if str(get_origin(value)) == "typing.Required"
         )
+        # With postponed annotations a TypedDict's runtime __required_keys__
+        # can classify NotRequired fields as mandatory. The resolved hints
+        # are authoritative for both explicit PEP 655 qualifiers.
+        required_keys.difference_update(
+            name
+            for name, value in hints.items()
+            if str(get_origin(value)) == "typing.NotRequired"
+        )
         properties = {
             str(name): _annotation_schema(value)
             for name, value in hints.items()

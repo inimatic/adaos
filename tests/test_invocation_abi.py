@@ -18,7 +18,7 @@ from adaos.services.invocation_journal import InvocationObservation
 ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
 NAMES = (
     "request", "envelope", "attempt", "attempt_projection", "context_projection",
-    "context_ref", "launch_profile", "result",
+    "context_ref", "launch_profile", "result", "reconciliation",
 )
 SCHEMAS = {name: json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text(encoding="utf-8"))
            for name in NAMES}
@@ -77,6 +77,45 @@ def test_all_local_invocation_abi_examples_are_strict_and_canonical():
     validate("context_ref", EXAMPLES["launch_receipt"])
     validate("launch_profile", EXAMPLES["launch_profile"])
     validate("result", EXAMPLES["result"])
+    validate("reconciliation", {"schema": "adaos.invocation.reconciliation.v1", "state": "already_settled",
+                                "reason": None, "observation": result})
+
+
+def test_sdk_discovery_uses_the_same_invocation_result_abi():
+    from adaos.sdk.core.exporter import _public_facade_symbols
+
+    symbol = next(row for row in _public_facade_symbols("compact")
+                  if row["name"] == "adaos.sdk.web.webspace_invocation_observe")
+    assert symbol["output_schema"]["$ref"] == SCHEMAS["result"]["$id"]
+    assert symbol["meta"]["runtime_support"]["sdk_ingress"] == "verified_local_desktop_subnet"
+    assert symbol["meta"]["runtime_support"]["execution_or_mutation_authority"] is False
+    validator = jsonschema.Draft202012Validator(symbol["output_schema"], registry=REGISTRY)
+    validator.validate(EXAMPLES["result"])
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate({**EXAMPLES["result"], "result": "private body"})
+
+
+def test_scoped_placement_generation_roundtrips_with_private_envelope():
+    record = deepcopy(EXAMPLES["envelopes"][0]["record"])
+    record["authority"]["placement_generation"] = 20
+    record["binding"]["provider"]["placement_generation"] = 12
+    validate("envelope", record)
+    envelope = InvocationEnvelope.from_mapping(record)
+    assert envelope.to_dict() == record
+    assert envelope.digest == canonical_payload_digest(record)
+    assert envelope.application.placement_generation == 20
+    assert envelope.binding.provider.placement_generation == 12
+    assert envelope.projection() == EXAMPLES["envelopes"][0]["projection"]
+
+
+@pytest.mark.parametrize("generation", [None, 0, "2", True])
+def test_private_envelope_rejects_an_invalid_placement_generation(generation):
+    record = deepcopy(EXAMPLES["envelopes"][0]["record"])
+    record["authority"]["placement_generation"] = generation
+    with pytest.raises(jsonschema.ValidationError):
+        validate("envelope", record)
+    with pytest.raises(InvocationContractError, match="placement generation"):
+        InvocationEnvelope.from_mapping(record)
 
 
 def test_private_and_public_invocation_contracts_are_not_interchangeable():
@@ -98,6 +137,20 @@ def test_private_and_public_invocation_contracts_are_not_interchangeable():
     receipt["invocation_context_ref"] = EXAMPLES["launch_receipt"]["invocation_context_ref"]
     with pytest.raises(jsonschema.ValidationError):
         validate("launch_profile", receipt)
+
+
+def test_logical_provider_schema_does_not_accept_a_fabricated_room():
+    example = next(item for item in EXAMPLES["envelopes"] if item["name"] == "logical_selected_edition_provider")
+    record = deepcopy(example["record"])
+    validate("envelope", record)
+    provider = record["binding"]["provider"]
+    assert provider["kind"] == "selected_application_edition"
+    assert "webspace_id" not in provider and "selection_revision" not in provider
+    provider["webspace_id"] = "fictional-room"
+    with pytest.raises(jsonschema.ValidationError):
+        validate("envelope", record)
+    with pytest.raises(InvocationContractError):
+        InvocationEnvelope.from_mapping(record)
 
 
 @pytest.mark.parametrize("field,value", [

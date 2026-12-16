@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from adaos.services.artifact_pipeline.storage import atomic_write_bytes
+from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock
 from adaos.services.id_gen import new_id
 from adaos.services.runtime_paths import current_state_dir
 
@@ -154,7 +154,13 @@ class ContextControlService:
         self.state_dir = Path(self.state_dir or current_state_dir()).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.artifact_root.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        # Construction is also used by concurrent workbench projections.
+        # Serialize schema/backfill initialization, not ordinary owner reads.
+        # Re-entering from a transaction must not run executescript (which
+        # would implicitly commit that outer owner's transaction).
+        if str(self.database_path) not in _TRANSACTIONS.get():
+            with mutation_lock(self.root / ".initialize.lock", timeout_s=30):
+                self._initialize()
 
     @property
     def root(self) -> Path:
@@ -176,10 +182,9 @@ class ContextControlService:
             yield existing
             return
         connection = sqlite3.connect(self.database_path, timeout=30.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
         try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
             with connection:
                 yield connection
         finally:
@@ -200,6 +205,14 @@ class ContextControlService:
 
     def _initialize(self) -> None:
         with self._connect() as connection:
+            # WAL is persistent database configuration, not a per-read
+            # operation. Concurrent journal-mode transitions can fail with
+            # SQLITE_BUSY even with a busy timeout on an otherwise valid DB.
+            mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+            if mode.lower() != "wal":
+                mode = connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                if mode.lower() != "wal":
+                    raise sqlite3.OperationalError("context registry WAL initialization failed")
             connection.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS capsules (
@@ -416,6 +429,9 @@ class ContextControlService:
         return result
 
     def publish_component_projection(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        from adaos.services.ui_component_contracts import COMPONENT_FAMILY_SET_SCHEMA
+        if snapshot.get('schema') == COMPONENT_FAMILY_SET_SCHEMA:
+            raise ContextConflict('A selected family set is a run snapshot, not an active component declaration')
         with self._transaction():
             active = self._active_component_digest(snapshot['provenance'])
             if active and active != snapshot['provenance']['source_digest']:
@@ -444,15 +460,23 @@ class ContextControlService:
             return self._store_component_projection_atomic(snapshot, promote=promote)
 
     def _store_component_projection_atomic(self, snapshot: Mapping[str, Any], *, promote: bool) -> dict[str, Any]:
-        provenance = snapshot['provenance']
-        with self._connect() as connection:
-            prior = connection.execute("SELECT metadata_json FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_id') = ? AND json_extract(metadata_json, '$.component_contract_version') = ?",
-                (provenance['owner'], provenance['contract_id'], provenance['version'])).fetchall()
-        if any(json.loads(row['metadata_json']).get('component_contract_digest') != provenance['source_digest'] for row in prior):
-            raise ContextConflict('Immutable component contract identity/version conflict')
+        from adaos.services.ui_component_contracts import snapshot_family_sources
+        sources = snapshot_family_sources(snapshot)
+        if promote and len(sources) != 1:
+            raise ContextConflict('A selected family set cannot be promoted as a component declaration')
+        unit_ids = {unit["id"] for unit in snapshot["retrieval_units"]}
+        if any(set(unit["dependencies"]) - unit_ids for unit in snapshot["retrieval_units"]):
+            raise ContextConflict('Component context projection requires its complete family dependency closure')
+        for provenance in sources:
+            with self._connect() as connection:
+                prior = connection.execute("SELECT metadata_json FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_id') = ? AND json_extract(metadata_json, '$.component_contract_version') = ?",
+                    (provenance['owner'], provenance['contract_id'], provenance['version'])).fetchall()
+            if any(json.loads(row['metadata_json']).get('component_contract_digest') != provenance['source_digest'] for row in prior):
+                raise ContextConflict('Immutable component contract identity/version conflict')
         capsules = {}
         snapshot_times = []
         for unit in snapshot["retrieval_units"]:
+            provenance = unit["provenance"]
             with self._connect() as connection:
                 rows = connection.execute("SELECT * FROM capsules WHERE kind = 'platform' AND authority_ref = ? AND json_extract(metadata_json, '$.component_contract_digest') = ? AND revoked_at IS NULL ORDER BY recorded_at",
                     (provenance['owner'], provenance['source_digest'])).fetchall()
@@ -487,6 +511,7 @@ class ContextControlService:
                     "to_capsule_id": capsules[dependency]["capsule_id"], "relation_type": "requires", "required": True})
                 snapshot_times.append(edge['recorded_at'])
         if promote:
+            provenance = sources[0]
             snapshot_ref = self.put_artifact(snapshot)['ref']
             with self._connect() as connection:
                 connection.execute('''INSERT INTO component_contract_heads VALUES (?, ?, ?, ?, ?)

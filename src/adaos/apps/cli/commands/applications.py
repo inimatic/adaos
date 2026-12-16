@@ -1,5 +1,6 @@
 """Local owner lifecycle control, available even when all app UIs expired."""
 import json
+from pathlib import Path
 from typing import Optional
 
 import typer
@@ -105,3 +106,90 @@ def recover(operation_id: str, plan_digest: str):
     from adaos.services.applications.operation_recovery import recover_core_operation
     _print(recover_core_operation(_owner(), operation_id, plan_digest=plan_digest,
         **_authority("applications.recover")))
+
+
+def _federation():
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    return ApplicationRegistryProjection(Path(_owner().paths.state_dir())).federation
+
+
+@app.command("import-federated-catalog")
+def import_federated_catalog(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
+    bundle_path: Optional[Path] = typer.Option(None, "--bundle", exists=True, dir_okay=False, readable=True,
+                                              help="Signed catalog bundle or exact-base delta from this metadata authority."),
+    publisher_ref: Optional[str] = typer.Option(None, "--publisher-ref", help="Expected publisher scope of this metadata authority."),
+    repair: bool = typer.Option(False, "--repair", help="Rebuild the projection from a supplied bundle or the retained accepted input."),
+):
+    """Admit public release observations from a pinned metadata authority."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+    from adaos.services.applications.trusted_metadata_delta import CatalogDeltaBaseUnavailable
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    if bundle_path is None and not repair:
+        raise typer.BadParameter("Supply a signed bundle or use --repair to reuse the accepted input.", param_hint="--bundle")
+    federation = _federation()
+    try:
+        if bundle_path is None:
+            submitted, count = federation.repair_catalog(metadata_root_key_id, publisher_ref=publisher_ref)
+        else:
+            with bundle_path.open(encoding="utf-8-sig") as stream:
+                bundle = json.load(stream)
+            if not isinstance(bundle, dict):
+                raise ValueError("The signed catalog bundle must contain an object.")
+            submitted, count = federation.import_catalog_exchange(
+                metadata_root_key_id, bundle, repair=repair, publisher_ref=publisher_ref,
+            )
+        diagnostic = federation.catalog_diagnostics(metadata_root_key_id)
+    except CatalogDeltaBaseUnavailable as exc:
+        _print({"status": "resync_required", "reason_code": "federated_catalog_base_unavailable"})
+        raise typer.Exit(1) from exc
+    except (OSError, ValueError, TrustedMetadataError, NavigationProjectionUnavailable) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    _print({**diagnostic, "submitted_bundle_digest": submitted, "submitted_public_release_count": count})
+    if diagnostic["status"] != "current" or diagnostic.get("projected_bundle_digest") != submitted:
+        raise typer.Exit(1)
+
+
+@app.command("export-federated-catalog")
+def export_federated_catalog(
+    bundle_path: Path = typer.Option(..., "--bundle", dir_okay=False, help="Destination for the signed publisher catalog."),
+    delta_from_generation: Optional[int] = typer.Option(None, "--delta-from-generation", min=1,
+                                                       help="Use this published generation as a base for compact exchange."),
+):
+    """Export the local publisher's verified public Root channels."""
+    from adaos.services.applications.federated_catalog_publisher import export_federated_catalog as export
+    from adaos.services.applications.runtime import resolve_application_distribution_service
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        publisher_ref = _authority("applications.publish")["subnet_ref"]
+        distribution = resolve_application_distribution_service(_owner())
+        receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path,
+                         delta_from_generation=delta_from_generation)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    _print(receipt)
+
+
+@app.command("federation-diagnostics")
+def federation_diagnostics(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Pinned metadata authority key digest."),
+):
+    """Observe the accepted and projected catalog for one metadata authority."""
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
+    try:
+        _print(_federation().catalog_diagnostics(metadata_root_key_id))
+    except TrustedMetadataError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--metadata-root-key-id") from exc

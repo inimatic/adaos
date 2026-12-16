@@ -99,3 +99,44 @@ def test_dashboard_collection_is_an_explicitly_published_read_path():
     assert paths['dashboard_positions'] == 'response.result.application.dashboard.positions'
     record = contract.output_schema['properties']['result']['properties']['application']
     assert record['properties']['dashboard']['properties']['positions']['type'] == 'array'
+
+
+@pytest.mark.parametrize("reason,retryable", [
+    ("authoring_operation_profile_unprepared", True),
+    ("distribution_operation_membership_changed", True),
+    ("authoring_operation_source_unavailable", False),
+])
+def test_correlated_lifecycle_read_reports_native_owner_unavailability_not_empty(monkeypatch, reason, retryable):
+    from adaos.sdk import applications
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.root_mcp.applications_plane import handlers
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    def unavailable(*_args, **_kwargs):
+        raise NavigationProjectionUnavailable(reason)
+
+    monkeypatch.setattr(applications, "list_lifecycle_operations", unavailable)
+    with pytest.raises(RootMcpToolError) as exc:
+        handlers()["applications.lifecycle.operations"]({"application_id": "fixture"}, dry_run=False)
+    assert exc.value.code == "application_registry_unavailable"
+    assert exc.value.details == {"reason_code": reason, "retryable": retryable}
+
+
+@pytest.mark.parametrize(("command", "sdk_name"), [
+    ("applications.set_home_pin", "set_home_pinned"),
+    ("applications.set_home_pins", "set_home_pinned_many"),
+])
+def test_mcp_home_pin_reports_the_current_choice_condition(monkeypatch, command, sdk_name):
+    from adaos.sdk import applications
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable
+    from adaos.services.root_mcp.applications_plane import handlers
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    def unavailable(*_args, **_kwargs):
+        raise DesktopPinChoicesUnavailable("desktop_pin_basis_preparing")
+
+    monkeypatch.setattr(applications, sdk_name, unavailable)
+    with pytest.raises(RootMcpToolError) as error:
+        handlers()[command]({"application_id": "fixture", "pinned": True, "webspace_ids": ["desktop"]}, dry_run=False)
+    assert error.value.code == "desktop_pin_choices_unavailable"
+    assert error.value.details == {"reason_code": "desktop_pin_basis_preparing", "retryable": True}

@@ -12,15 +12,16 @@ from adaos.services.capability_binding_state.registry_projection import (
 
 
 @pytest.fixture
-def catalog(tmp_path, monkeypatch):
+def catalog(tmp_path, monkeypatch, request):
     projection = SemanticRegistryProjection(registry_root=tmp_path/'registry', state_dir=tmp_path/'state')
     app = _application()
-    stable = _release(version='1.0.0')
-    beta = _release(version='1.1.0')
+    stable_version,beta_version,fix_version=getattr(request,"param",("1.0.0","1.1.0","1.0.1"))
+    stable = _release(version=stable_version)
+    beta = _release(version=beta_version)
     index = _empty_index()
     # CBS compilation is qualified separately. These sealed semantic records
     # isolate the channel transport and real ApplicationStore hydration here.
-    for release in (stable, beta, _release(version="1.0.1")):
+    for release in (stable, beta, _release(version=fix_version)):
         semantic = {'project_id': app.legacy_project_id, 'project_release_digest': release.release_digest}
         semantic['projection_digest'] = canonical_payload_digest(semantic)
         relative = 'semantic/applications/recipes/' + release.release_digest[7:] + '.json'
@@ -72,9 +73,11 @@ def test_finalize_same_release_uses_a_separate_immutable_catalog_record(catalog,
     assert store.get_channels(app.application_id)['channels'] == {'stable':beta.release_digest}
 
 
+@pytest.mark.parametrize("catalog",[("1.0.0","1.1.0","1.0.1"),("0.0.9","0.1.0","0.1.1")],indirect=True)
 def test_stable_patch_preserves_public_beta_on_publisher_and_subscribers(catalog, tmp_path):
     projection, app, stable, beta = catalog
-    fix = _release(version="1.0.1")
+    fix_version="0.1.1" if beta.project_release.version=="0.1.0" else "1.0.1"
+    fix = _release(version=fix_version)
     projection.prepare_public_application(app, stable)
     projection.prepare_public_application(app, beta, channel="prerelease")
     hot = ApplicationStore(tmp_path / "subscribed")
@@ -98,6 +101,16 @@ def test_stable_patch_preserves_public_beta_on_publisher_and_subscribers(catalog
         assert observed["channels"] == expected
         projection.import_public_applications(application_store=store, local_publisher_ref="subnet:subscribed")
         assert store.get_channels(app.application_id) == observed
+        from adaos.services.applications.service import ApplicationService
+        from adaos.services.applications.dashboard import project_application_dashboard
+        model=ApplicationService(store).get_model(app.application_id,subscriber_subnet_ref="subnet:subscribed")
+        dashboard=project_application_dashboard(model,local_subnet_ref="subnet:subscribed")
+        positions={row["id"]:row for row in dashboard["positions"]}
+        assert positions["public_beta"]["version"]==beta.project_release.version
+        assert positions["public_beta"]["release_digest"]==beta.release_digest
+        assert positions["public_stable"]["version"]==fix_version
+        assert positions["public_stable"]["release_digest"]==fix.release_digest
+        assert not store.list_installations() and not store.list_runtime_selections()
 
 
 def test_beta_requires_a_stable_baseline_before_catalog_or_store_writes(catalog, tmp_path):

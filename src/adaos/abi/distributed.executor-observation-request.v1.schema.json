@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "distributed.executor-observation-request.v1.schema.json",
+  "title": "Core-private exact executor observation request",
+  "description": "Read-only member link witness for one previously resolved stateless operation. No caller, grant, business arguments or invocation authority. The receiver also enforces authenticated issuer/audience, component/entry relationship, finite clock window (maximum 15 seconds), exact active native owner and 16 KiB canonical body bound.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "adaos.distributed.executor_observation_request.v1"
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^probe:[0-9a-f]{32}$"
+    },
+    "issuer_node_id": {
+      "$ref": "#/$defs/token"
+    },
+    "target_node_id": {
+      "$ref": "#/$defs/token"
+    },
+    "deployment_id": {
+      "$ref": "#/$defs/token"
+    },
+    "activation_id": {
+      "$ref": "#/$defs/token"
+    },
+    "component_ref": {
+      "type": "string",
+      "pattern": "^skill:[a-z0-9][a-z0-9_.-]{0,127}$"
+    },
+    "release_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "package_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "package_version": {
+      "$ref": "#/$defs/token"
+    },
+    "package_manifest_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "runtime_generation": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "entry_point": {
+      "$ref": "#/$defs/token"
+    },
+    "binding_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "policy_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "input_schema_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "output_schema_digest": {
+      "$ref": "#/$defs/digest"
+    },
+    "issued_at": {
+      "$ref": "#/$defs/timestamp"
+    },
+    "deadline_at": {
+      "$ref": "#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "token": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "pattern": "^\\S(?:[\\s\\S]*\\S)?$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "exclusiveMaximum": 1000000000000
+    }
+  },
+  "required": [
+    "schema",
+    "request_id",
+    "issuer_node_id",
+    "target_node_id",
+    "deployment_id",
+    "activation_id",
+    "component_ref",
+    "release_digest",
+    "package_digest",
+    "package_version",
+    "package_manifest_digest",
+    "runtime_generation",
+    "entry_point",
+    "binding_digest",
+    "policy_digest",
+    "input_schema_digest",
+    "output_schema_digest",
+    "issued_at",
+    "deadline_at"
+  ]
+}

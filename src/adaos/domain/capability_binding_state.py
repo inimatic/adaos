@@ -693,6 +693,14 @@ class ApplicationRequirement(CanonicalRecord):
     def capability_ref(self) -> str:
         return str(self._payload["capability_ref"])
 
+    @property
+    def policy_digest(self) -> str:
+        value = self.to_dict()
+        return canonical_payload_digest({
+            "policy_constraints": value["policy_constraints"],
+            "evidence_threshold": value["evidence_threshold"],
+        })
+
 
 @dataclass(frozen=True, slots=True)
 class BindingInstance(CanonicalRecord):

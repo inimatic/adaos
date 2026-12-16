@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping
 
 from adaos.services.builder_context import digest
+from .source_obligations import display_evidence_locale, display_literal_matches as _literal_text
 
 
 _DISPLAY_MATCH = {'section_title': True, 'visible_text': False}
@@ -74,13 +75,6 @@ def _same(actual, expected):
     return actual == expected
 
 
-def _literal_text(expected, values, *, whole=False):
-    normalized = lambda text: re.sub(r'\s+', ' ', str(text)).strip().casefold()
-    wanted = normalized(expected)
-    return bool(wanted) and any(wanted == normalized(value) if whole else bool(re.search(
-        r'(?<!\w)' + re.escape(wanted) + r'(?!\w)', normalized(value))) for value in values)
-
-
 def _field(resource, name):
     tokens = lambda text: re.findall(r"[^\W_]+", str(text).casefold(), re.UNICODE)
     wanted = tokens(name)
@@ -96,10 +90,7 @@ def _field(resource, name):
 
 
 def localized_display_names(contract):
-    requested = {locale for row in contract['constraints'] if row['kind'] == 'locale'
-        for locale in row.get('locale_codes', [])}
-    locale = next(iter(requested)) if len(requested) == 1 else (contract.get('source') or {}).get('locale')
-    locale = str(locale or '').split('-')[0]
+    locale = display_evidence_locale(contract)
     def shown(item):
         values=[]
         for key in ('title','label'):
@@ -133,9 +124,10 @@ def task_candidate_findings(document, brief, *, previous=None):
         contract['source']['statement'],contract.get('requirements',[]),source_digest=contract['source']['digest'])]
     from .source_relations import contract_relation_findings
     findings += [{**row,'path':'$.task_contract.transitions'} for row in contract_relation_findings(contract)[0]]
-    from .source_obligations import interpretation_findings, effective_constraints
-    findings += [{**row,'path':'$.task_contract.constraints'} for row in interpretation_findings(
-        contract['source']['statement'],contract['source']['digest'],contract)]
+    from .source_obligations import contract_obligation_findings, effective_constraints
+    # Apply fresh notice-context rules at G3 only. An already sealed display
+    # assertion still has to be realized, but must not be reinterpreted here.
+    findings += [{**row,'path':'$.task_contract.constraints'} for row in contract_obligation_findings(contract)]
     from .semantic_ui_constraints import interpretation_findings as display_findings, candidate_issue, KINDS
     findings += [{**row,'path':'$.task_contract.constraints'} for row in display_findings(contract['source']['statement'],contract)]
     resources = {row["id"]: row for row in document.get("resources", [])}
@@ -225,6 +217,8 @@ def task_candidate_findings(document, brief, *, previous=None):
                  if str(record.get('id'))==subject]
         return exact[0] if not known and len(exact)==1 else (None,None)
 
+    from .activity_required_notice import covers_required_notice, observed_required_guidance, required_notice_evidence_targets
+    essential_notices = observed_required_guidance(document, brief, contract)
     for constraint in effective_constraints(contract):
         kind, expected = constraint["kind"], constraint["values"]
         if kind in KINDS:
@@ -299,7 +293,7 @@ def task_candidate_findings(document, brief, *, previous=None):
                     constraint,owner='display_grammar')
             elif not any(view.get('resource_ref')==resource['id'] and field['id'] in view.get('field_refs', []) for view in views.values()):
                 add('task.field_display_meaning_not_visible','The source-owned field meaning has no visible field projection',constraint)
-        elif kind == "forbid_external" and document.get("capability_surfaces"):
+        elif kind == "forbid_external" and any(surface.get("binding_mode") != "fixture" for surface in document.get("capability_surfaces") or []):
             add("task.external_dependency_forbidden", "This source forbids external surfaces and dependencies", constraint)
         elif kind == "section_title":
             names = [text for view in views.values() for text in shown(view.get("section") or {})]
@@ -317,7 +311,10 @@ def task_candidate_findings(document, brief, *, previous=None):
             # Labels on actual views and sections are eligible; runtime checks
             # still own their initial visibility, contrast and readability.
             names = [text for view in eligible for text in shown(view) + shown(view.get('section') or {})]
-            if any(not _literal_text(value, names, whole=_DISPLAY_MATCH[kind]) for value in expected):
+            missing = [value for value in expected if not _literal_text(value, names, whole=_DISPLAY_MATCH[kind])]
+            if not missing:
+                continue
+            if any(not covers_required_notice(constraint, value, essential_notices, contract['source']) for value in missing):
                 add('task.disclosure_text_missing', 'Required explanatory text has no UI label surface: ' + repr(expected), constraint)
         elif kind == "locale":
             if set(constraint.get('locale_codes', expected)) - set(document.get("title", {})):
@@ -337,6 +334,12 @@ def task_candidate_findings(document, brief, *, previous=None):
             actual = query.get("search_field_refs") or ([query["field_ref"]] if query.get("field_ref") else [])
             if any(field is None for field in fields) or set(actual) != {field["id"] for field in fields if field}:
                 add("task.query_scope_mismatch", f"Search must be restricted to source fields {expected!r}", constraint)
+    if essential_notices:
+        for requirement, target in required_notice_evidence_targets(brief["interface_context"], contract, essential_notices):
+            if target not in bindings.get(requirement["id"], set()):
+                add("task.required_guidance_binding_mismatch",
+                    "The existing notice requirement must point to its source-bound activity guidance, not an unrelated surface.",
+                    requirement)
     return findings
 
 

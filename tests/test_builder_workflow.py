@@ -1385,8 +1385,10 @@ def test_specification_delta_is_canonical_scoped_and_not_implicitly_accepted(
         )
 
 
+@pytest.mark.parametrize("review_path", ["delegated_human", "autonomous_agent", "human_wide", "human_no_views"])
 def test_strict_prototype_acceptance_requires_current_behavior_and_visual_evidence(
     workflow_project: tuple[BuilderWorkflowService, Path],
+    review_path: str,
 ) -> None:
     service, root = workflow_project
     webui = {
@@ -1508,9 +1510,45 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
     assert service._current_prototype_review("scenario", "recipes", awaiting)["ref"] == proof["ref"]
     with pytest.raises(BuilderWorkflowError, match="evidence changed"):
         service.accept_prototype("scenario", "recipes", **browser_report, review_evidence_ref="artifact://other")
-    accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": {"kind": "human", "id": "user:owner"}},
-        review_evidence_ref=proof["ref"])
-    assert accepted["acceptance"]["reviewer"]["id"] == "user:owner"
+    reviewer = {"kind": "human", "id": "user:owner"}
+    if review_path.startswith("human_"):
+        from adaos.services.builder.human_review import accept_reviewed_preview, review_plan
+
+        plan = review_plan(service, "scenario", "recipes")
+        observed = {"operation_id": "preview-exact", "revision": "001", "ui_digest": "sha256:" + "b" * 64,
+                    "viewports": {"wide": {"width": 1440, "height": 680}, "compact": {"width": 390, "height": 460},
+                                  "medium": {"width": 900, "height": 460}}}
+        owner = {"status": "ready", "operation_id": "preview-exact", "destination": {
+            "expected_scenario_id": "recipes", "expected_revision": "001", "preview_stage": "prototype",
+            "expected_ui_digest": observed["ui_digest"],
+        }}
+        inputs = {"reviewer": reviewer, "plan_digest": plan["digest"], "confirmed": True, "owner_preview": owner}
+        with pytest.raises(BuilderWorkflowError, match="another Preview"):
+            accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+                                    recorded_preview={**observed, "operation_id": "preview-previous"})
+        with pytest.raises(BuilderWorkflowError, match="wide viewport"):
+            accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+                recorded_preview={**observed, "viewports": {**observed["viewports"], "wide": {"width": 900, "height": 680}}})
+        with pytest.raises(BuilderWorkflowError, match="checklist changed"):
+            accept_reviewed_preview(service, "scenario", "recipes", recorded_preview=observed,
+                                    **{**inputs, "plan_digest": "sha256:" + "c" * 64})
+        observations = {"wide": observed["viewports"]["wide"]} if review_path == "human_wide" else {}
+        accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs,
+            recorded_preview={**observed, "viewports": observations})
+        reference = accepted["acceptance"]["owner_review_ref"]
+        artifact = ContextControlService(state_dir=service.state_dir).get_artifact(reference)
+        assert artifact["schema"] == "adaos.builder.prototype_human_review.v1"
+        assert artifact["viewports"] == observations
+        assert accepted["acceptance"]["behavior_checks"] == []
+        assert {row["breakpoint"]: row["viewport"] for row in accepted["acceptance"]["visual_checks"]} == observations
+        assert service.require_current_prototype_acceptance("scenario", "recipes") == accepted["acceptance"]
+    else:
+        if review_path == "autonomous_agent":
+            reviewer = browser_report["reviewer"]
+        accepted = service.accept_prototype("scenario", "recipes", **{**browser_report, "reviewer": reviewer},
+            review_evidence_ref=proof["ref"])
+        assert "owner_review_ref" not in accepted["acceptance"]
+    assert accepted["acceptance"]["reviewer"] == reviewer
 
     workflow = accepted["workflow"]
     assert workflow["prototype"]["acceptance"]["revision"] == "001"
@@ -1588,10 +1626,12 @@ def test_strict_prototype_acceptance_requires_current_behavior_and_visual_eviden
 
 
 @pytest.mark.parametrize("with_records", [False, True])
+@pytest.mark.parametrize("split_locale", [False, True])
 def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
     workflow_project: tuple[BuilderWorkflowService, Path],
     monkeypatch: pytest.MonkeyPatch,
     with_records: bool,
+    split_locale: bool,
 ) -> None:
     from adaos.services.ui_capabilities import evaluate_ui_request
 
@@ -1687,16 +1727,29 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
         "_prototype_resource_snapshots",
         lambda self, **kwargs: list(snapshots),
     )
-    (root / "webui.json").write_text(json.dumps(webui), encoding="utf-8")
     locales = root / "assets" / "i18n"
     locales.mkdir(parents=True)
     (locales / "en.json").write_text(
         json.dumps({"recipes.title": "Recipes"}), encoding="utf-8"
     )
     (locales / "ru.json").write_text(
-        json.dumps({"recipes.title": "Рецепты"}, ensure_ascii=False),
+        json.dumps({"recipes.title": "Рецепты", "recipes.action": "Добавить"}, ensure_ascii=False),
         encoding="utf-8",
     )
+    changed_locale = locales / "ru.json"
+    expected_title = "Рецепты"
+    if split_locale:
+        overlay = "assets/i18n/workbench-ru.json"
+        webui["ui"]["application"]["resources"]["recipes.workbench.i18n.ru"] = {
+            "kind": "data",
+            "role": "i18n",
+            "locale": "ru",
+            "path": overlay,
+        }
+        changed_locale = root / overlay
+        expected_title = "Рабочая книга рецептов"
+        changed_locale.write_text(json.dumps({"recipes.title": expected_title}), encoding="utf-8")
+    (root / "webui.json").write_text(json.dumps(webui), encoding="utf-8")
     observed: dict[str, object] = {}
 
     def evaluate(*args: object, **kwargs: object) -> dict[str, object]:
@@ -1711,7 +1764,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
         "adaos.services.builder.prototype_acceptance.evaluate_ui_request",
         evaluate,
     )
-    planned = service.transition(
+    service.transition(
         "scenario",
         "recipes",
         "plan_change_set",
@@ -1732,38 +1785,44 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
                 }
             ],
         },
-    )["workflow"]
-    accepted = service.accept_prototype(
-        "scenario",
-        "recipes",
-        reviewer={"id": "agent:codex", "kind": "agent", "delegated_by": "user:owner"},
-        behavior_checks=[
-            {
-                "id": "render.ready",
-                "status": "passed",
-                "evidence_refs": ["test:prototype-render"],
-            }
-        ],
-        visual_checks=[
-            {
-                "breakpoint": "compact",
-                "viewport": {"width": 390, "height": 844},
-                "status": "passed",
-                "evidence_ref": "screenshot:recipes-compact.png",
-            },
-            {
-                "breakpoint": "wide",
-                "viewport": {"width": 1440, "height": 900},
-                "status": "passed",
-                "evidence_ref": "screenshot:recipes-wide.png",
-            },
-        ],
-        expected_generation=planned["generation"],
     )
+    from adaos.services.builder.human_review import accept_reviewed_preview, review_plan
+
+    initial_plan = review_plan(service, "scenario", "recipes")
+    if with_records:
+        # The requested check edits a fixture record before the person
+        # submits the decision from the already-open checklist.
+        snapshots[0].update(generation=1, records_digest="sha256:" + "b" * 64,
+                            records=[{"id": "entries", "title": "Edited in Preview"}])
+    after_checks = review_plan(service, "scenario", "recipes")
+    assert initial_plan["digest"] == after_checks["digest"]
+    assert (initial_plan["resources_digest"] != after_checks["resources_digest"]) is with_records
+    preview_digest = "sha256:" + "d" * 64
+    inputs = {
+        "reviewer": {"id": "user:owner", "kind": "human"},
+        "plan_digest": initial_plan["digest"],
+        "confirmed": True,
+        "owner_preview": {"status": "ready", "operation_id": "preview-exact", "destination": {
+            "expected_scenario_id": "recipes", "expected_revision": "001", "preview_stage": "prototype",
+            "expected_ui_digest": preview_digest,
+        }},
+        "recorded_preview": {"operation_id": "preview-exact", "revision": "001", "ui_digest": preview_digest,
+                             "viewports": {"compact": {"width": 390, "height": 844},
+                                           "medium": {"width": 900, "height": 900},
+                                           "wide": {"width": 1440, "height": 900}}},
+    }
+    retained_locale = changed_locale.read_text(encoding="utf-8")
+    changed_locale.write_text(json.dumps({"recipes.title": "Different translated title"}), encoding="utf-8")
+    with pytest.raises(BuilderWorkflowError, match="checklist changed"):
+        accept_reviewed_preview(service, "scenario", "recipes", **inputs)
+    changed_locale.write_text(retained_locale, encoding="utf-8")
+    accepted = accept_reviewed_preview(service, "scenario", "recipes", **inputs)
+    if with_records:
+        assert accepted["acceptance"]["prototype_resources"][0]["records_digest"] == snapshots[0]["records_digest"]
 
     assert observed["locale_dictionaries"] == {
         "en": {"recipes.title": "Recipes"},
-        "ru": {"recipes.title": "Рецепты"},
+        "ru": {"recipes.title": expected_title, "recipes.action": "Добавить"},
     }
     assert observed["prototype_resources"] == snapshots
     resources = accepted["workflow"]["prototype"]["acceptance"]["prototype_resources"]
@@ -1772,7 +1831,7 @@ def test_prototype_acceptance_loads_and_binds_declared_locale_assets(
     history_acceptance = accepted["workflow"]["history"][-1]["metadata"]["acceptance"]
     assert set(history_acceptance) == {"acceptance_id", "revision", "digest"}
 
-    (locales / "ru.json").write_text(
+    changed_locale.write_text(
         json.dumps({"recipes.title": "Каталог рецептов"}, ensure_ascii=False),
         encoding="utf-8",
     )
@@ -3849,6 +3908,56 @@ def test_snapshot_current_prototype_preserves_embedded_revision_sequence(
     assert snapshot["revision"] == "035"
     assert (revision_dir / "035.json").is_file()
     assert (revision_dir / "current.txt").read_text(encoding="utf-8").strip() == "035"
+
+
+def test_current_source_review_preserves_failed_parallel_change_and_pins_exact_bytes(workflow_project):
+    from adaos.services.resources.prototype import prototype_webui_digest
+
+    service, root = workflow_project
+    service.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CS-old", "request": "Earlier implementation",
+        "issues": [{"title": "Earlier implementation", "lane": "automation",
+                    "acceptance_criteria": ["Complete earlier work."]}]})
+    service.transition("scenario", "recipes", "automation_started",
+                       metadata=_confirmed({"task_id": "task.old"}))
+    failed = service.transition("scenario", "recipes", "automation_failed",
+        metadata={"task_id": "task.old", "error": "Earlier worker failed"})["workflow"]
+    assert failed["automation"]["status"] == "failed"
+    planned = service.transition("scenario", "recipes", "plan_change_set",
+        expected_generation=failed["generation"], metadata={
+            "change_set_id": "CS-source-review", "request": "Inspect the current source",
+            "parallel": True, "prototype_acceptance_required": True,
+            "issues": [{"title": "Inspect current UI", "lane": "prototype",
+                        "acceptance_criteria": ["The review shows the exact current source."]}],
+        })["workflow"]
+    assert planned["active_phase"] == "prototype"
+    assert planned["change"]["change_id"] == "CS-source-review"
+    original = (root / "webui.json").read_bytes()
+    digest = prototype_webui_digest(json.loads(original))
+    with pytest.raises(BuilderWorkflowError, match="exact WebUI digest"):
+        service.snapshot_current_prototype("scenario", "recipes",
+            source_review_ref="sha256:" + "a" * 64, expected_webui_digest="sha256:" + "b" * 64)
+    assert (root / "ui_revisions" / "current.txt").read_text().strip() == "001"
+    snapshot = service.snapshot_current_prototype("scenario", "recipes",
+        source_review_ref="sha256:" + "a" * 64, expected_webui_digest=digest)
+    result = service.transition("scenario", "recipes", "prototype_revision_recorded",
+        expected_generation=planned["generation"], metadata={
+            "object_type": "scenario", "revision": snapshot["revision"],
+            "change_id": "CS-source-review", "prototype_acceptance_required": True,
+            "evidence_refs": ["sha256:" + "a" * 64],
+        })["workflow"]
+    assert result["prototype"]["head_revision"] == "002"
+    assert result["prototype"]["status"] == "working" and not result["prototype"].get("acceptance")
+    assert result["automation"]["status"] == "not_started"
+    assert result["change_portfolio"]["CS-old"]["automation"]["status"] == "failed"
+    assert result["change_portfolio"]["CS-old"]["automation"]["head_task_id"] == "task.old"
+    recorded = json.loads((root / "ui_revisions" / "002.json").read_text(encoding="utf-8"))
+    assert recorded["patch"]["operation"] == "capture_current_source_for_review"
+    assert recorded["patch"]["source_task_id"] is None
+    assert recorded["patch"]["webui_digest"] == digest
+    assert prototype_webui_digest(recorded["after_webui"]) == digest
+    assert (root / "webui.json").read_bytes() == original
+    assert (root / "ui_revisions" / "001.json").exists()
 
 
 def test_return_to_prototype_marks_checkpoint_delivery_stale(

@@ -81,6 +81,7 @@ def test_widget_input_projection_is_current_and_matches_server():
     ("layout.group", {"layout": "row", "wrap": True, "gap": "sm"}, True),
     ("feedback.taskProgress", {"taskKey": "run", "labels": {"cancel": "Stop"}}, True),
     ("feedback.taskProgress", {"fakeProgress": True}, False),
+    ("visual.workspacePreview", {"viewportReviewStateKey": "prototypeViewportReview"}, True),
 ])
 def test_strict_widget_inputs_reach_both_schema_and_builder(type_, inputs, valid):
     widget = {"id": "test", "type": type_, "area": "main", "inputs": inputs}

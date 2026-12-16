@@ -50,7 +50,7 @@ from adaos.domain.development_budget import (
 )
 from adaos.services.node_config import load_config
 from adaos.services.node_runtime_state import load_node_runtime_state
-from adaos.services.artifact_pipeline.storage import replace_with_retry
+from adaos.services.artifact_pipeline.storage import atomic_write_json, replace_with_retry
 from adaos.services.prompt_rules import (
     context_capsule_request,
     select_prompt_rules,
@@ -546,6 +546,9 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.applications.operation_activity_contract",
     "adaos.sdk.workflow.ensure_instance",
     "adaos.sdk.workflow.invoke",
+    "adaos.sdk.execution.capabilities",
+    "adaos.sdk.execution.cancel",
+    "adaos.sdk.execution.python_spec",
     "adaos.sdk.execution.spec",
     "adaos.sdk.execution.submit",
     "adaos.sdk.execution.reconcile",
@@ -647,8 +650,7 @@ def _implementation_sdk_contract_bundle(checks=()) -> dict[str, Any]:
     included = {entry["name"] for entry in bundle["contracts"]}
     bundle["contracts"].extend(copy.deepcopy(catalog[name]) for name in sorted(selected - included))
     bundle["authority"]["content_digest"] = "sha256:" + hashlib.sha256(
-        json.dumps({"contracts": bundle["contracts"], "responses": bundle["response_contracts"]},
-                   ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return bundle
 
@@ -719,6 +721,17 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
         "contracts": contracts,
         "manifest_contracts": {
             "application_operation_activity": operation_activity_contract(),
+            "application_execution": {
+                "skill_capability": "execution.jobs",
+                "admission": "Declare execution.jobs in the skill capabilities and the Application permission profile for this workload.",
+                "caller_authority": "Use an admitted local_write queue tool with workspace.write and the Application role capability for that tool. An executable's owner and data roots come from Core skill context.",
+                "submission": "Discover provider limits with adaos.sdk.execution.capabilities. Persist the admitted input and logical run ID before submitting an immutable spec with a stable attempt idempotency key.",
+                "python_worker": "From an admitted tool call execution.python_spec(spec_id, module, arguments, run_id=..., budget=..., resources=...). This uses the prepared skill's Python dependencies in a detached process. Inside the worker use sdk.skill_env.skill_data_root_path() to resolve the existing owner data; a worker has no caller tool authority.",
+                "recovery": "A short Core continuation reconciles the existing local-process attempt after Core restart. A healthy detached process continues with the same attempt. For a confirmed lost attempt, admit a new attempt of the same run under the retry budget and restore the latest compatible application checkpoint.",
+                "lifecycle": "Core drain fences new invocation dispatch and waits for admitted short steps. Detached attempts may outlive Core. Application data cutover uses the declared owner's drain and rehydrate hooks. Fence new submissions and wait for or checkpoint and stop writers before data copy. These hooks have owner lifecycle authority and no admitted caller invocation. Rehydrate restores persisted owner state and progress. Arming a continuation for a different selected release needs a fresh admitted tool invocation.",
+                "observation": "Execution attempts retain heartbeats and resource observations. Core projects the active skill, CPU time and resident memory on the scoped continuation operation. Observe owned progress through a subscription. For feedback.taskProgress observing one task in an items collection, declare its taskKey and use observedTaskId with the exact selected page-state job id. Test that changing selection displays and cancels the newly selected task.",
+                "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
+            },
             "owned_skill_data_lifecycle": automation_data_contract(),
             "supervised_service_stop": {
                 "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},
@@ -739,16 +752,21 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             "durable_continuation": (
                 "For automatic multi-step jobs use adaos.sdk.continuations.defer_current "
                 "after atomic immutable snapshot persistence and before effects; declare "
-                "tools.<tool>.durable_replay=true. Core repeats the exact admitted "
-                "invocation with its original request/idempotency identity. On replay "
+                "tools.<tool>.durable_replay=true on the local_write tool using workspace.write. "
+                "Core handles both Development compatibility and exact local Application calls. "
+                "Lifecycle and startup hooks without an admitted mutation cannot arm caller-bound continuations. "
+                "Exact delivery creates a linked child attempt with the original SDK "
+                "request/idempotency identity. No open page or published browser materialization is required. "
+                "Logical/remote targets and one-time approvals do not qualify. On replay "
                 "load its existing receipt/run, never recapture mutable inputs. Call "
                 "continuations.complete(key) on terminal state. Durable delivery is "
                 "at least once; all effects require durable idempotent submit receipts. "
-                "Rights, grants, webspace and exact source are checked on every step. "
+                "Rights, grants, webspace and exact source are checked on every step. Keep replay steps short. "
+                "By default TTL is capped at 7200 seconds. A tool can declare continuation_max_ttl_seconds up to 86400. "
                 "No daemon threads, browser timer executing paid work, invented "
-                "caller/approval, or application-owned Core credentials. A separate "
-                "read-only pageSchema.autoActions state probe can observe progress. "
-                "Core mirrors scoped continuation stages in the operations section of "
+                "caller/approval, or application-owned Core credentials. Prefer an "
+                "admitted subscription for progress and use an addressed read for initial state. "
+                "Core mirrors scoped continuation stages and observed execution attempt CPU time and resident memory in the operations section of "
                 "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
                 "operation_id on the originating node, including after reconnect. "
                 "For a headless job returning a result to its original conversation, "
@@ -2464,17 +2482,7 @@ def _task_mcp_descriptor_working_set(
         )
         detail = detail_payload.get("descriptor_item")
         if isinstance(detail, Mapping):
-            candidate_details = [*details, dict(detail)]
-            candidate_size = len(
-                json.dumps(
-                    {"headers": headers, "details": candidate_details},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            )
-            if candidate_size <= DESCRIPTOR_WORKING_SET_MAX_BYTES:
-                details = candidate_details
+            details.append(dict(detail))
         call_digests.append(
             {
                 "tool": "get_descriptor_item",
@@ -2492,11 +2500,12 @@ def _task_mcp_descriptor_working_set(
             }
         )
     task_id = str(assignment.get("task_id") or "").strip()
+    retained_details: list[dict[str, Any]] = []
     working_set = {
         "schema": "adaos.builder.descriptor_working_set.v1",
         "query_digest": search.get("query_digest"),
         "headers": headers,
-        "details": details,
+        "details": retained_details,
         "evidence": {
             "schema": "adaos.skill_factory.root_mcp_evidence.v1",
             "status": "passed",
@@ -2512,18 +2521,27 @@ def _task_mcp_descriptor_working_set(
             "recorded_at": _now_iso(),
         },
     }
+    # Budget against the saved format, including all evidence and the digest field.
+    sized_payload = {**working_set, "digest": "sha256:" + "0" * 64}
+    persisted_size = _descriptor_working_set_persisted_size(sized_payload)
+    if persisted_size > DESCRIPTOR_WORKING_SET_MAX_BYTES:
+        raise ValueError(
+            "descriptor working set exceeds persisted-size limit "
+            f"({persisted_size} > {DESCRIPTOR_WORKING_SET_MAX_BYTES} bytes)"
+        )
+    for detail in details:
+        retained_details.append(detail)
+        if (
+            _descriptor_working_set_persisted_size(sized_payload)
+            > DESCRIPTOR_WORKING_SET_MAX_BYTES
+        ):
+            retained_details.pop()
     encoded = json.dumps(
         working_set, ensure_ascii=False, sort_keys=True, separators=(",", ":")
     )
     working_set["digest"] = (
         "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     )
-    persisted_size = _descriptor_working_set_persisted_size(working_set)
-    if persisted_size > DESCRIPTOR_WORKING_SET_MAX_BYTES:
-        raise ValueError(
-            "descriptor working set exceeds persisted-size limit "
-            f"({persisted_size} > {DESCRIPTOR_WORKING_SET_MAX_BYTES} bytes)"
-        )
     return working_set
 
 
@@ -7599,21 +7617,9 @@ class LocalSkillFactoryWorker:
 
     @staticmethod
     def _process_owner_is_active(value: Any) -> bool:
-        owner = dict(value) if isinstance(value, Mapping) else {}
-        try:
-            pid = int(owner.get("pid") or 0)
-            expected_create_time = float(owner.get("create_time"))
-        except (TypeError, ValueError):
-            return False
-        if pid <= 0:
-            return False
-        try:
-            process = psutil.Process(pid)
-            if abs(float(process.create_time()) - expected_create_time) > 0.001:
-                return False
-            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        except (psutil.Error, OSError):
-            return False
+        from adaos.services.process_owner import observe_process_owner
+
+        return observe_process_owner(value).state == "live"
 
     def run_once(self, *, task_id: str | None = None) -> dict[str, Any]:
         self.ensure_registered()
@@ -7978,7 +7984,7 @@ class LocalSkillFactoryWorker:
                 },
             }
         )
-        _write_json(
+        atomic_write_json(
             runtime_dir / "state.json",
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -8044,7 +8050,7 @@ class LocalSkillFactoryWorker:
 
         runtime_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(final_message_path, runtime_dir / "codex-final.md")
-        _write_json(
+        atomic_write_json(
             local_state_path,
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -8227,7 +8233,7 @@ class LocalSkillFactoryWorker:
             },
         }
         runtime_dir.mkdir(parents=True, exist_ok=True)
-        _write_json(local_state_path, failure)
+        atomic_write_json(local_state_path, failure)
         failed = self.factory.fail_task(
             {
                 "task_id": str(task_id),
@@ -8347,7 +8353,7 @@ class LocalSkillFactoryWorker:
             path.mkdir(parents=True, exist_ok=True)
         process_owner = self._current_process_owner()
         failure_stage = "initializing"
-        _write_json(
+        atomic_write_json(
             runtime_dir / "state.json",
             {
                 "schema": LOCAL_SESSION_SCHEMA,
@@ -9080,7 +9086,7 @@ class LocalSkillFactoryWorker:
             _write_json(output_dir / "result.json", result)
             failure_stage = "task_completion"
             completed = self.factory.complete_task(result)
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {
                     "schema": LOCAL_SESSION_SCHEMA,
@@ -9101,7 +9107,7 @@ class LocalSkillFactoryWorker:
                 "error": str(exc),
                 "cancelled_at": _now_iso(),
             }
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {"schema": LOCAL_SESSION_SCHEMA, "owner": process_owner, **cancelled},
             )
@@ -9188,7 +9194,7 @@ class LocalSkillFactoryWorker:
                 task_id,
                 failure_stage,
             )
-            _write_json(
+            atomic_write_json(
                 runtime_dir / "state.json",
                 {"schema": LOCAL_SESSION_SCHEMA, "owner": process_owner, **failure},
             )
@@ -12381,6 +12387,25 @@ class LocalSkillFactoryWorker:
             packet["accepted_prototype_identity_ref"] = (
                 (input_dir / "accepted-prototype-identity.json").resolve().as_posix()
             )
+            # Only a source matching the accepted Prototype and admitted
+            # semantic digest may supply this read-only copy inventory. The
+            # projection is an input artifact, not an application source file.
+            semantic_path = workspace / "scenarios" / target_id / "semantic.webui.json"
+            accepted = artifacts.get("prototype_acceptance")
+            if (target_type == "scenario" and accepted_prototype_identity.get("matches_acceptance") is True
+                    and isinstance(accepted, Mapping) and isinstance(accepted.get("admitted_meaning"), Mapping)
+                    and semantic_path.is_file()):
+                if (semantic_path.is_symlink() or not semantic_path.resolve().is_relative_to(workspace.resolve())
+                        or semantic_path.stat().st_size > 32 * 1024 * 1024):
+                    raise ValueError("Accepted semantic copy source is not a bounded workspace file")
+                from adaos.services.builder.semantic_activity import accepted_presentation_copy_handoff
+                copy_handoff = accepted_presentation_copy_handoff(
+                    json.loads(semantic_path.read_text("utf-8")), accepted
+                )
+                if copy_handoff is not None:
+                    handoff_path = input_dir / "presentation-copy-dependencies.json"
+                    _write_json(handoff_path, copy_handoff)
+                    packet["presentation_copy_handoff_ref"] = handoff_path.resolve().as_posix()
         _write_json(input_dir / "packet.json", packet)
         from adaos.services.conversational_communication_contract import automation_contract
 
@@ -12827,6 +12852,17 @@ Core is absent in isolation; origin validates. Parse selected entries, never pri
             if packet.get("public_sdk_contracts_ref")
             else ""
         )
+        if public_sdk_contracts_section and packet.get("accepted_prototype_identity_ref"):
+            public_sdk_contracts_section += """
+For owned Application skills, qualify `skill.yaml:data_lifecycle` before packaging.
+Read `manifest_contracts.owned_skill_data_lifecycle` for the exact declaration.
+Declare each owned SQLite file and its ordered migrations. Include
+`storage.relational` in the skill capabilities and the project's permission profile.
+Initialize the database through `adaos.sdk.data.lifecycle.ensure_database` before
+opening it. Use empty declarations for stateless skills. For packaged handler
+tests, use the SDK test runtime or explicit SDK doubles with temporary data.
+The worker checks the same declared migration chain in the real Core lifecycle.
+"""
         if packet.get("required_sdk_signatures"):
             public_sdk_contracts_section += "\nSDK calls named by the acceptance checks:\n" + "\n".join(
                 "- " + signature for signature in packet["required_sdk_signatures"]
@@ -12850,14 +12886,30 @@ descriptor discovery for these tools.
 Read `accepted-prototype-identity.json`. The trusted worker computed the
 canonical accepted WebUI digest before this model turn. Trust that receipt and
 do not try to recreate its canonicalization with raw JSON serialization. The
-manifest-bound `webui.json` is the UI source of truth; an inline
-`scenario.json.ui.application` copy must be removed or made exactly equivalent,
-never treated as a competing design source. Forge owns release bookkeeping and
-may update manifest versions after candidate checks. Never pin raw manifest
+manifest-bound `webui.json` is the UI source of truth. Preserve any existing inline
+`scenario.json.ui.application` projection and apply the same necessary binding
+edits to both sources within the task's manifest scope. Forge owns release
+bookkeeping and may update manifest versions after candidate checks. Never pin raw manifest
 bytes, raw SHA-256 values, `version`, or `updated_at` in package tests; validate
 the accepted UI semantics or a canonical projection that excludes release
 bookkeeping.
+
+Localized interface messages and their named data parameters are a
+presentation contract. Preserve their message identities, locales and
+declared data dependencies. Prototype-only fixture values and the nouns in
+a caption are not new implementation requirements. Realize a data source
+only from an accepted functional obligation or an existing reviewed binding;
+do not invent business rules, integrations or tools to satisfy display copy.
+If a required authoritative value is unavailable, disclose that gap rather
+than substituting a fabricated production fact.
 """
+        if packet.get("presentation_copy_handoff_ref"):
+            accepted_identity_section += (
+                "\nRead `" + str(packet["presentation_copy_handoff_ref"]) + "` for the exact "
+                "accepted message parameter source/field inventory and the separate "
+                "Automation requirement refs. A fixture parameter is not an obligation "
+                "to invent a service. Preserve the distinction.\n"
+            )
         resource_implementation_section = resource_implementation_section.replace(
             "`prototype-resource-handoff.json`",
             f"`{(input_dir / 'prototype-resource-handoff.json').resolve().as_posix()}`",
@@ -13604,13 +13656,21 @@ Summarize behavior and checks. The worker records results, provenance and commit
         if not manifest_paths:
             return
         baseline = cls._baseline_commit(workspace)
-        from adaos.services.builder.ui_change_authorization import authorized_ui_change
+        from adaos.services.builder.ui_change_authorization import authorized_ui_change, webui_source_revision
         target = dict(assignment.get('target') or {})
         artifacts = dict(dict(assignment.get('realize_request') or {}).get('artifacts') or {})
-        ui_authorization = (authorized_ui_change(assignment.get('constraints') or {},
-            project_id=str(target.get('id') or ''),
-            prototype_revision=_accepted_prototype_revision(artifacts))
-            if target.get('type') == 'scenario' else None)
+        constraints = assignment.get('constraints') or {}
+        ui_authorization = None
+        if target.get('type') == 'scenario' and constraints.get('ui_change_authorization'):
+            scenario_id = str(target.get('id') or '')
+            revision = _accepted_prototype_revision(artifacts)
+            if not revision:
+                webui = f"scenarios/{scenario_id}/webui.json"
+                try:
+                    revision = webui_source_revision(_git(["show", f"{baseline}:{webui}"], cwd=workspace))
+                except (RuntimeError, ValueError, UnicodeError):
+                    revision = ""
+            ui_authorization = authorized_ui_change(constraints, project_id=scenario_id, prototype_revision=revision)
         output = _git(
             ["diff", "--numstat", baseline, "--", *manifest_paths], cwd=workspace
         )
@@ -14466,6 +14526,13 @@ Summarize behavior and checks. The worker records results, provenance and commit
             checks,
             errors,
         )
+        try:
+            observed = self._verify_workspace_observation_sources(assignment, workspace)
+            for receipt_path in observed:
+                checks.append({"kind": "webui.workspace_observation.exact", "path": receipt_path, "ok": True})
+        except Exception as exc:
+            checks.append({"kind": "webui.workspace_observation.exact", "ok": False})
+            errors.append(str(exc))
         if workflow_transition != "return_to_prototype":
             self._validate_automation_webui_authority(
                 workspace,
@@ -16882,7 +16949,16 @@ Summarize behavior and checks. The worker records results, provenance and commit
             if Path(path).name in names
         ]
 
+    def _verify_workspace_observation_sources(self, assignment: Mapping[str, Any], workspace: Path) -> list[str]:
+        from adaos.services.builder.workspace_owner_bindings import verify_snapshot_observations
+
+        return verify_snapshot_observations(state_dir=self.state_dir,
+            reference=dict((assignment.get("forge") or {}).get("source_snapshot") or {}), workspace=workspace)
+
     def _sync_artifacts(self, assignment: Mapping[str, Any], workspace: Path) -> None:
+        # Recheck even during preserved-result recovery, before any mutable
+        # DEV source is replaced. The candidate cannot certify its own receipt.
+        self._verify_workspace_observation_sources(assignment, workspace)
         target = dict(assignment.get("target") or {})
         target_id = _safe_token(target.get("id"), fallback="generated_skill")
         sources: list[tuple[Path, Path]] = []

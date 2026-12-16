@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import dataclass
 import hmac
 import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from adaos.ports.resource_registry import RegistryCursorPosition as OpaqueCursorPosition
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.trusted_metadata import MetadataSigner
 
@@ -99,15 +99,9 @@ def decode_opaque_cursor(
     token = str(cursor or "").strip()
     if not token:
         return 0
-    position, _ = _decode_position(token, namespace=namespace, query=query, field_mask=field_mask,
-                                   content_digest=content_digest, require_anchor=False)
+    position, _, _ = _decode_position(token, namespace=namespace, query=query, field_mask=field_mask,
+                                      content_digest=content_digest, require_anchor=False)
     return position
-
-
-@dataclass(frozen=True, slots=True)
-class OpaqueCursorPosition:
-    offset: int
-    anchor: str
 
 
 def decode_opaque_cursor_position(
@@ -118,16 +112,16 @@ def decode_opaque_cursor_position(
     Unanchored legacy tokens do not certify a keyset position. If the source
     digest is unknown, repeat verification against its observed current cut.
     """
-    offset, anchor = _decode_position(str(cursor or "").strip(), namespace=namespace,
-                                     query=query, field_mask=field_mask,
-                                     content_digest=content_digest, require_anchor=True)
-    return OpaqueCursorPosition(offset, anchor)
+    offset, anchor, verified_digest = _decode_position(str(cursor or "").strip(), namespace=namespace,
+                                                      query=query, field_mask=field_mask,
+                                                      content_digest=content_digest, require_anchor=True)
+    return OpaqueCursorPosition(offset, anchor, verified_digest)
 
 
 def _decode_position(
     token: str, *, namespace: str, query: Any, field_mask: Any,
     content_digest: str | None, require_anchor: bool,
-) -> tuple[int, str]:
+) -> tuple[int, str, str]:
     try:
         padded = token + "=" * (-len(token) % 4)
         envelope = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
@@ -170,7 +164,7 @@ def _decode_position(
         or not hmac.compare_digest(signature, expected_signature)
     ):
         raise ValueError("opaque cursor does not match this query, field mask, or digest")
-    return offset, anchor
+    return offset, anchor, expected["content_digest"]
 
 
 __all__ = ["decode_opaque_cursor", "decode_opaque_cursor_position", "encode_opaque_cursor"]

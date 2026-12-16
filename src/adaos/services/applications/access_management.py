@@ -11,7 +11,7 @@ from threading import RLock
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
-from adaos.domain.application import ApplicationRelease, utc_now
+from adaos.domain.application import ApplicationRelease, SelectedRuntimeEdition, utc_now
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.domain.application_access import (
@@ -19,6 +19,7 @@ from adaos.domain.application_access import (
     ApplicationPermissionProfile,
     ApplicationVerificationReport,
     VerificationCheck,
+    access_profile_update_requires_review,
     build_application_verification_report,
     canonical_payload_digest,
     classify_access_profile_diff,
@@ -29,7 +30,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 
 from .access import ApplicationAccessError, ApplicationAccessService
 from .service import ApplicationService
-from .store import ApplicationStoreError, _read
+from .store import ApplicationStoreError, ReleaseAccessDeclarations, _read
 from .read_observation import observe_read, read_phase
 
 
@@ -509,16 +510,24 @@ class ApplicationAccessManagementService:
             except FileNotFoundError:
                 exact_selection = None
             selected_values = (exact_selection,) if exact_selection is not None else ()
+        elif webspace_id:
+            # The compatibility caller still has a real host. Its prepared
+            # relation is addressed by that host, not a node-wide enumeration.
+            from .registry_navigation import NavigationProjectionUnavailable
+            try:
+                selected_values = self.store.list_webspace_runtime_selections(webspace_id)
+            except NavigationProjectionUnavailable as exc:
+                raise ApplicationAccessError("Application runtime context unavailable") from exc
+        elif requested_application_id:
+            edition = self.store.read_application_runtime_channel(requested_application_id).selected_edition
+            selected_values = (edition,) if edition is not None else ()
         else:
-            selected_values = tuple(
-                item
-                for item in self.store.list_runtime_selections()
-                if (not webspace_id or item.webspace_id == webspace_id)
-                and (
-                    not requested_application_id
-                    or item.application_id == requested_application_id
-                )
-            )
+            selected_values = self.store.list_selected_runtime_editions()
+
+        def selection_fields(value):
+            if isinstance(value, SelectedRuntimeEdition):
+                return {"runtime_selection": None, "selected_edition": value.to_dict()}
+            return {"runtime_selection": value.to_dict() if value else None}
         selected = {
             (item.application_id, item.release_digest): item
             for item in selected_values
@@ -571,7 +580,7 @@ class ApplicationAccessManagementService:
                     "release_digest": release.release_digest,
                     "permission_profile_digest": release.permission_profile.digest,
                     "installation_revision": installation.revision,
-                    "runtime_selection": selection.to_dict() if selection else None,
+                    **selection_fields(selection),
                     "release": release,
                 }
             )
@@ -594,7 +603,7 @@ class ApplicationAccessManagementService:
                     "release_digest": release.release_digest,
                     "permission_profile_digest": release.permission_profile.digest,
                     "installation_revision": None,
-                    "runtime_selection": selection.to_dict(),
+                    **selection_fields(selection),
                     "release": release,
                 }
             )
@@ -618,7 +627,17 @@ class ApplicationAccessManagementService:
             return None
         if len(candidates) != 1:
             raise ApplicationAccessError("Application runtime context is ambiguous")
-        return candidates[0]
+        result = candidates[0]
+        logical = result.get("selected_edition")
+        if logical is not None:
+            # Legacy ingress cannot turn a logical Trial observation into a
+            # scoped invocation. The admitted InvocationEnvelope path owns
+            # logical provider binding and still checks the caller's scope.
+            if logical["runtime_root_ref"] != "workspace":
+                raise ApplicationAccessError("Application runtime context requires an actual Webspace placement")
+            if result["installation_revision"] is None:
+                raise ApplicationAccessError("Selected Workspace edition requires its exact installation")
+        return result
 
     def resolve_runtime_context(
         self,
@@ -1651,8 +1670,24 @@ class ApplicationAccessManagementService:
         old_release_digest: str,
         new_release_digest: str,
     ) -> dict[str, Any]:
-        old = self.store.get_release(application_id, old_release_digest)
-        new = self.store.get_release(application_id, new_release_digest)
+        return self._review_release_update(
+            application_id, old_release_digest=old_release_digest, new_release_digest=new_release_digest,
+        )
+
+    def _review_release_update(
+        self,
+        application_id: str,
+        *,
+        old_release_digest: str,
+        new_release_digest: str,
+        new: ReleaseAccessDeclarations | None = None,
+    ) -> dict[str, Any]:
+        if old_release_digest == new_release_digest:
+            old = new = new or self.store.get_release_access_declarations(application_id, new_release_digest)
+        else:
+            old = self.store.get_release_access_declarations(application_id, old_release_digest)
+            if new is None:
+                new = self.store.get_release_access_declarations(application_id, new_release_digest)
         assignments: dict[str, list[str]] = {}
         for grant in self.store.list_application_access_grants(application_id):
             for role in grant.application_roles:
@@ -1666,13 +1701,7 @@ class ApplicationAccessManagementService:
         )
         permission_changes = diff["permission_changes"]
         role_changes = diff["role_changes"]
-        review_required = bool(
-            permission_changes["added"]
-            or permission_changes["elevated"]
-            or permission_changes["sensitive_added"]
-            or role_changes["elevated"]
-            or role_changes["remap_required"]
-        )
+        review_required = access_profile_update_requires_review(diff)
         result = {
             **diff,
             "review_required": review_required,
@@ -1706,12 +1735,12 @@ class ApplicationAccessManagementService:
         previous_release_digest: str | None = None,
         candidate_release: ApplicationRelease | None = None,
     ) -> dict[str, Any]:
-        release = self._verification_release(
-            application_id,
-            release_digest,
-            candidate_release=candidate_release,
-        )
-        declared = set(release.permission_profile.flat_permissions)
+        if candidate_release is None:
+            declarations = self.store.get_release_access_declarations(application_id, release_digest)
+        else:
+            candidate = self._verification_release(application_id, release_digest, candidate_release=candidate_release)
+            declarations = ReleaseAccessDeclarations.from_release(candidate)
+        declared = set(declarations.permission_profile.flat_permissions)
         observed = {
             str(item).strip().lower()
             for item in observed_capabilities
@@ -1724,7 +1753,7 @@ class ApplicationAccessManagementService:
         }
         used = observed | inferred
         role_matrix = []
-        for role in release.application_roles:
+        for role in declarations.application_roles:
             compatible = {
                 kind: kind in role.assignable_to
                 and not (
@@ -1748,19 +1777,20 @@ class ApplicationAccessManagementService:
             ]
             for kind in ("owner", "member", "child", "guest")
         }
-        preview_modes["custom"] = [item.role_id for item in release.application_roles]
+        preview_modes["custom"] = [item.role_id for item in declarations.application_roles]
         role_diff = None
         if previous_release_digest:
-            role_diff = self.update_review(
+            role_diff = self._review_release_update(
                 application_id,
                 old_release_digest=previous_release_digest,
                 new_release_digest=release_digest,
+                new=declarations if candidate_release is None else None,
             )
         return {
             "schema": "adaos.builder.application_permission_profile.v1",
             "application_id": application_id,
             "release_digest": release_digest,
-            "permission_profile_digest": release.permission_profile.digest,
+            "permission_profile_digest": declarations.permission_profile.digest,
             "declared": sorted(declared),
             "statically_inferred": sorted(inferred),
             "observed": sorted(observed),
@@ -1775,7 +1805,7 @@ class ApplicationAccessManagementService:
             "verification_inputs": {
                 "observed_capabilities": sorted(observed),
                 "inferred_capabilities": sorted(inferred),
-                "access_matrix_required": bool(release.application_roles),
+                "access_matrix_required": bool(declarations.application_roles),
             },
         }
 

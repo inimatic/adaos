@@ -1,4 +1,5 @@
 import hashlib
+import json
 import time
 import traceback
 import uuid
@@ -18,6 +19,211 @@ from adaos.services.scenario.webspace_runtime import (
 )
 from adaos.services.yjs.gateway_ws import _room_effective_top_level_ready
 from adaos.services.yjs.scenario_projection import active_projection, effective_branch, effective_map_snapshot, migrate_effective_branches
+
+
+def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_nodes():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.yjs import scenario_projection as projection
+
+    release = 'sha256:' + 'b' * 64
+    private = {
+        "manifest": {"source_path": "fixture-private-native-manifest", "secret": "fixture-private-provider-secret"},
+        "access": {"grant": "fixture-private-application-grant", "actor_chain": ["fixture-private-actor-chain"]},
+        "release": {"validation": "fixture-private-validation-record", "package": "fixture-private-package-internal"},
+    }
+    restricted = {'id': 'scenario:beta', 'application_id': 'beta', 'application_release_digest': release, **private}
+    layout_alias = {**restricted, 'id': 'layout:home:scenario:beta'}
+    retained_action = {'id': 'legacy-home-pin', 'application_id': 'beta', **private,
+                       'action': {'callHost': 'desktop.scenario.set', 'arguments': {'scenario_id': 'beta'}},
+                       'runtime_selection': {'release_digest': release}}
+    ambient = {'id': 'scenario:workspace_home'}
+    member = {'id': 'node:member:scenario:remote', 'application_id': 'remote',
+              'application_release_digest': 'sha256:' + 'c' * 64}
+    legacy = {'apps': [restricted, layout_alias, retained_action, ambient, member], 'widgets': [],
+              'applicationLaunchers': 'principal'}
+    catalog = {'apps': [ambient, member], 'widgets': [], 'applicationLaunchers': 'principal'}
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        ui = doc.get_map('ui')
+        ui.set(txn, 'current_scenario', 'web_desktop')
+        nodes, current = projection.open_projection(ui, txn, 'web_desktop', 'owner-cut')
+        projection.write_projection_branch(current, txn, 'data.catalog', legacy)
+        projection.commit_projection(doc, txn, 'web_desktop', nodes, current, 'exact-home-hash')
+        nodes.set(txn, 'older', Y.YMap({'scope': 'owner-cut'}))
+        projection.write_projection_branch(nodes.get('older'), txn, 'data.catalog', {
+            **legacy, 'resources': {'opaque': 'x' * 4000},
+        })
+        doc.get_map('data').set(txn, 'catalog', legacy)
+        doc.get_map('data').set(txn, 'personal_value', 'keep')
+
+    before = Y.encode_state_as_update(doc)
+    assert release.encode() in before and b"fixture-private-native-manifest" in before
+    found, retained_http_catalog = _read_ydoc_json_path(doc, 'data/catalog/apps', shared_workspace_catalog=True)
+    assert found and retained_http_catalog == catalog['apps']
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    update = Y.encode_state_as_update(doc)
+    assert release.encode() not in update
+    assert b"fixture-private-" not in update
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    assert json.loads(replica.get_map('data').get('catalog').to_json()) == catalog
+    assert replica.get_map('data').get('personal_value') == 'keep'
+    assert projection.effective_branch(replica, 'data', 'catalog') == catalog
+    ui = replica.get_map('ui')
+    retained = ui.get('application_projections').get('older')
+    assert projection.decode_projection_branch(retained.get('data.catalog')) == {
+        **catalog, 'resources': {'opaque': 'x' * 4000},
+    }
+    assert ui.get('current_scenario') == 'web_desktop'
+    assert ui.get('active_projection')['payload_hash'] == 'exact-home-hash'
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    assert Y.encode_state_as_update(doc) == update
+
+
+def test_workspace_first_sync_omits_unreadable_catalogs_without_losing_valid_branches():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    direct_value = "invalid-legacy-catalog"
+    unreadable_value = "gzip:unreadable-retained-catalog"
+    valid_catalog = {"apps": [{"id": "scenario:workspace_home"}], "widgets": [], "applicationLaunchers": "principal"}
+    retained_desktop = {"title": "Keep the retained layout"}
+    with doc.begin_transaction() as txn:
+        ui = doc.get_map("ui")
+        ui.set(txn, "current_scenario", "web_desktop")
+        nodes, current = projection.open_projection(ui, txn, "web_desktop", "owner-cut")
+        current.set(txn, "data.catalog", unreadable_value)
+        current.set(txn, "data.desktop", retained_desktop)
+        projection.commit_projection(doc, txn, "web_desktop", nodes, current, "exact-home-hash")
+        nodes.set(txn, "older", Y.YMap({"data.catalog": Y.YMap(valid_catalog)}))
+        doc.get_map("data").set(txn, "catalog", direct_value)
+
+    before = Y.encode_state_as_update(doc)
+    assert all(value.encode() in before for value in (direct_value, unreadable_value))
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+
+    update = Y.encode_state_as_update(doc)
+    assert all(value.encode() not in update for value in (direct_value, unreadable_value))
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    assert "catalog" not in replica.get_map("data").keys()
+    assert projection.effective_branch(replica, "data", "catalog") is None
+    assert projection.effective_branch(replica, "data", "desktop") == retained_desktop
+    ui = replica.get_map("ui")
+    assert ui.get("active_projection")["payload_hash"] == "exact-home-hash"
+    assert ui.get("active_projection")["edit"]
+    retained = ui.get("application_projections").get("older").get("data.catalog")
+    assert json.loads(retained.to_json()) == valid_catalog
+
+    flat = Y.YDoc()
+    with flat.begin_transaction() as txn:
+        flat.get_map("data").set(txn, "catalog", direct_value)
+    assert _read_ydoc_json_path(flat, "data/catalog", shared_workspace_catalog=True) == (False, None)
+
+
+def test_exact_resident_compressed_branch_is_not_recompressed_or_rewritten(monkeypatch):
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    node = doc.get_map("projection")
+    path = "ui.application"
+    value = {"title": "same branch", "body": "abc" * 4000}
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, value)
+    before = Y.encode_state_vector(doc)
+    encoded = node.get(path)
+    assert isinstance(encoded, str) and encoded.startswith("gzip:")
+    with monkeypatch.context() as mp:
+        mp.setattr(projection.gzip, "compress", lambda *a, **k: pytest.fail("unchanged branch recompressed"))
+        with doc.begin_transaction() as txn:
+            assert not projection.write_projection_branch(node, txn, path, dict(reversed(list(value.items()))))
+    assert Y.encode_state_vector(doc) == before
+    assert node.get(path) == encoded
+    assert projection.decode_projection_branch(encoded) == value
+
+    changed = {"title": "changed branch", "body": "abc" * 4000}
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, changed)
+    assert projection.decode_projection_branch(node.get(path)) == changed
+    # A forged/truncated compression marker is not an equality witness.
+    with doc.begin_transaction() as txn:
+        node.set(txn, path, "gzip:invalid")
+    with doc.begin_transaction() as txn:
+        assert projection.write_projection_branch(node, txn, path, changed)
+    assert projection.decode_projection_branch(node.get(path)) == changed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper_after_capture", [False, True])
+async def test_live_prepared_projection_encodes_off_owner_and_rechecks_actual_bytes(monkeypatch, tamper_after_capture):
+    import threading
+    from adaos.services.scenario.webspace_runtime import prepare_live_materialized_projection
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    room = f"prepared-branch-{tamper_after_capture}"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    owner = threading.get_ident()
+    worker_threads = []
+    encode = projection._projection_branch_wire_value
+
+    def observed_encoding(*args):
+        worker_threads.append(threading.get_ident())
+        return encode(*args)
+
+    def materialization(scenario):
+        desktop = {"pageSchema": {"id": scenario, "widgets": []}}
+        identity = canonical_materialization_identity(
+            webspace_id=room, scenario_id=scenario, source_fingerprint="fixture",
+            dependencies_fingerprint="same-scope",
+        )
+        payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+            webspace_id=room, scenario_id=scenario, source_mode="workspace",
+            application={"desktop": desktop, "modals": {"apps_catalog": {}, "widgets_catalog": {},
+                "contents": {"text": scenario + "abc " * 20000}}},
+            catalog={"apps": [], "widgets": []}, registry={"modals": ["contents"], "widgets": []},
+            installed={"apps": [scenario], "widgets": []}, desktop=desktop,
+        ))
+        return payload, identity
+
+    first, first_identity = materialization("first")
+    second, second_identity = materialization("second")
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    runtime.apply_materialized_payload_to_doc(doc, room, second, materialization_identity=second_identity)
+    node = doc.get_map("ui").get("application_projections").get("first")
+    packed = node.get("ui.application")
+    assert isinstance(packed, str) and packed.startswith("gzip:")
+    monkeypatch.setattr(projection, "_projection_branch_wire_value", observed_encoding)
+    monkeypatch.delenv("ADAOS_DEV_TOOL_EXECUTION_MODE", raising=False)
+    timings = {}
+    prepared = await prepare_live_materialized_projection(doc, first, timings)
+    assert len(worker_threads) == len(projection.PROJECTED_BRANCHES)
+    assert set(worker_threads) != {owner} and owner not in worker_threads
+    assert prepared.wire_branches["ui.application"] == packed
+    assert timings["projection_encoding.function_wall"] >= 0
+    assert "projection_encoding.loop_resume_delay" in timings
+    if tamper_after_capture:
+        with doc.begin_transaction() as txn:
+            node.set(txn, "ui.application", "gzip:invalid-after-preparation")
+
+    # Preparation can neither bless later changed resident bytes nor be
+    # relabelled as some other materialization. No canonical serialization
+    # or compressed branch decoding is needed on the actual owner.
+    monkeypatch.setattr(projection, "_encode_branch", lambda *_: pytest.fail("owner encoded branch"))
+    monkeypatch.setattr(projection, "_projection_branch_bytes", lambda *_: pytest.fail("owner decoded branch"))
+    with pytest.raises(RuntimeError, match="materialized_payload_preparation_mismatch"):
+        runtime.apply_materialized_payload_to_doc(doc, room, dict(first),
+            materialization_identity=first_identity, prepared_projection=prepared)
+    runtime.apply_materialized_payload_to_doc(doc, room, first,
+        materialization_identity=first_identity, prepared_projection=prepared)
+    assert effective_branch(doc, "ui", "application") == first["application"]
+    assert node.get("ui.application") == packed
+    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == (
+        "changed:projection_node" if tamper_after_capture else "retained:verified_projection")
 
 
 def _publish(doc, scenario, *, version="original", dependencies="desktop-catalog", user_id=None,
@@ -151,6 +357,118 @@ def test_reentry_switches_pointer_and_leaves_application_nodes_in_place(monkeypa
     assert effective_branch(replica, "ui", "application")["desktop"]["pageSchema"]["id"] == "home"
     assert effective_map_snapshot(replica, "data")["installed"]["apps"] == ["home"]
     assert effective_map_snapshot(replica, "data")["project_state"] == {"selection": "kept"}
+
+
+def test_scenario_workspace_defaults_share_native_pointer_transaction_and_preserve_live_values(monkeypatch):
+    import json
+
+    doc = Y.YDoc()
+    room = "scenario-workspace-default-native"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    data = doc.get_map("data")
+    with doc.begin_transaction() as txn:
+        data.set(txn, "attached", Y.YMap({"edited": "keep", "null": None, "scalar": 3}))
+        data.set(txn, "atomic", {"edited": "keep", "null": None, "scalar": 4, "list": [1, 2]})
+        data.set(txn, "existing_null", None)
+        data.set(txn, "existing_scalar", 5)
+        data.set(txn, "existing_array", [2, 3])
+
+    def prepared(scenario, defaults):
+        desktop = {"pageSchema": {"id": scenario, "widgets": []}}
+        identity = canonical_materialization_identity(webspace_id=room, scenario_id=scenario,
+            source_fingerprint=scenario, dependencies_fingerprint="same-room-cut")
+        payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+            webspace_id=room, scenario_id=scenario, source_mode="workspace",
+            application={"desktop": desktop}, desktop=desktop,
+            scenario_ydoc_defaults=defaults,
+        ))
+        return payload, identity
+
+    first, first_identity = prepared("first", {
+        "data/first_metric": {"value": 7},
+        "data/attached/edited": "not applied",
+        "data/attached/null/child": "not applied",
+        "data/attached/scalar/child": "not applied",
+        "data/attached/new": 1,
+        "data/atomic/edited": "not applied",
+        "data/atomic/null/child": "not applied",
+        "data/atomic/scalar/child": "not applied",
+        "data/atomic/list/extra": "not applied",
+        "data/atomic/new": 2,
+        "data/existing_null": 9,
+        "data/existing_scalar/child": 9,
+        "data/existing_array/child": 9,
+        "data/declared_null": None,
+        "data/nodes/foreign/seed": "blocked",
+        "data/catalog/seed": "blocked",
+        "ui/application/seed": "blocked",
+    })
+    second, second_identity = prepared("second", {"data/second_metric": {"value": 13}})
+
+    # The first view and its missing values appear in the same YDoc update.
+    before = Y.encode_state_vector(doc)
+    replica = Y.YDoc()
+    Y.apply_update(replica, Y.encode_state_as_update(doc))
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    Y.apply_update(replica, Y.encode_state_as_update(doc, before))
+    assert replica.get_map("ui").get("current_scenario") == "first"
+    assert json.loads(replica.get_map("data").to_json())["first_metric"] == {"value": 7}
+    assert runtime._last_apply_summary["transaction_total"] == 1
+    assert isinstance(data.get("attached"), Y.YMap)
+    state = json.loads(data.to_json())
+    assert state["attached"] == {"edited": "keep", "null": None, "scalar": 3, "new": 1}
+    assert state["atomic"] == {"edited": "keep", "null": None, "scalar": 4, "list": [1, 2], "new": 2}
+    assert isinstance(data.get("atomic"), dict)
+    assert state["existing_null"] is None and state["declared_null"] is None
+    assert state["existing_scalar"] == 5 and state["existing_array"] == [2, 3]
+    assert "nodes" not in state and "catalog" not in state
+
+    runtime.apply_materialized_payload_to_doc(doc, room, second, materialization_identity=second_identity)
+    with doc.begin_transaction() as txn:
+        data.get("first_metric").set(txn, "value", 17)
+    data_before = json.loads(data.to_json())
+    # UI reuse must neither re-encode the prepared branches nor reset data.
+    monkeypatch.setattr(resolution, "write_projection_branch", lambda *_: pytest.fail("retained branch encoded"))
+    runtime.apply_materialized_payload_to_doc(doc, room, first, materialization_identity=first_identity)
+    assert runtime._last_apply_summary["branch_apply_modes"]["ui.application"] == "retained:verified_projection"
+    assert json.loads(data.to_json()) == data_before
+    assert data_before["first_metric"]["value"] == 17
+    assert data_before["second_metric"]["value"] == 13
+
+
+def test_superseded_or_release_mismatched_scenario_default_payload_has_no_owner_effect():
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+    from adaos.services.yjs.projection_convergence import NavigationTarget, claim_navigation
+
+    doc = Y.YDoc()
+    room = "scenario-default-fenced-" + uuid.uuid4().hex
+    scenario, app = "fixture", "fixture_app"
+    runtime = WebspaceScenarioRuntime(SimpleNamespace())
+    release = "sha256:" + "a" * 64
+    other_release = "sha256:" + "b" * 64
+    identity = canonical_materialization_identity(webspace_id=room, scenario_id=scenario,
+        source_fingerprint="source", application_id=app, application_release_digest=release)
+    payload = _resolved_outputs_to_materialized_payload(WebspaceResolverOutputs(
+        webspace_id=room, scenario_id=scenario, source_mode="workspace",
+        application={"desktop": {"pageSchema": {"id": scenario}}},
+        scenario_ydoc_defaults={"data/fixture_state": {"value": 7}},
+    ), inputs=WebspaceResolverInputs(webspace_id=room, scenario_id=scenario, source_mode="workspace",
+        metadata={"materialization": {"identity": identity}, "application": {"id": app, "release_digest": release}}))
+    old, new = "nav:scenario-default-old", "nav:scenario-default-new"
+    assert claim_navigation(room, old, target=NavigationTarget(scenario,
+        release_expectation=ApplicationReleaseExpectation(app, release)))
+    assert claim_navigation(room, new, target=NavigationTarget(scenario,
+        release_expectation=ApplicationReleaseExpectation(app, other_release)))
+    before = Y.encode_state_vector(doc)
+    with pytest.raises(RuntimeError):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload,
+            materialization_identity=identity, expected_request_id=old)
+    with pytest.raises(ApplicationReleaseChanged):
+        runtime.apply_materialized_payload_to_doc(doc, room, payload,
+            materialization_identity=identity, expected_request_id=new)
+    assert Y.encode_state_vector(doc) == before
+    assert doc.get_map("data").get("fixture_state") is None
+    assert doc.get_map("ui").get("current_scenario") is None
 
 
 def test_exact_revision_prunes_old_scope_and_supports_effective_path_writes():

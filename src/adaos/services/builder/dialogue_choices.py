@@ -283,7 +283,7 @@ def present(turn, result, *, transport, review_snapshot=None):
         actions[0].update(risk="isolated_write", confirmation_required=True)
         _presentation_label(actions[0], "builder.change.plan_and_start", locale)
     for action in actions:
-        if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") == "scaffold_only":
+        if action["value"] == "builder.prototype.edit" and menu["metadata"].get("prototype_review") in {"scaffold_only", "no_revision"}:
             _presentation_label(action, "builder.prototype.create_first", locale)
         if recovery:
             _presentation_label(action, "builder.recovery.coverage" if recovery.get("failed_stage") == "checkpoint_coverage"

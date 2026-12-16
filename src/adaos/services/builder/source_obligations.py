@@ -41,6 +41,19 @@ def _fold(value):
     return re.sub(r'\s+', ' ', value).strip().casefold()
 
 
+def display_literal_matches(expected, values, *, whole=False):
+    wanted = _fold(str(expected))
+    return bool(wanted) and any(wanted == _fold(str(value)) if whole else bool(re.search(
+        r'(?<!\w)' + re.escape(wanted) + r'(?!\w)', _fold(str(value)))) for value in values)
+
+
+def display_evidence_locale(contract):
+    requested = {locale for row in contract['constraints'] if row['kind'] == 'locale'
+                 for locale in row.get('locale_codes', [])}
+    locale = next(iter(requested)) if len(requested) == 1 else (contract.get('source') or {}).get('locale')
+    return str(locale or '').split('-')[0]
+
+
 def association_heads(text):
     """Explicit ASCII identities and one EN/RU ownership qualifier only."""
     from .source_relations import _unquoted
@@ -59,11 +72,12 @@ def association_heads(text):
 
 
 def inventory(statement, source_digest):
+    from .interpretation_boundary import display_directive_context
     from .source_literals import _parts, source_literal_inventory
     from .source_relations import _unquoted, _label
     from .source_operators import record_head_operator
     literals = source_literal_inventory(statement, source_digest)
-    atoms, unresolved = [], []
+    atoms, unresolved, contextual_notices = [], [], []
     for clause in source_clauses(statement):
         text = clause['text']
         if _fold(text) in SOURCE_TABLE_STATEMENTS:
@@ -86,16 +100,19 @@ def inventory(statement, source_digest):
                     atoms.append(row)
         outside = _unquoted(text)
         for match in _NOTICE.finditer(text):
-            if not outside[match.start()]:
+            disposition, begin, end = display_directive_context(text, outside, match.start(), match.end())
+            if disposition == "quoted":
                 continue
             row = {'kind':'visible_text', 'subject':'', 'values':[_label(match['literal'])],
                 'clause_ids':[clause['id']], 'start':clause['start']+match.start(), 'end':clause['start']+match.end()}
-            # Do not promote a negated display instruction to visible content.
-            prefix = text[max(0, text.rfind('.',0,match.start())+1):match.end()]
-            if record_head_operator(prefix, source_start=clause['start']):
+            if record_head_operator(text[begin:end], source_start=clause['start'] + begin):
+                # Retain this already blocked historical form and its receipt.
                 unresolved.append({**row,'reason':'disclosure_polarity_unresolved'})
-            else:
+            elif disposition == "direct":
                 atoms.append(row)
+            else:
+                contextual_notices.append({**row, 'context_start':clause['start']+begin, 'context_end':clause['start']+end,
+                    'reason':('illustrative_display_copy' if disposition == "illustrative" else 'display_notice_scope_unresolved')})
         for match in _DATE_MEANING.finditer(text):
             if not outside[match.start()]:
                 continue
@@ -114,15 +131,21 @@ def inventory(statement, source_digest):
                 unresolved.append({**row,'reason':'timestamp_field_target_unresolved'})
             else:
                 atoms.append({**row,'subject':dates[0]['subject'],'source_field':dates[0]['source_field']})
-    for row in atoms + unresolved:
+    collected = [atoms, unresolved] + ([contextual_notices] if contextual_notices else [])
+    for row in atoms + unresolved + contextual_notices:
         row['source_grammar_ref'] = GRAMMAR
         row['source_expectation_ref'] = 'source-obligation:' + digest({'source':source_digest, **row})[7:31]
     from .source_literals import MAX_INVENTORY_ATOMS, MAX_INVENTORY_BYTES, _context_failure
     from adaos.services.builder_context import canonical
-    if len(atoms)+len(unresolved)>MAX_INVENTORY_ATOMS or len(canonical([atoms,unresolved]).encode('utf-8'))>MAX_INVENTORY_BYTES:
+    if sum(map(len, collected))>MAX_INVENTORY_ATOMS or len(canonical(collected).encode('utf-8'))>MAX_INVENTORY_BYTES:
         _context_failure('capacity','The complete source-obligation inventory exceeds its declared capacity; no truncation is allowed')
     return {'schema':'adaos.builder.source_obligations.v1', 'source_digest':source_digest,
         'grammar_ref':GRAMMAR, 'atoms':atoms, 'unresolved':unresolved,
+        **({'contextual_notices': contextual_notices,
+            'contextual_notice_policy': 'Illustrative copy may inform reversible design, not an exact product '
+            'requirement or data port. A guarded notice is not an unconditional display: retain its condition '
+            'or negation and resolve any material missing scope before proposing a candidate.'}
+           if contextual_notices else {}),
         'supported_scope':'Explicit ASCII record IDs containing digits/hyphens or all-uppercase IDs; one EN/RU '
             'ownership qualifier; directly requested quoted notices; one ISO date field and an EN/RU creation/verification label contrast; '
             'the exact Show all source fields in a table / Покажи все исходные поля в таблице statement '
@@ -131,7 +154,7 @@ def inventory(statement, source_digest):
         'general_source_completeness_proven':False}
 
 
-def interpretation_findings(statement, source_digest, proposal):
+def interpretation_findings(statement, source_digest, proposal, *, check_new_notice_context=True):
     source = inventory(statement, source_digest)
     findings = [{'code':'task.source_obligation_scope_unresolved','gate':'G3','owner':'task_interpretation',
         'detail':row['reason'], 'source_clause_ids':row['clause_ids'],
@@ -144,6 +167,43 @@ def interpretation_findings(statement, source_digest, proposal):
             findings.append({'code':'task.source_disclosure_unextracted','gate':'G3','owner':'task_interpretation',
                 'source_clause_ids':atom['clause_ids'],'source_expectation_ref':atom['source_expectation_ref'],
                 'detail':'An explicit visible disclosure is missing from typed source constraints, not missing user knowledge'})
+    if check_new_notice_context:
+        findings.extend(_notice_context_findings(statement, proposal, source))
+    return findings
+
+
+def _notice_context_findings(statement, proposal, source):
+    findings = []
+    def cites(row, atom):
+        return set(atom["clause_ids"]) <= set(row["clause_ids"])
+
+    for notice in source.get("contextual_notices", []):
+        detail = {"gate": "G3", "owner": "task_interpretation", "source_clause_ids": notice["clause_ids"],
+                  "source_expectation_ref": notice["source_expectation_ref"]}
+        if notice["reason"] == "display_notice_scope_unresolved":
+            findings.append({**detail, "code": "task.source_obligation_scope_unresolved",
+                "detail": "The condition or negation on this notice is not an unconditional display requirement."})
+            continue
+        sample = notice["values"][0]
+        sentence = statement[notice["context_start"]:notice["context_end"]]
+        promoted = []
+        for key in ("constraints", "requirements"):
+            for index, row in enumerate(proposal.get(key, [])):
+                if not cites(row, notice):
+                    continue
+                quote = row.get("statement", "").strip()
+                if key == "constraints":
+                    claims_sample = row["kind"] == "visible_text" and sample in row["values"]
+                else:
+                    claims_sample = sample in quote and quote.rstrip(".!?") in sentence
+                if claims_sample and not any(
+                    atom["kind"] == "visible_text" and sample in atom["values"] and cites(row, atom)
+                    for atom in source["atoms"]
+                ):
+                    promoted.append(f"$.{key}[{index}]")
+        for path in promoted:
+            findings.append({**detail, "path": path, "code": "task.illustrative_notice_not_an_obligation",
+                "detail": "An explicitly optional example is reversible presentation, not an exact product obligation."})
     return findings
 
 
@@ -164,7 +224,10 @@ def effective_constraints(contract):
 
 def contract_obligation_findings(contract, *, require_derived=False):
     source=contract['source']
-    findings=interpretation_findings(source['statement'],source['digest'],contract)
+    # Already adopted disclosure assertions retain their old authority.
+    # The new context guard belongs to fresh semantic admission; do not
+    # rewrite or reject a sealed existing meaning as an incidental upgrade.
+    findings=interpretation_findings(source['statement'],source['digest'],contract,check_new_notice_context=False)
     if require_derived:
         for expected in derived_constraints(source['statement'],source['digest']):
             keys = ('kind','subject','values','source_field') + (('meaning','label_policy')

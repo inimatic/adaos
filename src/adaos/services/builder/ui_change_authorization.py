@@ -1,7 +1,15 @@
 """Explicit, revision-bound authorization for a requested Automation UI delta."""
 from __future__ import annotations
 from collections.abc import Mapping
+import json
 from .traceability import digest
+
+
+def webui_source_revision(source: str | bytes) -> str:
+    document = json.loads(source)
+    if not isinstance(document, Mapping) or not document.get('schema'):
+        raise ValueError('UI source authorization requires a declarative WebUI document')
+    return digest(document)
 
 
 def admit_ui_change(value, *, project_id, prototype_revision):

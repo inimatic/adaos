@@ -44,7 +44,12 @@ def test_runtime_ready_schedules_registry_sync_on_running_loop(monkeypatch) -> N
 
     asyncio.run(exercise())
 
-    assert calls == [(ctx, {"trigger": "sys.ready", "registry_notice": None, "preserve_dirty_development": True})]
+    assert len(calls) == 1
+    observed, options = calls[0]
+    assert observed is ctx
+    stop_requested = options.pop("stop_requested")
+    assert not stop_requested()
+    assert options == {"trigger": "sys.ready", "registry_notice": None, "preserve_dirty_development": True}
     assert len(bus.events) == 1
     assert bus.events[0].type == "applications.auto_update.completed"
     assert bus.events[0].payload["trigger"] == "sys.ready"
@@ -100,7 +105,8 @@ def test_verified_notice_survives_startup_and_a_failed_sync(monkeypatch):
     monkeypatch.setattr(runtime, "_startup_delay_s", lambda: 0)
     monkeypatch.setattr(source_policy, "source_policy", lambda: {"branch": "main", "confirmed": True})
 
-    def sync(_ctx, *, trigger, registry_notice, preserve_dirty_development):
+    def sync(_ctx, *, trigger, registry_notice, preserve_dirty_development, stop_requested):
+        assert not stop_requested()
         calls.append((trigger, registry_notice))
         if trigger == "sys.ready":
             raise OSError("temporarily disconnected")
@@ -218,10 +224,112 @@ def test_registry_synchronization_admission_precedes_development_git_scan(monkey
         GATE.stop()
 
 
-def test_registry_updates_queue_only_affected_applications(monkeypatch):
+@pytest.mark.parametrize("dribbles", [False, True], ids=["stalled", "trickling"])
+def test_cancelled_background_registry_download_releases_native_work(tmp_path, monkeypatch, dribbles):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    from adaos.services.git import archive, availability
+    from adaos.services.runtime_lifecycle import wait_for_runtime_work
+
+    entered, finish = threading.Event(), threading.Event()
+
+    class SlowArchive(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b"x")
+            self.wfile.flush()
+            entered.set()
+            if not dribbles:
+                finish.wait(timeout=10)
+                return
+            for _ in range(100):
+                if finish.wait(timeout=0.1):
+                    break
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except OSError:
+                    break
+
+        def log_message(self, *_):
+            pass
+
     bus = _Bus()
-    ctx = SimpleNamespace(bus=bus)
-    queued = []
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    existing = workspace / "registry.json"
+    existing.write_bytes(b"retained registry")
+    ctx = SimpleNamespace(
+        settings=SimpleNamespace(base_dir=tmp_path),
+        paths=SimpleNamespace(workspace_dir=lambda: workspace, state_dir=lambda: tmp_path / "state"),
+        git=SimpleNamespace(changed_files=lambda _path: []),
+        bus=bus,
+    )
+    monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.delenv("SRC_BRANCH", raising=False)
+    monkeypatch.setattr(availability, "get_git_availability", lambda **_: SimpleNamespace(enabled=False))
+
+    async def exercise():
+        work = asyncio.create_task(runtime._sync_once("sys.ready", None))
+        try:
+            assert await asyncio.to_thread(entered.wait, 6)
+            work.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await work
+            assert await asyncio.to_thread(wait_for_runtime_work, 5), "HTTP download kept the runtime worker alive"
+            assert existing.read_bytes() == b"retained registry"
+            assert bus.events == []
+        finally:
+            finish.set()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowArchive) as server:
+        monkeypatch.setattr(archive, "github_zip_url", lambda *_, **__: f"http://127.0.0.1:{server.server_port}/")
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            asyncio.run(exercise())
+        finally:
+            server.shutdown()
+            listener.join()
+
+
+def test_registry_updates_queue_only_affected_applications(tmp_path, monkeypatch):
+    from test_application_registry_navigation import application, release, selection
+
+    from adaos.services.applications.materialization import request_materialization, request_path
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.workspaces import index
+
+    bus = _Bus()
+    ctx = SimpleNamespace(bus=bus, paths=SimpleNamespace(state_dir=lambda: tmp_path),
+                          application_registry_profile_required=True)
+    store = ApplicationStore(tmp_path)
+    for application_id in ("management", "notes", "mail"):
+        definition = store.save_application(application(application_id, application_id), expected_revision=0)
+        current_release = release(definition, application_id)
+        store.put_release(current_release)
+        store.save_runtime_selection(selection(current_release, trial=False), expected_revision=0)
+    request_materialization(ctx, "mail")
+    unrelated = request_path(tmp_path, "mail")
+    before = unrelated.read_bytes()
+    addresses = []
+    original_read = ApplicationStore.read_application_runtime_channel
+
+    def observe_channel(self, application_id, *, require_addressed=False):
+        addresses.append((application_id, require_addressed))
+        return original_read(self, application_id, require_addressed=require_addressed)
+
+    def unexpected_catalog(*args, **kwargs):
+        raise AssertionError("the addressed update read the entire channel catalog")
+
+    monkeypatch.setattr(index, "deleted_workspace_ids", set)
+    monkeypatch.setattr(ApplicationStore, "read_application_runtime_channel", observe_channel)
+    monkeypatch.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", unexpected_catalog)
     monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(runtime, "sync_workspace_sparse_to_registry", lambda *_args, **_kwargs: {
         "ok": True, "application_auto_update": {"status": "completed", "outcomes": [
@@ -230,12 +338,14 @@ def test_registry_updates_queue_only_affected_applications(monkeypatch):
             {"application_id": "mail", "status": "failed"},
         ]},
     })
-    monkeypatch.setattr(runtime, "recover_materialization_requests",
-                        lambda _ctx, *, application_ids: queued.append(application_ids) or {"status": "queued"})
     monkeypatch.setattr(runtime, "_publish_contribution_notification", lambda _: None)
     assert asyncio.run(runtime._sync_once("applications.registry.updated", None)) is True
-    assert queued == [{"management", "notes"}]
-    assert bus.events[0].payload["result"]["materialization_reconcile"]["status"] == "queued"
+    assert addresses == [("management", True), ("notes", True)]
+    reconciled = bus.events[0].payload["result"]["materialization_reconcile"]
+    assert reconciled["status"] == "queued"
+    assert [item["application_id"] for item in reconciled["requests"]] == ["management", "notes"]
+    assert all(request_path(tmp_path, application_id).is_file() for application_id in ("management", "notes"))
+    assert unrelated.read_bytes() == before
 
 
 def test_addressed_update_thanks_the_local_reporter(monkeypatch) -> None:

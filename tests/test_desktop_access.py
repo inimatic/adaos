@@ -19,6 +19,31 @@ def principal(name):
     return DesktopPrincipal(SubjectRef('user', name))
 
 
+def test_current_attachment_manifest_reuses_exact_owner_row_without_separate_existence(policy, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from adaos.services.personalization_access import PersonalizationAccessError
+    from adaos.services.workspaces import index
+
+    row = SimpleNamespace(workspace_id="desktop-a")
+    reads = []
+    def observe(target):
+        reads.append(target)
+        if target == "unavailable":
+            raise sqlite3.OperationalError("fixture unavailable catalog")
+        return row if target == row.workspace_id else None
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe)
+    monkeypatch.setattr(index, "workspace_exists", lambda *_: pytest.fail("duplicated row existence check"))
+    assert policy.require_attachment_manifest(principal("owner"), row.workspace_id) is row
+    with pytest.raises(CallerAccessDenied):
+        policy.require_attachment_manifest(principal("visitor"), row.workspace_id)
+    assert reads == [row.workspace_id]
+    with pytest.raises(CallerAccessDenied):
+        policy.require_attachment_manifest(principal("owner"), "missing")
+    with pytest.raises(PersonalizationAccessError, match="workspace_catalog_unavailable"):
+        policy.require_attachment_manifest(principal("owner"), "unavailable")
+
+
 @pytest.mark.parametrize('role', ['owner', 'co_owner', 'admin'])
 def test_builtin_administrators_manage_desktops_and_sharing(policy, role):
     actor = principal(role + '-user')
@@ -66,6 +91,43 @@ def test_revocation_invalidates_linked_membership_instead_of_leaving_another_aut
     assert not policy.allowed(visitor, 'desktop-b', administer=True)
     policy.revoke(principal('owner'), 'desktop-b', grant['grant_id'])
     assert not policy.allowed(visitor, 'desktop-b')
+
+
+def test_desktop_policy_observes_only_its_subjects_in_each_committed_read(policy, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    visitor = principal('visitor')
+    outsider = principal('outsider')
+    owner = principal('owner')
+    policy.access.put_session(SessionKey(session_id='visit', key_id='key', subject=visitor.actor))
+    session = DesktopPrincipal(SubjectRef('session', 'visit'))
+    for member, room in ((visitor, 'desktop-b'), (outsider, 'desktop-a')):
+        grant = policy.share(owner, room, member.actor)
+        policy.access.put_membership(Membership(subject=member.actor, scope=ScopeRef('webspace', room),
+                                                role='member', grant_id='membership:' + grant['grant_id']))
+        if member == visitor:
+            visitor_grant_id = grant['grant_id']
+    policy.access.store.put_grant(Grant(grant_id='session-projection', subject=session.actor,
+        scope=ScopeRef('webspace', 'desktop-c'), capabilities=('workspace.read',)))
+    store = policy.access.store
+    writer = PersonalizationAccessStore(store.path)
+    linked_grants = []
+    get_grant = store.get_grant
+
+    def observe_link(grant_id):
+        linked_grants.append(grant_id)
+        return get_grant(grant_id)
+
+    monkeypatch.setattr(store, 'get_grant', observe_link)
+    assert policy.catalog_scope(session) == ('desktop-b', 'desktop-c')
+    assert linked_grants == [visitor_grant_id]
+
+    with ThreadPoolExecutor(max_workers=1) as pool, store.read_batch():
+        assert policy.catalog_scope(session) == ('desktop-b', 'desktop-c')
+        pool.submit(writer.update_grant, visitor_grant_id, {'status': 'revoked'}).result(timeout=8)
+        assert policy.catalog_scope(session) == ('desktop-b', 'desktop-c')
+    assert policy.catalog_scope(session) == ('desktop-c',)
+    assert not policy.allowed(session, 'desktop-b')
 
 
 def test_other_subnet_and_expired_grants_cannot_admit_or_administer(policy):

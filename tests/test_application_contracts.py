@@ -15,6 +15,7 @@ from adaos.domain.application import (
     ApplicationRelease,
     ApplicationSubscription,
     RuntimeSelection,
+    SelectedRuntimeEdition,
     TrialAccessGrant,
 )
 from adaos.domain.artifact_release import (
@@ -213,6 +214,8 @@ def _contracts() -> list[tuple[str, object]]:
         ("application.installation.v1.schema.json", installation),
         ("application.subscription.v1.schema.json", subscription),
         ("application.runtime-selection.v1.schema.json", selection),
+        ("application.selected-runtime-edition.v1.schema.json",
+         SelectedRuntimeEdition.from_selection(selection, revision=1)),
         ("application.trial-access-grant.v1.schema.json", grant),
         ("application.operation.v1.schema.json", operation),
     ]
@@ -224,6 +227,21 @@ def test_application_contracts_round_trip_and_validate_against_abi() -> None:
         schema = json.loads((ABI_ROOT / schema_name).read_text(encoding="utf-8"))
         jsonschema.Draft202012Validator(schema).validate(payload)
         assert type(contract).from_mapping(payload) == contract
+
+
+def test_reviewed_channel_cut_binds_independent_edition_and_placement_revision():
+    from referencing import Registry, Resource
+    from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot, RuntimeChannelConflict
+    placement = dict(_contracts())["application.runtime-selection.v1.schema.json"]
+    selected = RuntimeChannelSnapshot.from_legacy(placement.application_id, (placement,))
+    unplaced = selected.with_edition(selected.selected_edition, ())
+    schema = json.loads((ABI_ROOT / "application.runtime-channel-cut.v1.schema.json").read_text(encoding="utf8"))
+    edition_schema = json.loads((ABI_ROOT / "application.selected-runtime-edition.v1.schema.json").read_text(encoding="utf8"))
+    registry = Registry().with_resource(edition_schema["$id"], Resource.from_contents(edition_schema))
+    jsonschema.Draft202012Validator(schema, registry=registry).validate(unplaced.review_payload())
+    assert RuntimeChannelSnapshot.from_review(placement.application_id, (), unplaced.review_payload()) == unplaced
+    with pytest.raises(RuntimeChannelConflict):
+        RuntimeChannelSnapshot.from_review(placement.application_id, (placement,), unplaced.review_payload())
 
 
 def test_application_release_preserves_legacy_project_release_digest() -> None:

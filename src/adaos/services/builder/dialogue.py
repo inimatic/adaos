@@ -71,7 +71,8 @@ queued generation, a running worker, and a recorded revision. A dispatch receipt
 whether a worker is still running. If only submission is recorded, say so. Report completion and
 browser readiness separately; a recorded revision can still require inspection.
 process.prototype_attempt is the exact Builder result of the approved iteration, not merely the
-provider response. Explain a recorded failure and its detail. If necessary backend contracts are
+provider response. A terminal failure for the same attempt settles an earlier dispatch receipt.
+Explain the recorded failure and its detail. If necessary backend contracts are
 missing, do not repeat the same UI-only request or accept the previous revision as this result.
 When builder.change.replan is offered and the author wants to recover by implementing the missing
 contracts, propose it. It returns the complete approved scope to the implementation draft and
@@ -408,15 +409,41 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
     return missing
 
 
-def prototype_submission(focus, process):
-    """Return a submission receipt only while its base is current and the worker has no later observation."""
-    if process.get("prototype_attempt"):
-        return None
-    latest = next((row for row in process.get("recent_actions", ())
-                   if row.get("operation") == "builder.prototype.edit"
+def _current_prototype_dispatch(focus, recent_actions):
+    latest = next((row for row in recent_actions if row.get("operation") == "builder.prototype.edit"
                    and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
     if (not latest or latest.get("status") != "dispatched" or not latest.get("attempt_id")
-            or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")
+            or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")):
+        return None
+    return latest
+
+
+def observe_prototype_edit_failure(focus, recent_actions, thread_id):
+    """Read the author's exact failed edit without modifying the dispatch receipt."""
+    project = str(focus.get("project_ref") or "")
+    kind, _, identity = project.partition(":")
+    if kind != "scenario" or not identity or thread_id != f"prompt-project:{project}":
+        return None
+    latest = _current_prototype_dispatch(focus, recent_actions)
+    if not latest:
+        return None
+
+    from adaos.adapters.builder.legacy_dev_skill import observe_prototype_attempt
+    from adaos.sdk.core.authoring import _authoring_context
+    from .workflow import BuilderWorkflowService
+
+    with _authoring_context("builder.dialogue.prototype_edit_outcome", effect="observe"):
+        owner = BuilderWorkflowService.from_context()
+        attempt = observe_prototype_attempt(owner.project_root(kind, identity), identity, latest["attempt_id"])
+    if attempt.get("status") in {"failed", "cancelled", "canceled", "interrupted"}:
+        return attempt
+    return None
+
+
+def prototype_submission(focus, process):
+    """Return a submission receipt only while its base is current and the worker has no later observation."""
+    latest = _current_prototype_dispatch(focus, process.get("recent_actions", ()))
+    if (process.get("prototype_attempt") or not latest
             or any(row.get("activity") != "prototype_revision_recorded" for row in process.get("prototype_runs", ()))):
         return None
     identity = [focus.get("project_ref"), focus["change_ref"], latest["base_revision"], latest["attempt_id"]]

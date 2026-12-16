@@ -4,24 +4,26 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/adaos/abi/webui.v1.schema.json"
 TARGET = ROOT / "src/adaos/integrations/adaos-client/src/app/runtime/widget-input-contract.generated.ts"
-INPUT_DEFINITIONS = {
-    "visual.imageCompare": "imageCompareInputs",
-    "layout.group": "groupInputs",
-    "feedback.taskProgress": "taskProgressInputs",
-}
+sys.path.insert(0, str(ROOT / "src"))
+from adaos.services.ui_widget_inputs import INPUT_DEFINITIONS, project_input_contracts
 
 
 def render() -> str:
     definitions = json.loads(SOURCE.read_text(encoding="utf-8"))["$defs"]
-    contracts = {widget: definitions[definition] for widget, definition in INPUT_DEFINITIONS.items()}
+    contracts = project_input_contracts(definitions)
     data_contracts = {name: json.loads((SOURCE.parent / filename).read_text(encoding="utf-8")) for name, filename in {
         "adaos.image_annotations.v1": "image.annotations.v1.schema.json",
         "adaos.ui.task_progress.v1": "ui.task_progress.v1.schema.json",
+        "adaos.ui.task_next_action.v1": "ui.task_next_action.v1.schema.json",
+        "adaos.pending_action.review_delta.v1": "pending_action.review_delta.v1.schema.json",
+        "adaos.ui.workspace_preview.v1": "ui.workspace_preview.v1.schema.json",
+        "adaos.ui.activity_observation.v1": "ui.activity_observation.v1.schema.json",
     }.items()}
     canonical = json.dumps([contracts, data_contracts], sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode()).hexdigest()

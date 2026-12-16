@@ -10,8 +10,18 @@ from typing import Any
 from fastapi import APIRouter, WebSocket
 from fastapi.websockets import WebSocketDisconnect
 
+from adaos.services.access_links import (
+    MEMBER_LINK_BEARER_PREFIX,
+    authorize_member_connection,
+    member_connection_identity_current,
+)
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.member_invocation import (
+    MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD, MEMBER_EXECUTION_VERSION,
+)
+from adaos.services.bootstrap_runtime.route_http_auth import is_authenticated_root_loopback
 from adaos.services.subnet.link_manager import get_hub_link_manager
+from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
 router = APIRouter()
 _log = logging.getLogger("adaos.subnet.ws")
@@ -28,7 +38,7 @@ async def _handle_member_rpc_request(
         return
     method = str(message.get("method") or "").strip()
     params = message.get("params")
-    if method != "tools.call" or not isinstance(params, dict):
+    if method not in {"tools.call", MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD} or not isinstance(params, dict):
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": False, "error": "unknown_method"}
         )
@@ -37,6 +47,46 @@ async def _handle_member_rpc_request(
     arguments = params.get("arguments")
     if not isinstance(arguments, dict):
         arguments = {}
+    if method in {MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD}:
+        from adaos.domain.invocation import InvocationAdmissionError
+        from adaos.services.applications.member_invocation import MemberAuthorizationRequest, authorize_member_dispatch
+
+        manager = get_hub_link_manager()
+        if await manager._get_link(node_id) is not link:
+            return
+        try:
+            ctx = get_ctx()
+            verifier = getattr(link, "identity_verifier", None)
+            execution_options: dict[str, str] = {}
+            if method == MEMBER_EXECUTION_AUTHORIZATION_METHOD:
+                if not verifier or link.application_execution_version != MEMBER_EXECUTION_VERSION:
+                    raise InvocationAdmissionError("not_authorized", "member_execution_identity_required")
+                if set(params) != {"phase", "authorization"} or params["phase"] not in ("verify", "accept"):
+                    raise InvocationAdmissionError("authority_invalid", "invalid_member_execution_authorization")
+                execution_options["execution_phase"] = params["phase"]
+                params = params["authorization"]
+            if verifier and not await asyncio.to_thread(
+                member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
+            ):
+                raise InvocationAdmissionError("not_authorized", "member_connection_identity_changed")
+            result = await asyncio.to_thread(
+                authorize_member_dispatch, ctx, MemberAuthorizationRequest.from_mapping(params),
+                authenticated_member_id=node_id, member_link_ref=link.invocation_link_ref, request_id=request_id,
+                **execution_options,
+            )
+            if verifier and not await asyncio.to_thread(
+                member_connection_identity_current, node_id, ctx.config.subnet_id, verifier,
+            ):
+                raise InvocationAdmissionError("not_authorized", "member_connection_identity_changed")
+            reply = {"ok": True, "result": result}
+        except InvocationAdmissionError as exc:
+            reply = {"ok": False, "error": exc.to_dict()}
+        except Exception as exc:
+            _log.warning("member Application authorization unavailable error_type=%s", type(exc).__name__)
+            reply = {"ok": False, "error": {"code": "authority_invalid", "reason": "member_authorization_unavailable"}}
+        if await manager._get_link(node_id) is link:
+            await link.send_json({"t": "rpc.res", "id": request_id, **reply})
+        return
     try:
         from adaos.services.subnet.member_rpc import run_member_tool
 
@@ -137,7 +187,14 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
     token = _extract_token(websocket)
     expected = conf.token or "dev-local-token"
-    if token != expected:
+    paired = bool(token and token.startswith(MEMBER_LINK_BEARER_PREFIX))
+    if paired:
+        protected = (websocket.headers.get("authorization", "").lower().startswith("bearer ") and (
+            websocket.scope.get("scheme") == "wss" or is_authenticated_root_loopback(websocket, conf.token)
+        ))
+    else:
+        protected = token == expected
+    if not protected:
         await websocket.send_json({"t": "hello.ack", "ok": False, "error": "invalid_token"})
         await websocket.close(code=1008)
         return
@@ -149,10 +206,14 @@ async def subnet_ws(websocket: WebSocket) -> None:
     node_names: Any = []
     link = None
     registered = False
+    operation_task: asyncio.Task | None = None
     member_rpc_tasks: set[asyncio.Task[Any]] = set()
     try:
         try:
-            raw = await websocket.receive_json()
+            raw = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+        except TimeoutError:
+            await websocket.close(code=1008, reason="hello_timeout")
+            return
         except Exception as exc:
             if _is_websocket_disconnect(exc):
                 return
@@ -175,11 +236,9 @@ async def subnet_ws(websocket: WebSocket) -> None:
         roles = raw.get("roles") or []
         node_names = raw.get("node_names") or []
         try:
-            from adaos.services.access_links import authorize_link
-
-            allowed, reason = await asyncio.to_thread(authorize_link, "member", node_id)
-            if not allowed:
-                response = {"t": "hello.ack", "ok": False, "error": f"device_{reason or 'denied'}"}
+            reason, verifier = await asyncio.to_thread(authorize_member_connection, node_id, subnet_id, token if paired else None)
+            if reason:
+                response = {"t": "hello.ack", "ok": False, "error": f"device_{reason}"}
                 # A lost departure ACK may be recovered without readmitting
                 # the node. The original operation must match the tombstone.
                 operation_id = str(raw.get("departure_operation_id") or "")
@@ -200,11 +259,14 @@ async def subnet_ws(websocket: WebSocket) -> None:
             return
         from adaos.services.source_policy import source_policy
         selected_source_policy = await asyncio.to_thread(source_policy, conf)
+        execution_negotiated = verifier and raw.get("application_execution_version") == MEMBER_EXECUTION_VERSION
         await websocket.send_json(
             {
                 "t": "hello.ack",
                 "ok": True,
                 "hub_node_id": conf.node_id,
+                **({"member_identity_version": 1} if verifier else {}),
+                **({"application_execution_version": MEMBER_EXECUTION_VERSION} if execution_negotiated else {}),
                 **({"operation_exchange_version": 1} if raw.get("operation_exchange_version") == 1 else {}),
                 "subnet_id": conf.subnet_id,
                 "server_time": time.time(),
@@ -218,6 +280,8 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 hostname=str(hostname) if hostname else None,
                 roles=list(roles) if isinstance(roles, list) else [],
                 node_names=list(node_names) if isinstance(node_names, list) else [],
+                identity_verifier=verifier,
+                application_execution_version=MEMBER_EXECUTION_VERSION if execution_negotiated else None,
             )
             registered = True
         except Exception:
@@ -275,13 +339,25 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 pass
             if t == "operations.exchange" and raw.get("operation_exchange_version") == 1:
                 from adaos.services.operation_registry import OperationRegistry
-                try:
-                    registry = OperationRegistry.from_context(get_ctx())
-                    response = await asyncio.to_thread(registry.respond, node_id, msg)
-                except (ValueError, TypeError):
-                    await websocket.close(code=1008, reason="invalid_operation_metadata")
-                    return
-                await link.send_json(response)
+                async def exchange(request):
+                    try:
+                        registry = await asyncio.to_thread(OperationRegistry.from_context, get_ctx())
+                        response = await asyncio.to_thread(registry.respond, node_id, request)
+                        await link.send_json(response)
+                    except StorageOwnerUnavailable:
+                        # Metadata is replayable. No ACK advances a cursor,
+                        # and an unavailable store must not detach a member.
+                        _log.debug("operation metadata temporarily unavailable node_id=%s", node_id)
+                    except (ValueError, TypeError):
+                        await websocket.close(code=1008, reason="invalid_operation_metadata")
+                    except Exception:
+                        _log.warning("operation metadata exchange failed node_id=%s", node_id, exc_info=True)
+                # One in-flight page per admitted peer. Ping, RPC and Yjs
+                # handling never await a database or its recovery here.
+                if operation_task is None or operation_task.done():
+                    if operation_task is not None:
+                        await asyncio.gather(operation_task, return_exceptions=True)
+                    operation_task = asyncio.create_task(exchange(msg), name="member-operation-metadata")
                 continue
             if t == "ping":
                 try:
@@ -293,7 +369,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
             if t == "rpc.res":
                 try:
-                    await mgr.handle_rpc_response(node_id, msg)
+                    await mgr.handle_rpc_response(link, msg)
                 except Exception:
                     pass
                 continue
@@ -408,6 +484,9 @@ async def subnet_ws(websocket: WebSocket) -> None:
 
             _ = link
     finally:
+        if operation_task is not None:
+            operation_task.cancel()
+            await asyncio.gather(operation_task, return_exceptions=True)
         for task in list(member_rpc_tasks):
             task.cancel()
         if member_rpc_tasks:

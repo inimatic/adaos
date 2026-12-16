@@ -24,6 +24,7 @@ APPLICATION_RELEASE_SCHEMA = "adaos.application.release.v1"
 APPLICATION_INSTALLATION_SCHEMA = "adaos.application.installation.v1"
 APPLICATION_SUBSCRIPTION_SCHEMA = "adaos.application.subscription.v1"
 RUNTIME_SELECTION_SCHEMA = "adaos.application.runtime_selection.v1"
+SELECTED_RUNTIME_EDITION_SCHEMA = "adaos.application.selected_runtime_edition.v1"
 TRIAL_ACCESS_GRANT_SCHEMA = "adaos.application.trial_access_grant.v1"
 APPLICATION_OPERATION_SCHEMA = "adaos.application.operation.v1"
 
@@ -171,27 +172,36 @@ class ApplicationReleaseChanged(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class ApplicationReleaseExpectation:
-    """An exact release precondition, not a selection or access grant."""
+    """Exact release and optional observed runtime precondition, not a grant."""
 
     application_id: str
     release_digest: str
+    runtime_authority_digest: str | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.application_id, str) or not _ID_RE.fullmatch(self.application_id)
-                or not isinstance(self.release_digest, str) or not _DIGEST_RE.fullmatch(self.release_digest)):
+                or not isinstance(self.release_digest, str) or not _DIGEST_RE.fullmatch(self.release_digest)
+                or (self.runtime_authority_digest is not None and (
+                    not isinstance(self.runtime_authority_digest, str)
+                    or not _DIGEST_RE.fullmatch(self.runtime_authority_digest)))):
             raise ApplicationContractError("invalid_application_release_expectation")
 
     @classmethod
-    def optional(cls, application_id: Any, release_digest: Any) -> ApplicationReleaseExpectation | None:
-        if application_id is None and release_digest is None:
+    def optional(cls, application_id: Any, release_digest: Any,
+                 runtime_authority_digest: Any = None) -> ApplicationReleaseExpectation | None:
+        if application_id is None and release_digest is None and runtime_authority_digest is None:
             return None
-        return cls(application_id, release_digest)
+        return cls(application_id, release_digest, runtime_authority_digest)
 
     def matches(self, application_id: Any, release_digest: Any) -> bool:
         return self.application_id == application_id and self.release_digest == release_digest
 
     def require(self, application_id: Any, release_digest: Any) -> None:
         if not self.matches(application_id, release_digest):
+            raise ApplicationReleaseChanged()
+
+    def require_runtime_authority(self, digest: Any) -> None:
+        if self.runtime_authority_digest is not None and self.runtime_authority_digest != digest:
             raise ApplicationReleaseChanged()
 
 
@@ -1136,6 +1146,24 @@ class ApplicationSubscription:
         )
 
 
+def _normalize_runtime_edition(value: Any) -> None:
+    """One identity law for the selected edition and its actual placements."""
+    object.__setattr__(value, "application_id", _identifier(value.application_id, "application_id"))
+    if value.source not in {"stable_installation", "prerelease_trial", "local_trial"}:
+        raise ApplicationContractError("runtime selection source is invalid")
+    object.__setattr__(value, "release_digest", _digest(value.release_digest, "release_digest"))
+    root_ref = _text(value.runtime_root_ref, "runtime_root_ref", maximum=200)
+    if root_ref != "workspace" and not (root_ref.startswith("trial:") and len(root_ref) > len("trial:")):
+        raise ApplicationContractError("runtime_root_ref must be workspace or trial:<candidate-id>")
+    if value.source == "stable_installation" and root_ref != "workspace":
+        raise ApplicationContractError("stable installation must select the Workspace runtime")
+    if value.source != "stable_installation" and not root_ref.startswith("trial:"):
+        raise ApplicationContractError("Trial source must select a Trial runtime root")
+    object.__setattr__(value, "runtime_root_ref", root_ref)
+    object.__setattr__(value, "revision", _revision(value.revision))
+    object.__setattr__(value, "updated_at", _timestamp(value.updated_at, "updated_at"))
+
+
 @dataclass(frozen=True, slots=True)
 class RuntimeSelection:
     webspace_id: str
@@ -1150,36 +1178,7 @@ class RuntimeSelection:
         object.__setattr__(
             self, "webspace_id", _identifier(self.webspace_id, "webspace_id")
         )
-        object.__setattr__(
-            self, "application_id", _identifier(self.application_id, "application_id")
-        )
-        if self.source not in {
-            "stable_installation",
-            "prerelease_trial",
-            "local_trial",
-        }:
-            raise ApplicationContractError("runtime selection source is invalid")
-        object.__setattr__(
-            self, "release_digest", _digest(self.release_digest, "release_digest")
-        )
-        root_ref = _text(self.runtime_root_ref, "runtime_root_ref", maximum=200)
-        if root_ref != "workspace" and not root_ref.startswith("trial:"):
-            raise ApplicationContractError(
-                "runtime_root_ref must be workspace or trial:<candidate-id>"
-            )
-        if self.source == "stable_installation" and root_ref != "workspace":
-            raise ApplicationContractError(
-                "stable installation must select the Workspace runtime"
-            )
-        if self.source != "stable_installation" and not root_ref.startswith("trial:"):
-            raise ApplicationContractError(
-                "Trial source must select a Trial runtime root"
-            )
-        object.__setattr__(self, "runtime_root_ref", root_ref)
-        object.__setattr__(self, "revision", _revision(self.revision))
-        object.__setattr__(
-            self, "updated_at", _timestamp(self.updated_at, "updated_at")
-        )
+        _normalize_runtime_edition(self)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1223,6 +1222,53 @@ class RuntimeSelection:
         return replace(
             self, revision=self.revision + 1, updated_at=utc_now(), **changes
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedRuntimeEdition:
+    """Application-wide edition identity; a Workspace placement is not required."""
+
+    application_id: str
+    source: RuntimeSelectionSource
+    release_digest: str
+    runtime_root_ref: str
+    revision: int
+    updated_at: str = field(default_factory=utc_now)
+
+    def __post_init__(self) -> None:
+        if type(self.revision) is not int:
+            raise ApplicationContractError("edition revision must be an integer")
+        _normalize_runtime_edition(self)
+
+    @property
+    def identity(self) -> tuple[str, str, str, str]:
+        return (self.application_id, self.source, self.release_digest, self.runtime_root_ref)
+
+    def matches(self, value: RuntimeSelection | SelectedRuntimeEdition) -> bool:
+        return self.identity == (value.application_id, value.source, value.release_digest, value.runtime_root_ref)
+
+    @classmethod
+    def from_selection(cls, value: RuntimeSelection, *, revision: int,
+                       updated_at: str | None = None) -> SelectedRuntimeEdition:
+        return cls(value.application_id, value.source, value.release_digest, value.runtime_root_ref,
+                   revision, updated_at or value.updated_at)
+
+    def place(self, webspace_id: str, *, revision: int = 1, updated_at: str | None = None) -> RuntimeSelection:
+        return RuntimeSelection(webspace_id, self.application_id, self.source, self.release_digest,
+                                self.runtime_root_ref, revision, updated_at or utc_now())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema": SELECTED_RUNTIME_EDITION_SCHEMA, "application_id": self.application_id,
+                "source": self.source, "release_digest": self.release_digest,
+                "runtime_root_ref": self.runtime_root_ref, "revision": self.revision, "updated_at": self.updated_at}
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> SelectedRuntimeEdition:
+        fields = {"schema", "application_id", "source", "release_digest", "runtime_root_ref", "revision", "updated_at"}
+        payload = _schema_mapping(value, schema=SELECTED_RUNTIME_EDITION_SCHEMA,
+                                  allowed=fields, required=fields, field_name="SelectedRuntimeEdition")
+        payload.pop("schema")
+        return cls(**payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1494,6 +1540,7 @@ __all__ = [
     "APPLICATION_SCHEMA",
     "APPLICATION_SUBSCRIPTION_SCHEMA",
     "RUNTIME_SELECTION_SCHEMA",
+    "SELECTED_RUNTIME_EDITION_SCHEMA",
     "TRIAL_ACCESS_GRANT_SCHEMA",
     "Application",
     "ApplicationContractError",
@@ -1502,6 +1549,7 @@ __all__ = [
     "ApplicationRelease",
     "ApplicationSubscription",
     "RuntimeSelection",
+    "SelectedRuntimeEdition",
     "TrialAccessGrant",
     "utc_now",
 ]

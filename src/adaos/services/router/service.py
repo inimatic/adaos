@@ -528,6 +528,7 @@ class RouterService:
         self._hub_restarted = hub_restarted
         self._started = False
         self._conversation_store_active = False
+        self._conversation_registry_task: asyncio.Task[None] | None = None
         self._stop_watch: Callable[[], None] | None = None
         self._rules: list[dict[str, Any]] = []
         self._subscribed = False
@@ -1184,7 +1185,7 @@ class RouterService:
                 active_row = None
             if not isinstance(active_row, dict):
                 try:
-                    active_row = conversation_store.latest_dialog_channel_for_webspace(ws)
+                    active_row = conversation_store.latest_dialog_channel_for_webspace(ws, exclude_messenger=True)
                 except Exception:
                     active_row = None
             return active_row
@@ -1202,6 +1203,13 @@ class RouterService:
             except Exception:
                 channel = {}
             channel_meta = channel.get("meta") if isinstance(channel.get("meta"), dict) else {}
+            active_meta = active_row.get("meta") if isinstance(active_row.get("meta"), dict) else {}
+            route_id = str(
+                active_row.get("route_id") or active_meta.get("route_id")
+                or channel.get("route_id") or channel_meta.get("route_id") or "voice_chat"
+            ).strip() or "voice_chat"
+            if route_id.lower() in {"telegram", "max"}:
+                return None
             agent_id = str(
                 active_row.get("active_agent_id")
                 or channel.get("active_agent_id")
@@ -1277,7 +1285,7 @@ class RouterService:
                         or ""
                     ).strip()
                     or None,
-                    route_id=str(channel.get("route_id") or channel_meta.get("route_id") or "voice_chat").strip() or "voice_chat",
+                    route_id=route_id,
                     source="router.dialog.restore",
                 )
             except Exception:
@@ -4927,6 +4935,14 @@ class RouterService:
                 )
                 return
             interaction_meta = interaction.get("metadata") if isinstance(interaction.get("metadata"), Mapping) else {}
+            if interaction_meta.get("pending_action_kind") == "builder.prototype.result_review":
+                from adaos.services.builder.prototype_review_actions import execute_response
+
+                try:
+                    await asyncio.to_thread(execute_response, interaction["interaction_id"], response["response_id"])
+                except Exception:
+                    logging.getLogger("adaos.router").exception("Prototype verdict dispatch will retry")
+                return
             if interaction_meta.get("pending_action_kind") == "builder_semantic_option_set":
                 from adaos.services.builder.semantic_admission import SemanticAdmissionService
                 from adaos.services.builder.semantic_options import execute_response
@@ -6083,6 +6099,10 @@ class RouterService:
                 from adaos.services.builder.surface import builder_turn_decision
                 refusal = builder_turn_decision("project_catalog_busy", language)
                 reason = "project_catalog_busy"
+            if channel_id == 'builder' and error_class == 'BuilderSelectedProjectUnavailable':
+                from adaos.services.builder.surface import builder_turn_decision
+                refusal = builder_turn_decision("selected_project_unavailable", language)
+                reason = "selected_project_unavailable"
             response = {
                 "id": _dialog_failure_id(webspace_id, channel_id, meta),
                 "from": "hub",
@@ -6561,7 +6581,6 @@ class RouterService:
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
             ingress_id = None
             ingress_thread = None
-            ingress_catalog_busy = False
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
                 from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
                 # Do not trust a client-supplied historical author marker.
@@ -6584,7 +6603,6 @@ class RouterService:
                                                                   requested_topic, meta)
                     except MutationLockTimeout:
                         ingress_thread = retain_unresolved_route(ws, requested_topic, meta)
-                        ingress_catalog_busy = True
                     # All projections of this admitted message must use the
                     # owner-resolved topic, not a stale asynchronous UI binding.
                     meta["thread_id"] = ingress_thread
@@ -6642,9 +6660,13 @@ class RouterService:
                 pass
             _log_voice_phase("publish_user_echo")
 
-            if ingress_catalog_busy:
+            ingress_error = {
+                "registry_busy": "BuilderProjectCatalogBusy",
+                "selected_project_unavailable": "BuilderSelectedProjectUnavailable",
+            }.get(meta.get("builder_route_resolution")) if ingress_id else None
+            if ingress_error:
                 await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
-                                                 error_class="BuilderProjectCatalogBusy")
+                                                 error_class=ingress_error)
                 return
 
             async def dispatch_followup(utterance: str) -> bool:
@@ -7397,7 +7419,7 @@ class RouterService:
         self._rules = load_rules(self.base_dir, node_id)
         self._stop_watch = watch_rules(self.base_dir, node_id, _reload)
 
-    async def start(self) -> None:
+    async def start(self, *, background_registry: bool = False) -> None:
         if self._started:
             return
         self._notification_context = get_ctx()
@@ -7406,6 +7428,8 @@ class RouterService:
             logging.getLogger("adaos.router.dialog").info(
                 "deferring conversation store bootstrap until candidate promotion"
             )
+        elif background_registry:
+            await self.activate_after_promotion(background_registry=True)
         else:
             await self.activate_after_promotion()
         if not self._subscribed:
@@ -7414,23 +7438,39 @@ class RouterService:
             self._subscribed = True
         self._start_rules_watch()
 
-    async def activate_after_promotion(self) -> None:
+    async def activate_after_promotion(self, *, background_registry: bool = False) -> None:
         if self._conversation_store_active:
             return
-
-        def _bootstrap() -> None:
-            conversation_store.ensure_schema()
-            _seed_conversation_registry()
+        if self._conversation_registry_task is not None and not self._conversation_registry_task.done():
+            if not background_registry:
+                await asyncio.shield(self._conversation_registry_task)
+            return
 
         try:
-            await asyncio.to_thread(_bootstrap)
+            await asyncio.to_thread(conversation_store.ensure_schema)
         except Exception:
             logging.getLogger("adaos.router.dialog").debug("conversation store bootstrap failed", exc_info=True)
             return
-        self._conversation_store_active = True
+
+        async def seed_registry() -> None:
+            try:
+                await asyncio.to_thread(_seed_conversation_registry)
+                self._conversation_store_active = True
+            except Exception:
+                logging.getLogger("adaos.router.dialog").debug("conversation registry seed failed", exc_info=True)
+
+        if background_registry:
+            self._conversation_registry_task = asyncio.create_task(seed_registry(), name="conversation-registry-seed")
+        else:
+            await seed_registry()
 
     async def stop(self) -> None:
         self._started = False
+        registry_task = self._conversation_registry_task
+        self._conversation_registry_task = None
+        if registry_task is not None and not registry_task.done():
+            registry_task.cancel()
+            await asyncio.gather(registry_task, return_exceptions=True)
         if self._stop_watch:
             try:
                 self._stop_watch()

@@ -46,6 +46,7 @@ def _isolate_audit_queue(monkeypatch, *, capacity: int = 2) -> Queue:
     monkeypatch.setattr(access, "_DEFERRED_AUDIT_QUEUE", queue)
     monkeypatch.setattr(access, "_DEFERRED_AUDIT_STATS_LOCK", Lock())
     monkeypatch.setattr(access, "_DEFERRED_AUDIT_STATS", stats)
+    monkeypatch.setattr(access, "_DEFERRED_AUDIT_TIMINGS", dict.fromkeys(access._DEFERRED_AUDIT_TIMINGS))
     monkeypatch.setattr(access, "_DEFERRED_AUDIT_THREAD", _AliveThread())
     return queue
 
@@ -67,6 +68,8 @@ def test_deferred_audit_queue_snapshot_reports_writes_and_full_fallback(monkeypa
     access._update_deferred_application_access_audit_stats(in_flight=-len(batch))
 
     snapshot = access.deferred_application_access_audit_queue_snapshot()
+    for field in ("last_queue_wait_ms", "max_queue_wait_ms", "last_batch_persist_ms", "max_batch_persist_ms"):
+        assert snapshot.pop(field) >= 0
     assert snapshot == {
         "schema": "adaos.application_access_audit_queue_diagnostics.v1",
         "scope": "process",
@@ -100,6 +103,26 @@ def test_inline_audit_fallback_failure_is_counted_and_propagated(monkeypatch) ->
     assert snapshot["inline_fallback_failed_total"] == 1
 
 
+def test_deferred_audit_reports_queue_wait_and_persistence_separately(monkeypatch) -> None:
+    queue = _isolate_audit_queue(monkeypatch)
+    clock = iter((1.01, 1.02, 1.195, 1.23, 1.24, 1.26, 1.264))
+    monkeypatch.setattr(access, "monotonic", lambda: next(clock))
+    store = _AuditStore("audit")
+    access._defer_application_access_audit(store, {"event": "first"})
+    access._defer_application_access_audit(store, {"event": "second"})
+    access._persist_deferred_application_access_audit_batch([queue.get_nowait(), queue.get_nowait()])
+    failed = _AuditStore("failed", fail_batch=True)
+    access._defer_application_access_audit(failed, {"event": "failed"})
+    access._persist_deferred_application_access_audit_batch([queue.get_nowait()])
+
+    actual = access.deferred_application_access_audit_queue_snapshot()
+    assert actual["last_queue_wait_ms"] == 20.0
+    assert actual["max_queue_wait_ms"] == 185.0
+    assert actual["last_batch_persist_ms"] == 4.0
+    assert actual["max_batch_persist_ms"] == 35.0
+    assert actual["persisted_total"] == 2 and actual["failed_total"] == 1
+
+
 def test_audit_queue_diagnostics_endpoint_returns_process_snapshot(monkeypatch) -> None:
     expected = {
         "schema": "adaos.application_access_audit_queue_diagnostics.v1",
@@ -113,6 +136,10 @@ def test_audit_queue_diagnostics_endpoint_returns_process_snapshot(monkeypatch) 
         "failed_total": 1,
         "inline_fallback_total": 2,
         "inline_fallback_failed_total": 0,
+        "last_queue_wait_ms": 199.4,
+        "max_queue_wait_ms": 271.4,
+        "last_batch_persist_ms": 2.3,
+        "max_batch_persist_ms": 15.0,
     }
     monkeypatch.setattr(
         application_access_api,
@@ -121,6 +148,8 @@ def test_audit_queue_diagnostics_endpoint_returns_process_snapshot(monkeypatch) 
     )
 
     assert application_access_api.audit_queue_diagnostics() == expected
+    schema = application_access_api.ApplicationAccessAuditQueueDiagnostics
+    assert schema.model_validate(expected).model_dump(by_alias=True) == expected
     assert any(
         route.path == "/application-access/diagnostics/audit-queue"
         for route in application_access_api.router.routes

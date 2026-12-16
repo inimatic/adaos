@@ -480,6 +480,8 @@ def test_summary_redacts_and_normalizes_access_audit(
         return summary(actor=actor, audit_limit=audit_limit)["audit"]
 
     monkeypatch.setattr(service, "admin_audit", audit)
+    monkeypatch.setattr(plane.applications_sdk, "get_component_application_owner_index",
+                        lambda refs: {ref: [] for ref in refs})
     result = plane.handlers()["users_access.summary"](
         {"sections": ["audit"], "detail": "compact", "_mcp_context": _context()},
         dry_run=False,
@@ -505,6 +507,50 @@ def test_summary_redacts_and_normalizes_access_audit(
             "occurred_at": "2027-01-15T08:00:00+00:00",
             "source": "personalization_access",
         }
+    ]
+
+
+@pytest.mark.parametrize("sections", [["audit"], ["people", "audit"]])
+def test_summary_distinguishes_unavailable_application_owners_from_empty(sections, service, monkeypatch):
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    def row(identifier, skill):
+        return {
+            "audit_id": identifier, "scope": {"kind": "skill", "id": skill},
+            "event_type": "policy.allow", "decision": {"decision": "allow"},
+        }
+
+    audit = [row("mail-1", "mail"), row("notes", "notes"), row("unknown", "unknown"), row("mail-2", "mail")]
+    original = service.admin_summary
+
+    def summary(**arguments):
+        return {**original(**arguments), "audit": audit}
+
+    calls = []
+
+    def application_owners(refs):
+        scope = frozenset(refs)
+        calls.append(scope)
+        if "skill:mail" in scope:
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        return {ref: [{"application_id": "notes", "title": "Notes"}] if ref == "skill:notes" else [] for ref in scope}
+
+    monkeypatch.setattr(service, "admin_audit", lambda **_: audit)
+    monkeypatch.setattr(service, "admin_summary", summary)
+    monkeypatch.setattr(plane.applications_sdk, "get_component_application_owner_index", application_owners)
+    result = plane.handlers()["users_access.summary"](
+        {"sections": sections, "_mcp_context": _context()}, dry_run=False,
+    )
+    rows = {item["audit_id"]: item for item in result["administration"]["audit"]}
+    observation = {"state": "unavailable", "reason": "application_registry_unavailable"}
+    assert rows["mail-1"]["application_owners_observation"] == observation
+    assert rows["mail-2"]["application_owners_observation"] == observation
+    assert rows["notes"]["applications"] == [{"application_id": "notes", "title": "Notes"}]
+    assert rows["unknown"]["applications"] == []
+    assert "application_owners_observation" not in rows["unknown"]
+    assert calls == [
+        frozenset({"skill:mail", "skill:notes", "skill:unknown"}),
+        frozenset({"skill:mail"}), frozenset({"skill:notes"}), frozenset({"skill:unknown"}),
     ]
 
 

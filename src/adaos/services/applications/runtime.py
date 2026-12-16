@@ -122,11 +122,10 @@ def create_local_application_distribution_service(ctx: AgentContext) -> Any:
             "Application publication requires required artifact attestation mode"
         )
     from adaos.services.source_policy import source_policy
-    from .test_acceptance import require_candidate_test_acceptance
+    from .publication_readiness import verify_candidate_publication_tests
     from .source_projection import StableSourceProjectionService
     candidates = CandidateStore(artifact_root / "candidates")
     def prepare_distribution(candidate_id):
-        require_candidate_test_acceptance(ctx, candidates.load(candidate_id))
         return developer._artifact_publication_service(
             developer._load_config(), migrate_legacy_layouts=False,
         ).prepare_candidate_distribution(candidate_id)
@@ -138,7 +137,7 @@ def create_local_application_distribution_service(ctx: AgentContext) -> Any:
         remote=remote_repository,
         admission=trust.admission,
         prepare_candidate_distribution=prepare_distribution,
-        verify_candidate_tests=lambda candidate: require_candidate_test_acceptance(ctx, candidate),
+        verify_candidate_tests=lambda candidate: verify_candidate_publication_tests(ctx, candidate),
         prepare_prerelease_catalog=lambda application_id, release_digest, **kwargs: (
             StableSourceProjectionService(get_application_service(state_dir),
                 publisher=get_stable_source_publisher()).prepare_prerelease(application_id, release_digest, **kwargs)

@@ -197,6 +197,30 @@ def test_interactive_home_prewarm_does_not_gate_http_or_compete_with_browser(
     }
 
 
+def test_headless_prewarm_deadline_does_not_enqueue_work_before_navigation(monkeypatch) -> None:
+    from adaos.services.yjs import gateway_ws
+
+    app = SimpleNamespace(state=SimpleNamespace(application_registry_projection_epoch_id="boot"))
+    probe = {"navigation": "preparing", "sockets": 0}
+
+    async def expired(*, minimum_delay_sec: float) -> str:
+        return "headless_grace_expired"
+
+    navigation = SimpleNamespace(interactive_navigation_readiness=lambda **_: probe["navigation"])
+    monkeypatch.setattr(server, "_wait_for_first_paint_before_post_ready_prewarm", expired)
+    monkeypatch.setattr(server, "_application_registry_projection_service", lambda: SimpleNamespace(navigation=navigation))
+    monkeypatch.setattr(gateway_ws, "active_yws_connection_total", lambda: probe["sockets"])
+
+    def barrier() -> str:
+        return asyncio.run(server._interactive_prewarm_barrier(app, minimum_delay_sec=0.0))
+
+    assert barrier() == "application_registry_preparing"
+    probe.update(navigation="ready", sockets=1)
+    assert barrier() == "interactive_first_paint_pending"
+    probe["sockets"] = 0
+    assert barrier() == "headless_grace_expired"
+
+
 def test_selected_trial_runtime_prewarm_is_bounded_to_selected_skill_components(
     monkeypatch,
 ) -> None:

@@ -8,7 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from adaos.services.ui_component_contracts import component_registration_types, load_component_contract  # noqa: E402
+from adaos.services.ui_component_contracts import (component_registration_types,
+    runtime_list_metadata_shape, choice_value_label_texts_shape)  # noqa: E402
 from adaos.services.webui_interaction import interaction_client_types  # noqa: E402
 
 
@@ -24,7 +25,8 @@ def main() -> int:
     abi_path = ROOT / "src/adaos/abi/webui.v1.schema.json"
     abi_text = abi_path.read_text(encoding="utf-8")
     abi = json.loads(abi_text)
-    metadata = load_component_contract()["input_shapes"]["ContractListMetadata"]
+    metadata = runtime_list_metadata_shape()
+    choice_labels = choice_value_label_texts_shape()
     actual_metadata = abi["$defs"]["listInputs"]["properties"]["meta"]["items"]
     if args.check:
         if not output.is_file() or output.read_text(encoding="utf-8") != rendered:
@@ -35,6 +37,9 @@ def main() -> int:
             return 1
         if actual_metadata != metadata:
             print("WebUI list metadata projection is stale: " + str(abi_path))
+            return 1
+        if abi["$defs"]["choiceValueLabelTexts"] != choice_labels:
+            print("WebUI choice caption projection is stale: " + str(abi_path))
             return 1
         print("Component contract projection is current.")
     else:
@@ -49,7 +54,15 @@ def main() -> int:
             _, length = json.JSONDecoder().raw_decode(abi_text[start:])
             indent = len(abi_text[:start].rsplit('\n', 1)[-1]) - len('"items": ')
             rendered_metadata = json.dumps(metadata, ensure_ascii=False, indent=2).replace('\n', '\n' + ' ' * indent)
-            abi_path.write_text(abi_text[:start] + rendered_metadata + abi_text[start+length:], encoding="utf-8")
+            abi_text = abi_text[:start] + rendered_metadata + abi_text[start+length:]
+        if abi["$defs"]["choiceValueLabelTexts"] != choice_labels:
+            start = abi_text.index(":", abi_text.index('"choiceValueLabelTexts":')) + 1
+            while abi_text[start].isspace():
+                start += 1
+            _, length = json.JSONDecoder().raw_decode(abi_text[start:])
+            rendered_labels = json.dumps(choice_labels, ensure_ascii=False, indent=2).replace('\n', '\n    ')
+            abi_text = abi_text[:start] + rendered_labels + abi_text[start+length:]
+        abi_path.write_text(abi_text, encoding="utf-8")
         print("Generated " + str(output))
     return 0
 

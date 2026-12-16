@@ -58,6 +58,17 @@ def component_authoring_discovery(document, masks, snapshot, *, editable: bool) 
             required.add('ui.table' if view['role'] == 'collection' else 'ui.form')
             if view.get('query_controls') or any(prop.startswith('scope_filters.') for prop in mask['properties']):
                 required.add('ui.queryToolbar')
+        elif mask['ref'].startswith('surface:'):
+            from .semantic_graph import fixture_surface
+            from .semantic_surfaces import document_workspace_contract
+            surface = fixture_surface(document, mask['ref'])
+            declaration = document_workspace_contract(document)
+            selected = declaration["surface_mappings"][surface["capability_ref"]]["mapping_id"]
+            mapping = next(item for item in declaration["mappings"] if item["id"] == selected)
+            known = {unit["id"] for unit in snapshot["retrieval_units"]}
+            required.update(ref for ref in mapping["required"] if ref in known)
+        elif mask['ref'].startswith('moment:'):
+            required.add('layout.group')
         else:
             # Field labels can project into every referencing editor/collection.
             resource, _, field = mask['ref'].partition(':')[2].partition('.')

@@ -1,5 +1,6 @@
 """Owner-committed current grant references in the existing APREG profile."""
 from dataclasses import replace
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from adaos.services.applications.registry_navigation import NavigationProjection
 from adaos.services.applications.store import ApplicationStoreError
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from test_application_access_service import _service
+from test_desktop_access_ingress import authority
 
 
 @pytest.fixture
@@ -52,6 +54,99 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert addressed(grants, "user:alice") == baseline
     assert addressed(grants, "user:unknown") == ()
     assert calls == [grants.alice.grant_id]
+
+
+def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grants, monkeypatch):
+    root = grants.store.root
+    grant_path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
+    watched = {root, grant_path, grants.nav.registry.db_path}
+    checks = []
+    actual_stat = Path.stat
+    actual_mkdir = Path.mkdir
+
+    def stat(path, *args, **kwargs):
+        if path in watched:
+            checks.append(("stat", path.name))
+        return actual_stat(path, *args, **kwargs)
+
+    def mkdir(path, *args, **kwargs):
+        if path in watched:
+            checks.append(("mkdir", path.name))
+        return actual_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    assert addressed(grants, "user:alice") == (grants.alice,)
+    assert checks == []
+
+
+def test_desktop_navigation_reports_each_current_application_grant_read(grants, authority, monkeypatch):
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import desktop_access, desktop_applications
+    from adaos.services.desktop_access import DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    alice = SubjectRef("user", "alice")
+    authority.share(DesktopPrincipal(authority.access.owner), "shared", alice)
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: authority)
+    monkeypatch.setattr(desktop_applications, "get_ctx", lambda: SimpleNamespace(authority_state_dir=grants.store.state_dir))
+
+    def observe(timings):
+        return desktop_applications.require_desktop_navigation_policy(
+            "shared", DesktopPrincipal(alice), application_id="family_tasks", release_digest=grants.release_digest,
+            timing_sink=timings,
+        )
+
+    def check_timings(timings):
+        prefix = "desktop_access.application_grant.application.access_grant_scope"
+        for phase in ("indexed_references", "native_grant_verification", "reference_recheck",
+                      "apreg.sqlite_open", "thread_cpu.native_grant_verification", "thread_cpu.apreg.sqlite_open"):
+            assert timings[f"{prefix}.{phase}"] >= 0
+        assert timings["desktop_access.application_grant"] >= 0
+
+    allowed = {}
+    assert observe(allowed).subjects == (alice,)
+    check_timings(allowed)
+    grants.access.revoke_access(grants.alice.grant_id, expected_revision=1, issuer_ref="user:owner")
+    denied = {}
+    with pytest.raises(CallerAccessDenied, match="desktop_application_unavailable"):
+        observe(denied)
+    check_timings(denied)
+
+
+def test_missing_current_grant_differs_from_an_empty_subject_cut(grants):
+    path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
+    path.unlink()
+    with pytest.raises(FileNotFoundError, match="ApplicationAccessGrant not found"):
+        grants.store.get_application_access_grant(grants.alice.grant_id)
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_unavailable"):
+        addressed(grants, "user:alice")
+    assert addressed(grants, "user:unknown") == ()
+
+
+def test_current_application_grant_set_stays_with_its_owner(grants, monkeypatch):
+    from test_application_registry_navigation import application
+
+    store = grants.store
+    store.save_application(application("other"), expected_revision=0)
+    other = replace(grants.alice, application_id="other", grant_id="appgrant.other-fixture")
+    store.save_application_access_grant(other, expected_revision=0)
+    expected = store.list_application_access_grants("family_tasks")
+    reads = []
+    native = store.get_application_access_grant
+
+    def read(grant_id):
+        reads.append(grant_id)
+        return native(grant_id)
+
+    monkeypatch.setattr(store, "get_application_access_grant", read)
+    monkeypatch.setattr(store, "_list_current",
+                        lambda *a, **kw: pytest.fail("a prepared Application review must not scan unrelated grants"))
+    grants.nav.begin_access_grant(replace(other, revision=2, status="revoked"))
+    assert store.list_application_access_grants("family_tasks", require_addressed=True) == expected
+    assert sorted(reads) == sorted((grants.alice.grant_id, grants.bob.grant_id))
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        store.list_application_access_grants("other", require_addressed=True)
 
 
 def test_access_change_does_not_invalidate_catalog_or_other_subject(grants):
@@ -100,6 +195,8 @@ store.save_application_access_grant(replace(grant,status="revoked",revision=gran
     assert result.returncode == 37
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
         addressed(grants, "user:alice")
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        grants.store.list_application_access_grants("family_tasks", require_addressed=True)
     assert addressed(grants, "user:bob") == (grants.bob,)
     assert grants.nav.desktop_catalog_cut(space="workspace")
     raw = grants.store.get_application_access_grant(grants.alice.grant_id)
@@ -107,6 +204,9 @@ store.save_application_access_grant(replace(grant,status="revoked",revision=gran
     recovery = grants.nav.recover_pending(grants.store, older_than_seconds=0)
     assert recovery["recovered"] == 1
     assert addressed(grants, "user:alice") == (raw,)
+    assert {item.grant_id: item.status for item in grants.store.list_application_access_grants("family_tasks")} == {
+        raw.grant_id: raw.status, grants.bob.grant_id: grants.bob.status,
+    }
 
 
 def test_membership_change_between_owner_reads_cannot_deliver_old_cut(grants, monkeypatch):
@@ -137,9 +237,25 @@ def test_existing_reference_checks_actual_record_digest(grants):
     atomic_write_json(path, changed.to_dict())
     with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_changed"):
         addressed(grants, "user:alice")
+    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_changed"):
+        grants.store.list_application_access_grants("family_tasks", require_addressed=True)
     assert addressed(grants, "user:bob") == (grants.bob,)
     grants.nav.rebuild(grants.store)
     assert addressed(grants, "user:alice") == (changed,)
+
+
+def test_deletion_still_checks_native_grant_absence(grants):
+    from test_application_registry_navigation import application
+
+    store = grants.store
+    store.save_application(application("unpublished"), expected_revision=0)
+    unindexed = replace(grants.alice, application_id="unpublished", grant_id="appgrant.unindexed-fixture")
+    path = store._current_path("application_access_grants", unindexed.grant_id)
+    atomic_write_json(path, unindexed.to_dict())
+
+    assert store.list_application_access_grants("unpublished", require_addressed=True) == ()
+    with pytest.raises(ApplicationStoreError, match="access-bearing Application cannot be deleted"):
+        store.delete_unpublished_application("unpublished", expected_revision=1)
 
 
 def test_grant_identity_cannot_move_to_another_subject(grants):
@@ -168,6 +284,16 @@ def test_unprepared_profile_is_not_a_false_empty_grant_set(tmp_path):
 def test_same_policy_evaluator_uses_fresh_addressed_receipt(grants, monkeypatch):
     monkeypatch.setattr(grants.store, "_list_current",
                         lambda *a, **kw: pytest.fail("policy must hydrate only addressed grants"))
+    monkeypatch.setattr(grants.store, "get_release",
+                        lambda *a, **kw: pytest.fail("policy must read only the addressed release declarations"))
+    reads = []
+    original = grants.store._release_record_bytes
+
+    def observe_release(application_id, release_digest):
+        reads.append((application_id, release_digest))
+        return original(application_id, release_digest)
+
+    monkeypatch.setattr(grants.store, "_release_record_bytes", observe_release)
     args = dict(
         release_digest=grants.release_digest, subject_ref="user:alice",
         permission_id="workspace.write", app_capability="app.write",
@@ -180,3 +306,4 @@ def test_same_policy_evaluator_uses_fresh_addressed_receipt(grants, monkeypatch)
     second = grants.access.decide_observed("family_tasks", **args)
     assert second.decision.decision == "deny" and second.decision.reason_code == "grant_revoked"
     assert second.grant_set_digest != first.grant_set_digest
+    assert reads == [("family_tasks", grants.release_digest)] * 2

@@ -9,8 +9,10 @@ owners and are not frozen by the membership checkpoint.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 import re
-from typing import Any
+import sqlite3
+from typing import Any, Literal
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.personalization_access import ActorContext, ScopeRef
@@ -18,30 +20,69 @@ from adaos.ports.resource_registry import (
     MAX_REGISTRY_CHANGE_BATCH_ITEMS,
     MAX_REGISTRY_CURSOR_LENGTH,
     MAX_REGISTRY_PAGE_ITEMS,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
     DEFAULT_REGISTRY_PAGE_ITEMS,
     RegistryChange, RegistryChangeBatch, RegistryCursorCodec, RegistryCut, RegistryPage,
     RegistryPolicyObservation, RegistryReadConstraint, RegistryRecord,
     describe_current_registry_profile,
 )
 
+from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
+from .registry_cbs_dependencies import CBS_IMPACT_KINDS
 from .registry_changes import CatalogChangeSlice
+from .registry_federation import (
+    FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
+)
 from .registry_navigation import NavigationProjectionUnavailable
 
 
 _COLLECTION = "applications:catalog"
 _AGGREGATE_COLLECTION = "applications:aggregate_catalog"
+_INSTALLED_AGGREGATE_COLLECTION = "applications:installed_aggregate_catalog"
+_PUBLIC_AGGREGATE_COLLECTION = "applications:public_aggregate_catalog"
+INSTALLED_BROWSER_OBSERVATION_COLLECTION = "applications:installed_catalog_observation"
+MARKETPLACE_BROWSER_OBSERVATION_COLLECTION = "applications:marketplace_catalog_observation"
+BROWSER_CATALOG_OBSERVATION_COLLECTIONS = {
+    INSTALLED_BROWSER_OBSERVATION_COLLECTION: _INSTALLED_AGGREGATE_COLLECTION,
+    MARKETPLACE_BROWSER_OBSERVATION_COLLECTION: _PUBLIC_AGGREGATE_COLLECTION,
+}
+_FILTERED_AGGREGATE_COLLECTIONS = {
+    _INSTALLED_AGGREGATE_COLLECTION: "installed_only",
+    _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
+}
+_CBS_COLLECTION = "applications:cbs_lifecycle"
+_CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
+_CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
+_PACKAGE_IMPACT_COLLECTION = "applications:installed_package_impact"
+_PACKAGE_IMPACT_NAMESPACE = "application.registry.installed-package-impact.v1"
+_CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
+_CBS_IMPACT_NAMESPACE = "application.registry.installed-cbs-dependency-impact.v1"
+_DASHBOARD_COLLECTION = "applications:desktop_dashboard"
+_DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
+_DEVELOPMENTS_COLLECTION = "applications:developments"
+_DEVELOPMENTS_NAMESPACE = "application.registry.developments.v1"
+_INSTALLED_ATTENTION_COLLECTION = "applications:installed_attention"
+_INSTALLED_ATTENTION_NAMESPACE = "application.registry.installed-attention.v1"
+OWNER_APPLICATION_BROWSER = "owner_application_browser"
+OWNER_DESKTOP_DASHBOARD_CONTROLS = "node_owner_application_dashboard_controls"
 _CURRENT_CUT_NAMESPACE = "application.registry.membership-cut.v1"
 _CHANGE_NAMESPACE = "application.registry.change-cut.v1"
 _CURRENT_CUT_FIELD_MASK = "application-membership.v1"
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+PACKAGE_IMPACT_COMPONENT_PATTERN = r"^(skill|scenario):[a-z0-9][a-z0-9_.-]*$"
+_PACKAGE_COMPONENT = re.compile(PACKAGE_IMPACT_COMPONENT_PATTERN)
 _FILTERS = ("installed_only", "catalog_only", "available_only", "include_projects")
 _REQUEST_FIELDS = frozenset((*_FILTERS, "owner_application_id", "query", "webspace_id", "offset", "limit", "cursor", "view", "aggregate_only"))
+_BROWSER_CATALOG_FIELDS = frozenset({"view", "webspace_id", "limit", "cursor", "title", "sort"})
+_MARKETPLACE_FIELDS = _BROWSER_CATALOG_FIELDS | {"installed"}
+_BROWSER_ATTENTION_FILTERS = ("all", "current", "action_required", "progressing", "degraded")
 
 
 def application_registry_read_profile() -> dict[str, Any]:
     """One description shared by the actual provider, Root and SDK discovery."""
-    return describe_current_registry_profile(
+    profile = describe_current_registry_profile(
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_COLLECTION, change_collection=_AGGREGATE_COLLECTION,
         snapshot_query={"view": "summary", "aggregate_only": True, "include_projects": True,
@@ -52,6 +93,74 @@ def application_registry_read_profile() -> dict[str, Any]:
         excludes=("legacy_project_only_alias_changes", "independently_hydrated_operation_state",
                   "independently_hydrated_placement_state", "independently_hydrated_home_state",
                   "execution_and_data_readiness"),
+    )
+    changes = profile["changes"]
+    return {
+        **profile,
+        "installed_changes": {
+            **changes, "collection_ref": _INSTALLED_AGGREGATE_COLLECTION, "filtered": True,
+            "snapshot_query": {**changes["snapshot_query"], "installed_only": True},
+        },
+        "public_catalog_changes": {
+            **changes, "collection_ref": _PUBLIC_AGGREGATE_COLLECTION, "filtered": True,
+            "snapshot_query": {**changes["snapshot_query"], "catalog_only": True},
+        },
+    }
+
+
+def federated_release_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=FEDERATED_RELEASE_RESOURCE_KIND, capability="applications.read",
+        collection=FEDERATED_RELEASE_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_receiving_authority_release_actor_visibility_and_bundle",
+        covers=("signed_public_release", "signed_availability", "declared_channels"),
+        excludes=("selected_channels", "installation", "placement", "entitlement"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def cbs_summary_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_CBS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_authority_actor_visibility_and_summary",
+        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary"),
+        excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def cbs_requirements_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application_requirement", capability="applications.read",
+        collection=_CBS_REQUIREMENTS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_release_actor_visibility_and_requirement_source",
+        covers=("selected_release_requirement_membership", "retained_resolution_and_binding_digests"),
+        excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def package_impact_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_PACKAGE_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_component_package_actor_visibility_and_installation_cut",
+        covers=("installed_release", "declared_component", "resolved_package_dependency"),
+        excludes=("selected_trial", "live_provider_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def cbs_dependency_impact_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application", capability="applications.read",
+        collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
+        covers=("committed_native_cbs_members", "capability_contracts", "state_contracts", "binding_definitions",
+                "binding_instance_revisions", "state_space_revisions", "evidence_assessments"),
+        excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),
+        supports_at_least=False,
     )
 
 
@@ -65,6 +174,25 @@ def _read_catalog_changes(**options) -> CatalogChangeSlice | None:
     from adaos.sdk.applications import _current_catalog_changes
 
     return _current_catalog_changes(**options)
+
+
+def _read_federated_release(address: FederatedReleaseAddress) -> dict[str, Any]:
+    from adaos.sdk.applications import _state_dir
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    return ApplicationRegistryProjection(_state_dir()).federation.observe_release(
+        address.metadata_root_key_id, address.application_id, address.release_digest,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _AddressedPage:
+    source_revision: str
+    records: tuple[RegistryRecord[dict[str, Any]], ...]
+    has_more: bool
+    # A progressively evaluated view proves the prefix used by the incoming
+    # cursor separately from the rows it has just evaluated.
+    resume_revision: str | None = None
 
 
 class ApplicationRegistryReadProvider:
@@ -108,6 +236,16 @@ class ApplicationRegistryReadProvider:
             return RegistryPolicyObservation(False)
         return decision
 
+    def _visibility_failure(
+        self, actor: ActorContext, scope: ScopeRef, policy: RegistryPolicyObservation,
+    ) -> tuple[Literal["denied", "resync_required"], str] | None:
+        current = self._policy(actor, scope)
+        if not current.allowed:
+            return "denied", "registry_access_denied"
+        if current.visibility_ref != policy.visibility_ref:
+            return "resync_required", "registry_visibility_changed"
+        return None
+
     @staticmethod
     def _normalize(request: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(request, Mapping) or set(request) - _REQUEST_FIELDS:
@@ -147,25 +285,82 @@ class ApplicationRegistryReadProvider:
         aggregate_only = request.get("aggregate_only", False)
         if type(aggregate_only) is not bool:
             raise ValueError("invalid_registry_filter")
-        if aggregate_only and (not options["include_projects"] or any(options[field] for field in (
-            "installed_only", "catalog_only", "available_only", "owner_application_id", "query", "webspace_id",
-        ))):
-            # First change profile is deliberately the complete local
-            # aggregate collection. Filtered visibility/removal streams and
-            # legacy Project alias transitions need their own policy proof.
+        if aggregate_only and (
+            not options["include_projects"] or (options["installed_only"] and options["catalog_only"])
+            or any(options[field] for field in ("available_only", "owner_application_id", "query", "webspace_id"))
+        ):
+            # Each journal cut corresponds to one complete aggregate membership profile.
             raise ValueError("unsupported_registry_change_profile")
         if aggregate_only and offset:
             raise ValueError("aggregate_registry_requires_cursor")
         return {**options, "offset": offset, "limit": limit, "cursor": cursor or None, "aggregate_only": aggregate_only}
 
-    def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str) -> dict[str, Any]:
-        return {"profile": _AGGREGATE_COLLECTION, "actor": actor.to_dict(), "scope": scope.to_dict(),
+    @classmethod
+    def _normalize_browser_catalog(cls, request: Mapping[str, Any]) -> dict[str, Any]:
+        marketplace = request["view"] == "marketplace"
+        if set(request) - (_MARKETPLACE_FIELDS if marketplace else _BROWSER_CATALOG_FIELDS | {"attention"}):
+            raise ValueError("unsupported_registry_query_field")
+        title, installed = request.get("title", ""), request.get("installed")
+        order = request.get("sort", "updated")
+        attention = request.get("attention", "all")
+        if (not isinstance(title, str) or len(title) > 200
+                or (installed is not None and type(installed) is not bool)
+                or order not in ("application", "updated") or attention not in _BROWSER_ATTENTION_FILTERS):
+            raise ValueError("invalid_marketplace_filter" if marketplace else "invalid_installed_catalog_filter")
+        membership = {"catalog_only": True} if marketplace else {"installed_only": True}
+        options = cls._normalize({**membership, **{
+            field: request[field] for field in ("webspace_id", "limit", "cursor") if field in request
+        }})
+        presentation = {"title": title.casefold(), "sort": order}
+        if marketplace:
+            return {**options, "marketplace": {**presentation, "installed": installed}}
+        if attention != "all":
+            options["attention"] = attention
+        return {**options, "installed_presentation": presentation}
+
+    def _change_binding(self, actor: ActorContext, scope: ScopeRef, visibility: str, collection: str) -> dict[str, Any]:
+        return {"profile": collection, "actor": actor.to_dict(), "scope": scope.to_dict(),
                 "visibility": visibility, "authority": self.authority_ref}
 
     def _change_cut(self, *, sequence: int, epoch: str, binding: Mapping[str, Any]) -> RegistryCut:
         token = self.cursor_codec.encode(namespace=_CHANGE_NAMESPACE, offset=sequence, query=binding,
                                          field_mask="aggregate-membership", content_digest=epoch)
-        return RegistryCut(self.authority_ref, _AGGREGATE_COLLECTION, token)
+        return RegistryCut(self.authority_ref, str(binding["profile"]), token)
+
+    @staticmethod
+    def _card_catalog_epoch(epoch: str) -> str:
+        return canonical_payload_digest({"journal": epoch, "projection": "desktop_catalog_cards"})
+
+    @staticmethod
+    def _browser_observation_epoch(epoch: str, workspace_projects: int | None, home_pins: str) -> str:
+        return canonical_payload_digest({"journal": epoch, "workspace_projects": workspace_projects, "home_pins": home_pins})
+
+    def _filtered_continuation_cut(
+        self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
+        binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef, catalog_cards_only: bool,
+    ) -> RegistryCut | RegistryPage[dict[str, Any]]:
+        if not prior_token or prior_token == current.token:
+            return current
+        try:
+            previous = RegistryCut(current.authority_ref, current.collection_ref, prior_token)
+            start = self.cursor_codec.decode(prior_token, namespace=_CHANGE_NAMESPACE, query=binding,
+                                             field_mask="aggregate-membership", content_digest=epoch)
+        except (ValueError, TypeError):
+            return self._failure("resync_required", "registry_cut_changed")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        distance = sequence - start
+        if not 1 <= distance <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+            return self._failure("resync_required", "registry_cut_changed")
+        # Prove continuity over the intervening owner commits. An empty scoped
+        # slice certifies the same snapshot at the new global sequence.
+        batch = self._changes(after=previous, actor=actor, scope=scope, limit=distance,
+                              catalog_cards_only=catalog_cards_only)
+        if batch.status != "ready":
+            return self._failure(batch.status, batch.reason_code)
+        if batch.changes or batch.next_cut != current:
+            return self._failure("resync_required", "registry_cut_changed")
+        return previous
 
     def _current_cut(
         self, *, generation: int, epoch: str, binding: Mapping[str, Any],
@@ -209,12 +404,23 @@ class ApplicationRegistryReadProvider:
         exact_application_id: str | None = None,
         exact_project_id: str | None = None,
         exact_resource_ref: str | None = None,
+        observe_changes: bool = False,
+        observe_home_pins: bool = False,
     ) -> RegistryPage[dict[str, Any]]:
         if read.mode == "last_known":
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
         options = dict(options)
         aggregate_only = options.pop("aggregate_only")
-        collection = _AGGREGATE_COLLECTION if aggregate_only else _COLLECTION
+        browser_continuation = (
+            not aggregate_only and exact_resource_ref is None
+            and read.mode == "current" and policy.visibility_ref == OWNER_APPLICATION_BROWSER
+            and self.cursor_codec is not None and self.cursor_codec.decode_position is not None
+        )
+        installed_continuation = browser_continuation and options["installed_only"]
+        collection = _COLLECTION
+        if aggregate_only:
+            collection = next((name for name, flag in _FILTERED_AGGREGATE_COLLECTIONS.items() if options[flag]),
+                              _AGGREGATE_COLLECTION)
         if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
             return self._failure("resync_required", "registry_cut_mismatch")
         if aggregate_only and (self.cursor_codec is None or self.cursor_codec.decode_position is None):
@@ -228,15 +434,24 @@ class ApplicationRegistryReadProvider:
         binding = {"query": query_identity, "actor": actor.to_dict(), "scope": scope.to_dict(),
                    "visibility": policy.visibility_ref, "authority": self.authority_ref}
         namespace = "application.registry.aggregate.current.v1" if aggregate_only else "application.registry.current.v1"
+        change_collection = collection if aggregate_only else None
+        if installed_continuation:
+            namespace = "application.registry.installed.current.v1"
+            change_collection = _INSTALLED_AGGREGATE_COLLECTION
+        elif browser_continuation and "marketplace" in options:
+            namespace = "application.registry.marketplace.current.v1"
+            change_collection = _PUBLIC_AGGREGATE_COLLECTION
         anchor = None
+        prior_content = ""
         if cursor:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
             try:
-                if aggregate_only:
+                if change_collection is not None:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
                                                                  field_mask="summary", content_digest=None)
                     anchor, offset = position.anchor, position.offset
+                    prior_content = position.content_digest
                     if not isinstance(anchor, str) or not _ID.fullmatch(anchor):
                         raise ValueError("invalid registry anchor")
                 else:
@@ -248,33 +463,71 @@ class ApplicationRegistryReadProvider:
                 return self._failure("unavailable", "registry_cursor_unavailable")
             if not 0 <= offset < 2**63 - 101:
                 return self._failure("resync_required", "registry_cursor_mismatch")
+        unavailable_reason = "registry_profile_unprepared"
+        summary_options = {}
+        if policy.visibility_ref == OWNER_APPLICATION_BROWSER and exact_resource_ref is None:
+            summary_options["catalog_headers_only" if aggregate_only else "catalog_cards_only"] = True
+        browser_collection = None
+        if observe_changes and browser_continuation and scope.kind == "webspace":
+            if installed_continuation:
+                browser_collection = INSTALLED_BROWSER_OBSERVATION_COLLECTION
+            elif observe_home_pins and change_collection == _PUBLIC_AGGREGATE_COLLECTION:
+                browser_collection = MARKETPLACE_BROWSER_OBSERVATION_COLLECTION
+        if browser_collection is not None:
+            summary_options["include_home_pin_digest"] = True
         try:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
                                   exact_project_id=exact_project_id,
+                                  after_application_id=anchor if aggregate_only else None,
                                   include_workspace_compatibility=(
                                       not aggregate_only
                                       and (exact_resource_ref is None or exact_project_id is not None)
-                                  ),
-                                  after_application_id=anchor)
+                                  ), **summary_options)
         except NavigationProjectionUnavailable as exc:
-            return self._failure("unavailable", exc.reason_code)
+            page, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
-            return self._failure("unavailable", "registry_summary_unavailable")
+            page, unavailable_reason = None, "registry_summary_unavailable"
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
         if page is None or not page.epoch_id:
-            return self._failure("unavailable", "registry_profile_unprepared")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return self._failure("denied", "registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return self._failure("resync_required", "registry_visibility_changed")
-        if aggregate_only:
+            return self._failure("unavailable", unavailable_reason)
+        workspace_prefix = ""
+        if installed_continuation:
+            # The installed journal covers Application aggregates. The same WAL
+            # read supplies the generation of the merged Workspace Project rows.
+            if page.workspace_project_generation is None:
+                return self._failure("unavailable", "workspace_project_catalog_unprepared")
+            workspace_prefix = f"{page.workspace_project_generation}:"
+            if cursor:
+                if not prior_content.startswith(workspace_prefix):
+                    return self._failure("resync_required", "registry_workspace_project_cut_changed")
+                prior_content = prior_content.removeprefix(workspace_prefix)
+        change_cut = None
+        observation_cut = None
+        if change_collection is not None:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
-            change_binding = self._change_binding(actor, scope, policy.visibility_ref)
+            card_continuation = browser_continuation and scope.kind == "webspace"
+            sequence = page.card_change_sequence if card_continuation else page.change_sequence
+            epoch = self._card_catalog_epoch(page.change_epoch_id) if card_continuation else page.change_epoch_id
+            change_binding = self._change_binding(actor, scope, policy.visibility_ref, change_collection)
             try:
-                cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
-                if read.cut is not None:
+                change_cut = self._change_cut(sequence=sequence, epoch=epoch, binding=change_binding)
+                if observe_changes and browser_continuation:
+                    if browser_collection is not None:
+                        if page.home_pin_digest is None:
+                            return self._failure("unavailable", "workspace_home_pins_unavailable")
+                        observation_binding = self._change_binding(actor, scope, policy.visibility_ref, browser_collection)
+                        observation_epoch = self._browser_observation_epoch(epoch,
+                            page.workspace_project_generation if installed_continuation else None, page.home_pin_digest)
+                        observation_cut = self._change_cut(sequence=sequence, epoch=observation_epoch, binding=observation_binding)
+                    else:
+                        # The public membership feed remains available to
+                        # consumers that did not opt into Workspace cards.
+                        observation_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id,
+                                                            binding=change_binding)
+                if aggregate_only and read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
                     if read.mode == "exact" and prior != page.change_sequence:
@@ -283,6 +536,16 @@ class ApplicationRegistryReadProvider:
                         return self._failure("resync_required", "registry_cut_changed")
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
+            if cursor and read.mode == "current" and change_collection in _FILTERED_AGGREGATE_COLLECTIONS:
+                continuation = self._filtered_continuation_cut(
+                    prior_content, change_cut, sequence=sequence, epoch=epoch,
+                    binding=change_binding, actor=actor, scope=scope, catalog_cards_only=card_continuation,
+                )
+                if isinstance(continuation, RegistryPage):
+                    return continuation
+                change_cut = continuation
+        if aggregate_only and change_cut is not None:
+            cut = change_cut
         else:
             try:
                 cut = self._current_cut(
@@ -312,11 +575,12 @@ class ApplicationRegistryReadProvider:
                 return self._failure("resync_required", "registry_cut_mismatch")
             except (OSError, RuntimeError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
+        position_content = workspace_prefix + (change_cut or cut).token
         if cursor:
             try:
-                if aggregate_only:
+                if change_collection is not None:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
-                                                                 field_mask="summary", content_digest=cut.token)
+                                                                 field_mask="summary", content_digest=position_content)
                     if position.anchor != anchor or position.offset != offset:
                         raise ValueError("registry position changed")
                 else:
@@ -340,35 +604,329 @@ class ApplicationRegistryReadProvider:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
             try:
-                position_options = {"anchor": records[-1].resource_ref.removeprefix("application:")} if aggregate_only else {}
+                position_options = ({"anchor": records[-1].resource_ref.partition(":")[2]}
+                                    if change_collection is not None else {})
                 next_cursor = self.cursor_codec.encode(namespace=namespace, offset=offset + limit, query=binding,
-                                                       field_mask="summary", content_digest=cut.token, **position_options)
+                                                       field_mask="summary", content_digest=position_content, **position_options)
                 if len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
                     return self._failure("unavailable", "registry_cursor_unavailable")
             except (OSError, RuntimeError, ValueError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
-        return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset)
+        return RegistryPage("ready", cut=cut, records=records, next_cursor=next_cursor, position=offset,
+                            observation_cut=observation_cut)
 
     def query(self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
-              read: RegistryReadConstraint) -> RegistryPage[dict[str, Any]]:
+              read: RegistryReadConstraint, observe_changes: bool = False,
+              observe_home_pins: bool = False) -> RegistryPage[dict[str, Any]]:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
+        if isinstance(request, Mapping) and request.get("view") == "cbs_requirements":
+            return self._query_cbs_requirements(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "installed_package_impact":
+            return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
+            return self._query_cbs_dependency_impact(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "developments":
+            return self._query_developments(request, actor=actor, scope=scope, read=read, policy=policy)
         try:
-            options = self._normalize(request)
+            options = (self._normalize_browser_catalog(request)
+                       if isinstance(request, Mapping) and request.get("view") in ("marketplace", "installed")
+                       else self._normalize(request))
         except ValueError as exc:
             code = str(exc)
             return self._failure("unsupported" if code.startswith("unsupported_") else "invalid", code)
-        return self._read(options, actor=actor, scope=scope, read=read, policy=policy)
+        if "attention" in options:
+            return self._query_installed_attention(options, actor=actor, scope=scope, read=read, policy=policy)
+        return self._read(options, actor=actor, scope=scope, read=read, policy=policy,
+                          observe_changes=observe_changes, observe_home_pins=observe_home_pins)
+
+    def _query_installed_attention(
+        self, options: dict[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        if (scope.kind != "webspace" or options["webspace_id"] != scope.id
+                or policy.visibility_ref != OWNER_APPLICATION_BROWSER):
+            return self._failure("denied", "registry_access_denied")
+        title_order = options["installed_presentation"]
+        attention, limit = options["attention"], options["limit"]
+        catalog_filters = {key: value for key, value in options.items()
+                           if key not in {"aggregate_only", "attention", "offset", "limit", "cursor"}}
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            catalog_cut = None
+            records = []
+            revisions = []
+            scanned = 0
+            batch_size = min(MAX_REGISTRY_PAGE_ITEMS, max(16, limit + 1))
+            has_more = False
+            while True:
+                # The native catalog applies installation membership, title
+                # and order first. Only the explicit attention view evaluates
+                # current conditions until it fills the page and finds a successor.
+                page = self.read_page(**catalog_filters, offset=scanned, limit=batch_size)
+                if page is None or not page.epoch_id:
+                    return self._failure("unavailable", "registry_profile_unprepared")
+                current = (page.epoch_id, page.generation)
+                if catalog_cut is not None and catalog_cut != current:
+                    return self._failure("resync_required", "registry_cut_changed")
+                catalog_cut = current
+                for model in page.models:
+                    if (model.get("attention") or {}).get("status") != attention:
+                        continue
+                    if len(revisions) == offset + limit:
+                        has_more = True
+                        break
+                    record = self._browser_card_record(model)
+                    if len(revisions) >= offset:
+                        records.append(record)
+                    revisions.append(record.revision)
+                if has_more or len(page.models) < batch_size:
+                    break
+                scanned += len(page.models)
+            # Attention also depends on live owners outside the catalog
+            # generation. Check the matching prefix already served before
+            # issuing the next page from the current suffix.
+            revision = canonical_payload_digest({"epoch": page.epoch_id, "records": revisions, "has_more": has_more})
+            resume = canonical_payload_digest({
+                "epoch": page.epoch_id, "records": revisions[:offset], "has_more": True,
+            }) if offset else None
+            return _AddressedPage(revision, tuple(records), has_more, resume_revision=resume)
+
+        return self._read_addressed_page(
+            observe, identity={**title_order, "attention": attention, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=options["cursor"],
+            collection=_INSTALLED_ATTENTION_COLLECTION, namespace=_INSTALLED_ATTENTION_NAMESPACE,
+            field_mask="cards", profile="installed_attention",
+        )
+
+    def _browser_card_record(self, model: dict[str, Any], *, include_development: bool = False) -> RegistryRecord[dict[str, Any]]:
+        resource = self._record(model)
+        card = browser_application_card(model, include_development=include_development)
+        revision = canonical_payload_digest({
+            "resource": resource.resource_ref, "card": card,
+            "selected": (model.get("active_release") or {}).get("release_digest"),
+        })
+        return RegistryRecord(resource.resource_ref, revision, card)
+
+    def _query_developments(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import list_applications
+
+        if scope.kind != "webspace" or policy.visibility_ref != OWNER_APPLICATION_BROWSER:
+            return self._failure("denied", "registry_access_denied")
+        if set(request) - (_BROWSER_CATALOG_FIELDS | {"attention"}):
+            return self._failure("invalid", "invalid_development_catalog_query")
+        title, order = request.get("title", ""), request.get("sort", "updated")
+        attention = request.get("attention", "all")
+        if (not isinstance(title, str) or len(title) > 200 or order not in ("application", "updated")
+                or attention not in _BROWSER_ATTENTION_FILTERS):
+            return self._failure("invalid", "invalid_development_catalog_query")
+        try:
+            options = self._normalize({name: request[name] for name in ("webspace_id", "limit", "cursor") if name in request})
+        except ValueError as exc:
+            return self._failure("invalid", str(exc))
+        if options["webspace_id"] != scope.id:
+            return self._failure("denied", "registry_access_denied")
+        title = title.casefold()
+        limit = options["limit"]
+
+        def display_title(model: Mapping[str, Any]) -> str:
+            return str((model["application"].get("display") or {}).get("title") or "").casefold()
+
+        def observe(offset: int) -> _AddressedPage:
+            models = list_applications(developed_only=True, view="summary", webspace_id=scope.id, query=title)
+            models = [model for model in models if title in display_title(model)
+                      and (attention == "all" or (model.get("attention") or {}).get("status") == attention)]
+            if order == "application":
+                models.sort(key=lambda model: (display_title(model), model["application"]["application_id"]))
+            # The SDK already orders the unsorted view by current Development
+            # operation. The cut binds the ordered cards and the exact selected
+            # release, including a selection of another digest at the same version.
+            records = [self._browser_card_record(model, include_development=True) for model in models]
+            revision = canonical_payload_digest([record.revision for record in records])
+            return _AddressedPage(revision, tuple(records[offset : offset + limit]), len(records) > offset + limit)
+
+        return self._read_addressed_page(
+            observe, identity={"title": title, "attention": attention, "order": order, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=options["cursor"],
+            collection=_DEVELOPMENTS_COLLECTION, namespace=_DEVELOPMENTS_NAMESPACE,
+            field_mask="cards", profile="development_catalog",
+        )
+
+    def _query_package_impact(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _state_dir
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        component_ref, package_digest = request.get("component_ref"), request.get("package_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (set(request) - {"view", "component_ref", "package_digest", "limit", "cursor"}
+                or not isinstance(component_ref, str) or len(component_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH
+                or not _PACKAGE_COMPONENT.fullmatch(component_ref)
+                or not isinstance(package_digest, str) or not _DIGEST.fullmatch(package_digest)
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_package_impact_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            page = ApplicationRegistryProjection(_state_dir()).navigation.installed_package_impact(
+                component_ref, package_digest, offset=offset, limit=limit + 1,
+            )
+            if page is None or not page.epoch_id:
+                return self._failure("unavailable", "registry_profile_unprepared")
+            revision = canonical_payload_digest({"epoch_id": page.epoch_id, "generation": page.generation})
+            records = tuple(RegistryRecord(f"application:{row['application_id']}", row["installation_revision"], row)
+                            for row in page.applications[:limit])
+            return _AddressedPage(revision, records, len(page.applications) > limit)
+
+        return self._read_addressed_page(
+            observe, identity={"component_ref": component_ref, "package_digest": package_digest, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_PACKAGE_IMPACT_COLLECTION,
+            namespace=_PACKAGE_IMPACT_NAMESPACE, field_mask="applications", profile="package_impact",
+        )
+
+    def _query_cbs_dependency_impact(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_dependency_impact_page
+
+        kind, digest = request.get("dependency_kind"), request.get("dependency_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (set(request) - {"view", "dependency_kind", "dependency_digest", "limit", "cursor"}
+                or kind not in CBS_IMPACT_KINDS or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_cbs_dependency_impact_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1)
+            if page is None or not page.epoch_id:
+                return self._failure("unavailable", "registry_profile_unprepared")
+            revision = canonical_payload_digest({"workspace_lock": lock_digest, "epoch_id": page.epoch_id,
+                                                 "generation": page.generation})
+            records = tuple(RegistryRecord(f"application:{row['application_id']}", row["installation_revision"], row)
+                            for row in page.applications[:limit])
+            return _AddressedPage(revision, records, len(page.applications) > limit)
+
+        return self._read_addressed_page(
+            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_IMPACT_COLLECTION,
+            namespace=_CBS_IMPACT_NAMESPACE, field_mask="applications", profile="cbs_dependency_impact",
+        )
+
+    def _query_cbs_requirements(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_requirement_page
+
+        if set(request) - {"view", "application_id", "release_digest", "limit", "cursor"}:
+            return self._failure("invalid", "invalid_cbs_requirements_query")
+        application_id, expected = request.get("application_id"), request.get("release_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (not isinstance(application_id, str) or not _ID.fullmatch(application_id)
+                or not isinstance(expected, str) or not _DIGEST.fullmatch(expected)
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_cbs_requirements_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                page = _get_application_cbs_requirement_page(application_id, release_digest=expected, offset=offset, limit=limit)
+            except FileNotFoundError:
+                return self._failure("not_found", "application_not_found")
+            state = page["state"]
+            if state == "not_found":
+                return self._failure("not_found", "application_not_found")
+            if state == "selection_changed":
+                return self._failure("resync_required", "cbs_selected_release_changed")
+            if state != "observed":
+                reason = "cbs_requirements_changed_during_read" if state == "changing" else "cbs_requirements_read_failed"
+                return self._failure("unavailable", reason)
+            records = tuple(RegistryRecord(f"application:{application_id}/requirement:{row['requirement_digest']}",
+                                           page["revision"], row) for row in page["requirements"])
+            return _AddressedPage(page["revision"], records, page["has_more"])
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": f"application:{application_id}", "release_digest": expected},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_REQUIREMENTS_COLLECTION,
+            namespace=_CBS_REQUIREMENTS_NAMESPACE, field_mask="requirements", profile="cbs_requirements",
+        )
+
+    def _read_addressed_page(
+        self, observe: Callable[[int], _AddressedPage | RegistryPage], *, identity: dict[str, Any],
+        actor: ActorContext, scope: ScopeRef, read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+        cursor: str | None, collection: str, namespace: str, field_mask: str, profile: str,
+    ) -> RegistryPage[dict[str, Any]]:
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", f"{profile}_read_mode_unsupported")
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        codec = self.cursor_codec
+        if codec is None:
+            return self._failure("unsupported", "registry_cursor_unavailable")
+        binding = {**identity, "authority_ref": self.authority_ref, "scope": scope.to_dict(), "actor": actor.to_dict(),
+                   "visibility": policy.visibility_ref}
+        try:
+            offset = codec.decode(cursor, namespace=namespace, query=binding,
+                                  field_mask=field_mask, content_digest=None) if cursor else 0
+            if not 0 <= offset < 2**63 - MAX_REGISTRY_PAGE_ITEMS:
+                raise ValueError("invalid registry offset")
+        except (TypeError, ValueError):
+            return self._failure("resync_required", "registry_cursor_mismatch")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        try:
+            page = observe(offset)
+        except NavigationProjectionUnavailable as exc:
+            page = self._failure("unavailable", exc.reason_code)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            page = self._failure("unavailable", f"{profile}_read_failed")
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
+        if isinstance(page, RegistryPage):
+            return page
+        def source_token(revision: str) -> str:
+            return codec.encode(namespace=namespace, offset=0, query=binding, field_mask="source", content_digest=revision)
+
+        try:
+            cut = RegistryCut(self.authority_ref, collection, source_token(page.source_revision))
+            if read.cut is not None and read.cut != cut:
+                return self._failure("resync_required", "registry_cut_changed")
+            if cursor:
+                resume = source_token(page.resume_revision) if page.resume_revision is not None else cut.token
+                codec.decode(cursor, namespace=namespace, query=binding, field_mask=field_mask, content_digest=resume)
+            next_cursor = (codec.encode(namespace=namespace, offset=offset + len(page.records), query=binding,
+                                        field_mask=field_mask, content_digest=cut.token) if page.has_more else None)
+            if next_cursor and len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
+                return self._failure("unavailable", "registry_cursor_unavailable")
+        except (TypeError, ValueError, KeyError):
+            return self._failure("resync_required" if cursor else "unavailable",
+                                 "registry_cut_changed" if cursor else f"{profile}_read_failed")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        return RegistryPage("ready", cut=cut, records=page.records, next_cursor=next_cursor, position=offset)
 
     def get(self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
             read: RegistryReadConstraint, view: str = "summary") -> RegistryPage[dict[str, Any]]:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
+        prefix, separator, identity = str(resource_ref).partition(":")
+        if view == "desktop_dashboard" and prefix == "application" and separator and _ID.fullmatch(identity):
+            return self._get_desktop_dashboard(identity, actor=actor, scope=scope, read=read, policy=policy)
+        if view == "cbs" and prefix == "application" and separator and _ID.fullmatch(identity):
+            return self._get_cbs_summary(identity, actor=actor, scope=scope, read=read, policy=policy)
         if view != "summary":
             return self._failure("unsupported", "unsupported_registry_view")
-        prefix, separator, identity = str(resource_ref).partition(":")
+        if prefix == FEDERATED_RELEASE_RESOURCE_KIND:
+            return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
@@ -379,16 +937,150 @@ class ApplicationRegistryReadProvider:
             exact_resource_ref=f"{prefix}:{identity}",
         )
 
+    def _get_desktop_dashboard(
+        self, application_id: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import get_application
+        from .dashboard_browser import browser_application_dashboard
+
+        if scope.kind != "webspace":
+            return self._failure("unsupported", "desktop_dashboard_requires_webspace")
+        resource_ref = f"application:{application_id}"
+        administrative_controls = (policy.visibility_ref == OWNER_DESKTOP_DASHBOARD_CONTROLS
+                                   and actor.actor.kind == "user" and actor.session is None)
+
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                model = get_application(application_id, webspace_id=scope.id, view="dashboard")
+            except FileNotFoundError:
+                return self._failure("not_found", "application_not_found")
+            value = browser_application_dashboard(model, administrative_controls=administrative_controls)
+            revision = canonical_payload_digest(value)
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_DASHBOARD_COLLECTION, namespace=_DASHBOARD_NAMESPACE,
+            field_mask="dashboard", profile="desktop_dashboard",
+        )
+
+    def _get_cbs_summary(
+        self, application_id: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_cbs_summary
+
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", "cbs_summary_read_mode_unsupported")
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, _CBS_COLLECTION):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        unavailable_reason = None
+        try:
+            summary = _get_application_cbs_summary(application_id)
+        except FileNotFoundError:
+            summary = None
+        except NavigationProjectionUnavailable as exc:
+            summary, unavailable_reason = None, exc.reason_code
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            summary, unavailable_reason = None, "cbs_summary_read_failed"
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
+        if unavailable_reason is not None:
+            return self._failure("unavailable", unavailable_reason)
+        if summary is None:
+            return self._failure("not_found", "application_not_found")
+        if summary["state"] != "observed":
+            reason = "cbs_summary_changed_during_read" if summary["state"] == "changing" else "cbs_summary_read_failed"
+            return self._failure("unavailable", reason)
+        resource_ref = f"application:{application_id}"
+        revision = canonical_payload_digest(summary)
+        binding = {"resource_ref": resource_ref, "actor": actor.to_dict(), "scope": scope.to_dict(),
+                   "authority_ref": self.authority_ref, "visibility": policy.visibility_ref}
+        try:
+            token = (self.cursor_codec.encode(namespace="application.registry.cbs-summary.v1", offset=0,
+                                              query=binding, field_mask="stage-summary", content_digest=revision)
+                     if self.cursor_codec is not None else canonical_payload_digest({
+                         "collection": _CBS_COLLECTION, "binding": binding, "summary": revision,
+                     }))
+            cut = RegistryCut(self.authority_ref, _CBS_COLLECTION, token)
+        except (OSError, RuntimeError, ValueError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        if read.cut is not None and read.cut != cut:
+            return self._failure("resync_required", "registry_cut_changed")
+        return RegistryPage("ready", cut=cut, records=(RegistryRecord(resource_ref, revision, summary),))
+
+    def _get_federated_release(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        if read.mode not in {"current", "exact"}:
+            return self._failure("unsupported", "federated_release_read_mode_unsupported")
+        try:
+            address = FederatedReleaseAddress.from_resource_ref(resource_ref)
+        except ValueError:
+            return self._failure("invalid", "invalid_federated_release_address")
+        collection = FEDERATED_RELEASE_COLLECTION
+        if read.cut is not None and (read.cut.authority_ref, read.cut.collection_ref) != (self.authority_ref, collection):
+            return self._failure("resync_required", "registry_cut_mismatch")
+        try:
+            observation = _read_federated_release(address)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError, TypeError):
+            observation = None
+        if failure := self._visibility_failure(actor, scope, policy):
+            return self._failure(*failure)
+        if observation is None:
+            return self._failure("unavailable", "federated_release_read_failed")
+        state = observation["state"]
+        if state == "changing":
+            return self._failure("unavailable", "federated_catalog_changed_during_read")
+        if state == "pending":
+            return self._failure("unavailable", "federated_catalog_projection_pending")
+        if state == "stale":
+            return self._failure("stale", observation.get("reason_code", "federated_release_expired"))
+        if state != "current":
+            return self._failure("not_found", "federated_release_not_observed")
+
+        revision = observation["bundle_digest"]
+        binding = {"resource_ref": address.resource_ref, "actor": actor.to_dict(), "scope": scope.to_dict(),
+                   "authority_ref": self.authority_ref, "visibility": policy.visibility_ref}
+        try:
+            token = (self.cursor_codec.encode(
+                namespace="application.registry.federated-release.v1", offset=0, query=binding,
+                field_mask="public-release", content_digest=revision,
+            ) if self.cursor_codec is not None else canonical_payload_digest({
+                "schema": "adaos.application.federated_release_cut.v1", "binding": binding, "bundle": revision,
+            }))
+            cut = RegistryCut(self.authority_ref, collection, token)
+        except (OSError, RuntimeError, ValueError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        if read.cut is not None and read.cut != cut:
+            return self._failure("resync_required", "registry_cut_changed")
+        return RegistryPage("ready", cut=cut, records=(RegistryRecord(address.resource_ref, revision, observation),))
+
     def changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef,
                 limit: int) -> RegistryChangeBatch:
+        return self._changes(after=after, actor=actor, scope=scope, limit=limit)
+
+    def _changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef, limit: int,
+                 catalog_cards_only: bool = False) -> RegistryChangeBatch:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if (after.authority_ref, after.collection_ref) != (self.authority_ref, _AGGREGATE_COLLECTION):
+        observed_membership = BROWSER_CATALOG_OBSERVATION_COLLECTIONS.get(after.collection_ref)
+        includes_workspace = after.collection_ref == INSTALLED_BROWSER_OBSERVATION_COLLECTION
+        catalog_cards_only = catalog_cards_only or observed_membership is not None
+        if catalog_cards_only and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
+            return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
+        if after.authority_ref != self.authority_ref or (not observed_membership and after.collection_ref not in {
+            _AGGREGATE_COLLECTION, *_FILTERED_AGGREGATE_COLLECTIONS,
+        }):
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_profile_unsupported")
         if self.cursor_codec is None or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
             return RegistryChangeBatch("unsupported", after=after, reason_code="registry_change_request_unsupported")
-        binding = self._change_binding(actor, scope, policy.visibility_ref)
+        binding = self._change_binding(actor, scope, policy.visibility_ref, after.collection_ref)
+        membership_collection = observed_membership or after.collection_ref
+        membership_filter = _FILTERED_AGGREGATE_COLLECTIONS.get(membership_collection)
         try:
             sequence = self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                                 field_mask="aggregate-membership", content_digest=None)
@@ -396,34 +1088,54 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_cut_mismatch")
         except (OSError, RuntimeError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
+        unavailable_reason = "registry_change_profile_unprepared"
+        home_pin_digest = None
         try:
-            batch = self.read_changes(after=sequence, limit=limit)
+            filters = {membership_filter: True} if membership_filter is not None else {}
+            if includes_workspace:
+                filters["include_workspace_projects"] = True
+            if catalog_cards_only:
+                filters["catalog_cards_only"] = True
+            batch = self.read_changes(after=sequence, limit=limit, **filters)
         except NavigationProjectionUnavailable as exc:
-            return RegistryChangeBatch("unavailable", after=after, reason_code=exc.reason_code)
+            batch, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
-            return RegistryChangeBatch("unavailable", after=after, reason_code="registry_change_read_failed")
+            batch, unavailable_reason = None, "registry_change_read_failed"
+        if batch is not None and observed_membership:
+            from adaos.services.workspaces.index import observe_workspace_application_pin_digest
+
+            try:
+                home_pin_digest = observe_workspace_application_pin_digest(scope.id)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                batch, unavailable_reason = None, "workspace_home_pins_unavailable"
+        if failure := self._visibility_failure(actor, scope, policy):
+            status, reason = failure
+            return RegistryChangeBatch(status, after=after, reason_code=reason)
         if batch is None:
-            return RegistryChangeBatch("unavailable", after=after, reason_code="registry_change_profile_unprepared")
+            return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
+        journal_epoch = self._card_catalog_epoch(batch.epoch_id) if catalog_cards_only else batch.epoch_id
+        epoch = journal_epoch
+        if includes_workspace and batch.workspace_project_generation is None:
+            return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
+        if home_pin_digest is not None:
+            epoch = self._browser_observation_epoch(epoch,
+                batch.workspace_project_generation if includes_workspace else None, home_pin_digest)
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
-                                     field_mask="aggregate-membership", content_digest=batch.epoch_id)
+                                     field_mask="aggregate-membership", content_digest=epoch)
         except (ValueError, TypeError):
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_change_epoch_changed")
         except (OSError, RuntimeError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
         if batch.resync_required:
             return RegistryChangeBatch("resync_required", after=after, reason_code="registry_change_gap")
-        current_policy = self._policy(actor, scope)
-        if not current_policy.allowed:
-            return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
-        if current_policy.visibility_ref != policy.visibility_ref:
-            return RegistryChangeBatch("resync_required", after=after, reason_code="registry_visibility_changed")
         try:
-            next_cut = self._change_cut(sequence=batch.next_sequence, epoch=batch.epoch_id, binding=binding)
+            next_cut = self._change_cut(sequence=batch.next_sequence, epoch=epoch, binding=binding)
         except (OSError, RuntimeError, ValueError):
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
+        event_profile = {"collection": membership_collection} if membership_filter is not None else {}
         changes = tuple(RegistryChange(
-            event_ref=canonical_payload_digest({"epoch": batch.epoch_id, "sequence": item.sequence}),
+            event_ref=canonical_payload_digest({"epoch": journal_epoch, "sequence": item.sequence, **event_profile}),
             resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,
         ) for item in batch.changes)
         return RegistryChangeBatch("ready", after=after, next_cut=next_cut, changes=changes, has_more=batch.has_more)

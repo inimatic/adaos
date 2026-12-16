@@ -89,6 +89,33 @@ def submit(value: ExecutionSpec, *, idempotency_key: str) -> ExecutionAttempt:
     return ExecutionService(ctx).submit(value, idempotency_key=idempotency_key)
 
 
+def python_spec(
+    spec_id: str,
+    module: str,
+    arguments: Sequence[str] = (),
+    *,
+    environment: Mapping[str, str] | None = None,
+    **spec_options: Any,
+) -> ExecutionSpec:
+    """Prepare ``python -m module`` with the calling tool's prepared dependencies.
+
+    The remaining options are those of ``execution.spec``, including run_id,
+    resources and budget. The worker can use ``sdk.skill_env.skill_data_root_path``
+    for its durable state. The provider supplies the owner data environment.
+    """
+    if not all(part.isidentifier() for part in module.split(".")):
+        raise ValueError("execution worker requires a dotted Python module name")
+    from adaos.services.execution.python_runtime import current_python_runtime
+
+    ctx = _admitted()
+    interpreter, imports = current_python_runtime(Path(ctx.skill_ctx.get().path))
+    process_environment = dict(environment or {})
+    if "PYTHONPATH" in process_environment:
+        raise ValueError("execution.python_spec binds PYTHONPATH to the active skill runtime")
+    process_environment["PYTHONPATH"] = imports
+    return spec(spec_id, (interpreter, "-m", module, *arguments), environment=process_environment, **spec_options)
+
+
 def capabilities() -> dict[str, Any]:
     """Describe the executor currently admitted for the calling skill."""
 
@@ -120,6 +147,7 @@ __all__ = [
     "PreemptionPolicy",
     "cancel",
     "capabilities",
+    "python_spec",
     "reconcile",
     "spec",
     "submit",

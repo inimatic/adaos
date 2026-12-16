@@ -43,6 +43,7 @@ from adaos.services.project_deployment.execution import (
     _safe_payload,
     next_component_activation_generation,
 )
+from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 
 
 _NOW = "2026-08-19T18:00:00+00:00"
@@ -95,8 +96,9 @@ def _digest(character: str) -> str:
     return "sha256:" + character * 64
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 def test_component_activation_generation_is_global_to_node_component(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, prepared,
 ) -> None:
     store = ProjectDeploymentStore(state_dir=tmp_path)
     store.put_activation(
@@ -127,12 +129,31 @@ def test_component_activation_generation_is_global_to_node_component(
             updated_at=_NOW,
         )
     )
+    if prepared:
+        assert ActivationObservationIndex(store).rebuild()["status"] == "ready"
 
+    passes, exact = [], []
+    authoritative = store.iter_authoritative_activations
+    native_record = store.get_activation
+
+    def observe():
+        passes.append(True)
+        yield from authoritative()
+
+    def get_exact(identity):
+        exact.append(identity)
+        return native_record(identity)
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(store, "get_activation", get_exact)
+    monkeypatch.setattr(store, "list_activations", lambda **_kwargs: pytest.fail("generation read a presentation page"))
     assert next_component_activation_generation(
         store,
         node_id="node-a",
         component_ref="skill:media_library_agent",
     ) == 93
+    assert passes == ([] if prepared else [True])
+    assert exact == (["activation.previous-deployment"] if prepared else [])
 
 
 def _release(
@@ -742,8 +763,9 @@ def test_executor_does_not_retry_or_rollback_uncertain_state(tmp_path: Path) -> 
     assert "rollback" not in [item["phase"] for item in adapter.calls]
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 def test_executor_commit_retires_superseded_shared_package_observations(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, prepared,
 ) -> None:
     release_plan = _release((("skill", "media_center_coordinator", "b"),))
     desired = ProjectDeployment(
@@ -790,6 +812,17 @@ def test_executor_commit_retires_superseded_shared_package_observations(
     )
     store.put_activation(stale)
     store.put_activation(exact)
+    store.put_activation(replace(stale, activation_id="activation.other-target", node_id="node-b", generation=77))
+    if prepared:
+        assert ActivationObservationIndex(store).rebuild()["status"] == "ready"
+    passes = []
+    inventory_read = store.iter_authoritative_activations
+
+    def read_inventory():
+        passes.append(True)
+        yield from inventory_read()
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", read_inventory)
     plan = ProjectDeploymentPlanner().plan(
         desired,
         release_plan=release_plan,
@@ -812,6 +845,10 @@ def test_executor_commit_retires_superseded_shared_package_observations(
     assert operation.state == "succeeded"
     assert store.get_activation(stale.activation_id).status == "inactive"
     assert store.get_activation(exact.activation_id).status == "active"
+    assert store.get_activation("activation.other-target").status == "active"
+    assert operation.node_results[0].components[0].activation_ref
+    assert store.get_activation(operation.node_results[0].components[0].activation_ref).generation == 2
+    assert passes == ([] if prepared else [True])
 
 
 def test_planner_does_not_remove_already_inactive_activation() -> None:
@@ -1513,6 +1550,36 @@ def test_subnet_snapshot_inventory_requires_explicit_deployment_capabilities() -
     assert records[0].capabilities == ("media.catalog", "project.activate")
     assert records[0].capacity["cpu_millicores"] == 1500
     assert records[0].endpoints[0].role == "display"
+
+
+def test_addressed_inventory_uses_exact_live_member_not_global_snapshot():
+    from adaos.services.project_deployment.inventory import NodeInventoryObservationUnavailable
+
+    member = {
+        "node_id": "node-b", "connected": True,
+        "node_snapshot": {"node_id": "node-b", "subnet_id": "home", "ready": True,
+            "captured_at": 1_787_165_000.0, "role": "member",
+            "deployment": {"architecture": "aarch64", "runtime_version": "0.1.900",
+                "capabilities": ["media.catalog"], "protocols": {"distributed_runtime": "1"}}},
+    }
+    seen = []
+    def get(node_id):
+        seen.append(node_id)
+        return member if node_id == "node-b" else None
+    def no_inventory():
+        pytest.fail("addressed node observation enumerated the member inventory")
+    provider = SnapshotNodeInventoryProvider(no_inventory, member_provider=get)
+    baseline = SnapshotNodeInventoryProvider(lambda: {"members": [member]}).list_nodes("home")[0]
+    assert provider.get_node("home", "node-b") == baseline
+    assert provider.get_node("home", "absent") is None
+    assert seen == ["node-b", "absent"]
+    with pytest.raises(NodeInventoryObservationUnavailable, match="member_node_identity_mismatch"):
+        provider.get_node("other-subnet", "node-b")
+    member["node_snapshot"]["node_id"] = "wrong-node"
+    with pytest.raises(NodeInventoryObservationUnavailable, match="member_node_identity_mismatch"):
+        provider.get_node("home", "node-b")
+    with pytest.raises(NodeInventoryObservationUnavailable, match="addressed_member_inventory_unavailable"):
+        SnapshotNodeInventoryProvider(no_inventory).get_node("home", "node-b")
 
 
 def test_placement_recommendations_are_bounded_explainable_and_read_only() -> None:

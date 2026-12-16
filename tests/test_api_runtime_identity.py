@@ -153,6 +153,24 @@ def test_ping_remains_available_before_node_context_initialization(monkeypatch) 
     assert "node_id" not in payload
 
 
+def test_checkout_ping_does_not_read_unrelated_slot_state(monkeypatch) -> None:
+    from adaos import build_info
+
+    monkeypatch.setenv("ADAOS_SUPERVISOR_SOURCE_MODE", "checkout")
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-checkout")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+    calls = []
+    monkeypatch.setattr(api_server, "active_slot", lambda: calls.append("slot") or "B")
+    monkeypatch.setattr(build_info, "_active_slot_manifest", lambda: calls.append("manifest") or {})
+    payload = asyncio.run(api_server.ping())
+    assert payload["runtime"]["slot"] is None
+    assert payload["runtime"]["source"]["mode"] == "checkout"
+    assert payload["runtime"]["runtime_instance_id"] == "rt-checkout"
+    assert payload["runtime"]["shared_state_write_authorized"] is True
+    assert calls == []
+
+
 def test_ping_exposes_runtime_identity_for_candidate(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-b-c-12345678")
@@ -404,6 +422,81 @@ def test_background_boot_explicit_env_overrides_managed_mode(monkeypatch) -> Non
     assert api_server._background_boot_enabled() is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_type", "flag", "send_status", "expected"),
+    [
+        ("dev", "1", 202, api_server.ReadinessStatus.UNKNOWN),
+        ("development", "yes", 202, api_server.ReadinessStatus.UNKNOWN),
+        ("dev", None, 202, api_server.ReadinessStatus.READY),
+        ("dev", "0", 202, api_server.ReadinessStatus.READY),
+        ("prod", "1", 202, api_server.ReadinessStatus.READY),
+        ("prod", "1", 503, api_server.ReadinessStatus.DEGRADED),
+    ],
+)
+async def test_local_refresh_can_omit_telegram_startup_notice_without_claiming_delivery(
+    monkeypatch, env_type, flag, send_status, expected,
+) -> None:
+    import requests
+
+    if flag is None:
+        monkeypatch.delenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT", raising=False)
+    else:
+        monkeypatch.setenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT", flag)
+    # The serving runtime's explicit environment wins over a shell default.
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    sessions = []
+    sent = []
+    readiness = []
+
+    class Session:
+        def __init__(self):
+            sessions.append(self)
+            self.trust_env = True
+
+        def post(self, url, *, json, timeout):
+            assert self.trust_env is False
+            sent.append((url, json, timeout))
+            return types.SimpleNamespace(status_code=send_status, text="")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", Session)
+    monkeypatch.setattr(api_server, "load_subnet_alias", lambda **_kwargs: "Test Hub")
+    monkeypatch.setattr(api_server, "display_subnet_alias", lambda alias, _subnet: alias)
+    monkeypatch.setattr(
+        api_server, "set_integration_readiness",
+        lambda name, **signal: readiness.append((name, signal)),
+    )
+    await api_server._observe_telegram_startup_delivery(
+        FastAPI(),
+        settings=types.SimpleNamespace(env_type=env_type, default_hub=None),
+        subnet_id="sn-test",
+        api_base="https://root.invalid",
+        link_url="https://root.invalid/io/tg/pair/link",
+    )
+
+    assert len(readiness) == 1
+    name, signal = readiness[0]
+    assert name == "telegram"
+    assert signal["status"] is expected
+    if expected is api_server.ReadinessStatus.UNKNOWN:
+        assert sessions == []
+        assert sent == []
+        assert signal["details"]["binding_validated"] is True
+        assert signal["details"]["delivery_validated"] is False
+        assert signal["details"]["startup_notice"] == "suppressed"
+    else:
+        assert len(sessions) == len(sent) == 1
+        url, payload, timeout = sent[0]
+        assert url == "https://root.invalid/io/tg/send"
+        assert payload["hub_id"] == "sn-test"
+        assert payload["text"].startswith("[Test Hub]: ")
+        assert timeout == (1.5, 1.5)
+        assert signal["details"]["status"] == send_status
+
+
 def test_runtime_retire_shutdown_skips_subnet_lifecycle(monkeypatch) -> None:
     emitted: list[str] = []
 
@@ -498,6 +591,48 @@ def test_application_registry_start_rejects_supervisor_forced_stop_marker(
     assert marker.exists() is False
 
 
+@pytest.mark.parametrize("later_stop_during_startup", [False, True])
+def test_registry_start_preserves_forced_stop_witnesses_for_both_runtimes(
+    monkeypatch, tmp_path, later_stop_during_startup,
+) -> None:
+    from adaos.apps import supervisor
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    marker = tmp_path / "supervisor" / "application-registry-forced-stop.json"
+    monkeypatch.setenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", str(marker))
+    monkeypatch.setattr(supervisor, "_runtime_forced_stop_marker_path", lambda: marker)
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token=None)
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    predecessor = service.start_epoch(runtime_instance_id="runtime.previous")
+    service.seal_epoch(predecessor["epoch_id"], shutdown_request_id="shutdown.previous")
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: service)
+    monkeypatch.setattr(api_server, "_runtime_identity_public_payload", lambda: {"runtime_instance_id": "runtime.next"})
+
+    def mark(instance, stage):
+        manager._record_forced_runtime_stop_marker(reason="test.forced_stop", stage=stage,
+            proc=types.SimpleNamespace(pid=101, _adaos_runtime_instance_id=instance))
+
+    mark("runtime.previous", "forced_kill")
+    if later_stop_during_startup:
+        start_epoch = service.start_epoch
+
+        def mark_then_start(**kwargs):
+            mark("runtime.next", "forced_terminate")
+            return start_epoch(**kwargs)
+
+        monkeypatch.setattr(service, "start_epoch", mark_then_start)
+    else:
+        mark("runtime.next", "forced_terminate")
+
+    startup = api_server._start_application_registry_projection_epoch(FastAPI())
+    prior = startup["previous_snapshot_trust"]
+    assert prior["reason"] == "supervisor_forced_termination"
+    assert prior["supervisor_forced_stop"]["runtime_instance_id"] == "runtime.previous"
+    assert prior["supervisor_forced_stop"]["stage"] == "forced_kill"
+    assert json.loads(marker.read_text(encoding="utf-8"))["runtime_instance_id"] == "runtime.next"
+
+
 def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeypatch):
     from adaos.services.agent_context import get_ctx
 
@@ -512,6 +647,66 @@ def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeyp
     with pytest.raises(OSError, match="controlled projection open failure"):
         api_server._start_application_registry_projection_epoch(app)
     assert app.state.ctx.application_registry_profile_required is True
+
+
+@pytest.mark.parametrize("transition_role", ["candidate", "active"])
+def test_passive_runtime_preserves_the_predecessors_registry_proof(monkeypatch, tmp_path, transition_role):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    predecessor = service.start_epoch(runtime_instance_id="runtime.old")
+    service.seal_epoch(predecessor["epoch_id"], shutdown_request_id="shutdown.previous")
+    marker = tmp_path / "forced-stop.json"
+    marker.write_text(json.dumps({
+        "schema": "adaos.supervisor.forced_runtime_stop.v1", "runtime_instance_id": "runtime.old",
+        "stage": "forced_kill", "reason": "test.passive_registry", "marked_at": 10.0,
+    }), encoding="utf-8")
+    monkeypatch.setenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", str(marker))
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", transition_role)
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: service)
+    monkeypatch.setattr(api_server, "_runtime_identity_public_payload", lambda: {"runtime_instance_id": "runtime.next"})
+    app = FastAPI()
+    app.state.ctx = types.SimpleNamespace(application_registry_profile_required=False)
+
+    assert api_server._start_application_registry_projection_epoch(app) is None
+    assert app.state.ctx.application_registry_profile_required and marker.exists()
+    assert service.latest_epoch()["epoch_id"] == predecessor["epoch_id"]
+    assert service.snapshot_trust_state()["trusted_snapshot"]
+
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+    committed = api_server._start_application_registry_projection_epoch(app)
+    assert committed["epoch"]["runtime_instance_id"] == "runtime.next"
+    assert committed["previous_snapshot_trust"]["reason"] == "supervisor_forced_termination"
+    assert not marker.exists()
+
+
+def test_application_registry_start_reports_a_snapshot_discarded_after_preflight(monkeypatch, tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    service = ApplicationRegistryProjection(tmp_path)
+    epoch_id = service.start_epoch(runtime_instance_id="runtime.previous")["epoch_id"]
+    service.seal_epoch(epoch_id)
+    start_epoch = service.start_epoch
+
+    def discard_then_start(**kwargs):
+        assert kwargs["previous_snapshot_trust"]["trusted_snapshot"] is True
+        assert service.discard_snapshot(epoch_id)["status"] == "discarded"
+        return start_epoch(**kwargs)
+
+    monkeypatch.setattr(service, "start_epoch", discard_then_start)
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: service)
+    monkeypatch.setattr(api_server, "_runtime_identity_public_payload", lambda: {"runtime_instance_id": "runtime.next"})
+    monkeypatch.delenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", raising=False)
+    app = FastAPI()
+    startup = api_server._start_application_registry_projection_epoch(app)
+    persisted = service.runtime_start_snapshot_trust_state()
+
+    assert startup["previous_snapshot_trust"]["trusted_snapshot"] is False
+    assert startup["previous_snapshot_trust"]["reason"] == persisted["reason"] == "discarded_by_operator"
+    assert app.state.application_registry_projection_previous_snapshot_trust == startup["previous_snapshot_trust"]
+    assert persisted["projection_status"] == "untrusted_rebuild"
 
 
 def test_application_registry_start_consumes_stale_forced_stop_marker_without_distrust(
@@ -1852,7 +2047,8 @@ def test_admin_update_status_includes_runtime_identity(monkeypatch) -> None:
 
 
 
-def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
+@pytest.mark.parametrize("concurrent_retry", [False, True])
+def test_candidate_runtime_can_be_promoted_to_active(monkeypatch, concurrent_retry) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-b-c-abcdef12")
@@ -1868,6 +2064,9 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
     reconnect_calls: list[tuple[str | None, str | None, bool]] = []
     service_start_reasons: list[str] = []
     call_order: list[str] = []
+    reconnect_entered = asyncio.Event()
+    finish_reconnect = asyncio.Event()
+    monkeypatch.setattr(api_server.app.state, "runtime_promotion_lock", asyncio.Lock(), raising=False)
     from adaos.services import autostart
 
     class _ServiceSupervisor:
@@ -1892,6 +2091,9 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
         assert api_server.runtime_transition_role() == "active"
         assert api_server.runtime_shared_state_write_authorized() is False
         reconnect_calls.append((transport, url_override, wait_for_authority))
+        if concurrent_retry:
+            reconnect_entered.set()
+            await finish_reconnect.wait()
         return {"ok": True, "accepted": True, "authority": {"required": True, "ready": True}}
 
     monkeypatch.setattr(api_server, "get_service_supervisor", lambda: _ServiceSupervisor())
@@ -1908,11 +2110,35 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
     )
     monkeypatch.setattr(api_server, "_promote_project_deployment_authority", lambda: None)
 
-    payload = asyncio.run(
-        api_server.admin_runtime_promote_active(
-            api_server.RuntimePromoteActiveRequest(reason="test.cutover", reconnect_hub_root=True)
-        )
-    )
+    def open_projection(_app):
+        assert api_server.runtime_shared_state_write_authorized()
+        call_order.append("projection")
+
+    monkeypatch.setattr(api_server, "_start_application_registry_projection_epoch", open_projection)
+
+    body = api_server.RuntimePromoteActiveRequest(reason="test.cutover", reconnect_hub_root=True)
+
+    async def promote():
+        if not concurrent_retry:
+            return await api_server.admin_runtime_promote_active(body)
+        first = asyncio.create_task(api_server.admin_runtime_promote_active(body))
+        await asyncio.wait_for(reconnect_entered.wait(), timeout=5.0)
+        retry_started = asyncio.Event()
+
+        async def retry():
+            retry_started.set()
+            return await api_server.admin_runtime_promote_active(body)
+
+        second = asyncio.create_task(retry())
+        await asyncio.wait_for(retry_started.wait(), timeout=5.0)
+        assert not second.done()
+        finish_reconnect.set()
+        result, repeated = await asyncio.gather(first, second)
+        assert repeated["ok"] and repeated["accepted"] is False
+        assert repeated["runtime"]["shared_state_write_authorized"] is True
+        return result
+
+    payload = asyncio.run(promote())
 
     assert payload["ok"] is True
     assert payload["accepted"] is True
@@ -1927,7 +2153,7 @@ def test_candidate_runtime_can_be_promoted_to_active(monkeypatch) -> None:
     assert reconnect_calls == [(None, None, True)]
     assert service_start_reasons == ["test.cutover"]
     assert payload["yjs_checkpoint_refresh"]["ok"] is True
-    assert call_order == ["checkpoints", "reconnect"]
+    assert call_order == ["checkpoints", "reconnect", "projection"]
 
 
 def test_candidate_promotion_does_not_admit_traffic_when_checkpoint_refresh_fails(monkeypatch):
@@ -2178,6 +2404,15 @@ def test_promote_active_is_idempotent_for_active_runtime(monkeypatch) -> None:
     assert payload["runtime"]["admin_mutation_allowed"] is True
 
 
+def test_promote_active_reports_an_incomplete_authority_handoff(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
+    with pytest.raises(HTTPException) as pending:
+        asyncio.run(api_server.admin_runtime_promote_active(api_server.RuntimePromoteActiveRequest()))
+    assert pending.value.status_code == 503
+    assert pending.value.detail["error"] == "runtime_authority_promotion_pending"
+
+
 def test_candidate_runtime_promotion_rejects_missing_hub_root_authority(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
@@ -2245,7 +2480,11 @@ def test_candidate_runtime_promotion_rejects_incomplete_boot(monkeypatch) -> Non
     assert api_server.runtime_transition_role() == "candidate"
 
 
-def test_member_candidate_promotion_does_not_claim_hub_root_authority(monkeypatch) -> None:
+def test_member_candidate_promotion_does_not_claim_hub_root_authority(monkeypatch, tmp_path) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    registry = ApplicationRegistryProjection(tmp_path / "state")
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: registry)
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-b-c-abcdef12")
@@ -2301,6 +2540,7 @@ def test_member_candidate_promotion_does_not_claim_hub_root_authority(monkeypatc
     }
     assert member_reconnect_forces == [True]
     assert wait_values == []
+    assert registry.latest_epoch()["runtime_instance_id"] == payload["runtime"]["runtime_instance_id"]
 
 
 def test_admin_root_mcp_logs_returns_local_logs_by_default(monkeypatch) -> None:

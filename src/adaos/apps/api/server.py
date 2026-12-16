@@ -253,6 +253,113 @@ def _background_boot_enabled() -> bool:
     return _truthy_value(os.getenv("ADAOS_SUPERVISOR_ENABLED")) or _truthy_value(os.getenv("ADAOS_AUTOSTART_MODE"))
 
 
+async def _observe_telegram_startup_delivery(
+    app: FastAPI, *, settings: Any, subnet_id: str, api_base: str, link_url: str,
+) -> None:
+    """Observe startup delivery after the Telegram binding probe succeeded.
+
+    Repeated local development refreshes may explicitly omit the greeting.
+    A successful binding probe is not evidence of successful message delivery.
+    """
+    from adaos.services.runtime_environment import runtime_environment_payload
+
+    if (
+        _truthy_value(os.getenv("ADAOS_LOCAL_CORE_REFRESH_SILENT_BOOT"))
+        and runtime_environment_payload(settings)["envType"] == "dev"
+    ):
+        try:
+            set_integration_readiness(
+                "telegram",
+                status=ReadinessStatus.UNKNOWN,
+                summary="telegram binding validated; startup delivery not checked during local refresh",
+                details={
+                    "hub_id": subnet_id, "url": link_url,
+                    "binding_validated": True, "delivery_validated": False,
+                    "startup_notice": "suppressed",
+                },
+            )
+        except Exception:
+            pass
+        return
+
+    import requests as _requests
+
+    startup_notice_key = "subnet.restarted" if getattr(app.state, "restart_marker", None) else "subnet.started"
+    try:
+        from adaos.sdk.data.i18n import _ as _t
+
+        message = _t(startup_notice_key)
+    except Exception:
+        message = startup_notice_key
+    send_url = f"{api_base.rstrip('/')}/io/tg/send"
+    try:
+        alias = display_subnet_alias(
+            load_subnet_alias(subnet_id=subnet_id) or getattr(settings, "default_hub", None),
+            subnet_id,
+        )
+        prefixed_text = f"[{alias}]: {message}" if alias else message
+
+        def _safe_post() -> tuple[int, str]:
+            sess = _requests.Session()
+            try:
+                try:
+                    sess.trust_env = False
+                except Exception:
+                    pass
+                resp = sess.post(send_url, json={"hub_id": subnet_id, "text": prefixed_text}, timeout=(1.5, 1.5))
+                try:
+                    body = (resp.text or "")[:300]
+                except Exception:
+                    body = ""
+                return int(resp.status_code or 0), body
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+        with _StartupTimer("telegram_startup_send"):
+            status, body = await asyncio.to_thread(_safe_post)
+        if status not in (200, 201, 202):
+            try:
+                set_integration_readiness(
+                    "telegram",
+                    status=ReadinessStatus.DEGRADED,
+                    summary="telegram binding exists, but startup send failed",
+                    details={"hub_id": subnet_id, "url": send_url, "status": status, "body": body},
+                )
+            except Exception:
+                pass
+            logging.getLogger("adaos.router").warning(
+                "telegram broadcast (%s) failed",
+                startup_notice_key,
+                extra={"hub_id": subnet_id, "status": status, "body": body},
+            )
+        else:
+            try:
+                set_integration_readiness(
+                    "telegram",
+                    status=ReadinessStatus.READY,
+                    summary="telegram binding and startup send validated",
+                    details={"hub_id": subnet_id, "url": send_url, "status": status},
+                )
+            except Exception:
+                pass
+    except Exception:
+        try:
+            set_integration_readiness(
+                "telegram",
+                status=ReadinessStatus.DEGRADED,
+                summary="telegram binding exists, but startup send raised an exception",
+                details={"hub_id": subnet_id, "url": send_url},
+            )
+        except Exception:
+            pass
+        logging.getLogger("adaos.router").warning(
+            "telegram broadcast (%s) exception", startup_notice_key, exc_info=True
+        )
+
+
 def _post_ready_prewarm_delay_sec() -> float:
     """Leave the first browser requests uncontended after API readiness."""
     raw = str(os.getenv("ADAOS_POST_READY_PREWARM_DELAY_SEC") or "1.5").strip()
@@ -797,6 +904,31 @@ async def _wait_for_first_paint_before_post_ready_prewarm(
     return "headless_grace_expired"
 
 
+async def _interactive_prewarm_barrier(app: FastAPI, *, minimum_delay_sec: float) -> str:
+    barrier = await _wait_for_first_paint_before_post_ready_prewarm(minimum_delay_sec=minimum_delay_sec)
+    if barrier != "headless_grace_expired":
+        return barrier
+    from adaos.services.yjs.gateway_ws import active_yws_connection_total
+
+    if active_yws_connection_total():
+        return "interactive_first_paint_pending"
+    if getattr(app.state, "application_registry_projection_epoch_id", None):
+        from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+        def navigation_readiness() -> str:
+            return _application_registry_projection_service().navigation.interactive_navigation_readiness(
+                require_prepared=True,
+            )
+
+        try:
+            if await asyncio.to_thread(navigation_readiness) != "ready":
+                return "application_registry_preparing"
+        except NavigationProjectionUnavailable:
+            return "application_registry_preparing"
+    # A transport may have attached while the read was on the executor.
+    return "interactive_first_paint_pending" if active_yws_connection_total() else barrier
+
+
 async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
     """Warm the compact Home read path after first paint, off the event loop."""
 
@@ -907,10 +1039,8 @@ async def _run_post_ready_interactive_home_read_model_prewarm(app: FastAPI) -> N
     # Yield past the lifespan boundary and hold the optional scan behind the
     # first-paint barrier. A fixed delay races browsers that connect just after
     # Uvicorn opens its socket.
-    barrier = await _wait_for_first_paint_before_post_ready_prewarm(
-        minimum_delay_sec=1.0,
-    )
-    if barrier == "first_paint_observed":
+    barrier = await _interactive_prewarm_barrier(app, minimum_delay_sec=1.0)
+    if barrier != "headless_grace_expired":
         try:
             from adaos.services.yjs.gateway_ws import active_yws_connection_total
 
@@ -920,13 +1050,13 @@ async def _run_post_ready_interactive_home_read_model_prewarm(app: FastAPI) -> N
         app.state.interactive_home_read_model_prewarm = {
             "ok": None,
             "state": "deferred",
-            "reason": "interactive_session_active",
+            "reason": "interactive_session_active" if barrier == "first_paint_observed" else barrier,
             "active_yws_connections": active_connections,
             "barrier": barrier,
         }
         logging.getLogger("adaos.startup").info(
-            "interactive Home read model prewarm deferred active_yws_connections=%s",
-            active_connections,
+            "interactive Home read model prewarm deferred barrier=%s active_yws_connections=%s",
+            barrier, active_connections,
         )
         return
     try:
@@ -1230,14 +1360,12 @@ async def _run_post_ready_selected_runtime_prewarm(app: FastAPI) -> None:
     app.state.selected_yjs_room_prewarm = {
         "ok": None, "state": "waiting", "warmed": [],
     }
-    barrier = await _wait_for_first_paint_before_post_ready_prewarm(
-        minimum_delay_sec=0.5,
-    )
-    if barrier == "first_paint_observed":
+    barrier = await _interactive_prewarm_barrier(app, minimum_delay_sec=0.5)
+    if barrier != "headless_grace_expired":
         deferred = {
             "ok": None,
             "state": "deferred",
-            "reason": "interactive_first_paint_observed",
+            "reason": "interactive_first_paint_observed" if barrier == "first_paint_observed" else barrier,
             "barrier": barrier,
             "warmed": [],
         }
@@ -1245,7 +1373,7 @@ async def _run_post_ready_selected_runtime_prewarm(app: FastAPI) -> None:
         app.state.selected_application_authority_prewarm = dict(deferred)
         app.state.selected_yjs_room_prewarm = dict(deferred)
         logging.getLogger("adaos.startup").info(
-            "selected Trial and Application authority prewarm deferred behind interactive first paint"
+            "selected Trial and Application authority prewarm deferred barrier=%s", barrier,
         )
         return
     try:
@@ -1611,10 +1739,13 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
 
     identity = runtime_identity_snapshot()
     slot_name = ""
-    try:
-        slot_name = str(active_slot() or "").strip().upper()
-    except Exception:
-        slot_name = ""
+    # A checkout already has an admitted boot source and no slot. Do not
+    # synchronously observe the unrelated next-boot slot marker on ping.
+    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") != "checkout":
+        try:
+            slot_name = str(active_slot() or "").strip().upper()
+        except Exception:
+            slot_name = ""
     runtime_port = None
     try:
         runtime_port_value = int(str(os.getenv("ADAOS_RUNTIME_PORT") or "").strip() or "0")
@@ -1627,8 +1758,6 @@ def _runtime_identity_public_payload() -> dict[str, Any]:
         identity.get("shared_state_write_authorized", runtime_shared_state_write_authorized())
     )
     source = runtime_source_identity()
-    if os.getenv("ADAOS_SUPERVISOR_SOURCE_MODE") == "checkout":
-        slot_name = ""
     return {
         "runtime_instance_id": str(identity.get("runtime_instance_id") or "").strip() or None,
         "source": {
@@ -1957,28 +2086,21 @@ def _new_shutdown_request_id(prefix: str = "runtime.shutdown") -> str:
 
 
 def _read_supervisor_forced_stop_marker() -> dict[str, Any] | None:
+    from adaos.services.runtime_forced_stop import read_forced_stop_records
+
     raw_path = str(os.getenv("ADAOS_RUNTIME_FORCED_STOP_MARKER") or "").strip()
     if not raw_path:
         return None
     path = Path(raw_path).expanduser()
-    if not path.is_file():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        records = read_forced_stop_records(path)
     except Exception as exc:
         return {
             "path": path,
             "valid": False,
             "error": f"{type(exc).__name__}: {exc}"[:500],
         }
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema") != "adaos.supervisor.forced_runtime_stop.v1"
-        or not str(payload.get("runtime_instance_id") or "").strip()
-        or payload.get("stage") not in {"forced_terminate", "forced_kill"}
-    ):
-        return {"path": path, "valid": False, "error": "forced_stop_marker_contract_invalid"}
-    return {"path": path, "valid": True, "payload": payload}
+    return {"path": path, "valid": True, "records": records} if records else None
 
 
 def _apply_supervisor_forced_stop_marker(
@@ -1986,20 +2108,16 @@ def _apply_supervisor_forced_stop_marker(
 ) -> tuple[dict[str, Any], bool]:
     if marker is None:
         return snapshot_trust, False
-    payload = marker.get("payload") if isinstance(marker.get("payload"), dict) else {}
     previous_runtime_instance_id = str(snapshot_trust.get("runtime_instance_id") or "")
-    matches_previous_runtime = (
-        marker.get("valid") is not True
-        or not previous_runtime_instance_id
-        or str(payload.get("runtime_instance_id") or "") == previous_runtime_instance_id
-    )
-    if not matches_previous_runtime:
-        return snapshot_trust, False
-    reason = (
-        "supervisor_forced_termination"
-        if marker.get("valid") is True
-        else "supervisor_forced_stop_marker_invalid"
-    )
+    valid = marker.get("valid") is True
+    payload = {}
+    if valid:
+        payload = next((record for record in marker["records"]
+                        if not previous_runtime_instance_id or record["runtime_instance_id"] == previous_runtime_instance_id),
+                       None)
+        if payload is None:
+            return snapshot_trust, False
+    reason = "supervisor_forced_termination" if valid else "supervisor_forced_stop_marker_invalid"
     result = {
         **snapshot_trust,
         "trusted_snapshot": False,
@@ -2012,22 +2130,26 @@ def _apply_supervisor_forced_stop_marker(
                 "marked_at": payload.get("marked_at"),
                 "reason": payload.get("reason"),
             }
-            if marker.get("valid") is True
+            if valid
             else {"status": "invalid"}
         ),
     }
     return result, True
 
 
-def _consume_supervisor_forced_stop_marker(marker: dict[str, Any] | None) -> None:
+def _consume_supervisor_forced_stop_marker(
+    marker: dict[str, Any] | None, *, runtime_instance_id: str | None,
+) -> None:
+    from adaos.services.runtime_forced_stop import consume_forced_stop_records
+
     if marker is None or marker.get("valid") is not True:
         return
     path = marker.get("path")
     if not isinstance(path, Path):
         return
     try:
-        path.unlink(missing_ok=True)
-    except OSError:
+        consume_forced_stop_records(path, marker["records"], runtime_instance_id=runtime_instance_id)
+    except (OSError, ValueError):
         logging.getLogger("adaos.application.registry_projection").warning(
             "failed to consume supervisor forced-stop marker path=%s", path,
         )
@@ -2039,23 +2161,28 @@ def _application_registry_projection_service():
     return ApplicationRegistryProjection(_api_state_dir())
 
 
-def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]:
+def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] | None:
     # Require a current Application navigation profile even if opening the
     # epoch fails before a database/epoch row can be established.
     ctx = getattr(app.state, "ctx", None)
     if ctx is not None:
         ctx.application_registry_profile_required = True
+    if not runtime_shared_state_write_authorized():
+        return None
     service = _application_registry_projection_service()
-    previous_trust = service.snapshot_trust_state()
+    previous_trust = service.snapshot_trust_state(for_startup=True)
     forced_stop_marker = _read_supervisor_forced_stop_marker()
     previous_trust, forced_stop_applied = _apply_supervisor_forced_stop_marker(
         previous_trust, forced_stop_marker,
     )
     runtime = _runtime_identity_public_payload()
+    committed_trust: dict[str, Any] = {}
     epoch = service.start_epoch(
         runtime_instance_id=runtime.get("runtime_instance_id"),
         previous_snapshot_trust=previous_trust,
+        startup_trust_sink=committed_trust,
     )
+    previous_trust = committed_trust
     payload = {
         "schema": "adaos.application.registry_projection.runtime_start.v1",
         "previous_snapshot_trust": previous_trust,
@@ -2067,8 +2194,26 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     app.state.application_registry_projection_forced_stop = forced_stop_applied
     app.state.application_registry_projection_seal_receipt = None
     app.state.application_registry_projection_seal_error = None
-    _consume_supervisor_forced_stop_marker(forced_stop_marker)
+    _consume_supervisor_forced_stop_marker(forced_stop_marker, runtime_instance_id=epoch.get("runtime_instance_id"))
     return payload
+
+
+def _schedule_application_navigation_preparation(app: FastAPI) -> None:
+    stop = getattr(app.state, "application_navigation_stop", None)
+    if stop is None or stop.is_set() or not runtime_shared_state_write_authorized():
+        return
+
+    async def prepare() -> None:
+        from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
+
+        try:
+            with _StartupTimer("prepare_application_navigation"):
+                result = await asyncio.to_thread(prepare_navigation_projection, app.state.ctx, cancelled=stop.is_set)
+            _startup_log.info("startup Application navigation preparation result=%s", result)
+        except Exception:
+            _startup_log.warning("startup Application navigation preparation deferred", exc_info=True)
+
+    app.state.application_navigation_task = asyncio.create_task(prepare(), name="application-navigation-startup")
 
 
 def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] | None:
@@ -2085,6 +2230,7 @@ def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] 
             shutdown_request_id=shutdown_request_id,
             shutdown_reason=str(getattr(app.state, "shutdown_reason", "signal") or "signal"),
             shutdown_scope=str(getattr(app.state, "shutdown_lifecycle_scope", "subnet") or "subnet"),
+            verify_snapshot=False,
         )
         app.state.application_registry_projection_seal_receipt = receipt
         app.state.application_registry_projection_seal_error = None
@@ -2180,6 +2326,7 @@ async def _runtime_context(app: FastAPI):
         app.state.shutdown_lifecycle_scope = "subnet"
         app.state.shutdown_request_id = None
         app.state.shutdown_stopping_emitted = False
+        app.state.runtime_promotion_lock = asyncio.Lock()
         app.state.runtime_boot_readiness = {
             "state": "initializing",
             "ready": False,
@@ -2238,6 +2385,10 @@ async def _runtime_context(app: FastAPI):
             "failed to prewarm runtime default executor",
             exc_info=True,
         )
+
+    app.state.application_navigation_stop = threading.Event()
+    app.state.application_navigation_task = None
+    _schedule_application_navigation_preparation(app)
 
     background_boot = _background_boot_enabled()
 
@@ -2316,7 +2467,10 @@ async def _runtime_context(app: FastAPI):
         await asyncio.to_thread(delivery_worker.start)
     try:
         with _StartupTimer("start_router_service"):
-            await router_service.start()
+            if background_boot:
+                await router_service.start(background_registry=True)
+            else:
+                await router_service.start()
     except Exception:
         pass
     try:
@@ -2495,6 +2649,7 @@ async def _runtime_context(app: FastAPI):
     _schedule_startup_tail(_recover_personal_inference(), name="runtime-personal-inference-recovery")
 
     async def _recover_builder_reviews() -> None:
+        from adaos.services.builder.prototype_review_actions import reconcile as reconcile_prototype_reviews
         from adaos.services.component_updates import ComponentUpdateService
         await _wait_for_runtime_boot_task()
         ctx = get_ctx()
@@ -2515,6 +2670,10 @@ async def _runtime_context(app: FastAPI):
                     recover = False
                 except Exception:
                     logging.getLogger("adaos.builder.reviews").exception("Trial review recovery will retry")
+                try:
+                    await asyncio.to_thread(reconcile_prototype_reviews, ctx)
+                except Exception:
+                    logging.getLogger("adaos.builder.reviews").exception("Prototype review recovery will retry")
             await asyncio.sleep(30)
 
     _schedule_startup_tail(_recover_builder_reviews(), name="runtime-builder-review-delivery")
@@ -2788,81 +2947,10 @@ async def _runtime_context(app: FastAPI):
                         pass
 
                 await asyncio.to_thread(_install_telegram_capacity)
-                # Send greeting via Root
-                startup_notice_key = "subnet.restarted" if getattr(app.state, "restart_marker", None) else "subnet.started"
-                try:
-                    from adaos.sdk.data.i18n import _ as _t
-
-                    text = _t(startup_notice_key)
-                except Exception:
-                    text = startup_notice_key
-                alias = display_subnet_alias(
-                    load_subnet_alias(subnet_id=conf.subnet_id) or getattr(get_ctx().settings, "default_hub", None),
-                    conf.subnet_id,
+                await _observe_telegram_startup_delivery(
+                    app, settings=ctx.settings, subnet_id=conf.subnet_id,
+                    api_base=api_base, link_url=link_url,
                 )
-                try:
-                    prefixed_text = f"[{alias}]: {text}" if alias else text
-                    send_url = f"{api_base.rstrip('/')}/io/tg/send"
-
-                    def _safe_post() -> tuple[int, str]:
-                        sess = _requests.Session()
-                        try:
-                            try:
-                                sess.trust_env = False
-                            except Exception:
-                                pass
-                            resp = sess.post(send_url, json={"hub_id": conf.subnet_id, "text": prefixed_text}, timeout=(1.5, 1.5))
-                            try:
-                                txt = (resp.text or "")[:300]
-                            except Exception:
-                                txt = ""
-                            return int(resp.status_code or 0), txt
-                        finally:
-                            try:
-                                sess.close()
-                            except Exception:
-                                pass
-
-                    with _StartupTimer("telegram_startup_send"):
-                        st2, body2 = await asyncio.to_thread(_safe_post)
-                    if st2 not in (200, 201, 202):
-                        try:
-                            set_integration_readiness(
-                                "telegram",
-                                status=ReadinessStatus.DEGRADED,
-                                summary="telegram binding exists, but startup send failed",
-                                details={"hub_id": conf.subnet_id, "url": send_url, "status": st2, "body": body2},
-                            )
-                        except Exception:
-                            pass
-                        logging.getLogger("adaos.router").warning(
-                            "telegram broadcast (%s) failed",
-                            startup_notice_key,
-                            extra={"hub_id": conf.subnet_id, "status": st2, "body": body2},
-                        )
-                    else:
-                        try:
-                            set_integration_readiness(
-                                "telegram",
-                                status=ReadinessStatus.READY,
-                                summary="telegram binding and startup send validated",
-                                details={"hub_id": conf.subnet_id, "url": send_url, "status": st2},
-                            )
-                        except Exception:
-                            pass
-                except Exception:
-                    try:
-                        set_integration_readiness(
-                            "telegram",
-                            status=ReadinessStatus.DEGRADED,
-                            summary="telegram binding exists, but startup send raised an exception",
-                            details={"hub_id": conf.subnet_id, "url": send_url},
-                        )
-                    except Exception:
-                        pass
-                    logging.getLogger("adaos.router").warning(
-                        "telegram broadcast (%s) exception", startup_notice_key, exc_info=True
-                    )
                 tg_enabled = True
     except Exception:
         try:
@@ -3011,6 +3099,8 @@ async def _runtime_context(app: FastAPI):
     try:
         yield
     finally:
+        app.state.application_navigation_stop.set()
+        await _cancel_background_task(app.state.application_navigation_task)
         sidecar_diag_monitor.stop()
         app.state.sidecar_diag_monitor = None
         await asyncio.to_thread(stop_worker, maintenance_service)
@@ -4109,6 +4199,11 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.reorder_home": "applications.apply",
         "applications.update_settings": "applications.apply",
         "applications.show": "applications.read",
+        "applications.observe_federated_release": "applications.read",
+        "applications.observe_cbs": "applications.read",
+        "applications.list_cbs_requirements": "applications.read",
+        "applications.list_package_impact": "applications.read",
+        "applications.list_cbs_dependency_impact": "applications.read",
         "applications.access.show": "applications.read",
         "applications.access.users": "applications.read",
         "applications.access.reviews": "applications.read",
@@ -4468,9 +4563,20 @@ async def admin_update_reconcile(body: CoreUpdateReconcileRequest):
 
 @app.post("/api/admin/runtime/promote-active", dependencies=[Depends(require_token)])
 async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
+    promotion_lock = getattr(app.state, "runtime_promotion_lock", None)
+    if promotion_lock is None:
+        promotion_lock = asyncio.Lock()
+        app.state.runtime_promotion_lock = promotion_lock
+    async with promotion_lock:
+        return await _promote_runtime_to_active(body)
+
+
+async def _promote_runtime_to_active(body: RuntimePromoteActiveRequest):
     info = _runtime_identity_public_payload()
     current_role = str(info.get("transition_role") or "active").strip().lower() or "active"
     if current_role == "active":
+        if not runtime_shared_state_write_authorized():
+            raise HTTPException(status_code=503, detail={"ok": False, "error": "runtime_authority_promotion_pending"})
         return {
             "ok": True,
             "accepted": False,
@@ -4607,8 +4713,11 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
     os.environ["ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED"] = "1"
     from adaos.adapters.db.access_link_store import initialize_access_link_store
 
+    promotion_error = "access_link_store_authority_promotion_failed"
     try:
         await asyncio.to_thread(initialize_access_link_store)
+        promotion_error = "application_registry_authority_promotion_failed"
+        await asyncio.to_thread(_start_application_registry_projection_epoch, app)
     except Exception as exc:
         os.environ["ADAOS_RUNTIME_TRANSITION_ROLE"] = previous_transition_role
         if previous_shared_state_authority is None:
@@ -4619,10 +4728,11 @@ async def admin_runtime_promote_active(body: RuntimePromoteActiveRequest):
             status_code=503,
             detail={
                 "ok": False,
-                "error": "access_link_store_authority_promotion_failed",
+                "error": promotion_error,
                 "error_type": type(exc).__name__,
             },
         ) from exc
+    _schedule_application_navigation_preparation(app)
     await _restore_runtime_incidents()
     service_start = _schedule_promoted_runtime_service_start(body.reason)
     migration_start = asyncio.create_task(

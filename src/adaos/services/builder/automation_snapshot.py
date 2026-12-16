@@ -13,7 +13,7 @@ def snapshot_lock_path(root: Path) -> Path:
     return root.parent / ".automation-snapshot.lock"
 
 
-def read_automation_ui(root: Path, scenario_id: str, task_id: str | None) -> dict:
+def read_automation_ui(root: Path, scenario_id: str, task_id: str | None, *, runtime_presentation: bool = False) -> dict:
     with mutation_lock(snapshot_lock_path(root)):
         try:
             metadata = json.loads((root / "snapshot.json").read_text(encoding="utf-8-sig"))
@@ -25,6 +25,25 @@ def read_automation_ui(root: Path, scenario_id: str, task_id: str | None) -> dic
             if isinstance(digests, dict) and digests.get("webui.json") != hashlib.sha256(raw).hexdigest():
                 raise ValueError("Automation Preview snapshot content changed")
             content = json.loads(raw.decode("utf-8-sig"))
+            if runtime_presentation and isinstance(digests, dict):
+                dictionaries = {}
+                for locale in ("en", "ru"):
+                    relative = f"assets/i18n/{locale}.json"
+                    if relative not in digests:
+                        continue
+                    path = root / relative
+                    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size > 1024*1024:
+                        raise ValueError("Automation Preview locale snapshot is unavailable")
+                    locale_raw = path.read_bytes()
+                    if hashlib.sha256(locale_raw).hexdigest() != digests[relative]:
+                        raise ValueError("Automation Preview locale snapshot content changed")
+                    dictionary = json.loads(locale_raw.decode("utf-8-sig"))
+                    if not isinstance(dictionary, dict) or any(not isinstance(value, str) for value in dictionary.values()):
+                        raise ValueError("Automation Preview locale snapshot is invalid")
+                    dictionaries[locale] = dictionary
+                if dictionaries:
+                    from .semantic_locale_projection import apply_display_localizations
+                    apply_display_localizations(content, dictionaries)
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise ValueError("Automation Preview snapshot is unavailable; no DEV fallback is allowed") from exc
         if (not isinstance(content, dict) or not isinstance(content.get("ui"), dict)

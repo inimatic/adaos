@@ -3,15 +3,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .publication_attempts import PublicationReviewRequired, reviewed_publication, observed_recovered_adoption
+from .registry_owner_operations import (
+    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+)
 
 
 def utc_now() -> str:
@@ -103,8 +108,9 @@ class ApplicationDevelopmentCoordinator:
         "publish_stable_source": "applications.publish",
     }
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, require_addressed: bool = False) -> None:
         self.state_dir = Path(state_dir).expanduser().resolve()
+        self.require_addressed = require_addressed
         self._queue_snapshot = {}
 
     @property
@@ -140,9 +146,15 @@ class ApplicationDevelopmentCoordinator:
         # Append through the existing Core operation-event owner before effects
         # can observe this revision. The current operation remains recovery
         # authority; the bounded event is an immutable progress projection.
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from .store import ApplicationStore
+        if path != self._path(str(operation["operation_id"])):
+            raise ApplicationDevelopmentError("Application development operation identity mismatch")
+        projection = ApplicationRegistryProjection(self.state_dir).navigation
+        intent = projection.begin_owner_operation("authoring", operation)
         ApplicationStore(self.state_dir).record_development_progress(operation)
         atomic_write_json(path, dict(operation))
+        projection.finish_owner_operation(intent, "authoring", operation)
 
     def _execution_lease(self, operation_id: str):
         identity = hashlib.sha256(self._identity(operation_id, "operation_id").encode()).hexdigest()
@@ -202,14 +214,62 @@ class ApplicationDevelopmentCoordinator:
             raise ApplicationDevelopmentError("Application development operation identity mismatch")
         return operation
 
-    def list(self, application_id: str | None = None) -> list[dict[str, Any]]:
+    def _indexed(self, query: OwnerOperationQuery, *, hydrate: bool) -> list[dict[str, Any]] | None:
+        return read_owner_operations(self.state_dir, "authoring", self, query, hydrate=hydrate,
+                                     require_addressed=self.require_addressed)
+
+    def authoritative_operation_summaries(self):
+        def verify(path: Path) -> dict[str, Any]:
+            value = self._read(path)
+            if path != self._path(value["operation_id"]):
+                raise ApplicationDevelopmentError("Application development operation identity mismatch")
+            return owner_operation_summary("authoring", value)
+
+        paths = (self.root_path / "operations").glob("*.json")
+        batch_size = 16
+        batch = tuple(islice(paths, batch_size))
+        if len(batch) < batch_size:
+            yield from map(verify, batch)
+            return
+        # Preparation holds the native authoring lock. Overlap file reads
+        # within a small batch and let shutdown retire those readers first.
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="application-authoring-recovery") as readers:
+            while batch:
+                yield from readers.map(verify, batch)
+                batch = tuple(islice(paths, batch_size))
+
+    def list(self, application_id: str | None = None, *, actions: tuple[str, ...] | None = None,
+             statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        query = OwnerOperationQuery(application_ids=None if application_id is None else (application_id,),
+                                    actions=actions, statuses=statuses)
+        current = self._indexed(query, hydrate=True)
+        if current is not None:
+            return current
         parent = self.root_path / "operations"
         values = [self._read(path) for path in parent.glob("*.json")] if parent.is_dir() else []
-        if application_id is not None:
-            values = [item for item in values if item.get("application_id") == application_id]
+        values = [item for item in values if query.matches(item)]
         return sorted(values, key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
 
-    def summaries(self) -> list[dict[str, Any]]:
+    def recent_history(self, application_id: str, *, limit: int) -> tuple[list[dict[str, Any]], int]:
+        query = OwnerOperationQuery(application_ids=(application_id,), recent_limit=limit)
+        current = read_owner_operation_records(self.state_dir, "authoring", self, query, hydrate=True,
+                                                require_addressed=self.require_addressed)
+        if current is not None:
+            return current
+        values = sorted(self.list(application_id), key=lambda item: (item["updated_at"], item["operation_id"]), reverse=True)
+        return values[:limit], len(values)
+
+    def summaries(self, application_id: str | None = None, *,
+                  actions: tuple[str, ...] | None = None, statuses: tuple[str, ...] | None = None,
+                  subnet_ref: str | None = None) -> list[dict[str, Any]]:
+        query = OwnerOperationQuery(application_ids=None if application_id is None else (application_id,),
+                                    actions=actions, statuses=statuses, subnet_ref=subnet_ref)
+        current = self._indexed(query, hydrate=False)
+        if current is not None:
+            return [self._public_summary(item) for item in current]
+        return [item for item in self._legacy_summaries() if query.matches(item)]
+
+    def _legacy_summaries(self) -> list[dict[str, Any]]:
         """Read catalog facts without deserializing retained build/Trial results.
 
         These disposable projections are bound to the authority file's stat.
@@ -225,22 +285,32 @@ class ApplicationDevelopmentCoordinator:
             return [self._summary(Path(entry.path), entry.stat()) for entry in entries
                     if entry.name.endswith(".json") and entry.is_file()]
 
+    @staticmethod
+    def _public_summary(operation: Mapping[str, Any]) -> dict[str, Any]:
+        summary = {key: operation.get(key) for key in (
+            "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at",
+            "queued_for_core")}
+        summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
+        return summary
+
     def _summary(self, path: Path, observed_stat: os.stat_result | None = None) -> dict[str, Any]:
         from .read_cache import stat_bound_projection
 
         def project():
-            operation = self._read(path)
-            summary = {key: operation.get(key) for key in (
-                "operation_id", "application_id", "action", "status", "subnet_ref", "created_at", "updated_at",
-                "queued_for_core")}
-            summary["intent"] = {"source_webspace_id": (operation.get("intent") or {}).get("source_webspace_id")}
-            return summary
+            return self._public_summary(self._read(path))
 
         return stat_bound_projection(path, self.root_path / "summary-cache" / path.name, project,
                                      observed_stat=observed_stat)
 
     def queued_publications(self) -> list[dict[str, Any]]:
         """Rediscover writes from every producer, including operations retained across restart."""
+        current = self._indexed(OwnerOperationQuery(statuses=("planned", "applying"), queued=True), hydrate=False)
+        if current is not None:
+            self._queue_snapshot.clear()
+            # Worker still reopens the exact operation under its execution
+            # lease and checks queued_only before replaying its retained intent.
+            return [{"created_at": row["created_at"], "operation_id": row["operation_id"]}
+                    for row in reversed(current)]
         try:
             entries = os.scandir(self.root_path / "operations")
         except FileNotFoundError:
@@ -270,25 +340,35 @@ class ApplicationDevelopmentCoordinator:
         self._queue_snapshot = observed
         return [{"created_at": created, "operation_id": identity} for created, identity in sorted(queued)]
 
-    def publication_summaries(self, application_id: str | None = None) -> list[dict[str, Any]]:
+    def publication_summaries(self, application_id: str | None = None, *,
+                              application_ids: tuple[str, ...] | None = None,
+                              subnet_ref: str | None = None) -> list[dict[str, Any]]:
         """Exact release notes without loading unrelated retained build results."""
         from .read_cache import stat_bound_projection
+        if application_id is not None and application_ids is not None:
+            raise ValueError("choose one publication summary scope")
+        query = OwnerOperationQuery(application_ids=application_ids if application_id is None else (application_id,),
+                                    statuses=("succeeded",), actions=("publish_to_registry", "publish_stable_source"),
+                                    subnet_ref=subnet_ref)
+
+        def project(operation):
+            result = {key: operation.get(key) for key in (
+                'operation_id', 'application_id', 'action', 'status', 'subnet_ref', 'updated_at')}
+            intent = operation.get('intent') or {}
+            result['intent'] = {key: intent[key][:20_000] for key in ('release_digest', 'release_notes')
+                                if isinstance(intent.get(key), str)}
+            return result
+
+        current = self._indexed(query, hydrate=True)
+        if current is not None:
+            return [project(operation) for operation in current]
         values = []
-        for summary in self.summaries():
-            if (summary.get('status') != 'succeeded'
-                    or summary.get('action') not in {'publish_to_registry', 'publish_stable_source'}
-                    or application_id is not None and summary.get('application_id') != application_id):
+        for summary in self._legacy_summaries():
+            if not query.matches(summary):
                 continue
             path = self._path(summary['operation_id'])
-            def project():
-                operation = self._read(path)
-                result = {key: operation.get(key) for key in (
-                    'operation_id', 'application_id', 'action', 'status', 'subnet_ref', 'updated_at')}
-                intent = operation.get('intent') or {}
-                result['intent'] = {key: intent[key][:20_000] for key in ('release_digest', 'release_notes')
-                                    if isinstance(intent.get(key), str)}
-                return result
-            values.append(stat_bound_projection(path, self.root_path / 'publication-summary-cache' / path.name, project))
+            values.append(stat_bound_projection(path, self.root_path / 'publication-summary-cache' / path.name,
+                                                lambda: project(self._read(path))))
         return values
 
     def source_trial_summaries(self, scopes: set[tuple[str, str]], *, subnet_id: str):
@@ -297,10 +377,18 @@ class ApplicationDevelopmentCoordinator:
         from .source_trial_review import completed_checkpoint
 
         applications = {app for app, _ in scopes}
-        for summary in self.summaries():
-            if (summary["action"] != "create_trial" or summary["status"] != "succeeded"
-                    or summary["subnet_ref"] != "subnet:" + subnet_id
-                    or summary["application_id"] not in applications):
+        query = OwnerOperationQuery(application_ids=tuple(sorted(applications)), actions=("create_trial",),
+                                    statuses=("succeeded",), subnet_ref="subnet:" + subnet_id)
+        current = self._indexed(query, hydrate=True)
+        if current is not None:
+            for operation in current:
+                facts = completed_checkpoint(operation)
+                if (facts and facts["subnet_id"] == subnet_id
+                        and (facts["application_id"], facts["activation_target"]["webspace_id"]) in scopes):
+                    yield facts
+            return
+        for summary in self._legacy_summaries():
+            if not query.matches(summary):
                 continue
             path = self._path(summary["operation_id"])
             # Both explicit Project checkpoints and frozen Automation bases
@@ -348,6 +436,26 @@ class ApplicationDevelopmentCoordinator:
             raise ApplicationDevelopmentError("expected_revision must be a non-negative integer")
         key = self._identity(idempotency_key, "idempotency_key")
         bounded_intent = dict(intent)
+        if action_id == "promote_stable" and bounded_intent.get("candidate_id"):
+            # Capture the actual owner cut once at this admitted authoring
+            # boundary. A transport replay retains the original intent
+            # (including a pre-header journal), never a newly observed cut.
+            retained = self.find_idempotency(key)
+            generated = {"expected_channel", "expected_selections"}
+            if retained is not None:
+                previous = dict(retained.get("intent") or {})
+                if (bounded_intent == previous
+                        or bounded_intent == {k: v for k, v in previous.items() if k not in generated}):
+                    bounded_intent = previous
+            else:
+                from .store import ApplicationStore
+                cut = ApplicationStore(self.state_dir).read_application_runtime_channel(application)
+                observed = {"expected_channel": cut.review_payload(),
+                            "expected_selections": [item.to_dict() for item in sorted(
+                                cut.placements, key=lambda item: item.webspace_id)]}
+                if any(k in bounded_intent and bounded_intent[k] != v for k, v in observed.items()):
+                    raise ApplicationDevelopmentError("Reviewed Application channel changed")
+                bounded_intent.update(observed)
         intent_digest = canonical_payload_digest(bounded_intent)
         identity = hashlib.sha256(
             f"{action_id}\x1f{application}\x1f{key}\x1f{intent_digest}".encode("utf-8")
@@ -413,9 +521,8 @@ class ApplicationDevelopmentCoordinator:
                     self.state_dir, application, str(bounded_intent["candidate_id"]))
             if queue:
                 target_key = QUEUED_PUBLICATION_TARGETS[action_id]
-                for prior in self.list(application):
-                    if (prior["action"] == action_id and prior.get("status") in {"planned", "applying"}
-                            and prior["intent"].get(target_key) == bounded_intent[target_key]):
+                for prior in self.list(application, actions=(action_id,), statuses=("planned", "applying")):
+                    if prior["intent"].get(target_key) == bounded_intent[target_key]:
                         if all(prior.get(field) == operation.get(field) for field in (
                                 "actor_ref", "subnet_ref", "capability", "intent_digest", "expected_revision")):
                             atomic_write_json(index_path, {"schema": "adaos.application.development_idempotency.v1",
@@ -609,7 +716,7 @@ class ApplicationDevelopmentCoordinator:
             if operation.get("test_recheck_pending"):
                 newer = any(row["application_id"] == operation["application_id"] and row["action"] == operation["action"]
                             and row["operation_id"] != operation_id and row["created_at"] >= operation["created_at"]
-                            for row in self.summaries())
+                            for row in self.summaries(operation["application_id"], actions=(operation["action"],)))
                 operation.pop("test_recheck_pending")
                 if newer:
                     operation.update(status="failed", recovery_reason="PublicationSuperseded", result={

@@ -229,6 +229,43 @@ def test_skill_manager_registry_initialization_runs_off_event_loop(monkeypatch) 
         tool_bridge_module._TOOL_CALL_IDEMPOTENCY_CACHE.clear()
 
 
+def test_skill_manager_reuses_the_registry_for_its_current_runtime_sql(monkeypatch) -> None:
+    from dataclasses import replace
+    from adaos.services.agent_context import AgentContext
+
+    openings = []
+
+    def open_registry(sql):
+        openings.append(sql)
+        return SimpleNamespace(sql=sql)
+
+    monkeypatch.setattr(tool_bridge_module, "SqliteSkillRegistry", open_registry)
+    monkeypatch.setattr(tool_bridge_module, "SkillManager", lambda **kwargs: SimpleNamespace(registry=kwargs["registry"]))
+    primary_sql, trial_sql, next_sql = object(), object(), object()
+    primary = AgentContext(settings=None, paths=None, bus=None, proc=None, caps=None, devices=None, kv=None,
+                           sql=primary_sql, secrets=None, net=None, updates=None, git=None, fs=None, sandbox=None)
+    primary._skills_repo = object()
+
+    async def open_managers():
+        first = await tool_bridge_module._skill_manager_for_context(primary)
+        repeated = await tool_bridge_module._skill_manager_for_context(primary)
+        assert repeated.registry is first.registry
+
+        trial = replace(primary, sql=trial_sql)
+        trial._skills_repo = object()
+        isolated = await tool_bridge_module._skill_manager_for_context(trial)
+        assert isolated.registry.sql is trial_sql
+        assert (await tool_bridge_module._skill_manager_for_context(primary)).registry is first.registry
+
+        primary.sql = next_sql
+        moved = await tool_bridge_module._skill_manager_for_context(primary)
+        assert moved.registry.sql is next_sql
+        assert (await tool_bridge_module._skill_manager_for_context(trial)).registry is isolated.registry
+
+    asyncio.run(open_managers())
+    assert openings == [primary_sql, trial_sql, next_sql]
+
+
 @pytest.mark.parametrize("side_effects", ["none", "local_write"])
 def test_long_tool_keeps_owner_loop_responsive_and_fences_only_obsolete_reads(monkeypatch, side_effects) -> None:
     import time
@@ -445,6 +482,49 @@ def test_binary_attachment_body_rejects_oversized_header_and_chunked_stream(monk
         assert error.value.status_code == 413
 
 
+def test_large_attachment_is_staged_only_for_an_admitted_development_tool(tmp_path, monkeypatch) -> None:
+    from hashlib import sha256
+    from adaos.services.storage import upload_context
+
+    content = b"local recording"
+    request = _BinaryRequest(content)
+    request.headers["content-length"] = str(len(content))
+    request.state.adaos_owner_node_credential = True
+    stage = tmp_path / "attachment_ingress"
+
+    async def manager(_ctx):
+        return object()
+
+    monkeypatch.setattr(upload_context, "MAX_TOOL_ATTACHMENT_BYTES", 8)
+    monkeypatch.setattr(tool_bridge_module, "_skill_manager_for_context", manager)
+    monkeypatch.setattr(tool_bridge_module, "_development_attachment_stage", lambda *_args: stage)
+    monkeypatch.setattr(tool_bridge_module, "_webspace_uses_dev_runtime", lambda payload: payload["webspace_id"] == "desktop-dev")
+    monkeypatch.setattr(tool_bridge_module.shutil, "disk_usage", lambda _stage: SimpleNamespace(free=10 * 1024**3))
+
+    async def receive(webspace):
+        async with tool_bridge_module._admit_tool_attachment(
+            request, _fake_ctx(), "meeting_skill", "upload_media", webspace, "recording.mp4", "attachment",
+        ) as admitted:
+            assert isinstance(admitted.content, upload_context.StagedToolUpload)
+            assert admitted.content.path.read_bytes() == content
+            assert admitted.digest == f"sha256:{sha256(content).hexdigest()}"
+            return admitted.content.path
+
+    with pytest.raises(HTTPException) as unavailable:
+        asyncio.run(receive("desktop"))
+    assert unavailable.value.status_code == 413
+    path = asyncio.run(receive("desktop-dev"))
+    assert not path.exists()
+
+    request = _BinaryRequest(content)
+    request.headers["content-length"] = str(len(content) + 1)
+    request.state.adaos_owner_node_credential = True
+    with pytest.raises(HTTPException) as incomplete:
+        asyncio.run(receive("desktop-dev"))
+    assert incomplete.value.status_code == 400
+    assert list(stage.iterdir()) == []
+
+
 def test_binary_attachment_upload_rejects_a_forged_tool_receipt(monkeypatch) -> None:
     async def execute(*_args, **_kwargs):
         return {"ok": True, "result": {"owner_ref": "skill:other", "size_bytes": 1}}
@@ -632,7 +712,7 @@ def test_trial_admission_uses_exact_candidate_not_same_version(tmp_path, monkeyp
         "stage": "trial", "object_id": "example", "revision": "0.1.0", "candidate_id": "candidate-1",
     })
     def lookup(self, **kwargs):
-        assert kwargs == {"scenario_id": "example", "revision": "candidate-1"}
+        assert kwargs == {"scenario_id": "example", "candidate_id": "candidate-1"}
         return None
     monkeypatch.setattr(TrialActivationStore, "find_for_target", lookup)
     with pytest.raises(HTTPException) as error:
@@ -1103,6 +1183,12 @@ def test_call_tool_allows_trusted_reads_but_rejects_mutations_while_draining(mon
 
 
 def test_call_tool_replays_idempotent_result_without_reexecuting(monkeypatch) -> None:
+    from adaos.services.policy import invocation as invocation_policy
+
+    messages = []
+    monkeypatch.setattr(invocation_policy, "_COMPATIBILITY_COUNTS", {})
+    monkeypatch.setattr(invocation_policy._compatibility_log, "log",
+                        lambda _level, message, *args: messages.append(message % args))
     calls: list[str] = []
     invocation_contexts: list[dict[str, object] | None] = []
 
@@ -1156,6 +1242,16 @@ def test_call_tool_replays_idempotent_result_without_reexecuting(monkeypatch) ->
             "webspace_id": "desktop",
         }
     ]
+    legacy = invocation_policy.tool_compatibility_snapshot()
+    assert legacy["scope"] == "runtime_process"
+    assert legacy["counts"] == [
+        {"route": "ambient", "stage": "dispatch_ready", "effect": "may_mutate", "count": 1},
+        {"route": "ambient", "stage": "entered", "effect": "unknown", "count": 2},
+        {"route": "ambient", "stage": "local_result", "effect": "may_mutate", "count": 1},
+        {"route": "ambient", "stage": "transport_replay", "effect": "unknown", "count": 1},
+    ]
+    assert len(messages) == 5
+    assert all(value not in repr((legacy, messages)) for value in ("idem-1", "req-1", "note-1", "save_note"))
 
 
 def test_call_tool_rejects_reused_idempotency_key_with_different_payload(monkeypatch) -> None:

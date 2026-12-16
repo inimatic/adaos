@@ -617,6 +617,49 @@ def test_chat_acceptance_check_can_recur_on_a_different_feature_or_lane():
     assert BuilderWorkflowService._additional_plan_requirements({"issues": [{**original, "status": "deferred"}]}, [original]) == [original]
 
 
+@pytest.mark.parametrize(("review_status", "revision", "introduction"), [
+    ("no_revision", None, "Создай первый интерактивный прототип"),
+    ("scaffold_only", "001", "Создай первый интерактивный прототип"),
+    ("accepted", "004", "Доработай существующий прототип"),
+])
+def test_reviewed_prototype_plan_uses_the_actual_starting_point(monkeypatch, review_status, revision, introduction):
+    from adaos.sdk.builder import prototype, workflow
+    from adaos.sdk.developer import prompt_context
+    from adaos.services.builder import dialogue_decisions
+
+    monkeypatch.setattr(workflow, "get_state", lambda *_: {"change": {"change_id": "new"}})
+    monkeypatch.setattr(workflow, "get_interaction_frame", lambda *a, **k: {
+        "context": {"change_ref": "change:new", "prototype_revision": revision},
+        "status": {"prototype_review": review_status},
+    })
+    initialized = []
+
+    def initialize(project_ref, change_ref, actor):
+        initialized.append((project_ref, change_ref, actor))
+        return "001"
+
+    monkeypatch.setattr(dialogue_decisions, "_initialize_prototype_canvas", initialize)
+    monkeypatch.setattr(prompt_context, "get", lambda *_: {"llm_profile": {"model": "model"}})
+
+    def submit(statement, **kwargs):
+        assert statement.startswith(introduction)
+        assert "- Показывается выбранный день" in statement
+        assert "Синхронизация календаря" not in statement
+        assert kwargs["expected_ui_revision"] == (revision or "001")
+        return {"sdk": {"decision_outcome": {"status": "dispatched", "attempt_id": "job:test"}}}
+
+    monkeypatch.setattr(prototype, "submit_request", submit)
+    review = {"items": [
+        {"title": "Календарь", "lane": "prototype", "acceptance_criteria": ["Показывается выбранный день"]},
+        {"title": "Синхронизация календаря", "lane": "automation", "acceptance_criteria": ["Обновляются события"]},
+    ]}
+    choice = {"project_ref": "scenario:recipes", "user_ref": "user:owner", "command": "plan_prototype_change",
+              "locale": "ru", "webspace_id": "desktop", "conversation_id": "chat:one",
+              "thread_id": "prompt-project:scenario:recipes", "response_id": "response:one", "source_message_id": "message:one"}
+    assert dialogue_decisions._start_discussion_change(choice, None, "new", review)["status"] == "dispatched"
+    assert initialized == ([] if revision else [("scenario:recipes", "change:new", "user:owner")])
+
+
 def test_trial_return_preserves_the_authors_observation_and_exact_candidate(workflow_project, monkeypatch):
     from adaos.sdk.builder import lifecycle
     from adaos.services.applications import local_release_transition

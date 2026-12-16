@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from adaos.domain.application import Application, ApplicationInstallation, ApplicationRelease
+from adaos.domain.application import Application, ApplicationInstallation, ApplicationRelease, SelectedRuntimeEdition
 from adaos.domain.artifact_release import ArtifactSourceRef, ProjectRelease, ProjectCompositionLock, ProjectMemberLock, WorkspaceLock, WorkspaceSlot
 from adaos.services.applications.data_lifecycle import declared_databases
 from adaos.services.applications.local_release_transition import (
@@ -20,6 +20,7 @@ from adaos.services.applications.local_release_transition import (
     reconcile_rejected_local_trial,
 )
 from adaos.services.applications.service import ApplicationService
+from adaos.services.applications.runtime_channel import RuntimeChannelSnapshot
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
 from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
@@ -256,14 +257,14 @@ def test_unmanaged_project_source_is_not_an_installed_migration_base(
         def list_installations(self):
             return []
 
-        def list_runtime_selections(self):
-            return []
+        def read_application_runtime_channel(self, application_id):
+            return RuntimeChannelSnapshot.from_legacy(application_id, ())
 
     monkeypatch.setattr(local_release_transition, "ApplicationStore", lambda _state: Store())
     monkeypatch.setattr(
         local_release_transition,
         "ApplicationRuntimeChannel",
-        lambda *_args: SimpleNamespace(read=lambda: {"source": "legacy"}),
+        lambda *_args: SimpleNamespace(read_snapshot=lambda: RuntimeChannelSnapshot.from_legacy("sample", ())),
     )
 
     lifecycle = bind_local_data_lifecycle(owner, runtime, release)
@@ -291,13 +292,14 @@ def test_rejecting_superseded_trial_does_not_replace_newer_runtime_selection(
     )
     old_candidate = "candidate-old"
     old_digest = "sha256:" + "a" * 64
-    newer_selection = SimpleNamespace(
+    newer_selection = SelectedRuntimeEdition(
+        application_id="sample", source="local_trial", revision=2,
         runtime_root_ref="trial:candidate-new",
         release_digest="sha256:" + "b" * 64,
     )
 
     class Store:
-        def list_runtime_selections(self):
+        def list_selected_runtime_editions(self):
             return (newer_selection,)
 
     class Activations:
@@ -430,14 +432,14 @@ def test_removed_installation_tombstone_overrides_historical_workspace_slot(
         def list_installations(self):
             return []
 
-        def list_runtime_selections(self):
-            return []
+        def read_application_runtime_channel(self, application_id):
+            return RuntimeChannelSnapshot.from_legacy(application_id, ())
 
     monkeypatch.setattr(local_release_transition, "ApplicationStore", lambda _state: Store())
     monkeypatch.setattr(
         local_release_transition,
         "ApplicationRuntimeChannel",
-        lambda *_args: SimpleNamespace(read=lambda: {"source": "legacy"}),
+        lambda *_args: SimpleNamespace(read_snapshot=lambda: RuntimeChannelSnapshot.from_legacy("sample", ())),
     )
 
     lifecycle = bind_local_data_lifecycle(owner, runtime, release)
@@ -1174,8 +1176,22 @@ def test_rejected_archived_completed_beta_restores_predecessor_selection(setup):
 
 def test_sdk_aborts_exact_trial_rejected_before_data_transition(setup, monkeypatch):
     from adaos.sdk.builder import applications
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
     owner, service, old, new, activations, _lock = setup
+    store = service.store
+    application = store.get_application("sample")
+    other = store.save_application(
+        replace(application, application_id="another", legacy_project_id="another", slug="another"),
+        expected_revision=0,
+    )
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    monkeypatch.setattr(owner, "application_registry_profile_required", True, raising=False)
+    monkeypatch.setattr(ApplicationStore, "list_applications",
+                        lambda self: pytest.fail("exact recovery scanned all Application definitions"))
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
+                        lambda self: pytest.fail("exact recovery scanned all runtime channels"))
     monkeypatch.setattr(applications, "_ctx", lambda: owner)
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
     monkeypatch.setattr(
@@ -1184,11 +1200,22 @@ def test_sdk_aborts_exact_trial_rejected_before_data_transition(setup, monkeypat
         lambda _application_id: {"ok": True, "webspaces": {}},
     )
 
-    result = applications.abort_local_trial_preparation(
-        "candidate-sample",
-        release_digest=new.release_digest,
-        actor_ref="user:owner",
-    )
+    def abort():
+        return applications.abort_local_trial_preparation(
+            "candidate-sample", release_digest=new.release_digest, actor_ref="user:owner",
+        )
+
+    pending = navigation.begin_definition(application.application_id, application)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        abort()
+    assert activations.load("candidate-sample")["status"] == "active"
+    navigation.finish_definition(pending, application)
+
+    other_pending = navigation.begin_definition(other.application_id, other)
+    try:
+        result = abort()
+    finally:
+        navigation.finish_definition(other_pending, other)
 
     assert result["status"] == "aborted_before_data_transition"
     assert activations.load("candidate-sample")["status"] == "failed"

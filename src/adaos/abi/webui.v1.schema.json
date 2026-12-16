@@ -161,6 +161,12 @@
             "key": { "type": "string", "minLength": 1 },
             "fallback": { "type": "string" },
             "params": { "type": "object", "additionalProperties": true },
+            "dataParams": {
+              "type": "object", "maxProperties": 8,
+              "propertyNames": { "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,31}$" },
+              "additionalProperties": { "$ref": "#/$defs/i18nDataParameter" },
+              "description": "Named presentation-only parameters from literal fixture values or already observed local state/record fields. No read or command is created."
+            },
             "translations": {
               "type": "object",
               "minProperties": 1,
@@ -169,6 +175,68 @@
             }
           }
         }
+      ]
+    },
+    "i18nDataValue": {
+      "anyOf": [
+        { "type": ["string", "number", "boolean"] },
+        { "type": "object", "additionalProperties": false, "required": ["translations"],
+          "properties": { "translations": { "type": "object", "minProperties": 1,
+            "propertyNames": { "type": "string", "minLength": 2 },
+            "additionalProperties": { "type": "string", "minLength": 1 } } } }
+      ]
+    },
+    "choiceValueLabelTexts": {
+      "type": "object",
+      "maxProperties": 128,
+      "description": "Exact localized captions keyed by canonical stored choice token. These are display-only text specs, independent of record values, queries and operations.",
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["translations"],
+        "properties": {
+          "key": {"type": "string", "minLength": 1},
+          "fallback": {"type": "string"},
+          "translations": {"type": "object", "minProperties": 1,
+            "additionalProperties": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "tableDisplayInputs": {
+      "type": "object", "additionalProperties": true,
+      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"}, "columns": {"if": {"type": "array"}, "then": {"items": {
+        "if": {"type": "object"}, "then": {"properties": {"valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}}}
+      }}}}
+    },
+    "timedTextRows": {
+      "type": "object", "additionalProperties": false,
+      "required": ["timeKey", "textKey"],
+      "properties": {
+        "timeKey": {"$ref": "#/$defs/fieldPath"}, "textKey": {"$ref": "#/$defs/fieldPath"},
+        "speakerKey": {"$ref": "#/$defs/fieldPath"}, "badgeKey": {"$ref": "#/$defs/fieldPath"},
+        "startKey": {"$ref": "#/$defs/fieldPath"}, "endKey": {"$ref": "#/$defs/fieldPath"},
+        "positionStateKey": {"$ref": "#/$defs/fieldPath"},
+        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"}
+      },
+      "dependentRequired": { "positionStateKey": ["startKey", "endKey"] }
+    },
+    "intervalTimelineInputs": {
+      "type": "object", "additionalProperties": false,
+      "required": ["positionStateKey"],
+      "properties": {
+        "positionStateKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedLaneStateKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedRangeStateKey": {"$ref": "#/$defs/fieldPath"},
+        "anchorLaneStateKey": {"$ref": "#/$defs/fieldPath"},
+        "showRanges": {"type": "boolean"}
+      }
+    },
+    "i18nDataParameter": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["source", "value"],
+          "properties": { "source": { "const": "literal" }, "value": { "$ref": "#/$defs/i18nDataValue" } } },
+        { "type": "object", "additionalProperties": false, "required": ["source", "path", "fallback"],
+          "properties": { "source": { "enum": ["state", "record"] },
+            "path": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*){0,7}$", "maxLength": 128 },
+            "fallback": { "$ref": "#/$defs/i18nDataValue" } } }
       ]
     },
     "nluDescriptor": {
@@ -655,10 +723,12 @@
         "ui.projectConversation",
         "item.conversationContext",
         "visual.sitePreview",
+        "visual.workspacePreview",
         "visual.image",
         "visual.imageCompare",
         "visual.metricTile",
         "visual.metricChart",
+        "visual.intervalTimeline",
         "visual.geoMap",
         "visual.municipalMap",
         "visual.multiMetricArc",
@@ -933,6 +1003,14 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "visual.workspacePreview" } } },
+          "then": {
+            "properties": {
+              "inputs": { "$ref": "#/$defs/workspacePreviewInputs" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "type": { "const": "visual.sitePreview" } } },
           "then": {
             "properties": {
@@ -947,6 +1025,10 @@
               "inputs": { "$ref": "#/$defs/formInputs" }
             }
           }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ui.table" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/tableDisplayInputs" } } }
         },
         {
           "if": { "properties": { "type": { "const": "ui.list" } } },
@@ -1049,15 +1131,19 @@
           }
         },
         {"if": {"properties": {"type": {"const": "visual.imageCompare"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/imageCompareInputs"}}}},
+        {"if": {"properties": {"type": {"const": "visual.intervalTimeline"}}}, "then": {"required": ["dataSource", "inputs"], "properties": {"inputs": {"$ref": "#/$defs/intervalTimelineInputs"}}}},
         {"if": {"properties": {"type": {"const": "layout.group"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/groupInputs"}}}},
         {"if": {"properties": {"type": {"const": "feedback.taskProgress"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/taskProgressInputs"}}}},
-        {"if": {"not": {"properties": {"type": {"const": "layout.group"}}}}, "then": {"not": {"required": ["children"]}}}
+        {"if": {"required": ["inputs"], "properties": {"type": {"const": "ui.chat"}, "inputs": {"required": ["draftOnly"]}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/chatInputs"}}}},
+        {"if": {"properties": {"type": {"const": "visual.workspacePreview"}}}, "then": {"properties": {"children": {"items": {"required": ["slot"], "properties": {"slot": {"const": "header"}}}}}}},
+        {"if": {"not": {"properties": {"type": {"enum": ["layout.group", "visual.workspacePreview"]}}}}, "then": {"not": {"required": ["children"]}}}
       ]
     },
 
     "queryToolbarInputs": {
       "type": "object", "additionalProperties": false, "required": ["controls"],
       "properties": {
+        "cursorStateKey": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
         "controls": {
           "type": "array", "minItems": 1, "maxItems": 12,
           "items": {
@@ -1308,6 +1394,7 @@
           "items": { "$ref": "#/$defs/layoutRegion" }
         },
         "interaction": { "$ref": "#/$defs/layoutInteraction" },
+        "compactPeers": { "$ref": "#/$defs/layoutCompactPeers" },
         "variants": {
           "type": "array",
           "minItems": 1,
@@ -1343,12 +1430,27 @@
         "maxContentWidthPx": { "type": "integer", "minimum": 480, "maximum": 2400 },
         "scroll": { "enum": ["page", "regions"] },
         "regions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/layoutRegion" } },
-        "interaction": { "$ref": "#/$defs/layoutInteraction" }
+        "interaction": { "$ref": "#/$defs/layoutInteraction" },
+        "compactPeers": { "$ref": "#/$defs/layoutCompactPeers" }
       },
       "oneOf": [
         { "required": ["when"], "not": { "required": ["default"] } },
         { "properties": { "default": { "const": true } }, "required": ["default"], "not": { "required": ["when"] } }
       ]
+    },
+    "layoutCompactPeers": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "regionIds", "defaultRegionId"],
+      "description": "A bounded exclusive compact peer group in a workbench. All members remain available side by side on wide surfaces; switching peers changes presentation only.",
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "regionIds": {
+          "type": "array", "minItems": 2, "maxItems": 8, "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "defaultRegionId": { "type": "string", "minLength": 1 }
+      }
     },
     "layoutRegion": {
       "type": "object",
@@ -1368,6 +1470,15 @@
         "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
         "scroll": { "enum": ["page", "region", "none"] },
         "size": { "$ref": "#/$defs/layoutRegionSize" },
+        "placement": {
+          "type": "object", "additionalProperties": false,
+          "required": ["band", "order"],
+          "properties": {
+            "band": { "enum": ["top", "body", "bottom"] },
+            "order": { "type": "integer", "minimum": 0, "maximum": 100 }
+          },
+          "description": "Optional presentation placement, independent of semantic region role. Omission preserves the legacy role-based placement and order."
+        },
         "presentation": { "$ref": "#/$defs/layoutRegionPresentation" }
       }
     },
@@ -1380,8 +1491,10 @@
         "maxPx": { "type": "integer", "minimum": 160, "maximum": 2400 },
         "grow": { "type": "number", "minimum": 0, "maximum": 8 },
         "resizable": { "type": "boolean" },
-        "remember": { "type": "boolean", "description": "Remember presentation width per subnet, surface scope, page, layout variant and region. Never restores actions or business state." }
-      }
+        "remember": { "type": "boolean", "description": "Remember presentation width per subnet, surface scope, page, layout variant and region. Never restores actions or business state." },
+        "preferenceMode": { "const": "scoped", "description": "Opt in to explicit authenticated personal geometry preferences and optional feedback; retain legacy local remember behavior when omitted." }
+      },
+      "allOf": [{ "if": { "required": ["preferenceMode"] }, "then": { "required": ["minPx", "preferredPx", "maxPx", "resizable", "remember"], "properties": { "resizable": { "const": true }, "remember": { "const": true } } } }]
     },
     "layoutRegionPresentation": {
       "type": "object",
@@ -1453,6 +1566,14 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "visual.workspacePreview" } } },
+          "then": {
+            "properties": {
+              "inputs": { "$ref": "#/$defs/workspacePreviewInputs" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "type": { "const": "visual.sitePreview" } } },
           "then": {
             "properties": {
@@ -1467,6 +1588,10 @@
               "inputs": { "$ref": "#/$defs/formInputs" }
             }
           }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ui.table" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/tableDisplayInputs" } } }
         },
         {
           "if": { "properties": { "type": { "const": "ui.list" } } },
@@ -1531,7 +1656,8 @@
         {"if": {"properties": {"type": {"const": "visual.imageCompare"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/imageCompareInputs"}}}},
         {"if": {"properties": {"type": {"const": "layout.group"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/groupInputs"}}}},
         {"if": {"properties": {"type": {"const": "feedback.taskProgress"}}}, "then": {"properties": {"inputs": {"$ref": "#/$defs/taskProgressInputs"}}}},
-        {"if": {"not": {"properties": {"type": {"const": "layout.group"}}}}, "then": {"not": {"required": ["children"]}}}
+        {"if": {"properties": {"type": {"const": "visual.workspacePreview"}}}, "then": {"properties": {"children": {"items": {"required": ["slot"], "properties": {"slot": {"const": "header"}}}}}}},
+        {"if": {"not": {"properties": {"type": {"enum": ["layout.group", "visual.workspacePreview"]}}}}, "then": {"not": {"required": ["children"]}}}
       ]
     },
 
@@ -1613,11 +1739,19 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "surface": { "enum": ["plain", "outlined", "card", "emphasized", "document"] },
+        "headingSize": { "enum": ["compact", "section", "page"] },
+        "descriptionPlacement": { "enum": ["body", "header"], "description": "Place short supporting copy under its heading in a shared header." },
+        "description": { "type": "string", "maxLength": 1200 },
+        "description_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+        "advice": { "type": "string", "maxLength": 1200, "description": "Supplemental help, separate from essential description. The renderer may disclose it locally at constrained width." },
+        "advice_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "layout": {
           "enum": [
             "row",
             "stack",
             "grid",
+            "split",
             "section",
             "disclosure"
           ]
@@ -1652,7 +1786,7 @@
         },
         "headingLevel": {
           "type": "integer",
-          "minimum": 2,
+          "minimum": 1,
           "maximum": 6
         },
         "layoutGroup": {
@@ -1660,10 +1794,47 @@
         }
       }
     },
+    "workspacePreviewInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minHeight": { "type": "integer", "minimum": 280, "maximum": 960, "description": "Legacy fixed inline viewport height." },
+        "viewportSize": { "$ref": "#/$defs/workspaceViewportSize" },
+        "viewportReviewStateKey": {
+          "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$",
+          "not": { "enum": ["constructor", "prototype"] },
+          "description": "Opt in to the Core-supported manual review widths for the exact live Preview. This page state key records observed dimensions independently of any lifecycle decision."
+        }
+      },
+      "oneOf": [
+        { "type": "object", "properties": { "minHeight": {}, "viewportReviewStateKey": {} }, "additionalProperties": false },
+        { "type": "object", "required": ["viewportSize"], "properties": { "viewportSize": {}, "viewportReviewStateKey": {} }, "additionalProperties": false }
+      ]
+    },
+    "workspaceViewportSize": {
+      "type": "object", "additionalProperties": false,
+      "required": ["minPx", "preferredPx", "maxPx"],
+      "properties": {
+        "minPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "preferredPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "maxPx": { "type": "integer", "minimum": 280, "maximum": 960 },
+        "remember": { "type": "boolean", "description": "Remember a compatible vertical presentation preference, not the embedded application's state." },
+        "preferenceMode": { "const": "scoped" }
+      },
+      "allOf": [{ "if": { "required": ["preferenceMode"] }, "then": { "required": ["remember"], "properties": { "remember": { "const": true } } } }]
+    },
     "taskProgressInputs": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "observationOnly": {
+          "const": true,
+          "description": "Show owner observations without cancel or next-action controls, including renderer fallback."
+        },
+        "observedTaskId": {
+          "type": "string", "minLength": 1, "maxLength": 300,
+          "description": "Observe only this exact task identity from the source; missing or ambiguous never selects another row."
+        },
         "collection": {
           "type": "boolean",
           "description": "Render the task entries from a subscribed activity feed."
@@ -1795,6 +1966,10 @@
           "description": "Queue interactive surface reads ahead of pending background reads while preserving the bounded single read lane."
         },
         "value": {},
+        "literal": {
+          "const": true,
+          "description": "Static value is inert literal data; do not resolve state/event/data expressions inside it."
+        },
         "resource": {
           "$ref": "#/$defs/id",
           "description": "Resource id from top-level resources when kind='resource'."
@@ -1862,6 +2037,10 @@
         {
           "if": { "properties": { "kind": { "const": "static" } } },
           "then": { "required": ["value"] }
+        },
+        {
+          "if": { "required": ["literal"] },
+          "then": { "properties": { "kind": { "const": "static" } } }
         },
         {
           "if": { "properties": { "kind": { "const": "resource" } } },
@@ -2047,11 +2226,25 @@
     "listInputs": {
       "type": "object",
       "additionalProperties": true,
-      "description": "Inputs for ui.list in rows, grouped rows, or responsive card mode.",
+      "description": "Inputs for ui.list in rows, grouped rows, responsive card mode, ordered activity steps, or a non-interactive decision summary.",
+      "allOf": [
+        {"if": {"required": ["variant"], "properties": {"variant": {"const": "steps"}}}, "then": {"$ref": "#/$defs/stepsListInputs"}},
+        {"if": {"required": ["variant"], "properties": {"variant": {"const": "summary"}}}, "then": {"$ref": "#/$defs/summaryListInputs"}}
+      ],
       "properties": {
         "actionsPresentation": {"enum": ["inline", "autoOverflow"]},
-        "variant": { "type": "string", "enum": ["list", "cards"] },
+        "cursorStateKey": { "type": "string", "minLength": 1 },
+        "cursorPageSizeStateKey": { "type": "string", "minLength": 1 },
+        "variant": { "type": "string", "enum": ["list", "cards", "steps", "summary"] },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
+        "selectedStateKey": {
+          "type": "string", "minLength": 1,
+          "description": "Scoped page-state path holding the inspected record identity (or identities). Selection is changed only by a declared action, not by the marker."
+        },
+        "currentKey": { "$ref": "#/$defs/fieldPath" },
+        "completedKey": { "$ref": "#/$defs/fieldPath", "description": "Explicit completion fact, independent of the current and selected marks; never inferred from position." },
+        "statusKey": { "$ref": "#/$defs/fieldPath", "description": "Inert human-readable state for the steps presentation." },
+        "disabledKey": { "$ref": "#/$defs/fieldPath" },
         "titleKey": { "$ref": "#/$defs/fieldPath" },
         "subtitleKey": { "$ref": "#/$defs/fieldPath" },
         "accentKey": { "$ref": "#/$defs/fieldPath" },
@@ -2310,6 +2503,35 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "valueLabelI18n": {
+                "type": "object",
+                "maxProperties": 128,
+                "description": "Exact localized captions keyed by canonical stored choice token. These are display-only text specs, independent of record values, queries and operations.",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "translations"
+                  ],
+                  "properties": {
+                    "key": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "fallback": {
+                      "type": "string"
+                    },
+                    "translations": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -2426,6 +2648,7 @@
               "presentation": { "enum": ["text", "badge", "tags", "date", "number", "person"] },
               "hideWhenEmpty": { "type": "boolean" },
               "valueLabels": {"type": "object", "additionalProperties": {"type": "string"}},
+              "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"},
               "valueI18nPrefix": {"type": "string"},
               "optionsDataSource": {"allOf": [{"$ref": "#/$defs/dataSource"}, {"properties": {"kind": {"enum": ["resourceQuery", "skill", "mcp"]}}}]},
               "optionValuePath": {"$ref": "#/$defs/fieldPath"},
@@ -2453,6 +2676,55 @@
       }
     },
 
+    "stepsListInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ordered activity inspection. Explicit current, completion, eligibility and status facts; a local inspection cursor. No row mutations, grouping, or implicit advancement.",
+      "required": ["variant", "itemIdKey", "titleKey", "currentKey", "completedKey", "disabledKey", "statusKey", "selectedStateKey"],
+      "properties": {
+        "variant": {"const": "steps"},
+        "itemIdKey": {"$ref": "#/$defs/fieldPath"},
+        "titleKey": {"$ref": "#/$defs/fieldPath"},
+        "subtitleKey": {"$ref": "#/$defs/fieldPath"},
+        "currentKey": {"$ref": "#/$defs/fieldPath"},
+        "completedKey": {"$ref": "#/$defs/fieldPath"},
+        "disabledKey": {"$ref": "#/$defs/fieldPath"},
+        "statusKey": {"$ref": "#/$defs/fieldPath"},
+        "selectedStateKey": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,127}$"},
+        "defaultCurrent": {"type": "boolean", "description": "If the inspection cursor is null, display the explicitly observed current step as inspected. Never writes the cursor or owner state."},
+        "collectionKey": {"$ref": "#/$defs/fieldPath"},
+        "hideTitle": {"type": "boolean"},
+        "emptyText": {"type": "string"},
+        "loadingText": {"type": "string"},
+        "errorText": {"type": "string"},
+        "staleText": {"type": "string"},
+        "refreshMs": {"type": "integer", "minimum": 0}
+      }
+    },
+    "summaryListInputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Readable ordered evidence/plan/criteria summary. Stable observations only, with optional numbering and inert status label. No selection, row commands, filtering, editing, grouping or pagination.",
+      "required": ["variant", "itemIdKey", "titleKey"],
+      "properties": {
+        "variant": {"const": "summary"},
+        "itemIdKey": {"$ref": "#/$defs/fieldPath"},
+        "titleKey": {"$ref": "#/$defs/fieldPath"},
+        "subtitleKey": {"$ref": "#/$defs/fieldPath"},
+        "badgeKey": {"$ref": "#/$defs/fieldPath"},
+        "numbered": {"type": "boolean"},
+        "collectionKey": {"$ref": "#/$defs/fieldPath"},
+        "hideTitle": {"type": "boolean"},
+        "emptyText": {"type": "string"},
+        "emptyText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "loadingText": {"type": "string"},
+        "loadingText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "errorText": {"type": "string"},
+        "errorText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+        "staleText": {"type": "string"},
+        "staleText_i18n": {"$ref": "#/$defs/i18nTextSpec"}
+      }
+    },
     "actionButton": {
       "type": "object",
       "additionalProperties": false,
@@ -2482,8 +2754,12 @@
         "showLabel": {"type": "boolean", "description": "For an icon-bearing command, false hides its label on the toolbar while keeping tooltip and accessible name."},
         "kind": {
           "type": "string",
-          "enum": ["primary", "secondary", "danger"],
-          "description": "Semantic button intent. Use danger for destructive or irreversible commands; presentation remains theme-controlled."
+          "enum": ["primary", "secondary", "warning", "danger"],
+          "description": "Semantic appearance only: warning for attention or recovery, danger for destructive or irreversible commands. Owner guards and confirmation remain independent."
+        },
+        "primaryWhen": {
+          "type": "string", "minLength": 1, "maxLength": 1024,
+          "description": "For a primary command only, a page-state condition retaining primary emphasis. Otherwise it is secondary. This never alters visibility, permission, confirmation or the action."
         },
         "fill": {
           "type": "string",
@@ -2567,6 +2843,8 @@
         "whenEquals": {}
       },
       "allOf": [
+        { "if": { "required": ["primaryWhen"] },
+          "then": { "required": ["kind"], "properties": { "kind": { "const": "primary" } } } },
         {
           "if": { "required": ["rememberSelection"], "properties": { "rememberSelection": { "const": true } } },
           "then": {
@@ -2600,6 +2878,7 @@
       "additionalProperties": true,
       "properties": {
         "compactIconOnly": {"type": "boolean"},
+        "labelPolicy": {"enum": ["compact", "complete"], "description": "For autoOverflow, preserve full visible decision labels, wrapping if needed; optional controls may still move to More. Compact retains the prior toolbar behavior."},
         "singleLine": {"type": "boolean", "description": "Keep an adaptiveToolbar on one fixed-height row; truncate its first command label."},
         "buttons": { "$ref": "#/$defs/actionButtonList" },
         "fixedButtons": {
@@ -2634,7 +2913,9 @@
         "statusActivityValues": {
           "type": "array", "items": { "type": "string", "minLength": 1 }, "maxItems": 24
         }
-      }
+      },
+      "allOf": [{"if": {"required": ["labelPolicy"], "properties": {"labelPolicy": {"const": "complete"}}},
+                 "then": {"required": ["variant"], "properties": {"variant": {"const": "autoOverflow"}, "compactIconOnly": {"const": false}}}}]
     },
 
     "breadcrumbInputs": {
@@ -2712,7 +2993,8 @@
       "properties": {
         "version": { "const": 1 },
         "owner": { "type": "string", "minLength": 1 },
-        "label": { "type": "string" },
+        "label": { "type": "string", "description": "Stable conversation scope label. It also serves as the default display label." },
+        "displayLabel": { "type": "string", "description": "Optional human-facing context label; does not change conversation or draft identity." },
         "agent": {
           "type": "object", "additionalProperties": false, "required": ["mode"],
           "properties": {
@@ -2774,6 +3056,7 @@
             "valuePath": { "type": "string", "minLength": 1 },
             "optionsPath": { "type": "string", "minLength": 1 },
             "label": { "type": "string" },
+            "visibleIf": { "type": "string", "minLength": 1, "description": "Presentation-only page-state condition for the model picker. The canonical model, read projection, and model.change action remain owner-controlled." },
             "profilePath": { "type": "string", "minLength": 1, "description": "Owner read-model path to {model,effort_mode,effort,tools,account_binding}; capabilities remain model-specific. model.change receives profile, expected_revision and capability_revision." },
             "revisionPath": { "type": "string", "minLength": 1 }
           },
@@ -2792,6 +3075,7 @@
       "description": "Inputs for ui.chat. Multiline composers use Shift+Enter for a newline and Enter or Ctrl/Cmd+Enter for submit by default.",
       "properties": {
         "conversation": { "$ref": "#/$defs/conversationSurface" },
+        "draftOnly": { "const": true, "description": "Retain a scoped unsent draft without admitting send or a message effect." },
         "multiline": { "type": "boolean", "default": false },
         "composerRows": { "type": "integer", "minimum": 1, "maximum": 12, "default": 4 },
         "composerAutoGrow": { "type": "boolean", "default": true },
@@ -2813,9 +3097,24 @@
       "type": "object",
       "additionalProperties": true,
       "properties": {
+        "statusStrip": { "const": true, "description": "Compact wrapping presentation of the same authorized Details fields, including owner state bindings; grants no selector, command or read authority." },
+        "fieldStack": { "const": true, "description": "Read-only labelled values in a vertically stacked, readable presentation. These are not editable form controls or independent data sources." },
+        "readStatePresentation": {"enum": ["always", "attention"], "description": "When showReadState is enabled, attention omits the quiet ready read control but retains busy, stale, unavailable and error observations and their exact retry."},
+        "actionsAfterField": { "$ref": "#/$defs/fieldPath", "description": "Place the exact record's decision controls after this observed field in a reading view. When its value is unobserved the controls follow the visible fields." },
+        "supportingFields": { "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/fieldPath" }, "description": "Fields of the same reading view that can be unfolded after its main content and decisions." },
         "selectedStateKey": { "type": "string", "minLength": 1 },
+        "selectionMatch": { "const": "exact", "description": "Resolve only the explicit scoped selection, never another row or the first keyed record." },
+        "itemIdKey": { "$ref": "#/$defs/fieldPath" },
         "stateKey": { "type": "string", "minLength": 1 },
-        "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+        "fields": { "type": "array", "items": { "type": "object", "additionalProperties": true,
+          "properties": {"unobservedText": {"type": "string"}, "unobservedText_i18n": {"$ref": "#/$defs/i18nTextSpec"},
+            "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}} } },
+        "mediaTimelineKey": { "$ref": "#/$defs/fieldPath", "description": "Optional path to the selected audio record's adaos.ui.audio_timeline.v1 value. Requires mediaKey. Shows a waveform, timed marks, absolute seek and local transport controls." },
+        "mediaSeekStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input with an absolute timestamp in milliseconds, or null. Seeks within the loaded audio timeline locally." },
+        "mediaFocusStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input range {start_ms,end_ms} on the audio timeline. Highlights the selected interval and uses it for repeat." },
+        "mediaPositionStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state output for the current position in milliseconds, emitted at 200 ms intervals. Keep this key out of the media read parameters." },
+        "mediaTransportActions": { "type": "boolean", "description": "Place declared details commands alongside the audio transport controls." },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },
         "imageAltKey": { "$ref": "#/$defs/fieldPath" },
@@ -2824,7 +3123,17 @@
           "type": "string",
           "pattern": "^[0-9]+(?:\\.[0-9]+)?\\s*\\/\\s*[0-9]+(?:\\.[0-9]+)?$"
         }
-      }
+      },
+      "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
+        { "if": { "required": ["mediaTimelineKey"] }, "then": { "required": ["mediaKey"], "properties": { "mediaKey": { "$ref": "#/$defs/fieldPath" } } } },
+        { "if": { "anyOf": [{ "required": ["mediaSeekStateKey"] }, { "required": ["mediaFocusStateKey"] }, { "required": ["mediaPositionStateKey"] }, { "required": ["mediaTransportActions"] }] }, "then": { "required": ["mediaTimelineKey"] } },
+        {"not": {"required": ["statusStrip", "fieldStack"]}},
+        {"if": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}},
+         "then": {"not": {"anyOf": [{"required": ["statusStrip"]}, {"required": ["fieldStack"]}]}}},
+        {"if": {"required": ["supportingFields"]},
+         "then": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}}},
+        {"if": {"required": ["actionsAfterField"]},
+         "then": {"required": ["presentation", "selectionMatch"], "properties": {"presentation": {"const": "reading"}}}}]
     },
 
     "toggleInputs": {
@@ -3013,6 +3322,25 @@
       "type": "object",
       "additionalProperties": true,
       "required": ["id", "type"],
+      "if": {
+        "properties": {
+          "type": { "enum": ["fileUpload", "file_upload", "file"] },
+          "fileStorage": { "const": "skill" },
+          "file_storage": { "const": "skill" }
+        },
+        "allOf": [
+          { "anyOf": [{ "required": ["fileStorage"] }, { "required": ["file_storage"] }] },
+          { "anyOf": [{ "required": ["uploadTarget"] }, { "required": ["upload_target"] }] },
+          { "anyOf": [{ "required": ["readTarget"] }, { "required": ["read_target"] }] }
+        ]
+      },
+      "then": {
+        "description": "A qualified skill upload can declare the streamed Development limit. Core enforces the active placement and tool byte limit.",
+        "properties": { "maxBytes": { "maximum": 3000000000 }, "max_bytes": { "maximum": 3000000000 } }
+      },
+      "else": {
+        "properties": { "maxBytes": { "maximum": 67108864 }, "max_bytes": { "maximum": 67108864 } }
+      },
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "type": { "$ref": "#/$defs/formInputType" },
@@ -3023,6 +3351,8 @@
         "helpText": { "type": "string" },
         "hint": { "type": "string" },
         "placeholder": { "type": "string" },
+        "fillFromState": { "type": "object", "additionalProperties": false, "required": ["key", "label"],
+          "properties": { "key": { "$ref": "#/$defs/fieldPath" }, "label": { "type": "string", "minLength": 1 } } },
         "content": { "type": "string" },
         "text": { "type": "string" },
         "body": { "type": "string" },
@@ -3108,8 +3438,8 @@
         "multiple": { "type": "boolean" },
         "maxFiles": { "type": "integer", "minimum": 1 },
         "max_files": { "type": "integer", "minimum": 1 },
-        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
-        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
+        "maxBytes": { "type": "integer", "minimum": 1 },
+        "max_bytes": { "type": "integer", "minimum": 1 },
         "fileStorage": {
           "type": "string",
           "enum": ["prototype", "skill"],
@@ -3780,6 +4110,10 @@
           "description": "Allow this action to run when the target or client transport is offline. Remote actions are blocked by default; local UI actions are unaffected."
         },
         "feedback": { "$ref": "#/$defs/actionFeedback" },
+        "recordAvailabilityKey": {
+          "$ref": "#/$defs/fieldPath",
+          "description": "On an exact item.details projection, show this action only when the observed record has true at this path. This affordance does not grant resource operation authority."
+        },
         "enabledIf": {
           "type": "string",
           "minLength": 1,

@@ -111,6 +111,13 @@ def test_pure_helpers_and_execution_ports_are_not_delegated():
         assert getattr(function, "__adaos_authoring_operation__", False)
 
 
+def test_prototype_review_keeps_read_and_confirm_effects_distinct():
+    from adaos.sdk.builder import workflow
+
+    assert workflow.get_prototype_review_plan.__adaos_authoring_effect__ == "observe"
+    assert workflow.confirm_prototype_review.__adaos_authoring_effect__ == "mutate"
+
+
 def test_real_source_read_uses_platform_dev_but_restores_private_trial_state(tmp_path, monkeypatch):
     from adaos.sdk.developer import projects
     owner, trial = _contexts(tmp_path)
@@ -196,6 +203,9 @@ def test_trial_candidate_observation_never_resolves_mutable_dev(tmp_path, monkey
                         lambda: pytest.fail("Trial observation must not fall back"))
     with use_ctx(trial):
         result = prototype.candidate_status("personal-session", webspace_id="host")
+        with pytest.raises(ValueError, match="cannot be observed through mutable DEV"):
+            prototype.candidate_status("personal-session", webspace_id="host",
+                                       execution_adapter="legacy_dev_skill.v1")
     assert result["status"] == "complete"
     assert result["sdk"]["execution_adapter"] == "workspace_skill.v1"
 

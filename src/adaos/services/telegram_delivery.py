@@ -6,6 +6,7 @@ import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -52,16 +53,21 @@ def _sql() -> Any:
     return sql
 
 
+@lru_cache(maxsize=2)
+def _abi(filename: str) -> dict[str, Any]:
+    # Immutable packaged contract, not a cache of device/route authorization.
+    path = Path(__file__).resolve().parents[1] / "abi" / filename
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def _validator() -> Draft202012Validator:
-    path = Path(__file__).resolve().parents[1] / "abi" / "telegram.outbound_attempt.v1.schema.json"
-    return Draft202012Validator(json.loads(path.read_text(encoding="utf-8")))
+    return Draft202012Validator(_abi("telegram.outbound_attempt.v1.schema.json"))
 
 
 def validate_receipt(value: Mapping[str, Any]) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[1] / "abi" / "telegram.delivery_receipt.v1.schema.json"
     record = copy.deepcopy(dict(value))
     errors = sorted(
-        Draft202012Validator(json.loads(path.read_text(encoding="utf-8"))).iter_errors(record),
+        Draft202012Validator(_abi("telegram.delivery_receipt.v1.schema.json")).iter_errors(record),
         key=lambda item: list(item.path),
     )
     if errors:
@@ -88,14 +94,33 @@ def _load(value: str) -> dict[str, Any]:
     return parsed
 
 
+def _schema_current(con) -> bool:
+    # The table and its named owner index already are the database-local
+    # prepared schema witness. No extra registry or process TTL is needed.
+    # Retain the prior WAL preparation obligation on an unprepared database.
+    return bool(
+        con.execute("""SELECT COUNT(*) FROM sqlite_master WHERE
+            (type='table' AND name='telegram_outbound_attempts')
+            OR (type='index' AND name='idx_telegram_outbound_attempts_status'
+                AND tbl_name='telegram_outbound_attempts')""").fetchone()[0] == 2
+        and str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+    )
+
+
 def ensure_schema() -> None:
-    with _sql().connect() as con:
+    sql = _sql()
+    with sql.connect(read_only=True) as con:
+        if _schema_current(con):
+            return
+    with sql.connect() as con:
         try:
             con.execute("PRAGMA journal_mode=WAL")
         except sqlite3.OperationalError:
             pass
-        for statement in _SCHEMA:
-            con.execute(statement)
+        con.execute("BEGIN IMMEDIATE")
+        if not _schema_current(con):
+            for statement in _SCHEMA:
+                con.execute(statement)
         con.commit()
 
 
@@ -112,7 +137,6 @@ def claim_outbound(
     durable_attempt_id: str | None = None,
     now: str | None = None,
 ) -> dict[str, Any]:
-    ensure_schema()
     immutable = {
         "operation_key": str(operation_key or "").strip(),
         "hub_id": str(hub_id or "").strip(),
@@ -141,7 +165,27 @@ def claim_outbound(
             "completed_at": None,
         }
     )
-    with _sql().connect() as con:
+    sql = _sql()
+    def current_attempt(row):
+        current = _validate(_load(row[0]))
+        if current["payload_digest"] != payload_digest:
+            raise TelegramDeliveryError("Telegram operation key idempotency conflict")
+        return current
+
+    # Existing operations are addressed observations of the durable owner.
+    # Do not acquire a writer just to return the same immutable claim/receipt.
+    # A missing row is not an insertion authorization: recheck under the
+    # native unique-key transaction before creating any new attempt.
+    with sql.connect(read_only=True) as con:
+        prepared = _schema_current(con)
+        if prepared:
+            row = con.execute("SELECT payload_json FROM telegram_outbound_attempts WHERE operation_key=?",
+                              (record["operation_key"],)).fetchone()
+            if row:
+                return current_attempt(row)
+    if not prepared:
+        ensure_schema()
+    with sql.connect() as con:
         con.row_factory = sqlite3.Row
         con.execute("BEGIN IMMEDIATE")
         row = con.execute(
@@ -149,11 +193,8 @@ def claim_outbound(
             (record["operation_key"],),
         ).fetchone()
         if row:
-            current = _validate(_load(row["payload_json"]))
             con.rollback()
-            if current["payload_digest"] != payload_digest:
-                raise TelegramDeliveryError("Telegram operation key idempotency conflict")
-            return current
+            return current_attempt(row)
         con.execute(
             """
             INSERT INTO telegram_outbound_attempts(
@@ -171,12 +212,16 @@ def claim_outbound(
 
 
 def get_attempt(attempt_id: str) -> dict[str, Any] | None:
-    ensure_schema()
-    with _sql().connect() as con:
-        row = con.execute(
-            "SELECT payload_json FROM telegram_outbound_attempts WHERE attempt_id=?",
-            (str(attempt_id or "").strip(),),
-        ).fetchone()
+    sql = _sql()
+    query = "SELECT payload_json FROM telegram_outbound_attempts WHERE attempt_id=?"
+    args = (str(attempt_id or "").strip(),)
+    with sql.connect(read_only=True) as con:
+        prepared = _schema_current(con)
+        row = con.execute(query, args).fetchone() if prepared else None
+    if not prepared:
+        ensure_schema()
+        with sql.connect(read_only=True) as con:
+            row = con.execute(query, args).fetchone()
     return _validate(_load(row[0])) if row else None
 
 

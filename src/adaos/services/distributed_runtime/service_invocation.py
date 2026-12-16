@@ -9,6 +9,7 @@ import httpx
 
 from adaos.domain.distributed_runtime import ServiceInstance
 from adaos.services.operational_errors import normalized_error_code
+from adaos.services.subnet.rpc_errors import MemberRpcNotSent, RemoteMemberRpcError
 
 from .operations import (
     RetryableTopologyPhaseError,
@@ -173,6 +174,13 @@ class MemberLinkServiceInvocationTransport:
     rpc_call: Callable[..., Any]
     source_node_id: str
 
+    def observe_executor(self, request) -> dict[str, Any]:
+        from .executor_observation import observe_member_executor
+
+        if request.issuer_node_id != self.source_node_id:
+            raise TopologyExecutionError("executor_observation_scope_mismatch")
+        return observe_member_executor(self.rpc_call, request)
+
     def invoke(
         self,
         *,
@@ -204,23 +212,31 @@ class MemberLinkServiceInvocationTransport:
             )
         except TimeoutError as exc:
             raise UncertainTopologyPhaseError("remote_service_ack_timeout") from exc
-        except ConnectionError as exc:
+        except MemberRpcNotSent as exc:
             raise RetryableTopologyPhaseError("remote_service_member_link_unavailable") from exc
+        except ConnectionError as exc:
+            raise UncertainTopologyPhaseError("remote_service_member_link_outcome_unknown") from exc
+        except RemoteMemberRpcError as exc:
+            if exc.code == "member_rpc_busy" and not exc.remote_type:
+                # The member scheduler emits this plain reply before dispatch.
+                raise RetryableTopologyPhaseError(exc.code) from exc
+            if exc.remote_type == "uncertaintopologyphaseerror":
+                raise UncertainTopologyPhaseError(exc.code) from exc
+            if exc.code in {"member_not_connected", "member_rpc_busy", "link_closed", "link_replaced"}:
+                raise UncertainTopologyPhaseError("remote_service_member_link_outcome_unknown") from exc
+            raise TopologyExecutionError(exc.code) from exc
         except RuntimeError as exc:
-            reason = str(exc)
-            for code in (
-                "member_not_connected",
-                "member_rpc_busy",
-                "link_replaced",
-            ):
-                if code in reason:
-                    raise RetryableTopologyPhaseError(code) from exc
             raise TopologyExecutionError(
-                normalized_error_code(reason, fallback="remote_service_failed")
+                normalized_error_code(exc, fallback="remote_service_failed")
             ) from exc
         if not isinstance(body, Mapping) or body.get("schema") != SERVICE_INVOCATION_RESULT_SCHEMA:
-            raise TopologyExecutionError("remote_service_response_schema_invalid")
-        return _bounded_json(body.get("result"), reason="service_invocation_result")
+            raise UncertainTopologyPhaseError("remote_service_response_schema_invalid")
+        if body.get("request_id") != request_id or "result" not in body:
+            raise UncertainTopologyPhaseError("remote_service_response_identity_unconfirmed")
+        try:
+            return _bounded_json(body["result"], reason="service_invocation_result")
+        except TopologyExecutionError as exc:
+            raise UncertainTopologyPhaseError(str(exc)) from exc
 
 
 def execute_service_invocation_request(
@@ -273,17 +289,42 @@ _receiver_node_id = ""
 _receiver_executor: Callable[
     [ServiceInstance, str, Mapping[str, Any], float], Any
 ] | None = None
+_receiver_observer: Callable[[Any, str], Mapping[str, Any]] | None = None
 
 
 def register_service_invocation_receiver(
     executor: Callable[[ServiceInstance, str, Mapping[str, Any], float], Any] | None,
     *,
     node_id: str = "",
+    observer: Callable[[Any, str], Mapping[str, Any]] | None = None,
 ) -> None:
-    global _receiver_executor, _receiver_node_id
+    global _receiver_executor, _receiver_node_id, _receiver_observer
     with _receiver_lock:
         _receiver_executor = executor
         _receiver_node_id = str(node_id or "").strip()
+        _receiver_observer = observer
+
+
+def observe_registered_service_executor(payload: Mapping[str, Any], *,
+                                        authenticated_issuer_node_id: str) -> dict[str, Any]:
+    from .executor_observation import (
+        ExecutorObservationRequest, unavailable_executor, validate_executor_observation,
+    )
+
+    request = ExecutorObservationRequest.from_mapping(payload)
+    with _receiver_lock:
+        observer, node_id = _receiver_observer, _receiver_node_id
+    if request.issuer_node_id != authenticated_issuer_node_id or not authenticated_issuer_node_id:
+        raise TopologyExecutionError("executor_observation_scope_mismatch")
+    if node_id and request.target_node_id != node_id:
+        raise TopologyExecutionError("executor_observation_scope_mismatch")
+    if observer is None or not node_id:
+        return unavailable_executor(request, "executor_observer_not_configured")
+    result = observer(request, authenticated_issuer_node_id)
+    with _receiver_lock:
+        if observer is not _receiver_observer or node_id != _receiver_node_id:
+            return unavailable_executor(request, "executor_observation_changed")
+    return validate_executor_observation(request, result)
 
 
 def execute_registered_service_invocation(payload: Mapping[str, Any]) -> dict[str, Any]:

@@ -5,7 +5,8 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
 
 from jsonschema import Draft202012Validator
 
@@ -15,10 +16,15 @@ from adaos.services.context_control import ContextAccessDenied, ContextConflict,
 from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.id_gen import new_id
-from adaos.services.runtime_paths import current_state_dir
-from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict
-from adaos.services.resources.operation_receipts import OperationIntentConflict, operation_intent
-from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
+from adaos.services.log_redaction import redact_log_value
+from adaos.services.runtime_paths import current_authority_state_dir, current_state_dir
+from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
+from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
+from adaos.services.resources.prototype import (
+    COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceConflict, PrototypeResourceService,
+)
+from adaos.services.resources.read_authority import ResourceReadAuthority, invocation_resource_authority
+from adaos.services.resources.schema import packaged_schema, resource_validation_detail
 from adaos.services.resources.storage import ResourceStorage
 
 
@@ -51,6 +57,50 @@ def _mapping(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _invoked_local_resource_authority(resource_type: str) -> ResourceReadAuthority | None:
+    """Bring direct skill Workbench calls under the accepted Application policy."""
+    if not resource_type.startswith("skill."):
+        return None
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is None:
+        return None
+    skill_name = envelope.binding.component_ref.removeprefix("skill:")
+    if not resource_type.startswith(f"skill.{skill_name}."):
+        raise ResourceAccessDenied("resource_owner_scope_mismatch")
+    try:
+        return invocation_resource_authority(skill_name)
+    except PermissionError as exc:
+        raise ResourceAccessDenied(str(exc)) from exc
+
+
+def _trace_observation(trace: Mapping[str, Any]) -> dict[str, Any]:
+    result = dict(trace)
+    request = trace.get("request")
+    if not isinstance(request, Mapping):
+        return result
+
+    # Traces describe the admitted target and request shape. The provider
+    # owns record values, search text and continuation or recovery inputs.
+    summary = {key: request[key] for key in (
+        "schema", "resource_type", "operation_id", "record_id", "actor", "subject", "limit", "expected_revision",
+    ) if key in request}
+    for field, projected in (("filters", "filter_fields"), ("relation_filters", "relation_filter_fields"),
+                             ("payload", "payload_fields"), ("search_fields", "search_fields")):
+        names = request.get(field, request.get(projected))
+        if isinstance(names, (Mapping, list)):
+            summary[projected] = sorted({name for name in names if isinstance(name, str) and 0 < len(name) <= 128})[:32]
+    for field in ("search", "cursor", "context", "delegation", "idempotency_key"):
+        flag = field + "_present"
+        if field in request or flag in request:
+            summary[flag] = bool(request.get(field) or request.get(flag) is True)
+    if _mapping(request.get("filters")).get("search"):
+        summary["search_present"] = True
+    result["request"] = redact_log_value(summary)
+    return result
+
+
 def _sequence_of_mappings(value: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
     if not value:
         return []
@@ -65,28 +115,55 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     result = _clone(definition)
     query = result.get("query")
     if isinstance(query, dict):
-        # No provider in this service dispatches pagination or query includes.
         query["cursor"] = False
-        query["include"] = []
         provider = _text(_mapping(result.get("authority")).get("provider"))
+        prototype_policy = _mapping(_mapping(result.get("metadata")).get("prototype_policy"))
+        query["include"] = (
+            [COMMAND_AVAILABILITY_INCLUDE]
+            if provider == "prototype" and prototype_policy.get("commands")
+            else []
+        )
         # Only these adapters forward explicit sort requests today.
         if provider not in {"local_crud", "prototype"}:
             query["sort"] = []
     return result
 
 
-def _schema(name: str) -> dict[str, Any]:
-    path = Path(__file__).resolve().parents[2] / "abi" / f"{name}.schema.json"
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
 def _validate(schema_name: str, payload: Mapping[str, Any]) -> None:
     errors = sorted(
-        Draft202012Validator(_schema(schema_name)).iter_errors(payload),
+        Draft202012Validator(packaged_schema(f"{schema_name}.schema.json")).iter_errors(payload),
         key=lambda item: list(item.path),
     )
     if errors:
-        raise ValueError(f"invalid {schema_name}: {errors[0].message}")
+        raise ValueError(f"invalid {schema_name}{resource_validation_detail(errors[0])}")
+
+
+def _operation_request(operation: Mapping[str, Any], authority: ResourceReadAuthority | None) -> dict[str, Any]:
+    """Bind one canonical intent before either execution or passive observation."""
+    request = {
+        "schema": RESOURCE_OPERATION_SCHEMA,
+        "payload": {},
+        "actor": {"id": "system", "role": "owner"},
+        "subject": {},
+        "evidence_refs": [],
+        "context": {},
+        **dict(operation),
+    }
+    if not isinstance(request.get("payload"), Mapping):
+        request["payload"] = {}
+    if not isinstance(request.get("actor"), Mapping):
+        request["actor"] = {"id": "system", "role": "owner"}
+    for name in ("subject", "delegation", "context"):
+        if not isinstance(request.get(name), Mapping):
+            request[name] = {}
+    if not isinstance(request.get("evidence_refs"), list):
+        request["evidence_refs"] = []
+    if authority is not None:
+        request.update(authority.operation_identity())
+        if authority.profile != "verified_node_owner" and request["delegation"]:
+            raise ResourceAccessDenied("resource_delegation_profile_unavailable")
+    _validate("resource.operation.v1", request)
+    return request
 
 
 def _digest(value: Mapping[str, Any]) -> str:
@@ -704,6 +781,15 @@ def _context_resource_definitions() -> list[dict[str, Any]]:
     ]
 
 
+# Immutable code declarations. Consumers receive detached effective views;
+# mutable skill/prototype owner data is never stored in this table.
+_BUILTIN_DEFINITIONS = MappingProxyType({item["resource_type"]: item for item in (
+    _dev_ticket_definition(), _development_feedback_definition(),
+    _demo_metric_definition(), _demo_metric_note_definition(), _demo_metric_event_definition(),
+    *_context_resource_definitions(),
+)})
+
+
 @dataclass(slots=True)
 class ResourceWorkbenchService:
     state_dir: Path | None = None
@@ -737,12 +823,7 @@ class ResourceWorkbenchService:
 
     def definitions(self) -> list[dict[str, Any]]:
         definitions = [
-            _dev_ticket_definition(),
-            _development_feedback_definition(),
-            _demo_metric_definition(),
-            _demo_metric_note_definition(),
-            _demo_metric_event_definition(),
-            *_context_resource_definitions(),
+            *_BUILTIN_DEFINITIONS.values(),
             *self._locals().definitions(),
             *self._prototypes().definitions(),
         ]
@@ -751,17 +832,61 @@ class ResourceWorkbenchService:
             key=lambda item: item["resource_type"],
         )
 
-    def definition(self, resource_type: str) -> dict[str, Any] | None:
+    def definition(self, resource_type: str, *, read_authority: ResourceReadAuthority | None = None) -> dict[str, Any] | None:
         token = _text(resource_type)
+        read_authority = read_authority or _invoked_local_resource_authority(token)
+        local_observation = None
         if token.startswith("prototype."):
             definition = self._prototypes().definition(token)
-            return _effective_query_definition(definition) if definition else None
-        for definition in self.definitions():
-            if definition["resource_type"] == token:
-                return _clone(definition)
-        return None
+        elif token.startswith("skill."):
+            try:
+                local_observation = self._locals().observe_query(token)
+                definition = local_observation.definition if local_observation else None
+            except LocalResourceConflict as exc:
+                raise ResourceConflict(str(exc)) from exc
+        else:
+            definition = _BUILTIN_DEFINITIONS.get(token)
+        self._require_exact_local_declaration(token, local_observation, read_authority)
+        if not definition:
+            return None
+        effective = _effective_query_definition(definition)
+        if read_authority is not None:
+            decision = self.resource_read_decision(effective, {}, read_authority=read_authority)
+            if not decision["allowed"]:
+                raise ResourceAccessDenied(decision["reason"])
+            if local_observation is not None:
+                try:
+                    self._locals().require_query_current(local_observation)
+                except LocalResourceConflict as exc:
+                    raise ResourceConflict(str(exc)) from exc
+        return effective
 
-    def query(self, query: Mapping[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _require_exact_local_declaration(
+        resource_type: str, observation: LocalResourceReadObservation | None,
+        authority: ResourceReadAuthority | None,
+    ) -> str | None:
+        """Use the actual accepted package's prepared interface, not a new grant."""
+        binding = authority.declaration_binding if authority is not None else None
+        if binding is None:
+            return None
+        witness = binding.declaration(resource_type)
+        if witness is None:
+            raise ResourceAccessDenied("resource_declaration_not_bound")
+        if (
+            observation is None
+            or observation.resource_type != resource_type
+            or observation.state.get("resource_type") != resource_type
+            or observation.state.get("owner_ref") != binding.component_ref
+            or observation.state.get("declaration_digest") != witness.declaration_digest
+            or observation.state.get("definition_digest") != witness.definition_digest
+            or _digest(observation.definition) != witness.definition_digest
+        ):
+            raise ResourceConflict("resource_owner_declaration_changed")
+        return witness.declaration_digest
+
+    def query(self, query: Mapping[str, Any], *, read_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        read_authority = read_authority or _invoked_local_resource_authority(_text(query.get("resource_type")))
         request = {
             "schema": RESOURCE_QUERY_SCHEMA,
             "filters": {},
@@ -779,9 +904,20 @@ class ResourceWorkbenchService:
             request["actor"] = {"id": "system", "role": "owner"}
         if not isinstance(request.get("subject"), Mapping):
             request["subject"] = {}
+        if read_authority is not None:
+            request.update(read_authority.request_identity())
         _validate("resource.query.v1", request)
         resource_type = _text(request.get("resource_type"))
-        definition = self.definition(resource_type)
+        local_observation = None
+        if resource_type.startswith("skill."):
+            try:
+                local_observation = self._locals().observe_query(resource_type)
+            except LocalResourceConflict as exc:
+                raise ResourceConflict(str(exc)) from exc
+            definition = _effective_query_definition(local_observation.definition) if local_observation else None
+        else:
+            definition = self.definition(resource_type)
+        self._require_exact_local_declaration(resource_type, local_observation, read_authority)
         if not definition:
             raise ValueError(f"unknown resource_type: {resource_type}")
         filters = _mapping(request.get("filters"))
@@ -792,7 +928,8 @@ class ResourceWorkbenchService:
             unsupported_fields.append("cursor")
         if request.get("relation_filters"):
             unsupported_fields.append("relation_filters")
-        if request.get("include"):
+        includes = set(request.get("include") or ())
+        if includes - set(_mapping(definition.get("query")).get("include") or ()):
             unsupported_fields.append("include")
         if request.get("relevance_context"):
             unsupported_fields.append("relevance_context")
@@ -829,6 +966,13 @@ class ResourceWorkbenchService:
             "request": request,
             "started_at": started_at,
         }
+        access = self.resource_read_decision(definition, request, read_authority=read_authority)
+        trace_base["access_decision"] = access
+        if not access["allowed"]:
+            self._append_trace({**trace_base, "status": "permission_denied",
+                "readiness": {"state": "permission_denied", "reason": access["reason"]},
+                "result": {"error": access["reason"]}, "completed_at": _now()})
+            raise ResourceAccessDenied(access["reason"])
         if unsupported or unsupported_fields:
             readiness = {"state": "unsupported_query"}
             result: dict[str, Any] = {}
@@ -866,8 +1010,23 @@ class ResourceWorkbenchService:
                     sort=request.get("sort"),
                     limit=request.get("limit"),
                     search_fields=request.get("search_fields"),
+                    **({"include_command_availability": True} if COMMAND_AVAILABILITY_INCLUDE in includes else {}),
+                    **({"local_observation": local_observation} if local_observation is not None else {}),
                 )
             )
+            if request.get("limit") == 0 and local_observation is not None:
+                self._locals().require_query_current(local_observation)
+            if read_authority is not None and read_authority.profile == "verified_skill_scope":
+                # The caller grant can change while the provider is reading.
+                # Reuse the current caller policy (or the exact accepted
+                # invocation/lifecycle ceiling), then recheck the actual
+                # local owner cut before returning any records.
+                access = self.resource_read_decision(definition, request, read_authority=read_authority, recheck=True)
+                trace_base["access_decision"] = access
+                if not access["allowed"]:
+                    raise ResourceAccessDenied(access["reason"])
+                if local_observation is not None:
+                    self._locals().require_query_current(local_observation)
             trace = {
                 **trace_base,
                 "status": "completed",
@@ -875,7 +1034,7 @@ class ResourceWorkbenchService:
                 "result": {"count": len(items)},
                 "completed_at": _now(),
             }
-            self._append_trace(trace)
+            trace = self._append_trace(trace)
             return {
                 "ok": True,
                 "resource_type": resource_type,
@@ -886,6 +1045,17 @@ class ResourceWorkbenchService:
                 "unsupported_filters": [],
                 "trace": trace,
             }
+        except ResourceAccessDenied as exc:
+            self._append_trace({**trace_base, "status": "permission_denied",
+                "readiness": {"state": "permission_denied", "reason": str(exc)},
+                "result": {"error": str(exc)}, "completed_at": _now()})
+            raise
+        except LocalResourceConflict as exc:
+            self._append_trace({
+                **trace_base, "status": "conflict", "readiness": {"state": "conflict", "reason": str(exc)},
+                "result": {"error": str(exc)}, "completed_at": _now(),
+            })
+            raise ResourceConflict(str(exc)) from exc
         except Exception as exc:
             trace = {
                 **trace_base,
@@ -897,38 +1067,36 @@ class ResourceWorkbenchService:
             self._append_trace(trace)
             raise
 
-    def operate(self, operation: Mapping[str, Any], *, recovery_key: str | None = None) -> dict[str, Any]:
-        request = {
-            "schema": RESOURCE_OPERATION_SCHEMA,
-            "payload": {},
-            "actor": {"id": "system", "role": "owner"},
-            "subject": {},
-            "evidence_refs": [],
-            "context": {},
-            **dict(operation),
-        }
-        if not isinstance(request.get("payload"), Mapping):
-            request["payload"] = {}
-        if not isinstance(request.get("actor"), Mapping):
-            request["actor"] = {"id": "system", "role": "owner"}
-        if not isinstance(request.get("subject"), Mapping):
-            request["subject"] = {}
-        if not isinstance(request.get("delegation"), Mapping):
-            request["delegation"] = {}
-        if not isinstance(request.get("context"), Mapping):
-            request["context"] = {}
-        if not isinstance(request.get("evidence_refs"), list):
-            request["evidence_refs"] = []
-        _validate("resource.operation.v1", request)
+    def operate(self, operation: Mapping[str, Any], *, recovery_key: str | None = None,
+                operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        inherited_authority = operation_authority is None
+        operation_authority = operation_authority or _invoked_local_resource_authority(_text(operation.get("resource_type")))
+        request = _operation_request(operation, operation_authority)
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
-        definition = self.definition(resource_type)
+        owner_definition_digest = None
+        expected_declaration_digest = None
+        if operation_authority is not None and resource_type.startswith("skill."):
+            try:
+                observed_owner = self._locals().observe_query(resource_type)
+            except LocalResourceConflict as exc:
+                raise ResourceConflict(str(exc)) from exc
+            definition = _effective_query_definition(observed_owner.definition) if observed_owner else None
+            if observed_owner is not None:
+                owner_definition_digest = _digest(observed_owner.definition)
+            expected_declaration_digest = self._require_exact_local_declaration(
+                resource_type, observed_owner, operation_authority,
+            )
+        else:
+            definition = self.definition(resource_type)
+            self._require_exact_local_declaration(resource_type, None, operation_authority)
         if not definition:
             raise ValueError(f"unknown resource_type: {resource_type}")
         operation_spec = _operation_map(definition).get(operation_id)
         if not operation_spec:
             raise ValueError(f"unsupported resource operation: {resource_type}.{operation_id}")
-        access = self._access_decision(definition, operation_spec, request)
+        access = self.resource_operation_decision(definition, operation_spec, request,
+                                                  operation_authority=operation_authority)
         started_at = _now()
         trace_base = {
             "schema": RESOURCE_TRACE_SCHEMA,
@@ -953,7 +1121,33 @@ class ResourceWorkbenchService:
             self._append_trace(trace)
             raise ResourceAccessDenied(access.get("reason") or "resource access denied")
         try:
-            result = self._operate(resource_type, operation_id, request, recovery_key=recovery_key)
+            current_check = None
+            legacy_intent = None
+            if operation_authority is not None and resource_type.startswith("skill."):
+                expected_definition = owner_definition_digest
+
+                def current_check(current_definition, current_operation):
+                    if _digest(current_definition) != expected_definition:
+                        raise LocalResourceConflict("resource_owner_declaration_changed")
+                    # Read actual policy again after the existing native owner
+                    # lock has admitted this exact declaration. The earlier
+                    # decision neither survives revocation nor grants replay.
+                    observed = self.resource_operation_decision(current_definition, current_operation, request,
+                        operation_authority=operation_authority, recheck=True)
+                    trace_base["access_decision"] = observed
+                    if not observed["allowed"]:
+                        raise ResourceAccessDenied(observed.get("reason") or "resource access denied")
+
+                if operation_authority.profile == "verified_skill_scope" and request.get("idempotency_key"):
+                    if inherited_authority:
+                        legacy_request = _operation_request(operation, None)
+                    else:
+                        legacy_request = {**request, **operation_authority.legacy_skill_operation_identity()}
+                    legacy_intent = operation_intent(legacy_request)
+            result = self._operate(resource_type, operation_id, request, recovery_key=recovery_key,
+                                   current_check=current_check, legacy_intent=legacy_intent,
+                                   **({"expected_declaration_digest": expected_declaration_digest}
+                                      if expected_declaration_digest is not None else {}))
             if result.pop("_replayed", False):
                 return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
                         "result": result, "replayed": True}
@@ -964,7 +1158,7 @@ class ResourceWorkbenchService:
                 "result": self._result_summary(result),
                 "completed_at": _now(),
             }
-            self._append_trace(trace)
+            trace = self._append_trace(trace)
             event = self._append_event(
                 resource_type=resource_type,
                 semantic_type=f"{resource_type}.{operation_id}",
@@ -994,7 +1188,7 @@ class ResourceWorkbenchService:
             }
             self._append_trace(trace)
             raise ResourceConflict(str(exc)) from exc
-        except ContextAccessDenied as exc:
+        except (ContextAccessDenied, ResourceAccessDenied) as exc:
             trace = {
                 **trace_base,
                 "status": "permission_denied",
@@ -1016,18 +1210,23 @@ class ResourceWorkbenchService:
             raise
 
     def traces(self, *, resource_type: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        payload = self._read_trace_state()
-        items = [dict(item) for item in payload.get("items") or [] if isinstance(item, Mapping)]
-        if _text(resource_type):
-            items = [item for item in items if _text(item.get("resource_type")) == _text(resource_type)]
-        return _clone(items[-max(0, int(limit)):])
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
+        traces = ResourceStorage(self.root).journal(
+            "traces", resource_type=_text(resource_type) or None, limit=limit, legacy_path=self.trace_path,
+        )
+        return [_trace_observation(trace) for trace in traces]
 
     def events(self, *, resource_type: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
         payload = self._read_event_state()
         items = [dict(item) for item in payload.get("items") or [] if isinstance(item, Mapping)]
         if _text(resource_type):
             items = [item for item in items if _text(item.get("resource_type")) == _text(resource_type)]
-        return _clone(items[-max(0, int(limit)):])
+        return _clone(items[-limit:])
 
     def _tickets(self) -> DevelopmentTicketService:
         return self.ticket_service or DevelopmentTicketService(state_dir=self.state_dir)
@@ -1044,15 +1243,28 @@ class ResourceWorkbenchService:
     def _locals(self) -> LocalCrudResourceService:
         return self.local_service or LocalCrudResourceService(state_dir=self.state_dir)
 
-    def observe_operation(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        _validate("resource.operation.v1", request)
+    def observe_operation(self, request: Mapping[str, Any], *,
+                          operation_authority: ResourceReadAuthority | None = None) -> dict[str, Any]:
+        """Observe a retained exact intent without entering the command path."""
+        operation_authority = operation_authority or _invoked_local_resource_authority(_text(request.get("resource_type")))
+        if operation_authority is None:
+            _validate("resource.operation.v1", request)
+        else:
+            request = _operation_request(request, operation_authority)
         resource_type = _text(request.get("resource_type"))
         operation_id = _text(request.get("operation_id"))
+        if operation_authority is not None and operation_authority.profile != "verified_node_owner" and (
+                not operation_authority.skill_name or not resource_type.startswith(f"skill.{operation_authority.skill_name}.")):
+            raise ResourceAccessDenied("resource_owner_scope_mismatch")
         intent = operation_intent(request)
-        if intent is None or not self._admit_operation_observation(resource_type, operation_id, request):
+        if intent is None:
+            return {"ok": False, "status": "unknown"}
+        if operation_authority is not None and resource_type.startswith("skill."):
+            return self._observe_local_operation(request, intent, operation_authority)
+        if not self._admit_operation_observation(resource_type, operation_id, request):
             return {"ok": False, "status": "unknown"}
         try:
-            if self._locals().definition(resource_type) is not None:
+            if resource_type.startswith("skill."):
                 result = self._locals().observe_operation(resource_type, intent)
             elif resource_type.startswith("prototype."):
                 result = self._prototypes().observe_operation(resource_type, intent)
@@ -1064,6 +1276,74 @@ class ResourceWorkbenchService:
             return {"ok": False, "status": "unknown"}
         return {"ok": True, "resource_type": resource_type, "operation_id": operation_id,
                 "result": result, "status": "completed"}
+
+    def _observe_local_operation(self, request: Mapping[str, Any], intent: OperationIntent,
+                                 authority: ResourceReadAuthority) -> dict[str, Any]:
+        """Bind declaration and receipt to one actual local owner cut."""
+        resource_type, operation_id = _text(request.get("resource_type")), _text(request.get("operation_id"))
+        provider = self._locals()
+        unknown = {"ok": False, "status": "unknown"}
+        try:
+            observed = provider.observe_query(resource_type)
+            self._require_exact_local_declaration(resource_type, observed, authority)
+            if observed is None:
+                return unknown
+            definition = observed.definition
+            if (observed.state.get("resource_type") != resource_type or definition.get("resource_type") != resource_type
+                    or observed.state.get("owner_ref") != _mapping(definition.get("metadata")).get("owner_ref")):
+                raise LocalResourceConflict("resource_owner_scope_mismatch")
+            operations = _operation_map(definition)
+            operation = operations.get(operation_id)
+            if operation is None or operation.get("kind") not in {"create", "update", "delete"}:
+                return unknown
+            owner_profile = authority.profile == "verified_node_owner"
+            # Preserve the established owner HTTP result-disclosure law. A
+            # scoped SDK status observation uses the declared collection read
+            # as well as the actual command capability, never the command alone.
+            read_spec = operations.get("show") or operations.get("list")
+            if owner_profile and read_spec is None:
+                return unknown
+
+            def require_current():
+                command = self.resource_operation_decision(definition, operation, request,
+                    operation_authority=authority, recheck=True)
+                if not command["allowed"]:
+                    raise ResourceAccessDenied(command.get("reason") or "resource operation observation denied")
+                read = (self.resource_operation_decision(definition, read_spec, request,
+                    operation_authority=authority, recheck=True) if owner_profile else
+                    self.resource_read_decision(definition, request, read_authority=authority, recheck=True))
+                if not read["allowed"]:
+                    raise ResourceAccessDenied(read.get("reason") or "resource operation observation denied")
+
+            require_current()
+            legacy = (operation_intent({**request, **authority.legacy_skill_operation_identity()})
+                      if authority.profile == "verified_skill_scope" else None)
+            try:
+                result = provider.observe_operation(resource_type, intent, observation=observed, legacy_intent=legacy)
+            except (LocalResourceConflict, OperationIntentConflict):
+                # Even a retained-key conflict is an observation. Do not
+                # disclose it under a changed caller/owner cut.
+                require_current()
+                provider.require_query_current(observed)
+                raise
+            # No write, trace/event append or command dispatch. Recheck the
+            # current policy again before disclosing even the receipt status.
+            require_current()
+            provider.require_query_current(observed)
+        except (LocalResourceConflict, OperationIntentConflict) as exc:
+            raise ResourceConflict(str(exc)) from exc
+        if result is None:
+            return unknown
+        completed = {"ok": True, "status": "completed", "resource_type": resource_type, "operation_id": operation_id}
+        if owner_profile:
+            return {**completed, "result": result}
+        # A retained payload may predate the current record/schema/privacy
+        # declaration. Resolve the exact effect without returning historical
+        # business records to the scoped caller; use its current query port.
+        generation = result.get("generation")
+        if type(generation) is not int or generation < 1:
+            raise ResourceConflict("resource_receipt_observation_invalid")
+        return {**completed, "effect_generation": generation}
 
     def recover_operation(self, resource_type: str, operation_id: str, recovery_key: str) -> dict[str, Any]:
         if self._locals().definition(resource_type) is not None:
@@ -1098,9 +1378,11 @@ class ResourceWorkbenchService:
         sort: Sequence[Any] | None,
         limit: Any,
         search_fields: Sequence[str] | None = None,
+        local_observation: LocalResourceReadObservation | None = None,
+        include_command_availability: bool = False,
     ) -> list[dict[str, Any]]:
         max_items = int(limit) if isinstance(limit, int) else None
-        if self._locals().definition(resource_type) is not None:
+        if resource_type.startswith("skill."):
             return self._locals().query(
                 resource_type,
                 filters=filters,
@@ -1108,6 +1390,7 @@ class ResourceWorkbenchService:
                 sort=sort,
                 limit=max_items,
                 search_fields=search_fields,
+                observation=local_observation,
             )
         if resource_type.startswith("prototype."):
             return self._prototypes().query(
@@ -1117,6 +1400,7 @@ class ResourceWorkbenchService:
                 sort=sort,
                 limit=max_items,
                 search_fields=search_fields,
+                **({"include_command_availability": True} if include_command_availability else {}),
             )
         if search_fields is not None:
             raise ValueError("This resource provider does not support an explicit search field scope")
@@ -1221,8 +1505,11 @@ class ResourceWorkbenchService:
 
     def _operate(
         self, resource_type: str, operation_id: str, request: Mapping[str, Any], *, recovery_key: str | None = None,
+        current_check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
+        legacy_intent: OperationIntent | None = None,
+        expected_declaration_digest: str | None = None,
     ) -> dict[str, Any]:
-        if self._locals().definition(resource_type) is not None:
+        if resource_type.startswith("skill."):
             try:
                 return self._locals().operate(
                     resource_type,
@@ -1233,6 +1520,9 @@ class ResourceWorkbenchService:
                     command_id=_mapping(request.get('context')).get('command_id') or _mapping(request.get('context')).get('prototype_command_id'),
                     guard_draft=_mapping(request.get('context')).get('guard_draft'),
                     intent=operation_intent(request, recovery_key),
+                    current_check=current_check, legacy_intent=legacy_intent,
+                    **({"expected_declaration_digest": expected_declaration_digest}
+                       if expected_declaration_digest is not None else {}),
                 )
             except (LocalResourceConflict, OperationIntentConflict) as exc:
                 raise ResourceConflict(str(exc)) from exc
@@ -1669,6 +1959,153 @@ class ResourceWorkbenchService:
             "reason": None if decision not in {"denied", "hidden"} else f"role_{role}_{decision}",
         }
 
+    def resource_read_decision(
+        self, definition: Mapping[str, Any], request: Mapping[str, Any], *,
+        read_authority: ResourceReadAuthority | None = None,
+        additional_required: Sequence[str] = (), recheck: bool = False,
+    ) -> dict[str, Any]:
+        """Admit the declared collection read before provider dispatch."""
+        if read_authority is not None:
+            request = {**request, **read_authority.request_identity()}
+        declared = _mapping(definition.get("access"))
+        list_operations = [item for item in _sequence_of_mappings(definition.get("operations"))
+                           if item.get("kind") == "list"]
+        required: list[str] = list(additional_required)
+        invalid = (
+            "read" in declared and not isinstance(declared["read"], Mapping)
+            or "role_fixtures" in declared and not isinstance(declared["role_fixtures"], Mapping)
+        )
+        for spec in [_mapping(declared.get("read")), *list_operations]:
+            values = spec.get("required_capabilities", [])
+            if not isinstance(values, list) or any(
+                not isinstance(value, str) or not value.strip() or value.strip() != value for value in values
+            ):
+                invalid = True
+                break
+            required.extend(values)
+        required = sorted(set(required))
+        role_rules = _mapping(declared.get("role_fixtures")).get(_actor_role(_mapping(request.get("actor"))))
+        invalid = invalid or role_rules is not None and not isinstance(role_rules, (Mapping, str))
+        names = sorted({"list", "read", "query"} | {str(item["id"]) for item in list_operations})
+        restricted = next((name for name in names if isinstance(role_rules, Mapping)
+                           and _text(role_rules.get(name)) not in {"", "allowed"}), "list")
+        access = self._access_decision(definition, {"id": restricted, "kind": "list", "risk": "read",
+                                                   "required_capabilities": required}, request)
+        access = {**access, "profile": read_authority.profile if read_authority else "internal_compatibility",
+                  "required_capabilities": required, "capability_admission": "not_qualified"}
+
+        def deny(reason: str) -> dict[str, Any]:
+            return {**access, "allowed": False, "decision": "denied", "reason": reason}
+
+        if invalid:
+            return deny("resource_read_policy_invalid")
+        if not access["allowed"]:
+            return access
+        if access["decision"] != "allowed":
+            return deny("resource_read_policy_unavailable")
+        if read_authority is None:
+            # Direct legacy service fixtures are not a trusted ingress.
+            return access
+        if read_authority.profile == "verified_node_owner":
+            # Only the authenticated local node-owner surface binds this
+            # profile. This is not a per-user/remote read capability grant.
+            return {**access, "capability_admission": "node_owner"}
+        return self._scoped_resource_access(definition, access, read_authority, required,
+            default_capability=read_authority.default_capability,
+            collection_read_declared=bool(list_operations or "read" in declared), recheck=recheck)
+
+    def resource_operation_decision(
+        self, definition: Mapping[str, Any], operation: Mapping[str, Any], request: Mapping[str, Any], *,
+        operation_authority: ResourceReadAuthority | None = None, recheck: bool = False,
+    ) -> dict[str, Any]:
+        """Use the existing caller binding; a collection read is not a mutation grant."""
+        if operation_authority is None:
+            return self._access_decision(definition, operation, request)
+        request = {**request, **operation_authority.operation_identity()}
+        access = {**self._access_decision(definition, operation, request),
+                  "profile": operation_authority.profile, "capability_admission": "not_qualified"}
+
+        def deny(reason: str) -> dict[str, Any]:
+            return {**access, "allowed": False, "decision": "denied", "reason": reason}
+
+        if not access["allowed"]:
+            return access
+        if access["decision"] != "allowed":
+            return deny("resource_operation_policy_unavailable")
+        if operation_authority.profile == "verified_node_owner":
+            return {**access, "capability_admission": "node_owner"}
+        declared = _mapping(definition.get("access"))
+        role_rules = _mapping(declared.get("role_fixtures")).get(_actor_role(_mapping(request.get("actor"))))
+        required = operation.get("required_capabilities", [])
+        read_required = _mapping(declared.get("read")).get("required_capabilities", [])
+        if (("role_fixtures" in declared and not isinstance(declared["role_fixtures"], Mapping))
+                or (role_rules is not None and not isinstance(role_rules, (Mapping, str)))
+                or ("read" in declared and not isinstance(declared["read"], Mapping))
+                or not isinstance(required, list) or any(not isinstance(value, str) or not value.strip()
+                    or value.strip() != value for value in required)
+                or not isinstance(read_required, list) or any(not isinstance(value, str) or not value.strip()
+                    or value.strip() != value for value in read_required)):
+            return deny("resource_operation_policy_invalid")
+        required = sorted(set(required))
+        kind = _text(operation.get("kind"))
+        if kind in {"list", "show"}:
+            return self.resource_read_decision(definition, request, read_authority=operation_authority,
+                                               additional_required=required, recheck=recheck)
+        if kind not in {"create", "update", "delete"}:
+            return deny("resource_operation_profile_unavailable")
+        if required == ["workspace.read"]:
+            return deny("resource_operation_policy_invalid")
+        # A legacy unannotated mutation must require workspace.write, even
+        # inside an accepted Application read invocation. A custom command
+        # permission must be declared, not inferred from the read ceiling.
+        return self._scoped_resource_access(definition, access, operation_authority, required,
+                                            default_capability="workspace.write", recheck=recheck)
+
+    def _scoped_resource_access(
+        self, definition: Mapping[str, Any], access: dict[str, Any], authority: ResourceReadAuthority,
+        required: Sequence[str], *, default_capability: str | None,
+        collection_read_declared: bool = True, recheck: bool = False,
+    ) -> dict[str, Any]:
+        def deny(reason: str) -> dict[str, Any]:
+            return {**access, "allowed": False, "decision": "denied", "reason": reason}
+
+        if authority.profile not in {"verified_skill_scope", "skill_internal"}:
+            return deny("resource_read_profile_unavailable")
+        skill = authority.skill_name
+        provider = _mapping(definition.get("authority"))
+        metadata = _mapping(definition.get("metadata"))
+        if (not skill or provider.get("provider") != "local_crud" or provider.get("binding") != skill
+                or metadata.get("owner_ref") != f"skill:{skill}"
+                or not str(definition.get("resource_type") or "").startswith(f"skill.{skill}.")):
+            return deny("resource_owner_scope_mismatch")
+        if not collection_read_declared:
+            return deny("resource_collection_read_not_declared")
+        declared = _mapping(definition.get("access"))
+        if (set(declared) - {"role_fixtures", "read"}
+                or set(_mapping(declared.get("read"))) - {"required_capabilities"}):
+            # No scoped field/row-policy compiler is wired to this provider.
+            # Unknown policy keys must not silently become full-record grants.
+            return deny("resource_scoped_policy_unavailable")
+        if authority.profile == "skill_internal":
+            # Preserve the old skill-owned service data path only when its
+            # declaration does not require a verified caller capability.
+            return deny("resource_caller_required") if required else access
+        require = (authority.recheck_capability or authority.require_capability) if recheck else authority.require_capability
+        if require is None or not default_capability:
+            return deny("resource_caller_required")
+        required = list(required) or [default_capability]
+        access["required_capabilities"] = required
+        bases: list[str] = []
+        try:
+            for capability in required:
+                result = require(capability)
+                if not isinstance(result, Mapping) or result.get("decision") != "allow":
+                    return deny("resource_capability_denied")
+                bases.append(_text(result.get("reason_code")) or "caller_policy")
+        except PermissionError:
+            return deny("resource_capability_denied")
+        return {**access, "capability_admission": "verified_caller", "admission_bases": bases}
+
     def _result_summary(self, result: Any) -> dict[str, Any]:
         value = _mapping(result)
         if "ticket" in value and isinstance(value["ticket"], Mapping):
@@ -1711,15 +2148,15 @@ class ResourceWorkbenchService:
 
     def _read_trace_state(self) -> dict[str, Any]:
         store = ResourceStorage(self.root)
-        store.import_json(self.trace_path, stream="traces")
-        return {"schema": "adaos.resource.traces.v1", "items": store.journal("traces")}
+        return {"schema": "adaos.resource.traces.v1", "items": store.journal("traces", legacy_path=self.trace_path)}
 
-    def _append_trace(self, trace: Mapping[str, Any]) -> None:
-        payload = dict(trace)
+    def _append_trace(self, trace: Mapping[str, Any]) -> dict[str, Any]:
+        payload = _trace_observation(trace)
         _validate("resource.trace.v1", payload)
-        store = ResourceStorage(self.root)
-        store.import_json(self.trace_path, stream="traces")
-        store.append("traces", payload)
+        root = self.root
+        reuse_writer = self.state_dir is None and root.parent == current_authority_state_dir()
+        ResourceStorage(root).append("traces", payload, legacy_path=self.trace_path, reuse_writer=reuse_writer)
+        return payload
 
     def _read_event_state(self) -> dict[str, Any]:
         if not self.event_path.is_file():

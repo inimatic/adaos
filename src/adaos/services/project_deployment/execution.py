@@ -82,19 +82,7 @@ def next_component_activation_generation(
     epoch, so allocate after the greatest observation regardless of deployment.
     """
 
-    greatest = 0
-    cursor: str | None = None
-    while True:
-        values, cursor = store.list_activations(cursor=cursor, limit=200)
-        for activation in values:
-            if (
-                activation.node_id == node_id
-                and activation.component_ref == component_ref
-            ):
-                greatest = max(greatest, int(activation.generation))
-        if cursor is None:
-            break
-    return greatest + 1
+    return store.observe_activation_target(node_id, component_ref).generation + 1
 
 
 class ComponentDeploymentAdapter(Protocol):
@@ -747,28 +735,13 @@ class ProjectDeploymentExecutor:
         # identities on the same node.  A successfully verified commit is the
         # observation boundary that retires older deployment-local ownership
         # records while preserving other references to this exact package.
-        cursor: str | None = None
-        while True:
-            page, cursor = self.store.list_activations(cursor=cursor, limit=200)
-            for observed in page:
-                if (
-                    observed.status == "active"
-                    and observed.node_id == change.node_id
-                    and observed.component_ref == change.component_ref
-                    and observed.package_digest != package.digest
-                ):
-                    self.store.put_activation(
-                        replace(observed, status="inactive", updated_at=now)
-                    )
-            if cursor is None:
-                break
+        target = self.store.observe_activation_target(
+            change.node_id, change.component_ref, replacement_package=package.digest,
+        )
+        for observed in target.superseded:
+            self.store.put_activation(replace(observed, status="inactive", updated_at=now))
         receipts = {item.phase: dict(item.receipt) for item in phases if item.receipt}
         health = dict(receipts.get("health") or {})
-        generation = next_component_activation_generation(
-            self.store,
-            node_id=change.node_id,
-            component_ref=change.component_ref,
-        )
         activation = ComponentActivation(
             activation_id=component_activation_id(desired, change, package),
             deployment_id=desired.deployment_id,
@@ -776,7 +749,7 @@ class ProjectDeploymentExecutor:
             node_id=change.node_id,
             release_digest=desired.release_digest,
             package_digest=package.digest,
-            generation=generation,
+            generation=target.generation + 1,
             status="active",
             health=health,
             evidence={

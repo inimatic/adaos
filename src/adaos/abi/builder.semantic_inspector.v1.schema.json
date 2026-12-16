@@ -11,12 +11,14 @@
     "status": {"enum": ["source_missing", "blocked", "verified"]},
     "status_label": {"type": "string", "maxLength": 240},
     "source_revision": {"type": "string", "maxLength": 80},
+    "source_authority": {"const": "immutable_prototype_publication"},
+    "publication_ref": {"$ref": "#/$defs/publicationRef"},
     "base_hash": {"$ref": "#/$defs/digest"},
     "ref_count": {"type": "integer", "minimum": 0, "maximum": 1024},
     "write_count": {"type": "integer", "minimum": 0, "maximum": 16},
     "read_scope": {"const": "full_semantic_source_and_effective_compiled_ui"},
-    "inventory_scope": {"const": "resources_fields_views_relationships_commands"},
-    "supported_operations": {"type": "array", "items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"]}, "maxItems": 4, "uniqueItems": true},
+    "inventory_scope": {"enum": ["resources_fields_views_relationships_commands", "resources_fields_views_relationships_commands_surfaces"]},
+    "supported_operations": {"type": "array", "items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]}, "maxItems": 5, "uniqueItems": true},
     "supported_operations_text": {"type": "string", "maxLength": 240},
     "read_refs": {"$ref": "#/$defs/refs"},
     "dependency_refs": {"$ref": "#/$defs/refs"},
@@ -29,20 +31,38 @@
     "write_set": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/write"}},
     "transaction": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/transaction"}]}
   },
+  "dependentRequired": {"source_authority": ["publication_ref"], "publication_ref": ["source_authority"]},
   "$defs": {
     "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
-    "ref": {"type": "string", "pattern": "^(resource|field|view|relationship|command):[A-Za-z0-9_.-]+$", "maxLength": 250},
+    "ref": {"type": "string", "pattern": "^((resource|field|view|relationship|command|surface):[A-Za-z0-9_.-]+|moment:[a-z][a-z0-9_-]{0,63})$", "maxLength": 250},
     "refs": {"type": "array", "maxItems": 1024, "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},
-    "property": {"anyOf": [{"enum": ["title.en", "title.ru", "label.en", "label.ru", "field_refs", "guard.when.value"]}, {"type": "string", "pattern": "^scope_filters\\.[A-Za-z0-9_.-]+\\.value$"}]},
+    "property": {"anyOf": [{"enum": ["title.en", "title.ru", "label.en", "label.ru", "field_refs", "guard.when.value", "fixture.initial_selection_ref", "focal_refs", "supporting_refs", "advice.en", "advice.ru"]}, {"type": "string", "pattern": "^scope_filters\\.[A-Za-z0-9_.-]+\\.value$"}]},
     "node": {
       "type": "object", "additionalProperties": false,
       "required": ["ref", "kind", "label_en", "label_ru", "dependencies", "supported_writes", "dependencies_text", "writes_text"],
       "properties": {
         "ref": {"$ref": "#/$defs/ref"},
-        "kind": {"enum": ["resource", "field", "identity_field", "view", "relationship", "command"]},
+        "kind": {"enum": ["resource", "field", "identity_field", "view", "relationship", "command", "surface", "activity_moment"]},
         "label_en": {"type": "string", "maxLength": 240},
         "label_ru": {"type": "string", "maxLength": 240},
         "dependencies": {"$ref": "#/$defs/refs"},
+        "presentation_dependents": {
+          "type": "array", "maxItems": 1024, "uniqueItems": true,
+          "description": "Read-only references to localized display messages; no authority to edit their templates, data bindings or moments.",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["ref", "path", "relation"],
+            "properties": {
+              "ref": {"type": "string", "pattern": "^(activity|moment|view):[A-Za-z0-9_.-]+$", "maxLength": 250},
+              "path": {"type": "string", "pattern": "^\\$\\.", "maxLength": 500},
+              "relation": {"enum": ["activity.copy_parameter", "view.field"]}
+            },
+            "oneOf": [
+              {"properties": {"relation": {"const": "activity.copy_parameter"}, "ref": {"pattern": "^(activity|moment):"}}},
+              {"properties": {"relation": {"const": "view.field"}, "ref": {"pattern": "^view:"}, "path": {"pattern": "^\\$\\.record_title\\.parameters\\[[0-9]+\\]\\.field_ref$"}}}
+            ]
+          }
+        },
         "supported_writes": {"type": "array", "maxItems": 11, "uniqueItems": true, "items": {"$ref": "#/$defs/property"}},
         "dependencies_text": {"type": "string", "maxLength": 10000},
         "writes_text": {"type": "string", "maxLength": 240}
@@ -53,13 +73,22 @@
       "required": ["seq", "kind", "ref", "property", "before", "after", "before_text", "after_text"],
       "properties": {
         "seq": {"type": "integer", "minimum": 1, "maximum": 16},
-        "kind": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"]},
+        "kind": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set", "activity.moment.members.reorder", "activity.moment.advice.set"]},
         "ref": {"$ref": "#/$defs/ref"}, "property": {"$ref": "#/$defs/property"},
         "before": {"$ref": "#/$defs/value"}, "after": {"$ref": "#/$defs/value"},
-        "before_text": {"type": "string", "maxLength": 5000}, "after_text": {"type": "string", "maxLength": 5000}
-      }
+        "before_text": {"type": "string", "maxLength": 5000}, "after_text": {"type": "string", "maxLength": 5000},
+        "derived_properties": {"const": ["proof.selected_ref"]}
+      },
+      "allOf": [
+        {"if": {"properties": {"kind": {"const": "activity.moment.advice.set"}}},
+         "then": {"properties": {"ref": {"pattern": "^moment:"}, "property": {"enum": ["advice.en", "advice.ru"]},
+                                 "before": {"type": "string"}, "after": {"type": "string"}}}},
+        {"if": {"properties": {"kind": {"const": "activity.moment.members.reorder"}}},
+         "then": {"properties": {"ref": {"pattern": "^moment:"}, "property": {"enum": ["focal_refs", "supporting_refs"]},
+                                 "before": {"$ref": "#/$defs/presentationOrder"}, "after": {"$ref": "#/$defs/presentationOrder"}}}}
+      ]
     },
-    "value": {"oneOf": [{"type": "string", "maxLength": 240}, {"type": "number"}, {"type": "boolean"}, {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 160}}]},
+    "value": {"oneOf": [{"type": "string", "maxLength": 240}, {"type": "number"}, {"type": "boolean"}, {"type": "null"}, {"type": "array", "maxItems": 24, "items": {"type": "string", "maxLength": 160}}]},
     "transaction": {
       "type": "object", "additionalProperties": false,
       "required": ["transaction_id", "change_id", "source_revision", "revision", "base_hash", "semantic_digest", "reducer", "status"],
@@ -67,8 +96,46 @@
         "transaction_id": {"type": "string", "maxLength": 160}, "change_id": {"type": "string", "maxLength": 160},
         "source_revision": {"type": "string", "maxLength": 80}, "revision": {"type": "string", "maxLength": 80},
         "base_hash": {"$ref": "#/$defs/digest"}, "semantic_digest": {"$ref": "#/$defs/digest"},
-        "reducer": {"enum": ["semantic_graph.labels.v1", "semantic_graph.bounded.v1"]}, "status": {"const": "committed"}
-      }
+        "reducer": {"enum": ["semantic_graph.labels.v1", "semantic_graph.bounded.v1"]}, "status": {"const": "committed"},
+        "base_publication_ref": {"$ref": "#/$defs/publicationRef"},
+        "publication_ref": {"$ref": "#/$defs/publicationRef"},
+        "design_revision": {"$ref": "#/$defs/designRevision"}
+      },
+      "dependentRequired": {"base_publication_ref": ["publication_ref"], "publication_ref": ["base_publication_ref"],
+                            "design_revision": ["base_publication_ref", "publication_ref"]}
+    },
+    "publicationRef": {"type": "string", "pattern": "^prototype-publication:[a-f0-9]{24}$"},
+    "briefRef": {"type": "string", "pattern": "^brief:[a-f0-9]{24}$"},
+    "presentationOrder": {"type": "array", "minItems": 2, "maxItems": 12, "uniqueItems": true,
+                          "items": {"type": "string", "pattern": "^(surface|view|group):[a-z][a-z0-9_-]{0,63}$"}},
+    "reviewIdentity": {"type": "string", "minLength": 1, "maxLength": 240},
+    "designRevision": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "moment_ref", "property", "previous_brief_ref", "previous_brief_digest",
+                   "brief_ref", "brief_digest", "semantic_digest", "decision"],
+      "properties": {
+        "schema": {"enum": ["adaos.builder.prototype_activity_order_derivation.v1", "adaos.builder.prototype_activity_advice_derivation.v1"]},
+        "moment_ref": {"type": "string", "pattern": "^moment:[a-z][a-z0-9_-]{0,63}$"},
+        "property": {"enum": ["focal_refs", "supporting_refs", "advice.en", "advice.ru"]},
+        "previous_order": {"$ref": "#/$defs/presentationOrder"},
+        "next_order": {"$ref": "#/$defs/presentationOrder"},
+        "previous_text": {"type": "string", "minLength": 1, "maxLength": 240},
+        "next_text": {"type": "string", "minLength": 1, "maxLength": 240},
+        "previous_brief_ref": {"$ref": "#/$defs/briefRef"}, "brief_ref": {"$ref": "#/$defs/briefRef"},
+        "previous_brief_digest": {"$ref": "#/$defs/digest"}, "brief_digest": {"$ref": "#/$defs/digest"},
+        "semantic_digest": {"$ref": "#/$defs/digest"},
+        "decision": {"type": "object", "additionalProperties": false,
+          "required": ["interaction_id", "presentation_id", "response_id", "operation_digest", "option_set_id", "option_id", "admission_id"],
+          "properties": {"interaction_id": {"$ref": "#/$defs/reviewIdentity"}, "presentation_id": {"$ref": "#/$defs/reviewIdentity"},
+                         "response_id": {"$ref": "#/$defs/reviewIdentity"}, "operation_digest": {"$ref": "#/$defs/digest"},
+                         "option_set_id": {"$ref": "#/$defs/reviewIdentity"}, "option_id": {"$ref": "#/$defs/reviewIdentity"},
+                         "admission_id": {"$ref": "#/$defs/reviewIdentity"}}}
+      },
+      "if": {"properties": {"schema": {"const": "adaos.builder.prototype_activity_advice_derivation.v1"}}},
+      "then": {"required": ["previous_text", "next_text"], "properties": {"property": {"enum": ["advice.en", "advice.ru"]},
+                                                                         "previous_order": false, "next_order": false}},
+      "else": {"required": ["previous_order", "next_order"], "properties": {"property": {"enum": ["focal_refs", "supporting_refs"]},
+                                                                          "previous_text": false, "next_text": false}}
     }
   }
 }

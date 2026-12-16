@@ -1,5 +1,8 @@
 """Browser-safe records returned by the existing reviewed lifecycle service."""
 
+INSTALL_ACCESS_REVIEW_REASON = "existing_owner_grant_requires_review"
+INSTALL_ACCESS_REVIEW_MESSAGE = "The release was installed with owner access pending review."
+
 
 def lifecycle_operation_schema():
     text = {'type': 'string'}
@@ -51,18 +54,46 @@ def lifecycle_operation_schema():
         'access': {'type': ['object', 'null'], 'properties': {
             'mode': {'enum': ['publisher_local', 'public_channel', 'trial_redemption']}, 'redemption_id': nullable}},
         'runtime_target': {'type': ['object', 'null'], 'properties': {
-            **{key: text for key in ('webspace_id', 'source', 'release_digest', 'runtime_root_ref')},
+            'kind': {'enum': ['edition', 'preserve_edition', 'placement']},
+            'webspace_id': nullable, 'requested_webspace_id': text,
+            **{key: text for key in ('source', 'release_digest', 'runtime_root_ref')},
             'expected_revision': {'type': 'integer'}, 'previous_source': nullable, 'previous_release_digest': nullable}},
         **{key: {'type': ['object', 'null'], 'additionalProperties': True}
            for key in ('removal', 'subscription_change', 'subscription_default', 'placement_change')},
         'installation_revision': {'type': ['integer', 'null']},
     })
+    install_access = {
+        'type': 'object',
+        'description': 'The install or update permission outcome at the reviewed operation. Use current Application access reads for the live decision.',
+        'properties': {
+            'schema': {'const': 'adaos.application.install_access.v1'},
+            'status': {'enum': ['ready', 'not_required', 'review_required']},
+            'reason': {'const': INSTALL_ACCESS_REVIEW_REASON},
+            'application_id': text, 'release_digest': text,
+            'permissions': {'type': 'array', 'items': text},
+            'application_roles': {'type': 'array', 'items': text},
+            'created': {'type': 'boolean'},
+            'grant': {'type': 'object', 'properties': {
+                'grant_id': text, 'subject_ref': text, 'issuer_ref': text,
+                'reviewed_permission_profile_digest': text, 'revision': {'type': 'integer', 'minimum': 1},
+            }, 'additionalProperties': True},
+        },
+        'required': ['schema', 'status', 'application_id', 'release_digest', 'permissions'],
+        'allOf': [
+            {'if': {'properties': {'status': {'const': 'ready'}}},
+             'then': {'required': ['application_roles', 'grant', 'created']}},
+            {'if': {'properties': {'status': {'const': 'review_required'}}},
+             'then': {'required': ['reason']}},
+        ],
+        'additionalProperties': True,
+    }
     return {'type': 'object', 'properties': {
         'schema': {'const': 'adaos.application.operation.v1'}, 'operation_id': text, 'application_id': text,
         'kind': text, 'status': {'enum': ['planned', 'applying', 'succeeded', 'failed', 'unknown', 'reconciling', 'cancelled']},
         'actor_ref': text, 'subnet_ref': text, 'plan_digest': text, 'idempotency_key': text,
         'expected_revision': {'type': 'integer', 'minimum': 0}, 'revision': {'type': 'integer', 'minimum': 1},
-        'plan': plan, 'result': {'type': 'object', 'additionalProperties': True},
+        'plan': plan, 'result': {'type': 'object', 'properties': {'install_access': install_access},
+                                 'additionalProperties': True},
         'recovery_reason': nullable, 'created_at': text, 'updated_at': text, 'observed_at': text,
         'task': {'type': 'object', 'description': 'Waiting, blocked or in-progress state of this exact operation in the shared task progress format.',
                  'properties': {'id': text, 'status': text, 'error': text, 'message': text}, 'additionalProperties': True},

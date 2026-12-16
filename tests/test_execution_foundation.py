@@ -72,6 +72,37 @@ def test_execution_service_exposes_owner_scoped_provider_capabilities(tmp_path) 
     assert "network_offline" not in snapshot["features"]
 
 
+def test_python_worker_loads_runtime_dependencies_and_uses_its_owner_data(tmp_path, monkeypatch):
+    from adaos.sdk import execution
+    from adaos.services.execution.python_runtime import bind_python_runtime
+
+    worker = tmp_path / "worker"
+    deps = tmp_path / "deps"
+    data = tmp_path / "data"
+    for path in (worker, deps, data):
+        path.mkdir()
+    (deps / "only_prepared_dependency.py").write_text("MESSAGE = 'ready'\n", encoding="utf-8")
+    (worker / "work.py").write_text(
+        "from adaos.sdk.skill_env import skill_data_root_path\n"
+        "from only_prepared_dependency import MESSAGE\n"
+        "(skill_data_root_path() / 'ready.txt').write_text(MESSAGE, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    current = SimpleNamespace(name="worker", path=worker)
+    ctx = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: current))
+    monkeypatch.setattr(execution, "_admitted", lambda: ctx)
+    monkeypatch.setattr(execution_service, "resolve_skill_data_root", lambda _ctx, _skill: data)
+
+    with bind_python_runtime(worker, sys.executable, (deps,)):
+        spec = execution.python_spec("prepared-worker", "work", run_id="run-1")
+    attempt = execution.submit(spec, idempotency_key="attempt-1")
+    provider = LocalProcessExecutor(state_root=data / "providers", allowed_roots=(worker, data))
+    final = _wait_terminal(provider, attempt.attempt_id, owner_ref="skill:worker")
+    assert final.status == "succeeded", final.failure
+    assert (data / "ready.txt").read_text(encoding="utf-8") == "ready"
+    assert execution.reconcile(attempt.attempt_id).status == "succeeded"
+
+
 def test_execution_spec_rejects_skill_runtime_environment_spoofing(tmp_path) -> None:
     with pytest.raises(ExecutionContractError, match="core-owned skill bindings"):
         ExecutionSpec(
@@ -408,6 +439,32 @@ def test_unknown_outcome_must_be_reconciled_before_same_run_retry(tmp_path) -> N
         assert retry.sample_generation == attempt.sample_generation
     finally:
         executor.cancel(retry.attempt_id, owner_ref=spec.owner_ref)
+
+
+def test_missing_executor_does_not_admit_a_duplicate_while_payload_is_alive(tmp_path):
+    import psutil
+
+    executor = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = replace(_spec(tmp_path, sys.executable, "-c", "import time; time.sleep(30)"),
+                   run_id="detached-payload", budget=ExecutionBudget(max_attempts=2))
+    attempt = executor.submit(spec, idempotency_key="first")
+    identity = executor._attempt_dir(attempt.attempt_id) / "payload-process.json"
+    deadline = time.monotonic() + 10
+    while not identity.is_file() and time.monotonic() < deadline:
+        time.sleep(0.03)
+    payload = psutil.Process(json.loads(identity.read_text(encoding="utf-8"))["pid"])
+    worker = psutil.Process(attempt.pid)
+    try:
+        worker.kill()
+        worker.wait(timeout=5)
+        for _ in range(2):
+            assert executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref).status == "unknown"
+        with pytest.raises(ExecutionContractError, match="unknown provider outcome"):
+            executor.submit(spec, idempotency_key="premature")
+    finally:
+        payload.kill()
+        payload.wait(timeout=5)
+    assert executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref).status == "lost"
 
 
 def test_lost_heartbeat_enters_unknown_until_provider_recovers(tmp_path, monkeypatch) -> None:

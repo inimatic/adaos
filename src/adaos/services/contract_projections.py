@@ -31,20 +31,34 @@ def project_context_units(*, sdk_symbols: Sequence[str] = (), snapshot: Mapping[
     return result
 
 
+def _resolve_dependency_ids(
+    units_by_id: Mapping[str, Mapping[str, Any]],
+    required_ids: Sequence[str],
+) -> tuple[set[str], set[str]]:
+    """Return the reached closure and missing IDs from the first incomplete step.
+
+    The missing set is empty when the closure is complete.
+    """
+    closure = set(required_ids)
+    while True:
+        missing = closure - set(units_by_id)
+        if missing:
+            return closure, missing
+        expanded = closure | {dep for name in closure for dep in units_by_id[name]['dependencies']}
+        if expanded == closure:
+            return closure, missing
+        closure = expanded
+
+
 def consume_context_units(projection: Mapping[str, Any], *, consumer: str, required_ids: Sequence[str]) -> dict[str, Any]:
     if consumer not in CONSUMERS:
         raise ValueError('context.consumer_mask_unknown')
     if projection.get('projection_digest') != digest({key: value for key, value in projection.items() if key != 'projection_digest'}):
         raise ValueError('context.projection_integrity_conflict')
     by_id = {unit['id']: unit for unit in projection['units']}
-    closure = set(required_ids)
-    while True:
-        if not closure <= set(by_id):
-            raise ValueError('context.required_projection_missing')
-        expanded = closure | {dep for name in closure for dep in by_id[name]['dependencies']}
-        if expanded == closure:
-            break
-        closure = expanded
+    closure, missing = _resolve_dependency_ids(by_id, required_ids)
+    if missing:
+        raise ValueError('context.required_projection_missing')
     if any(consumer not in by_id[name]['consumer_masks'] for name in closure):
         raise ValueError('context.consumer_not_admitted')
     return {'projection_digest': projection['projection_digest'], 'required_closure': sorted(closure),

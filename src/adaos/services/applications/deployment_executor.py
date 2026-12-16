@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import ApplicationInstallation, utc_now
 from adaos.domain.artifact_release import ArtifactPackageRef, canonical_payload_digest
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.domain.project_deployment import (
@@ -948,6 +948,24 @@ class ApplicationDeploymentExecutor:
             "restore_receipt": restore,
         }
 
+    def retire_workspace_release(
+        self, plan: Mapping[str, Any], installation: ApplicationInstallation,
+    ) -> Mapping[str, Any] | None:
+        """Commit the local slot retirement after the deployment receipt is durable."""
+        if self.workspace_root is None:
+            return None
+        from .cbs_activation import NativeApplicationCBSActivationService
+
+        removal = plan.get("removal") or {}
+        removable = {item["component_ref"]: item["package_digest"] for item in removal.get("components") or ()
+                     if item["remove_package"] is True}
+        return NativeApplicationCBSActivationService(
+            state_dir=self.state_dir, workspace_root=self.workspace_root, package_store=self.package_store,
+        ).retire_workspace_slot(
+            application_id=installation.application_id, project_id=str(plan["legacy_project_id"]),
+            release_digest=installation.installed_release_digest, removable_packages=removable,
+        )
+
     def _remove(
         self, plan: Mapping[str, Any], *, principal: DeploymentPrincipal
     ) -> Mapping[str, Any]:
@@ -987,69 +1005,47 @@ class ApplicationDeploymentExecutor:
             raise ApplicationDeploymentExecutorError(
                 "Application deployment is missing"
             )
-        activations = []
-        cursor = None
-        while True:
-            page = self.runtime.inspect(
-                previous.deployment_id,
-                principal=principal,
-                activation_cursor=cursor,
-                limit=200,
-            )
-            activations.extend(page.activations)
-            if page.activation_cursor is None:
-                break
-            if page.activation_cursor == cursor or len(activations) > 10_000:
-                raise ApplicationDeploymentExecutorError(
-                    "Application activation inventory cannot be enumerated safely"
-                )
-            cursor = page.activation_cursor
+        principal.require("project.deployment.inspect")
         removal_policy = {
             str(item.get("component_ref") or ""): dict(item)
             for item in (plan.get("removal") or {}).get("components") or ()
             if isinstance(item, Mapping)
             and str(item.get("component_ref") or "").strip()
         }
-        activations = [
-            item
-            for item in activations
-            if removal_policy.get(item.component_ref, {}).get(
-                "remove_package", True
-            )
-        ]
         globally_removable = {
             component_ref: str(policy.get("package_digest") or "")
             for component_ref, policy in removal_policy.items()
             if bool(policy.get("remove_package"))
         }
-        if globally_removable:
-            observed_ids = {item.activation_id for item in activations}
-            global_cursor = None
-            while True:
-                page, next_cursor = self.runtime.store.list_activations(
-                    cursor=global_cursor,
-                    limit=200,
-                )
-                for activation in page:
-                    if (
-                        activation.activation_id not in observed_ids
-                        and activation.component_ref in globally_removable
-                        and activation.package_digest
-                        == globally_removable[activation.component_ref]
-                    ):
-                        activations.append(activation)
-                        observed_ids.add(activation.activation_id)
-                if next_cursor is None:
-                    break
-                if next_cursor == global_cursor or len(observed_ids) > 10_000:
-                    raise ApplicationDeploymentExecutorError(
-                        "shared component activation inventory cannot be enumerated safely"
-                    )
-                global_cursor = next_cursor
-        results = []
-        for activation in activations:
+        max_removals = 10_000
+        retained_components = {
+            component_ref for component_ref, policy in removal_policy.items()
+            if not policy.get("remove_package", True)
+        }
+        inventory = self.runtime.store.observe_removal_activations(
+            previous.deployment_id, retained_components=retained_components,
+            removable_packages=globally_removable, limit=max_removals + 1,
+        )
+        if inventory is None:
+            # Keep the native compatibility path during migration or recovery.
+            inventory = self.runtime.store.iter_authoritative_activations()
+        owned, shared = [], []
+        for activation in inventory:
             if activation.status in {"removed", "inactive"}:
                 continue
+            if activation.deployment_id == previous.deployment_id:
+                if activation.component_ref not in retained_components:
+                    owned.append(activation)
+            elif globally_removable.get(activation.component_ref) == activation.package_digest:
+                shared.append(activation)
+            if len(owned) + len(shared) > max_removals:
+                raise ApplicationDeploymentExecutorError(
+                    "Application activation inventory cannot be enumerated safely"
+                )
+        owned.sort(key=lambda activation: activation.activation_id)
+        shared.sort(key=lambda activation: activation.activation_id)
+        results = []
+        for activation in (*owned, *shared):
             result = self.runtime.remove(
                 activation.activation_id,
                 principal=principal,

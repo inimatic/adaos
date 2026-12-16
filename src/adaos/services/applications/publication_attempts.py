@@ -1,15 +1,15 @@
 """Bind a fresh Stable cutover to a reviewed Core intent after verified recovery."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
-import json
 from pathlib import Path
 from typing import Any, Mapping
 
 from adaos.domain.application import utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from .recovery_storage import ApplicationRecoveryStorage
 from .runtime_channel import RuntimeChannelConflict
 from .runtime_transition import ApplicationRuntimeTransition
 
@@ -77,7 +77,9 @@ def reviewed_publication(operation: Mapping[str, Any]):
     if operation.get("action") == "promote_stable" and intent.get("candidate_id"):
         review = {"operation_id": operation["operation_id"], "application_id": operation["application_id"],
             "candidate_id": intent["candidate_id"], "actor_ref": operation["actor_ref"],
-            "recovery_digest": operation.get("recovered_adoption_digest", intent.get("recovered_adoption_digest"))}
+            "recovery_digest": operation.get("recovered_adoption_digest", intent.get("recovered_adoption_digest")),
+            "expected_channel": intent.get("expected_channel"),
+            "expected_selections": intent.get("expected_selections")}
     token = _REVIEW.set(review)
     try:
         yield
@@ -85,9 +87,24 @@ def reviewed_publication(operation: Mapping[str, Any]):
         _REVIEW.reset(token)
 
 
+def current_publication_channel_review(application_id: str, candidate_id: str):
+    """Carry the Core review to the native data owner, not a new admission."""
+    review = _REVIEW.get()
+    if review is None or review.get("expected_channel") is None:
+        return None
+    if (review["application_id"], review["candidate_id"]) != (application_id, candidate_id):
+        raise RuntimeChannelConflict("Publication review belongs to another Candidate")
+    from adaos.domain.application import RuntimeSelection
+    from .runtime_channel import RuntimeChannelSnapshot
+    return RuntimeChannelSnapshot.from_review(application_id,
+        tuple(RuntimeSelection.from_mapping(item) for item in review["expected_selections"]),
+        review["expected_channel"])
+
+
 class StableAdoptionAttempts:
     def __init__(self, lifecycle):
         self.lifecycle = lifecycle
+        self.storage = ApplicationRecoveryStorage(lifecycle.private)
         self.root = lifecycle.recovery / "stable-attempts"
         self.base = f"application-stable:{lifecycle.application_id}:{lifecycle.candidate_id}"
         self.runner = ApplicationRuntimeTransition(lifecycle.channel)
@@ -104,21 +121,28 @@ class StableAdoptionAttempts:
         receipts = recovery.get("receipts") or {}
         intent = (record or {}).get("intent") or {}
         target = intent.get("target") or {}
-        expected = intent.get("expected") or []
+        from .runtime_transition import reviewed_source_channel
+        try:
+            source = reviewed_source_channel(self.lifecycle.application_id, intent).selected_edition
+        except (KeyError, ValueError, RuntimeChannelConflict):
+            source = None
         if (not record or not record.get("aborted") or record.get("completed")
                 or recovery.get("running_step") or not steps
                 or any((receipts.get(step) or {}).get("ok") is not True for step in steps)
                 or intent.get("contract_digest") != self.lifecycle._contract()
                 or target.get("release_digest") != self.lifecycle.release_digest
-                or target.get("runtime_root_ref") != "workspace" or not expected
-                or any(item.get("runtime_root_ref") != f"trial:{self.lifecycle.candidate_id}"
-                       or item.get("release_digest") != self.lifecycle.release_digest for item in expected)):
+                or target.get("runtime_root_ref") != "workspace" or source is None
+                or source.source != "local_trial" or source.runtime_root_ref != f"trial:{self.lifecycle.candidate_id}"
+                or source.release_digest != self.lifecycle.release_digest
+                or (recovery.get("intent") or {}).get("source") != intent.get("expected")
+                or (recovery.get("intent") or {}).get("source_channel") != intent.get("expected_channel")
+                or record.get("fingerprint") != canonical_payload_digest(intent).removeprefix("sha256:")):
             raise RuntimeChannelConflict("Finish verification of the previous Stable recovery before a new Finalize")
 
     def _read(self, path: Path):
-        if not path.is_file():
+        binding = self.storage.replay_document(path)
+        if binding is None:
             return None
-        binding = json.loads(path.read_text(encoding="utf-8"))
         digest = binding.get("binding_digest")
         unsigned = {key: value for key, value in binding.items() if key != "binding_digest"}
         area = binding.get("area")
@@ -143,7 +167,10 @@ class StableAdoptionAttempts:
 
     def select(self):
         review = _REVIEW.get()
-        with mutation_lock(self.root / ".selection.lock", timeout_s=30):
+        point = self.lifecycle.recovery
+        archived = point.parent == self.storage.logical_root and self.storage.rotation_record(point.name).get("history")
+        lock = nullcontext() if archived else mutation_lock(self.root / ".selection.lock", timeout_s=30)
+        with lock:
             current = self.current()
             if review is None:
                 if current and current.get("area"):
@@ -159,6 +186,10 @@ class StableAdoptionAttempts:
                 return retained
             operation_id = current["operation_id"] if current else self.base
             previous = self.runner.get(operation_id)
+            if archived:
+                if previous and previous.get("completed"):
+                    return current
+                raise RuntimeChannelConflict("The recovery payload of this Candidate was retired")
             if previous and (previous.get("aborted") or previous.get("recovery")):
                 self._recovered(previous)
                 if review["recovery_digest"] != canonical_payload_digest(previous):

@@ -1,0 +1,818 @@
+"""Joined local logical address -> actual native CBS -> IIA -> real handler.
+
+The test topology has two independently registered eligible placements. Only
+the local worker is an executor in this profile; member invocation is never
+simulated by the legacy physical adapter.
+"""
+from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import json
+from pathlib import Path
+import time
+
+import pytest
+from jsonschema import Draft202012Validator
+
+from adaos.apps.api import tool_bridge
+from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.capability_binding_state import ApplicationRequirement
+from adaos.domain.distributed_runtime import ServiceDefinition, ServiceGroup, ServiceInstance
+from adaos.domain.invocation import ComponentBinding, InvocationEnvelope
+from adaos.domain.personalization_access import SubjectRef
+from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
+from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
+from adaos.services.applications.cbs_activation import NativeApplicationCBSActivationService
+from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+from adaos.services.artifact_pipeline.releases import ReleasePlan
+from adaos.services.desktop_access import DesktopPrincipal
+from adaos.services.distributed_runtime import runtime as runtime_module
+from adaos.services.distributed_runtime.logical_service import logical_service_binding
+from adaos.services.distributed_runtime.relation_observation import GroupBindingObservationIndex, ServiceInstanceObservationIndex
+from adaos.services.distributed_runtime.runtime import DistributedRuntime
+from adaos.services.distributed_runtime.store import DistributedRuntimeStore
+from adaos.services.invocation_journal import InvocationJournal
+from adaos.services.policy.invocation import current_envelope
+from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+from adaos.services.project_deployment.inventory import SnapshotNodeInventoryProvider
+from adaos.services.project_deployment.store import ProjectDeploymentStore
+from test_desktop_access_ingress import authority as desktop_authority, credential
+from test_distributed_runtime_service import Clock, _node, _principal
+from test_exact_invocation_ingress import executor, owner_headers, call
+from test_invocation_context import build_invocation_world, isolated_projection, issue_modal, principal
+
+
+CAP = "capability:fixture.worker.operations"
+REQ = "requirement:fixture.worker.operations"
+GROUP = "fixture-worker-service"
+LOCAL = "fixture-worker-local"
+ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
+
+
+@pytest.fixture
+def world(tmp_path, request):
+    return build_invocation_world(tmp_path, logical_operations=True,
+                                  invalid_logical_output=getattr(request, "param", False))
+
+
+@pytest.fixture
+def logical_executor(executor, monkeypatch, request):
+    subnet_id = getattr(request, "param", "home")
+    state = executor.world.state
+    project = executor.world.release.project_release
+    plan = ReleasePlan(project, project.components, (), {})
+    target = {"profile_ref": "profile:local/default", "allowed_modes": ["production"]}
+    requirement = ApplicationRequirement.create(
+        requirement_ref=REQ, capability_ref=CAP, contract_range="^1.0.0",
+        environment_target=target,
+        policy_constraints={"locality": "remote_allowed", "privacy": "application-declared", "required_authorities": []},
+        evidence_threshold={"required_claim_kinds": ["capability_conformance"], "allow_stale": False},
+    ).to_dict()
+    compilation = {
+        "application_ref": "application:" + executor.world.app.application_id,
+        "semantic_revision_digest": canonical_payload_digest([requirement]),
+        "requirements": [requirement], "environment_target": target,
+    }
+    compilation["compilation_digest"] = canonical_payload_digest(compilation)
+    packages = ContentAddressedPackageStore(state / "artifact_pipeline/packages")
+    clock = Clock()
+    clock.value = datetime.now(timezone.utc)
+    admission_service = NativeApplicationCBSAdmissionService(state, now=clock)
+    admission = admission_service.admit(
+        application_ref=compilation["application_ref"], compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref=f"workspace:{subnet_id}",
+    )
+    owner = NativeApplicationCBSActivationService(state, executor.ctx.paths.workspace_dir(), packages, now=clock)
+    activation = owner.activate(
+        admission=admission, release_plan=plan, application_id=executor.world.app.application_id,
+        idempotency_key="fixture-logical-activation", actor_ref="user:owner",
+    )
+    active = owner.observe_current_binding(
+        application_ref=compilation["application_ref"], project_release_digest=project.release_digest,
+        capability_ref=CAP, operation_id="value.read",
+    )
+    assert active.operation_entry_point == "worker.read"
+    assert activation.activation.status == "completed"
+    link = logical_service_binding(active)
+    deployments = ProjectDeploymentStore(state_dir=state)
+    desired = ProjectDeployment(
+        deployment_id="fixture-worker-deployment", project_ref="project:" + project.project_id,
+        release_digest=project.release_digest, subnet_id=subnet_id, revision=1,
+        placements=(ComponentPlacementPolicy(component_ref=active.package.key, mode="selected_nodes",
+            selected_node_ids=("local", "member")),), status="active",
+        created_at=clock().isoformat(), updated_at=clock().isoformat(),
+    )
+    deployments.save_deployment(desired, expected_revision=0, actor_ref="user:owner", reason="fixture")
+    for node_id in ("local", "member"):
+        deployments.put_activation(ComponentActivation(
+            activation_id=f"fixture-worker-activation-{node_id}", deployment_id=desired.deployment_id,
+            component_ref=active.package.key, node_id=node_id, release_digest=project.release_digest,
+            package_digest=active.package.digest, generation=1, status="active",
+            created_at=clock().isoformat(), updated_at=clock().isoformat(),
+        ))
+    local = replace(_node("local"), subnet_id=subnet_id, observed_at=clock().isoformat())
+    remote = {"node_id": "member", "connected": True,
+        "node_snapshot": {"node_id": "member", "subnet_id": subnet_id, "ready": True,
+            "captured_at": clock().timestamp(),
+            "deployment": {"architecture": local.architecture, "runtime_version": local.runtime_version,
+                "capabilities": list(local.capabilities), "protocols": dict(local.protocols),
+                "capacity": dict(local.capacity), "labels": {"failure_domain": "member"}}}}
+    inventory = SnapshotNodeInventoryProvider(lambda: {"members": [remote]},
+        local_records=lambda: (local,), local_node_id="local",
+        member_provider=lambda node_id: remote if node_id == "member" else None)
+    runtime = DistributedRuntime(store=DistributedRuntimeStore(state_dir=state), deployment_store=deployments,
+        releases=SimpleNamespace(get_release=lambda project_id, digest: plan),
+        inventory=inventory, clock=clock, local_node_id="local",
+        logical_binding_observer=owner.observe_current_binding)
+    definition = runtime.define_service(ServiceDefinition(
+        definition_id="fixture-worker", version="1", release_digest=project.release_digest,
+        compatible_components=(active.package.key,), provided_contracts=(CAP,),
+        topology_mode="multi_instance", protocol_version="1", required_capabilities=("project.activate",),
+    ), principal=_principal())
+    runtime.define_group(ServiceGroup(
+        group_id=GROUP, definition_id=definition.definition_id, definition_version=definition.version,
+        desired_generation=1, desired_instances=2, authority_policy="none",
+        placement={"max_instances_per_node": 1}, linked_datasets=(),
+        route_policy={"logical_binding": link.to_dict()}, desired_revision=1,
+    ), expected_revision=0, principal=_principal())
+    for node_id in ("local", "member"):
+        runtime.register_instance(ServiceInstance(
+            instance_id=f"fixture-worker-{node_id}", group_id=GROUP, node_id=node_id,
+            activation_id=f"fixture-worker-activation-{node_id}", release_digest=project.release_digest,
+            component_ref=active.package.key, runtime_generation=1, protocol_version="1",
+            topology_generation=1, lease_id="registration", status="ready", readiness=True,
+            health={}, pressure={}, capabilities=(), endpoints=(), observed_at=clock().isoformat(),
+        ), expected_revision=0, principal=_principal())
+    ServiceInstanceObservationIndex(runtime.store).rebuild()
+    ActivationObservationIndex(deployments).rebuild()
+    GroupBindingObservationIndex(runtime.store).rebuild()
+    monkeypatch.setattr(runtime_module, "_runtime", runtime)
+
+    def forbid(*args, **kwargs):
+        pytest.fail("logical call must not scan owner inventory or use the legacy instance executor")
+    monkeypatch.setattr(DistributedRuntime, "invoke_instance", forbid)
+    monkeypatch.setattr(runtime.store, "iter_authoritative_instances", forbid)
+    monkeypatch.setattr(runtime.store, "iter_authoritative_groups", forbid)
+    monkeypatch.setattr(deployments, "iter_authoritative_activations", forbid)
+    monkeypatch.setattr(inventory, "snapshot_provider", forbid)
+    executor.runtime = runtime
+    executor.owner = owner
+    executor.active = active
+    executor.admission = admission
+    executor.admission_service = admission_service
+    executor.plan = plan
+    return executor
+
+
+def logical_body(ref, *, operation="value.read", args=None, key=None, group=GROUP, context=None):
+    return {
+        "schema": "adaos.invocation.capability_call.v1", "group_id": group,
+        "capability_ref": CAP, "operation_id": operation, "invocation_context_ref": ref,
+        "context": {"webspace_id": "desktop", **(context or {})},
+        "arguments": args or {}, "request_id": key, "idempotency_key": key,
+        "intent": "mutation" if operation == "value.write" else "read", "timeout": 30,
+    }
+
+
+def logical_call(executor, ref, *, headers=None, **kwargs):
+    return executor.client.post("/api/tools/invoke-capability", headers=headers or owner_headers(),
+                                json=logical_body(ref, **kwargs))
+
+
+def drain(executor):
+    instance = executor.runtime.store.get_instance(LOCAL)
+    return executor.runtime.drain_instance(LOCAL, expected_revision=instance.revision, principal=_principal())
+
+
+def restore(executor):
+    instance = executor.runtime.store.get_instance(LOCAL)
+    return executor.runtime.renew_instance(LOCAL, expected_revision=instance.revision, readiness=True,
+        status="ready", health={}, pressure={}, principal=_principal())
+
+
+def count_path(executor):
+    return executor.ctx.paths.state_dir() / "fixture-write-count.txt"
+
+
+def test_actual_logical_alias_executes_same_local_iia_and_durable_outcome(logical_executor, monkeypatch):
+    f = logical_executor
+    envelopes = []
+    actual = f.manager.run_tool
+
+    def capture(*args, **kwargs):
+        envelopes.append(current_envelope())
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", capture)
+    ref = issue_modal(f.world).ref
+    physical = call(f, ref, args={"value": 7})
+    response = logical_call(f, ref, args={"value": 7})
+    assert physical.status_code == response.status_code == 200, response.text
+    value = response.json()
+    assert value["result"]["value"] == physical.json()["result"]["value"] == 7
+    assert value["result"]["application"] == physical.json()["result"]["application"] == "modal-app"
+    target = value["invocation"]["logical_target"]
+    assert target == value["result"]["logical_target"]
+    assert target["operation_id"] == "value.read" and target["requirement_ref"] == REQ
+    assert target["binding_digest"] == f.active.binding_digest
+    assert "node_ref" not in target and "route_digest" not in target
+    assert envelopes[0].logical_target is None
+    envelope = envelopes[1]
+    assert envelope.logical_target.instance_id == LOCAL
+    assert envelope.binding.entry_point == "worker.read"
+    assert f.active.operation_policy is not None
+    assert envelope.binding.contract_digest == f.active.operation_policy.digest
+    assert InvocationEnvelope.from_mapping(envelope.to_dict()) == envelope
+    for name, record in (("envelope", envelope.to_dict()), ("context_projection", envelope.projection())):
+        Draft202012Validator(json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text())).validate(record)
+    first = logical_call(f, ref, operation="value.write", args={"value": "fixture"}, key="logical-write")
+    assert first.status_code == 200, first.text
+    repeated = logical_call(f, issue_modal(f.world).ref, operation="value.write",
+                            args={"value": "fixture"}, key="logical-write")
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    assert repeated.json()["invocation"] == first.json()["invocation"]
+    assert count_path(f).read_text() == "1"
+    observation = InvocationJournal(f.world.state).current(first.json()["invocation"]["invocation_id"])
+    assert observation.attempt.outcome == "completed"
+    assert observation.projection()["invocation"]["logical_target"]["operation_id"] == "value.write"
+    # The old physical endpoint cannot reinterpret the same logical intent.
+    conflict = call(f, ref, tool="write", args={"value": "fixture"}, request_id="logical-write")
+    assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "idempotency_conflict"
+    assert count_path(f).read_text() == "1"
+
+
+def test_prepared_operation_contract_observation_does_not_require_a_local_executor(logical_executor, monkeypatch, tmp_path):
+    from adaos.sdk import distributed as sdk
+    from adaos.sdk.core.exporter import _public_facade_symbols
+    from adaos.services.skill.tool_contract import tool_contract_from_manifest
+
+    f = logical_executor
+    status = f.manager.runtime_status("worker")
+    manifest = json.loads(Path(status["resolved_manifest"]).read_text("utf-8"))
+    expected_policy = tool_contract_from_manifest(manifest, "read")
+    assert f.active.operation_policy.runtime_contract() == expected_policy
+    assert canonical_payload_digest(expected_policy) == f.active.operation_policy.digest
+    operator = tmp_path / "logical-operator"
+    operator.mkdir()
+    (operator / "skill.yaml").write_text("name: operator\ncapabilities: [distributed.topology.inspect]\n", "utf-8")
+    operator_context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="operator", path=operator)),
+                                       paths=SimpleNamespace(state_dir=lambda: f.runtime.store.state_dir))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_: operator_context)
+    monkeypatch.setattr(sdk, "get_distributed_runtime", lambda: f.runtime)
+    address = dict(application_ref=f.active.application_ref, project_release_digest=f.active.project_release_digest,
+                   capability_ref=CAP, operation_id="value.read", requirement_ref=REQ)
+    first = sdk.observe_logical_service(**address, include_operation_contract=True)
+    assert first["selected_instance_id"] == LOCAL
+    contract = first["execution_contract"]
+    assert contract["state"] == "prepared" and contract["execution_authority"] is False
+    assert contract["entry_point"] == "worker.read" and contract["contract_digest"] == f.active.operation_policy.digest
+    assert contract["input_schema"] == f.active.operation_contract["input_schema"]
+    assert contract["output_schema"] == f.active.operation_contract["output_schema"]
+    assert not {"runtime_slot_ref", "resolved_manifest_digest", "node_id", "grant_ref"} & set(contract)
+    assert "execution_contract" not in sdk.observe_logical_service(**address)
+    # Only the member remains eligible. The same package-semantic witness
+    # is observable without any local worker, package bytes or source read.
+    drain(f)
+    monkeypatch.setattr(f.manager, "runtime_status", lambda *_: pytest.fail("observation required local slot"))
+    monkeypatch.setattr(f.manager, "observe_active_runtime", lambda *_: pytest.fail("observation required local slot"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read_verified", lambda *_: pytest.fail("observation reopened package"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read", lambda *_: pytest.fail("observation reopened archive"))
+    member = sdk.observe_logical_service(**address, include_operation_contract=True)
+    assert member["selected_instance_id"] != LOCAL and member["execution_contract"] == contract
+    symbol = next(item for item in _public_facade_symbols("compact")
+                  if item["name"] == "adaos.sdk.distributed.observe_logical_service")
+    Draft202012Validator(symbol["output_schema"]).validate(first)
+    Draft202012Validator(symbol["output_schema"]).validate(member)
+    Draft202012Validator(symbol["input_schema"]).validate({**address, "include_operation_contract": True})
+    assert not count_path(f).exists()
+
+
+def test_prepared_and_actual_executor_policy_must_match_before_logical_effect(logical_executor, monkeypatch):
+    from adaos.services.applications import invocation_execution
+
+    f = logical_executor
+    actual = invocation_execution.tool_contract_from_manifest
+    def changed_contract(manifest, tool):
+        value = actual(manifest, tool)
+        if tool == "write":
+            value["approval_scope"] = {"kind": "updated-fixture-scope"}
+        return value
+    monkeypatch.setattr(invocation_execution, "tool_contract_from_manifest", changed_contract)
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="conflicting-operation-policy")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["reason"] == "logical_operation_policy_changed"
+    assert not count_path(f).exists()
+
+
+def _duplicate_desired_group(fixture):
+    active = fixture.runtime.store.get_group(GROUP)
+    return fixture.runtime.define_group(replace(active, group_id="fixture-worker-independent-group",
+        desired_revision=1, observed_revision=0, status="unavailable"), expected_revision=0, principal=_principal())
+
+
+def _remove_desired_group(fixture, group):
+    return fixture.runtime.define_group(replace(group, desired_revision=group.desired_revision + 1,
+        status="removed"), expected_revision=group.desired_revision, principal=_principal())
+
+
+def test_unique_current_binding_resolves_actual_group_and_retains_selection(logical_executor, monkeypatch):
+    f = logical_executor
+    observed = []
+    original = f.manager.run_tool
+    def capture(*args, **kwargs):
+        observed.append(current_envelope())
+        return original(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", capture)
+    ref = issue_modal(f.world).ref
+    body = logical_body(ref, args={"value": 17})
+    body.pop("group_id")
+    validator = Draft202012Validator(json.loads((ABI / "invocation.capability_call.v1.schema.json").read_text()))
+    validator.validate(body)
+    assert tool_bridge.LogicalCapabilityCall.model_validate(body).group_id is None
+    response = f.client.post("/api/tools/invoke-capability", headers=owner_headers(), json=body)
+    assert response.status_code == 200, response.text
+    value = response.json()
+    target = value["invocation"]["logical_target"]
+    assert target == value["result"]["logical_target"]
+    assert target["group_id"] == GROUP and target["group_resolution"] == "unique_binding"
+    assert value["result"]["value"] == 17
+    envelope = observed[0]
+    assert envelope.logical_target.address.group_id == GROUP
+    assert envelope.logical_target.group_resolution == "unique_binding"
+    assert InvocationEnvelope.from_mapping(envelope.to_dict()) == envelope
+    for name, record in (("envelope", envelope.to_dict()), ("context_projection", envelope.projection())):
+        Draft202012Validator(json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text())).validate(record)
+    # No new group selection can turn the same semantic key into another
+    # effect. The optional resolution profile is part of the exact intent.
+    first = logical_call(f, ref, operation="value.write", group=None, key="resolved-group-write", args={"value": 17})
+    assert first.status_code == 200, first.text
+    replay = logical_call(f, issue_modal(f.world).ref, operation="value.write", group=None,
+                          key="resolved-group-write", args={"value": 17})
+    assert replay.status_code == 200 and replay.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    explicit = logical_call(f, ref, operation="value.write", key="resolved-group-write", args={"value": 17})
+    assert explicit.status_code == 409 and explicit.json()["detail"]["code"] == "idempotency_conflict"
+    assert count_path(f).read_text() == "1"
+
+
+def test_group_resolution_never_chooses_by_physical_eligibility(logical_executor):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    duplicate = _duplicate_desired_group(f)
+    # The second desired group has no eligible candidate. That cannot make
+    # the ready local placement the unique logical identity.
+    ambiguous = logical_call(f, ref, operation="value.write", group=None, key="ambiguous-group")
+    assert ambiguous.status_code == 503, ambiguous.text
+    assert ambiguous.json()["detail"]["reason"] == "logical_group_ambiguous"
+    assert not count_path(f).exists()
+    explicit = logical_call(f, ref, args={"value": 3})
+    assert explicit.status_code == 200
+    assert "group_resolution" not in explicit.json()["invocation"]["logical_target"]
+    _remove_desired_group(f, duplicate)
+    resolved = logical_call(f, ref, group=None, args={"value": 4})
+    assert resolved.status_code == 200 and resolved.json()["invocation"]["logical_target"]["group_id"] == GROUP
+
+
+def test_unprepared_group_selection_never_uses_legacy_inventory(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    monkeypatch.setattr(GroupBindingObservationIndex, "read", lambda *_a, **_kw: None)
+    unavailable = logical_call(f, ref, group=None, operation="value.write", key="unprepared-group")
+    assert unavailable.status_code == 503
+    assert unavailable.json()["detail"]["reason"] == "logical_group_selection_unavailable"
+    assert not count_path(f).exists()
+    # An explicitly addressed current group does not require the new reverse
+    # profile; old clients and prepared explicit group intents remain valid.
+    assert logical_call(f, ref).status_code == 200
+
+
+def test_unique_group_change_before_actual_acceptance_refuses_effect(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = f.manager.run_tool
+    def change_before_worker(*args, **kwargs):
+        _duplicate_desired_group(f)
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", change_before_worker)
+    response = logical_call(f, ref, group=None, operation="value.write", key="group-before-acceptance")
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["reason"] == "logical_group_ambiguous"
+    assert response.json()["detail"]["attempt"]["accepted"] is False
+    assert not count_path(f).exists()
+
+
+def test_unique_group_change_after_acceptance_is_unknown_without_replay(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = InvocationJournal.accept
+    duplicate = []
+    def accept_then_change(journal, *args, **kwargs):
+        actual(journal, *args, **kwargs)
+        duplicate.append(_duplicate_desired_group(f))
+    monkeypatch.setattr(InvocationJournal, "accept", accept_then_change)
+    response = logical_call(f, ref, operation="value.write", group=None, key="group-after-acceptance")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "outcome_unknown" and detail["attempt"]["accepted"] is True
+    assert not count_path(f).exists()
+    _remove_desired_group(f, duplicate[0])
+    repeated = logical_call(f, ref, operation="value.write", group=None, key="group-after-acceptance")
+    assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "outcome_unknown"
+    assert repeated.headers["X-AdaOS-Idempotency-Replay"] == "1"
+    assert len(duplicate) == 1 and not count_path(f).exists()
+
+
+def test_strict_logical_request_and_current_grant_precede_group_observation(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    body = logical_body(ref)
+    Draft202012Validator(json.loads((ABI / "invocation.capability_call.v1.schema.json").read_text())).validate(body)
+    assert tool_bridge.LogicalCapabilityCall.model_validate(body).group_id == GROUP
+    for extra in ({"tool": "worker:write"}, {"dev": True}, {"context": {"webspace_id": "desktop", "target_node_id": "member"}}):
+        response = f.client.post("/api/tools/invoke-capability", headers=owner_headers(), json=body | extra)
+        assert response.status_code == 422
+    assert logical_call(f, ref, args={"_meta": {"node_target_id": "member"}}).status_code == 403
+    assert logical_call(f, ref, operation="read").status_code == 503  # not an authored operation id
+    assert logical_call(f, ref, context={"application_id": "desktop-host"}).status_code == 403
+    assert logical_call(f, ref, group="unrelated-group").status_code == 503
+    f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
+    async def no_local_manager(_):
+        pytest.fail("denied actor opened a local executor")
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
+    monkeypatch.setattr(f.runtime.store, "get_group", lambda *_: pytest.fail("denied actor consulted topology"))
+    monkeypatch.setattr(f.runtime.store, "observe_logical_groups", lambda *_a, **_kw: pytest.fail("denied actor consulted group relation"))
+    denied = logical_call(f, ref, operation="value.write", key="denied-logical")
+    assert denied.status_code == 403, denied.text
+    assert logical_call(f, ref, operation="value.write", group=None, key="denied-auto-group").status_code == 403
+    assert not count_path(f).exists()
+
+
+def test_prepared_logical_input_effect_and_idempotency_precede_topology(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid operation resolved an executor or reserved an attempt")
+    async def no_local_manager(_):
+        forbidden()
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
+    monkeypatch.setattr(f.runtime.store, "get_group", forbidden)
+    monkeypatch.setattr(InvocationJournal, "reserve", forbidden)
+
+    invalid = logical_call(f, ref, operation="value.write", args={"delay": "not-a-number"}, key="bad-input")
+    assert invalid.status_code == 422, invalid.text
+    assert invalid.json()["detail"]["reason"] == "input_schema_invalid:delay:type"
+    mismatch = f.client.post("/api/tools/invoke-capability", headers=owner_headers(),
+                             json=logical_body(ref, operation="value.write", key="wrong-effect") | {"intent": "read"})
+    assert mismatch.status_code == 409, mismatch.text
+    assert mismatch.json()["detail"]["error"] == "tool_intent_mismatch"
+    assert mismatch.json()["detail"]["runtime_status"] == "semantic_prepared"
+    assert mismatch.json()["detail"]["runtime_slot"] is None
+    no_intent = logical_call(f, ref, operation="value.write")
+    assert no_intent.status_code == 403, no_intent.text
+    assert no_intent.json()["detail"]["reason"] == "mutation_idempotency_required"
+    assert not count_path(f).exists()
+
+
+def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_executor, monkeypatch):
+    from adaos.services.applications import logical_invocation
+
+    f = logical_executor
+    phases = []
+    actual_gate = tool_bridge._enforce_runtime_action_gate
+    actual_select = logical_invocation.observe_logical_execution_target
+    actual_manager = tool_bridge._skill_manager_for_context
+    actual_run = f.manager.run_tool
+
+    async def action_gate(**kwargs):
+        admitted = await actual_gate(**kwargs)
+        assert admitted["approval"]["source"] == "application_grant"
+        phases.append("actor-and-effect")
+        return admitted
+
+    def select(ctx, application, address, binding, **kwargs):
+        if not isinstance(binding, ComponentBinding):
+            assert phases == ["actor-and-effect"]
+            phases.append("semantic-route")
+        return actual_select(ctx, application, address, binding, **kwargs)
+
+    async def local_manager(ctx):
+        assert phases == ["actor-and-effect", "semantic-route"]
+        phases.append("local-slot")
+        return await actual_manager(ctx)
+
+    def run(*args, **kwargs):
+        assert isinstance(current_envelope().binding, ComponentBinding)
+        phases.append("worker")
+        return actual_run(*args, **kwargs)
+
+    monkeypatch.setattr(tool_bridge, "_enforce_runtime_action_gate", action_gate)
+    monkeypatch.setattr(logical_invocation, "observe_logical_execution_target", select)
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", local_manager)
+    monkeypatch.setattr(f.manager, "run_tool", run)
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="semantic-then-local")
+    assert response.status_code == 200, response.text
+    assert phases == ["actor-and-effect", "semantic-route", "local-slot", "worker"]
+    assert count_path(f).read_text() == "1"
+
+
+def test_actual_delegated_logical_call_preserves_actor_and_subject(logical_executor):
+    f = logical_executor
+    user = SubjectRef("user", "logical-guest")
+    f.desktop_authority.share(DesktopPrincipal(SubjectRef("user", "owner")), "desktop", user)
+    headers = {"X-AdaOS-Desktop-Credential": credential(f.desktop_authority, user)}
+    grant = f.access.grant_access(f.world.app.application_id, release_digest=f.world.release.release_digest,
+        subject_ref=user.ref(), application_roles=("operator",), issuer_ref="user:owner",
+        idempotency_key="logical-delegated", constraints={"platform_role": "member"})
+    ref = issue_modal(f.world, principal(user.id, "session-" + user.id)).ref
+    response = logical_call(f, ref, headers=headers, args={"value": "delegated"})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["value"] == "delegated"
+    assert response.json()["result"]["caller"] == {"kind": "session", "id": "session-" + user.id}
+    assert response.json()["invocation"]["application_id"] == f.world.app.application_id
+    f.access.revoke_access(grant.grant_id, expected_revision=grant.revision, issuer_ref="user:owner")
+    denied = logical_call(f, ref, headers=headers, args={"value": "revoked"})
+    assert denied.status_code == 403, denied.text
+
+
+def test_revocation_during_current_route_read_is_not_a_reusable_grant(logical_executor, monkeypatch):
+    from adaos.services.applications import logical_invocation
+
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = logical_invocation.verify_current_logical_invocation
+
+    def route_then_revoke(ctx, envelope):
+        actual(ctx, envelope)
+        f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
+    monkeypatch.setattr(logical_invocation, "verify_current_logical_invocation", route_then_revoke)
+    response = logical_call(f, ref, operation="value.write", key="revoke-during-route")
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["reason"] == "application_grant_set_changed"
+    assert response.json()["detail"]["attempt"]["accepted"] is False
+    assert not count_path(f).exists()
+
+
+def test_member_authorization_binds_live_grant_route_and_connection(logical_executor, monkeypatch, tmp_path):
+    import asyncio
+    from uuid import uuid4
+
+    from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt
+    from adaos.services.applications.logical_invocation import observe_member_logical_target
+    from adaos.services.applications.member_invocation import (
+        MEMBER_AUTHORIZATION_METHOD, MemberAuthorizationRequest, authorize_member_dispatch,
+    )
+    from adaos.services.distributed_runtime import service_invocation
+    from adaos.services.distributed_runtime.executor_observation import observe_local_executor
+    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.subnet import link_client
+
+    f = logical_executor
+    original = f.manager.run_tool
+    observed = []
+
+    def observe(*args, **kwargs):
+        observed.append(current_envelope())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(f.manager, "run_tool", observe)
+    ref = issue_modal(f.world).ref
+    admitted = logical_call(f, ref)
+    assert admitted.status_code == 200, admitted.text
+    source, = observed
+    assert source.logical_target.node_ref == source.admitted_by
+    drain(f)
+    member_target = observe_member_logical_target(f.ctx, source.application, source.logical_target.address,
+        source.binding, expected_binding_digest=source.logical_target.binding_digest)
+    invocation_id = "inv:" + uuid4().hex
+    envelope = replace(source, invocation_id=invocation_id, root_invocation_id=invocation_id,
+        logical_target=member_target, created_at=time.time(), control=replace(source.control,
+            idempotency_key="dispatched-member-authority", deadline_at=time.time() + 40))
+    attempt = InvocationAttempt("attempt:" + uuid4().hex, invocation_id, 1, "node:member", "workspace", time.time())
+    journal = InvocationJournal(f.world.state)
+    assert journal.reserve(envelope, attempt, envelope.digest).owner
+    link_ref = "member-link:" + "a" * 32
+    request = MemberAuthorizationRequest(invocation_id, attempt.attempt_id, envelope.digest)
+    assert MemberAuthorizationRequest.from_mapping(request.to_dict()) == request
+
+    def authorize(node="member", link=link_ref):
+        return authorize_member_dispatch(f.ctx, request, authenticated_member_id=node,
+            member_link_ref=link, request_id="rpc_" + "a" * 32)
+
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize()
+    journal.record_member_dispatch(envelope, attempt.attempt_id, member_link_ref=link_ref)
+    current = authorize()
+    assert current["envelope_digest"] == envelope.digest
+    assert (current["admitted_by"], current["executor_node_ref"]) == ("node:local", "node:member")
+    assert journal.current(invocation_id).attempt.accepted_at is None
+
+    receiver_state = tmp_path / "member-state"
+    receiver_store = ProjectDeploymentStore(state_dir=receiver_state)
+    activation = f.runtime.deployment_store.get_activation(member_target.activation_id)
+    receiver_store.put_activation(activation)
+    ActivationObservationIndex(receiver_store).rebuild()
+    receiver = SimpleNamespace(config=SimpleNamespace(role="member", node_id="member"))
+    monkeypatch.setattr(link_client, "get_ctx", lambda: receiver)
+
+    def observe_receiver(probe, issuer):
+        return observe_local_executor(probe, local_node_id="member", authenticated_issuer_node_id=issuer,
+                                      store=receiver_store, manager=f.manager)
+
+    monkeypatch.setattr(service_invocation, "_receiver_node_id", "member")
+    monkeypatch.setattr(service_invocation, "_receiver_observer", observe_receiver)
+    member = link_client.MemberLinkClient()
+    member._hub_node_id = "local"
+    member._hello_ack_at = member._connected_at = time.time()
+    member._hello_ack_ok = True
+    member._connected.set()
+    witness = ("local", member._hello_ack_at, member._connected_at)
+    socket = object()
+    invalid_receipt = False
+    replace_connection = False
+
+    async def send(ws, message, *, lane):
+        assert ws is socket and lane == "rpc_authorization"
+        assert message["method"] == MEMBER_AUTHORIZATION_METHOD and message["params"] == request.to_dict()
+        request_id = message["id"]
+        result = authorize_member_dispatch(f.ctx, request, authenticated_member_id="member",
+                                           member_link_ref=link_ref, request_id=request_id)
+        replay = {**result, "request_id": "rpc_" + "f" * 32}
+        member._receive_application_authorization(object(), {"id": request_id, "ok": True, "result": replay})
+        assert not member._application_authorizations[request_id][1].done()
+        if replace_connection:
+            member._connected_at += 1
+        member._receive_application_authorization(ws, {
+            "id": request_id, "ok": True, "result": replay if invalid_receipt else result,
+        })
+
+    monkeypatch.setattr(member, "_send_ws_message", send)
+    def check_dispatch():
+        try:
+            return asyncio.run(member._check_application_dispatch(socket, request.to_dict(), witness))
+        finally:
+            assert not member._application_authorizations
+
+    checked = check_dispatch()
+    assert checked["envelope_digest"] == envelope.digest and checked["execution_authority"] is False
+    assert journal.current(invocation_id).attempt.accepted_at is None
+    invalid_receipt = True
+    with pytest.raises(InvocationAdmissionError, match="member_authorization_mismatch"):
+        check_dispatch()
+    invalid_receipt = False
+    receiver_store.put_activation(replace(activation, status="draining"))
+    with pytest.raises(InvocationAdmissionError, match="executor_activation_changed"):
+        check_dispatch()
+    receiver_store.put_activation(activation)
+    replace_connection = True
+    with pytest.raises(InvocationAdmissionError, match="member_dispatch_link_changed"):
+        check_dispatch()
+
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize(node="other")
+    with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+        authorize(link="member-link:" + "b" * 32)
+    with monkeypatch.context() as member_context:
+        member_context.setattr(f.ctx.config, "role", "member")
+        with pytest.raises(InvocationAdmissionError, match="current_member_dispatch_required"):
+            authorize()
+
+    restore(f)
+    with pytest.raises(InvocationAdmissionError, match="logical_member_route_changed"):
+        authorize()
+    f.access.revoke_access(f.grant.grant_id, expected_revision=f.grant.revision, issuer_ref="user:owner")
+    with pytest.raises(InvocationAdmissionError, match="application_grant_set_changed"):
+        authorize()
+    assert len(observed) == 1
+    assert not count_path(f).exists()
+
+
+def test_old_admission_is_observable_but_not_an_operation_delivery(logical_executor, monkeypatch):
+    f = logical_executor
+    legacy = {k: v for k, v in f.admission.items() if k not in {"admission_digest", "skill_operation_deliveries"}}
+    legacy["admission_digest"] = canonical_payload_digest(legacy)
+    f.admission_service._put(legacy)
+    f.owner.activate(admission=legacy, release_plan=f.plan, application_id=f.world.app.application_id,
+        idempotency_key="fixture-legacy-operation-delivery", actor_ref="user:owner")
+    active = f.owner.observe_current_binding(
+        application_ref="application:" + f.world.app.application_id,
+        project_release_digest=f.plan.release.release_digest, capability_ref=CAP, operation_id="value.read",
+    )
+    assert active.operation_entry_point is None
+    ref = issue_modal(f.world).ref
+    monkeypatch.setattr(f.runtime.store, "get_group", lambda *_: pytest.fail("old admission inferred a route"))
+    response = logical_call(f, ref)
+    assert response.status_code == 503 and response.json()["detail"]["reason"] == "logical_operation_delivery_unavailable"
+
+
+def test_old_authored_delivery_without_prepared_policy_still_requires_exact_local_slot(logical_executor, monkeypatch):
+    f = logical_executor
+    legacy = {key: value for key, value in f.admission.items() if key != "admission_digest"}
+    legacy["skill_operation_deliveries"] = [
+        {key: value for key, value in item.items() if key != "policy_contracts"}
+        for item in legacy["skill_operation_deliveries"]
+    ]
+    legacy["admission_digest"] = canonical_payload_digest(legacy)
+    f.admission_service._put(legacy)
+    f.owner.activate(admission=legacy, release_plan=f.plan, application_id=f.world.app.application_id,
+        idempotency_key="fixture-legacy-map-without-policy", actor_ref="user:owner")
+    active = f.owner.observe_current_binding(
+        application_ref=f.active.application_ref, project_release_digest=f.plan.release.release_digest,
+        capability_ref=CAP, operation_id="value.read",
+    )
+    assert active.operation_tool == "read" and active.operation_policy is None
+    ref = issue_modal(f.world).ref
+    response = logical_call(f, ref, args={"value": 4})
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["value"] == 4
+    monkeypatch.setattr(f.manager, "observe_active_runtime", lambda *_: ({}, {}))
+    unavailable = logical_call(f, ref)
+    assert unavailable.status_code == 503, unavailable.text
+    assert unavailable.json()["detail"]["reason"] == "resolved_manifest_unavailable"
+
+
+def test_remote_only_and_route_change_before_actual_acceptance_never_execute(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = f.manager.run_tool
+
+    def drain_before_worker(*args, **kwargs):
+        drain(f)
+        return actual(*args, **kwargs)
+    monkeypatch.setattr(f.manager, "run_tool", drain_before_worker)
+    response = logical_call(f, ref, operation="value.write", key="route-before-acceptance")
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
+    assert response.json()["detail"]["attempt"]["accepted"] is False
+    assert not count_path(f).exists()
+    async def no_local_manager(_):
+        pytest.fail("remote-only placement opened a local executor")
+    monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", no_local_manager)
+    monkeypatch.setattr(InvocationJournal, "reserve", lambda *_: pytest.fail("remote-only placement reserved an attempt"))
+    remote_only = logical_call(f, ref, operation="value.write", key="remote-only")
+    assert remote_only.status_code == 503
+    assert remote_only.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
+    assert "attempt" not in remote_only.json()["detail"]
+    resolved_remote = logical_call(f, ref, operation="value.write", group=None, key="resolved-remote-only")
+    assert resolved_remote.status_code == 503
+    assert resolved_remote.json()["detail"]["reason"] == "logical_remote_invocation_not_qualified"
+    assert not count_path(f).exists()
+
+
+def test_incompatible_member_execution_protocol_is_reported_before_dispatch(logical_executor, monkeypatch):
+    from adaos.services.subnet import link_manager
+
+    f = logical_executor
+    drain(f)
+    monkeypatch.setattr(link_manager, "_HUB_MANAGER", None)
+    manager = link_manager.get_hub_link_manager()
+    manager._links["member"] = SimpleNamespace(application_execution_version=None, identity_verifier=None)
+    monkeypatch.setattr(manager, "rpc_call_sync", lambda *_, **__: pytest.fail("incompatible Member received an RPC"))
+    monkeypatch.setattr(InvocationJournal, "reserve", lambda *_: pytest.fail("incompatible route reserved an attempt"))
+
+    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="legacy-member")
+    assert response.status_code == 503, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "binding_unavailable"
+    assert detail["reason"] == "member_execution_protocol_unavailable"
+    assert "attempt" not in detail
+    assert not count_path(f).exists()
+
+
+def test_route_change_after_durable_acceptance_is_unknown_and_never_replayed(logical_executor, monkeypatch):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    actual = InvocationJournal.accept
+
+    def accept_then_drain(journal, *args, **kwargs):
+        actual(journal, *args, **kwargs)
+        drain(f)
+    monkeypatch.setattr(InvocationJournal, "accept", accept_then_drain)
+    response = logical_call(f, ref, operation="value.write", key="route-after-acceptance")
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["code"] == "outcome_unknown" and detail["attempt"]["accepted"] is True
+    assert not count_path(f).exists()
+    status = f.client.post("/api/node/yjs/webspaces/desktop/invocations/observe", headers=owner_headers(),
+                           json={"idempotency_key": "route-after-acceptance"})
+    assert status.status_code == 200, status.text
+    assert status.json()["status"] == "outcome_unknown"
+    assert status.json()["invocation"]["logical_target"]["operation_id"] == "value.write"
+    restore(f)
+    repeated = logical_call(f, ref, operation="value.write", key="route-after-acceptance")
+    assert repeated.status_code == 409, repeated.text
+    assert repeated.json()["detail"]["code"] == "outcome_unknown"
+    assert repeated.json()["detail"]["invocation_id"] == detail["invocation_id"]
+    assert not count_path(f).exists()
+
+
+@pytest.mark.parametrize("world", [True], indirect=True)
+def test_invalid_logical_output_after_real_effect_is_not_retried(logical_executor):
+    f = logical_executor
+    ref = issue_modal(f.world).ref
+    response = logical_call(f, ref, operation="value.write", args={"value": "fixture"}, key="bad-output")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "outcome_unknown"
+    assert response.json()["detail"]["attempt"]["accepted"] is True
+    assert count_path(f).read_text() == "1"
+    repeated = logical_call(f, ref, operation="value.write", args={"value": "fixture"}, key="bad-output")
+    assert repeated.status_code == 409 and repeated.json()["detail"]["code"] == "outcome_unknown"
+    assert count_path(f).read_text() == "1"

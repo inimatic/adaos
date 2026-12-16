@@ -6,8 +6,10 @@ import logging
 import os
 from pathlib import Path
 import threading
+import time
 import uuid
 
+from adaos.services.applications.recovery_history import HISTORY_VERSION
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
 from adaos.services.runtime_identity import runtime_shared_state_write_authorized
@@ -37,13 +39,16 @@ class MaintenanceWorker:
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.identity = uuid.uuid4().hex
+        self.rotation_check = 0.0
+        self.rotation_thread = None
         self.thread = threading.Thread(target=self.run, name="node-maintenance", daemon=True)
 
     def pulse(self, *, status="running", task=None, error=None):
         atomic_write_json(self.state / "worker.json", {
             "schema": "adaos.node.maintenance_worker.v1", "worker_id": self.identity,
             "pid": os.getpid(), "status": status, "heartbeat_at": now(),
-            "task": task, "error": error,
+            "task": task, "error": error, "application_recovery_rotation": 1,
+            "application_recovery_history": HISTORY_VERSION,
         })
 
     def tick(self):
@@ -87,7 +92,25 @@ class MaintenanceWorker:
                 self.service.inventory.pause(role, f"{type(exc).__name__}: {exc}")
             progressed = True
             self.pulse(task=task)
+        if (time.monotonic() >= self.rotation_check and self._owns_rotation()
+                and (self.rotation_thread is None or not self.rotation_thread.is_alive())):
+            self.rotation_check = time.monotonic() + 60
+            self.rotation_thread = threading.Thread(target=self._rotate, name="application-recovery-rotation", daemon=True)
+            self.rotation_thread.start()
         return progressed
+
+    def _owns_rotation(self):
+        return not self.stop_event.is_set() and runtime_shared_state_write_authorized()
+
+    def _rotate(self):
+        from adaos.services.applications.recovery_rotation import RotationInterrupted
+        try:
+            if self._owns_rotation() and self.service.recovery_rotation.tick(continue_work=self._owns_rotation):
+                self.rotation_check = time.monotonic() + 1
+        except (MutationLockTimeout, RotationInterrupted):
+            pass
+        except Exception:
+            log.exception("application recovery rotation paused at its durable checkpoint")
 
     def run(self):
         while not self.stop_event.is_set() and runtime_shared_state_write_authorized():

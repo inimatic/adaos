@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import time
 
 import pytest
@@ -83,6 +84,7 @@ def test_exact_finalize_progress_survives_a_later_successful_beta_renewal(verifi
 
 @pytest.mark.parametrize("code", ["CandidateTestSourceUnavailable", "CandidateTestsUnverified"])
 def test_blocked_candidate_hands_off_to_one_builder_ticket(verified_operations, monkeypatch, code):
+    from adaos.services.applications.operation_activity import activity_snapshot
     from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
     from adaos.services.applications.transition_observation import observed_finalization_task
     from adaos.services.development_tickets import DevelopmentTicketService
@@ -117,17 +119,31 @@ def test_blocked_candidate_hands_off_to_one_builder_ticket(verified_operations, 
     task = observed_finalization_task(operation, ops.state)
     assert "Dev tickets" in task["error"]
     assert "next_action" not in task
+    row, = activity_snapshot(ops.state, "example", "another-workspace")["items"]
+    assert row["task"]["id"] == operation.operation_id
+    assert row["next_action"] == {"type": "open_dev_ticket", "ticket_id": ticket["ticket_id"]}
+    assert "next_actions" not in row  # Preflight failures can be reviewed afresh, not recovered as applied effects.
 
 
-def test_retained_test_block_after_effects_exposes_one_recovery_ticket(verified_operations, monkeypatch):
+def test_retained_test_block_after_effects_exposes_ticket_and_exact_recovery_across_workspaces(verified_operations, monkeypatch):
+    import json
+    from jsonschema import validate
     from adaos.sdk import applications
+    from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from adaos.services.applications.operation_activity import activity_snapshot
+    from adaos.services.applications.dashboard import project_application_dashboard
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
     from adaos.services.development_tickets import DevelopmentTicketService
 
     ops, subnet, _, candidate = verified_operations
+    old_publication = ApplicationDevelopmentCoordinator(ops.state).execute(
+        "publish_to_registry", "example", actor_ref="user:owner", subnet_ref=subnet,
+        capability="applications.publish", expected_revision=1, idempotency_key="older-publication",
+        intent={"source_webspace_id": "desktop"}, callback=lambda: {"ok": True})
     review = confirm(ops, subnet, candidate)
     operation = ops.store.get_operation(review["operation_id"])
+    assert operation.plan["webspace_id"] == "desktop"
     channel = ApplicationRuntimeChannel(ops.state, "example")
     expected = ops.store.list_application_runtime_selections("example")
     selected = expected[0]
@@ -147,7 +163,7 @@ def test_retained_test_block_after_effects_exposes_one_recovery_ticket(verified_
         )
     ops.service._transition_operation(operation, "unknown", recovery_reason="ValueError", result={
         **operation.result,
-        "execution": {"status": "blocked", "attempts": 1, "failure": {"code": "CandidateTestsUnverified"}},
+        "execution": {"status": "blocked", "attempts": 1, "failure": {"code": "CandidateTestSourceUnavailable"}},
     })
     monkeypatch.setattr(ApplicationLifecycleOperations, "_effect", lambda *_: pytest.fail("The earlier effects are retained"))
     monkeypatch.setattr(applications, "_service", lambda: ops.service)
@@ -165,8 +181,48 @@ def test_retained_test_block_after_effects_exposes_one_recovery_ticket(verified_
     observed = applications.get_operation(operation.operation_id)
     assert observed["status"] == "unknown"
     assert observed["next_action"] == {"type": "open_dev_ticket", "ticket_id": ticket["ticket_id"]}
+    continuation = {"type": "recover_lifecycle", "operation_id": operation.operation_id,
+                    "plan_digest": operation.plan_digest, "idempotency_key": operation.idempotency_key}
+    assert observed["next_actions"] == [observed["next_action"], continuation]
     assert observed["task"]["progress"] == {"completed": 2, "total": 4}
     assert "Continue the exact Stable operation" in observed["task"]["error"]
+
+    # The provenance Webspace may not be the observer's placement (not even
+    # present there). A prior successful publication must not hide this fence.
+    before = ops.store.get_operation(operation.operation_id)
+    schema = json.loads((Path(__file__).resolve().parents[1] /
+                         "src/adaos/abi/applications.operation_activity.v1.json").read_text(encoding="utf8"))["payload_schema"]
+    for room in ("desktop", "dev1", "unplaced"):
+        activity = activity_snapshot(ops.state, "example", room)
+        validate(activity, schema)
+        rows = {row["task"]["id"]: row for row in activity["items"]}
+        assert rows[old_publication["operation_id"]]["task"]["status"] == "completed"
+        row = rows[operation.operation_id]
+        assert row["task"]["status"] == "failed"
+        assert row["task"]["error_key"] == "StableTestSourceRecoveryRequired"
+        assert row["task"]["progress"] == {"completed": 2, "total": 4}
+        assert row["next_actions"] == observed["next_actions"]
+    assert not activity_snapshot(ops.state, "another-app", "dev1")["items"]
+    snapshot = ops.observer.snapshot("example", webspace_id="dev1")
+    assert snapshot["operation"]["next_actions"] == observed["next_actions"]
+    dashboard = project_application_dashboard({
+        "application": {"application_id": "example", "publisher_ref": subnet},
+        "lifecycle": snapshot,
+        "active_release": {"version": candidate.version, "release_digest": candidate.release_digest},
+    }, local_subnet_ref=subnet)
+    assert dashboard["busy"]
+    assert dashboard["operation"]["operation_id"] == operation.operation_id
+    assert dashboard["operation"]["next_actions"] == observed["next_actions"]
+    assert ops.store.get_operation(operation.operation_id) == before
+
+    from adaos.services.applications.transition_observation import operation_task_action_fields
+    raw = before.to_dict()
+    for invalid in ({**raw, "status": "reconciling"},
+                    {**raw, "plan": {**raw["plan"], "release_digest": "another-release"}},
+                    {**raw, "result": {**raw["result"], "confirmation": {"confirmed": False}}}):
+        actions = operation_task_action_fields(invalid)
+        assert "next_actions" not in actions
+        assert actions.get("next_action", {}).get("type") != "recover_lifecycle"
 
 
 def test_shared_dependency_preflight_failure_preserves_structured_reason():
@@ -369,6 +425,50 @@ def test_finalize_from_an_unplaced_webspace_uses_the_reviewed_beta_placement(ver
     assert reconcile_finalizations(ops.owner) == [{'operation_id': receipt['operation_id'], 'status': 'succeeded'}]
     with pytest.raises(FileNotFoundError):
         ops.store.get_runtime_selection('desktop', 'example')
+
+
+def test_finalize_of_unplaced_edition_reviews_owner_without_inventing_room(verified_operations, monkeypatch):
+    from adaos.domain.application import SelectedRuntimeEdition
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep
+    ops, subnet, _, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    receipt = confirm(ops, subnet, candidate)
+    plan = receipt["plan"]
+    assert plan["webspace_id"] is None and plan["requested_webspace_id"] == "desktop"
+    assert plan["affected_webspace_ids"] == [] and plan["expected_selections"] == []
+    assert plan["expected_channel"] == cut.review_payload()
+    def publish(owner, application_id, **kwargs):
+        assert kwargs["webspace_id"] is None
+        target = SelectedRuntimeEdition(application_id, "stable_installation", candidate.release_digest,
+                                        "workspace", cut.edition_revision + 1)
+        ApplicationRuntimeTransition(channel).run("tested-finalize", contract_digest=receipt["plan_digest"],
+            expected=(), expected_channel=cut.review_payload(), target=target,
+            steps=[TransitionStep("verified-fixture-publication", lambda _: {"ok": True})])
+        return {"ok": True}
+    monkeypatch.setattr("adaos.services.applications.candidate_acceptance.accept_selected_candidate", publish)
+    assert reconcile_finalizations(ops.owner) == [{"operation_id": receipt["operation_id"], "status": "succeeded"}]
+    assert channel.read_snapshot().placements == ()
+    assert channel.read_snapshot().selected_edition.source == "stable_installation"
+
+
+def test_unplaced_finalize_does_not_reuse_review_after_an_actual_join(verified_operations, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    ops, subnet, _, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    current = channel.read_snapshot()
+    assert channel.detach_placement(current.placements[0], expected_channel=current.review_payload()) == "detached"
+    cut = channel.read_snapshot()
+    receipt = confirm(ops, subnet, candidate)
+    channel.select(cut.selected_edition.place("desktop"), expected_revision=0, join_existing=True,
+                   expected_edition_revision=cut.edition_revision)
+    monkeypatch.setattr("adaos.services.applications.candidate_acceptance.accept_selected_candidate",
+                        lambda *_args, **_kw: pytest.fail("stale reviewed membership cannot publish"))
+    assert reconcile_finalizations(ops.owner) == [{"operation_id": receipt["operation_id"], "status": "failed"}]
+    assert channel.read_snapshot().selected_edition == cut.selected_edition
 
 
 def test_confirmation_is_durable_before_ack_and_needs_no_open_browser(verified_operations, monkeypatch):

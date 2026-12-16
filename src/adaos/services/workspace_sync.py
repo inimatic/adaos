@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from adaos.services.workspace_registry import (
     rebuild_workspace_registry,
     registry_pattern_set,
     resolve_registry_payload_install_name,
+    workspace_registry_install_name,
     workspace_registry_is_git_tracked,
     write_workspace_registry,
 )
@@ -32,7 +33,9 @@ _ARTIFACT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _BOOTSTRAP_SCENARIOS = ("web_desktop",)
 
 
-def _materialize_archive_registry_metadata(ctx, workspace_root: Path) -> dict[str, Any]:
+def _materialize_archive_registry_metadata(
+    ctx, workspace_root: Path, *, stop_requested: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """Refresh the registry indexes needed by a node without Git.
 
     Project, scenario, and skill archive installers fetch their own source
@@ -56,6 +59,7 @@ def _materialize_archive_registry_metadata(ctx, workspace_root: Path) -> dict[st
         branch=branch,
         dest_root=workspace_root,
         subpaths=("registry.json", "semantic"),
+        **({"stop_requested": stop_requested} if stop_requested is not None else {}),
     )
     return {
         "ok": True,
@@ -607,18 +611,11 @@ def _materialized_authoritative_registry_entries(
     raw_entries = registry_payload.get(kind)
     if not isinstance(raw_entries, list):
         return entries
-    registry_dict = dict(registry_payload)
     for raw_entry in raw_entries:
         if not isinstance(raw_entry, Mapping):
             continue
         entry = dict(raw_entry)
-        identity = str(entry.get("id") or entry.get("name") or "").strip()
-        install_name, _matched = resolve_registry_payload_install_name(
-            registry_dict,
-            kind=kind,
-            name_or_id=identity,
-        )
-        install_name = str(install_name or "").strip()
+        install_name = workspace_registry_install_name(entry, kind=kind)
         if not install_name or not _ARTIFACT_NAME_RE.fullmatch(install_name):
             continue
         artifact_dir = (root / kind / install_name).resolve()
@@ -773,7 +770,9 @@ def reconcile_workspace_db_to_materialized(ctx) -> dict[str, Any]:
     }
 
 
-def _sync_workspace_sparse_to_registry_unlocked(ctx) -> dict[str, Any]:
+def _sync_workspace_sparse_to_registry_unlocked(
+    ctx, *, stop_requested: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
     """
     Skills and scenarios share the same workspace monorepo checkout; sparse
     patterns must be applied as a union, otherwise one sync overwrites the other.
@@ -799,10 +798,14 @@ def _sync_workspace_sparse_to_registry_unlocked(ctx) -> dict[str, Any]:
                 "source_alignment": {"ok": False, "error": str(exc)},
             }
     else:
+        from adaos.services.git.archive import GithubArchiveCancelled
+
         try:
             archive_registry_metadata = _materialize_archive_registry_metadata(
-                ctx, workspace_root
+                ctx, workspace_root, stop_requested=stop_requested,
             )
+        except GithubArchiveCancelled:
+            return {"ok": False, "deferred": True, "reason": "runtime_unavailable"}
         except Exception as exc:
             return {
                 "ok": False,
@@ -1160,7 +1163,8 @@ def _development_workspace_preflight(ctx: Any) -> dict[str, Any] | None:
 
 
 def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", registry_notice: dict | None = None,
-                                      preserve_dirty_development: bool = False) -> dict[str, Any]:
+                                      preserve_dirty_development: bool = False,
+                                      stop_requested: Callable[[], bool] | None = None) -> dict[str, Any]:
     """Synchronize registry source without racing project materialization.
 
     Sparse Git alignment mutates the same canonical component paths that a
@@ -1185,7 +1189,9 @@ def sync_workspace_sparse_to_registry(ctx, *, trigger: str = "registry_sync", re
                 return skipped
         lock_path = _project_deployment_mutation_lock_path(ctx)
         with mutation_lock(lock_path, timeout_s=_workspace_sync_mutation_timeout_s()):
-            result = _sync_workspace_sparse_to_registry_unlocked(ctx)
+            result = _sync_workspace_sparse_to_registry_unlocked(
+                ctx, **({"stop_requested": stop_requested} if stop_requested is not None else {}),
+            )
 
     if not bool(result.get("ok")):
         return result

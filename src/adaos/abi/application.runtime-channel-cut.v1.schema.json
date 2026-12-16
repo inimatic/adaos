@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adaos.dev/abi/application.runtime-channel-cut.v1.schema.json",
+  "title": "AdaOS reviewed Application RuntimeChannel cut v1",
+  "description": "An owner observation/review witness, not admission. The observation digest binds the actual placement records as well as the edition and both revisions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "application_id", "edition_revision", "selected_edition", "placements_revision", "observation_digest"],
+  "properties": {
+    "schema": {"const": "adaos.application.runtime_channel_cut.v1"},
+    "application_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"},
+    "edition_revision": {"type": "integer", "minimum": 0},
+    "selected_edition": {
+      "anyOf": [
+        {"$ref": "https://adaos.dev/abi/application.selected-runtime-edition.v1.schema.json"},
+        {"type": "null"}
+      ]
+    },
+    "placements_revision": {"type": "integer", "minimum": 0},
+    "observation_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

@@ -70,6 +70,21 @@ def admit_task_source(instruction, *, metadata=None):
             'owner': 'source_admission', 'detail': 'The supplied Intent belongs to a different selected target'}])
     brief = metadata.get("prototype_brief") or compile_prototype_brief(intent)
     task = compile_task_spec(intent, brief)
+    design_profile = metadata.get("builder_activity_design_profile")
+    if design_profile is not None:
+        from .activity_design_proposal import PROFILES
+        from .task_spec import seal
+        if (not isinstance(design_profile,str) or design_profile not in PROFILES or brief.get("interface_context") or brief.get("task_contract")
+                or task["authority"]["runtime_scope"] != "prototype"
+                or task["authority"]["external_effects"] == "allowed"
+                or task["authority"]["destructive_effects"] == "allowed"):
+            raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
+                "detail":"Activity design proposal requires a fresh unreviewed source and an explicit supported activity profile"}])
+        task = seal({**task,"activity_design_profile":design_profile})
+    elif ((brief.get("interface_context") or {}).get("authority") == "admitted_prototype_design"
+          and not brief.get("task_contract")):
+        raise TaskInterpretationRejected([{"code":"task.activity_design_admission_missing","gate":"G0","owner":"source_admission",
+            "detail":"A caller cannot substitute a claimed admitted activity design for a Core interpretation receipt"}])
     return {"intent": copy.deepcopy(intent), "brief": copy.deepcopy(brief), "task_spec": task}
 
 
@@ -96,6 +111,10 @@ def _retained_task(journal_dir, brief):
 def _exact_source_replay(intent, previous_brief, journal_dir, current_seed):
     contract = (previous_brief or {}).get('task_contract') or {}
     old_source = contract.get('source') or {}
+    # A fresh activity proposal has its own exact source digest and review
+    # state. Text equivalence does not authorize rebinding that design receipt.
+    if ((previous_brief or {}).get('interface_context') or {}).get('authority') == 'admitted_prototype_design':
+        return None
     if (any(old_source.get(key) != intent.get(key) for key in ('statement', 'scope', 'authority', 'locale', 'explicit_refs'))
             or current_seed.get('interface_context') != previous_brief.get('interface_context')):
         return None
@@ -357,8 +376,25 @@ def _with_first_prototype_plan(request, metadata):
 def prepare_generation_request(request, *, metadata, model, reasoning, provider,
                                journal_dir, previous_brief=None, timeout=540, run_observer=None,
                                generation_run_observer=None):
+    has_supplied_plan = any("reviewed_prototype_plan" in (request.get(key) or {})
+                            for key in ("dynamic_request", "base_request"))
     request = _with_first_prototype_plan(request, metadata)
     active=enabled(metadata)
+    if metadata.get("builder_activity_design_profile") is not None and (
+            not active or previous_brief or request.get("output_mode") != "semantic_v2"
+            or metadata.get("builder_task_interpretation_mode", "model_assisted") != "model_assisted"
+            or (request.get("dynamic_request") or {}).get("current_semantic")
+            or has_supplied_plan):
+        raise TaskInterpretationRejected([{"code":"task.activity_design_scope_invalid","gate":"G0","owner":"source_admission",
+            "detail":"A new activity proposal needs an explicitly enabled fresh semantic TaskSpec. A reviewed plan must come from the project owner."}])
+    from .activity_design_proposal import PRIMARY_ONLY_PROFILES, OBSERVATION_ONLY_PROFILES
+    if metadata.get("builder_activity_design_profile") in PRIMARY_ONLY_PROFILES:
+        # The first Core-layout wire is a fresh primary-only profile. A
+        # repair route must not reintroduce model-authored layout authority.
+        if metadata.get("builder_candidate_repair_limit") not in {None,0}:
+            raise TaskInterpretationRejected([{"code":"task.activity_design_repair_not_admitted","gate":"G0","owner":"source_admission",
+                "detail":"Core-owned fresh activity layout has no admitted candidate repair route"}])
+        metadata={**metadata,"builder_candidate_repair_limit":0}
     profile = metadata.get('builder_semantic_input_profile')
     interpretation_mode=metadata.get('builder_task_interpretation_mode','model_assisted')
     if interpretation_mode not in {'model_assisted','deterministic_facts'}:
@@ -367,6 +403,17 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         from .semantic_input import input_contract_pin
         input_contract_pin(profile)  # Refuse unknown profiles before any interpretation call.
     protocol = metadata.get('builder_generation_run_protocol')
+    revision_mode = metadata.get('builder_revision_design_mode')
+    revision_design = None
+    if revision_mode is not None:
+        from .revision_design import freeze_revision_design
+        try:
+            if protocol != 'v1' or request.get('output_mode') != 'semantic_v2' or not previous_brief:
+                raise ValueError('Revision design requires the owner-bound semantic generation Run and a retained Brief')
+            revision_design = freeze_revision_design(revision_mode, (request.get('dynamic_request') or {}).get('current_semantic'))
+        except ValueError as error:
+            raise TaskInterpretationRejected([{'code': 'task.revision_design_scope_invalid', 'gate': 'G0',
+                'owner': 'source_admission', 'detail': str(error)}]) from error
     if protocol is not None and protocol != 'v1':
         raise TaskInterpretationRejected([{'code':'task.generation_protocol_unsupported','gate':'G5',
             'owner':'context_compilation','detail':'The requested generation Run protocol is not supported'}])
@@ -408,6 +455,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     if profile is not None:
         result['system_prompt'] = system_prompt
     dynamic = result["dynamic_request"]
+    reference_artifacts = dynamic.get('reference_artifacts')
+    reference_artifacts_digest = digest(reference_artifacts) if reference_artifacts else None
     instruction = dynamic["instruction"]
     supplied = result.get('task_source')
     source = admit_task_source(instruction, metadata={**metadata, **({'prototype_intent': supplied['intent'],
@@ -415,6 +464,11 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     intent, seed, task = source["intent"], source["brief"], source["task_spec"]
     from .source_literals import source_preflight_findings
     source_findings = source_preflight_findings(task)
+    if task.get("activity_design_profile") in OBSERVATION_ONLY_PROFILES:
+        from .source_literals import literal_inventory
+        if literal_inventory(task)["atoms"]:
+            source_findings.append({"code":"task.activity_record_profile_required","gate":"G0","owner":"source_admission",
+                "detail":"Explicit business record attributes require the ordinary resource-authoring profile, not observation-only activity design"})
     if source_findings:
         _save(Path(journal_dir) / ('source-preflight-' + task['digest'][7:39] + '.json'), {
             'schema':'adaos.builder.source_preflight_refusal.v1','status':'rejected',
@@ -471,7 +525,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     reviewed_plan = dynamic.get("reviewed_prototype_plan")
     # Repeating the same wording against a different approved plan is a new task.
     # The exact request still reuses its durable interpretation job in _interpret.
-    reuse_prior_source = reuse and not reviewed_plan
+    reuse_prior_source = reuse and not reviewed_plan and not task.get("activity_design_profile")
     replay = _exact_source_replay(intent, previous_brief, journal_dir, seed) if reuse_prior_source and previous_brief else None
     if reuse_prior_source and not replay:
         replay = _recover_admitted_interpretation(intent, previous_brief, journal_dir, seed)
@@ -503,7 +557,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         retrieval=retrieval, context_strategy=strategy,
         provider_call_limit=provider_limit,
         candidate_repair_limit=metadata.get('builder_candidate_repair_limit'),
-        baseline_digest=digest(dynamic.get("current_semantic")) if dynamic.get("current_semantic") else None)
+        baseline_digest=digest(dynamic.get("current_semantic")) if dynamic.get("current_semantic") else None,
+        reference_artifacts_digest=reference_artifacts_digest)
     if seed.get("task_contract"):
         brief, receipt = seed, deterministic_receipt or (replay_receipt if replay else None)
         route = "single_stage"
@@ -534,6 +589,31 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         # The model Brief is digest-bound and also travels through repair and recovery.
         dynamic["prototype_brief"]["reviewed_prototype_plan"] = dynamic.pop("reviewed_prototype_plan")
         result["base_request"].pop("reviewed_prototype_plan", None)
+    if revision_design is not None:
+        dynamic["prototype_brief"]["revision_design_scope"] = revision_design
+        dynamic["prototype_brief"]["fixture_preservation"] = (
+            "Retain existing fixture records and cells. New fixture values, including relationship keys, "
+            "need exact source facts admitted for those record and field identities. Explain the current result "
+            "with localizable interface copy and existing data. Keep a new field optional until its data is admitted."
+        )
+    related_record_preconditions = not baseline_document or bool(revision_design) or any(
+        row.get('related_record_precondition') for row in (baseline_document or {}).get('commands', ())
+    )
+    if related_record_preconditions:
+        dynamic["prototype_brief"]["related_record_preconditions"] = (
+            "When an existing-record command depends on a related record, use related_record_precondition "
+            "with a declared outbound many_to_one or one_to_one relationship, its target field and the exact "
+            "allowed stored value. For example, a submission can depend on its issue being approved. "
+            "Relationship captions are optional and use short scalar fields, without long text. A required "
+            "input still belongs in guard. Use a null precondition where the task has no related dependency."
+        )
+    from .semantic_details import REVIEW_PRESENTATION_GUIDANCE, uses_detail_choices
+    # A fresh task gets the same composition choices with or without a design
+    # reference. Existing editions keep their pinned layout unless redesign is admitted.
+    explore_workspaces = not baseline_document or bool(revision_design and revision_design["mode"] == "redesign")
+    review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
+    if review_details:
+        dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,
@@ -557,8 +637,16 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         raise
     from .semantic_prototype import semantic_prototype_provider_contract
     from .task_preservation import fixture_provider_contract
-    output_schema = semantic_prototype_provider_contract(version='v2',locales=tuple(output_locales),brief=brief,
-        requirement_mode='total' if profile is not None else 'explicit')
+    requirement_mode = 'total' if profile is not None else 'explicit'
+    if explore_workspaces:
+        from .semantic_workspace import workspace_exploration_provider_contract
+        output_schema = workspace_exploration_provider_contract(
+            brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode,
+            related_record_preconditions=related_record_preconditions, review_details=review_details)
+    else:
+        output_schema = semantic_prototype_provider_contract(
+            version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode,
+            related_record_preconditions=related_record_preconditions, review_details=review_details)
     output_schema = fixture_provider_contract(output_schema,baseline,write_scope)
     if profile is not None:
         from .semantic_preservation import preservation_provider_contract
@@ -586,7 +674,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         input_composition=composition,
         source_field_bindings=source_bindings,
         execution_origin_required=callable(getattr(run_observer,'bind_generation',None)),
-        execution_run_required=protocol=='v1')
+        execution_run_required=protocol=='v1', revision_design_scope=revision_design,
+        reference_artifacts_digest=reference_artifacts_digest)
     result["interpretation_receipt"] = receipt
     if write_scope:
         dynamic['write_scope'] = write_scope

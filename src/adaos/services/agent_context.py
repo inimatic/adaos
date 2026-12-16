@@ -58,6 +58,7 @@ def use_ctx(ctx: AgentContext):
 
 
 if TYPE_CHECKING:
+    from adaos.adapters.db.sqlite_skill_registry import SqliteSkillRegistry
     from adaos.ports.execution import ExecutorProvider
     from adaos.ports.relational_storage import RelationalStorageBrokerPort
     from adaos.services.provider_status import ProviderStatusRegistry
@@ -102,6 +103,7 @@ class AgentContext:
 
     # приватные кэши под slots
     _skills_repo: Optional[GitSkillRepository] = field(default=None, init=False, repr=False)
+    _skill_registry: Optional[SqliteSkillRegistry] = field(default=None, init=False, repr=False)
     _scenarios_repo: Optional[GitScenarioRepository] = field(default=None, init=False, repr=False)
     _skill_ctx_port: Optional[SkillContextPort] = field(default=None, init=False, repr=False)
     _projection_registry: Optional[object] = field(default=None, init=False, repr=False)

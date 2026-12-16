@@ -103,6 +103,25 @@ def _manager(artifact_root: Path, retention: ApplicationRetentionService, observ
     )
 
 
+def test_unplaced_selected_release_remains_protected_without_public_channel_or_installation(tmp_path):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from test_application_registry_navigation import application, release, selection
+    store = ApplicationStore(tmp_path / "state")
+    app = application()
+    value = release(app)
+    store.save_application(app, expected_revision=0)
+    store.put_release(value)
+    channel = ApplicationRuntimeChannel(store.state_dir, app.application_id)
+    channel.select(selection(value), expected_revision=0)
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    retention = ApplicationRetentionService(ApplicationService(store))
+    assert value.release_digest in retention.protected_digests()
+    assert channel.read() == ()
+    channel.retire()
+    assert value.release_digest not in retention.protected_digests()
+
+
 def test_channels_holds_and_grace_tombstones_protect_package_cas(tmp_path: Path) -> None:
     service, release, package_digest, artifact_root = _fixture(tmp_path)
     retention = ApplicationRetentionService(service)

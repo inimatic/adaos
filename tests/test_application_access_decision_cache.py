@@ -20,6 +20,7 @@ _CACHE_STAT_KEYS = (
     "release_invalidation_total",
     "grant_collection_invalidation_total",
     "source_retry_total",
+    "source_unstable_total",
     "eviction_total",
     "prepared_owner_bypass_total",
     "uncacheable_store_bypass_total",
@@ -90,6 +91,7 @@ def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
         "release_invalidation_total": 0,
         "grant_collection_invalidation_total": 1,
         "source_retry_total": 0,
+        "source_unstable_total": 0,
         "eviction_total": 0,
         "prepared_owner_bypass_total": 0,
         "uncacheable_store_bypass_total": 0,
@@ -128,6 +130,32 @@ def test_decision_input_cache_reports_source_change_retry(tmp_path: Path, monkey
     assert snapshot["signature_invalidation_total"] == 0
     assert store.release_reads == 2
     assert store.grant_reads == 2
+
+
+def test_decision_input_cache_requires_one_stable_source_cut(tmp_path: Path, monkeypatch) -> None:
+    _reset_cache(monkeypatch)
+    store = _CompatibilityStore(tmp_path)
+    read_grants = store.list_application_access_grants
+
+    def observe_changing_grants(application_id: str, *, subject_ref: str):
+        grants = read_grants(application_id, subject_ref=subject_ref)
+        store.marker_path.write_text("x" * (store.grant_reads + 1), encoding="utf-8")
+        return grants
+
+    request = (store, "demo", "release-v1", "user:1")
+    with monkeypatch.context() as changing:
+        changing.setattr(store, "list_application_access_grants", observe_changing_grants)
+        with pytest.raises(access.ApplicationAccessError, match="application_access_inputs_changed"):
+            access._decision_inputs(*request)
+    assert store.grant_reads == 2
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot["source_retry_total"] == snapshot["source_unstable_total"] == 1
+    assert snapshot["size"] == 0
+
+    access._decision_inputs(*request)
+    access._decision_inputs(*request)
+    assert store.grant_reads == 3
+    assert access.decision_input_cache_diagnostics_snapshot()["hit_total"] == 1
 
 
 def test_decision_input_cache_reports_eviction_and_prepared_owner_bypass(
@@ -184,6 +212,7 @@ def test_decision_input_cache_diagnostics_endpoint_returns_snapshot(monkeypatch)
         "release_invalidation_total": 1,
         "grant_collection_invalidation_total": 0,
         "source_retry_total": 0,
+        "source_unstable_total": 0,
         "eviction_total": 0,
         "prepared_owner_bypass_total": 0,
         "uncacheable_store_bypass_total": 0,

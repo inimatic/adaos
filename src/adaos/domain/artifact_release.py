@@ -1467,6 +1467,19 @@ class WorkspaceLock:
                 cbs[field] = [dict(item) for item in cbs[field]]
             object.__setattr__(self, "cbs", cbs)
 
+    def project_slot_for_release(self, release_digest: str) -> WorkspaceSlot | None:
+        """Find the unique native Project slot for an immutable release."""
+        return self.project_slots_by_release({release_digest}).get(release_digest)
+
+    def project_slots_by_release(self, releases: set[str] | None = None) -> dict[str, WorkspaceSlot | None]:
+        """Address native Project slots by release. Ambiguous releases have no slot witness."""
+        matches: dict[str, WorkspaceSlot | None] = {}
+        for slot in self.slots:
+            digest = slot.release_digest
+            if slot.slot_id == slot.project_id and (releases is None or digest in releases):
+                matches[digest] = None if digest in matches else slot
+        return matches
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": WORKSPACE_LOCK_V2_SCHEMA if self.cbs is not None else WORKSPACE_LOCK_SCHEMA,

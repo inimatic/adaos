@@ -139,8 +139,20 @@ def _service(tmp_path: Path) -> tuple[ApplicationService, ApplicationAccessServi
     return service, ApplicationAccessService(service), _register_release(service, _profile())
 
 
-def test_application_access_grant_decision_audit_and_revoke(tmp_path: Path) -> None:
+def test_application_access_grant_decision_audit_and_revoke(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services import application_launcher_events
+
     service, access, release_digest = _service(tmp_path)
+    notices = []
+
+    def observe(state_dir, application_id):
+        assert state_dir == service.store.state_dir
+        audit = service.store.list_application_access_audit(application_id)
+        latest = audit[0]
+        grant = service.store.get_application_access_grant(latest["grant_id"])
+        notices.append((application_id, grant.status, latest["action"]))
+
+    monkeypatch.setattr(application_launcher_events, "publish_application_access_changed", observe)
     grant = access.grant_access(
         "family_tasks",
         release_digest=release_digest,
@@ -187,6 +199,8 @@ def test_application_access_grant_decision_audit_and_revoke(tmp_path: Path) -> N
     assert revoked.status == "revoked"
     assert denied.decision == "deny"
     assert denied.reason_code == "grant_revoked"
+    assert access.revoke_access(grant.grant_id, issuer_ref="user:owner", expected_revision=grant.revision) == revoked
+    assert notices == [("family_tasks", "active", "grant_create"), ("family_tasks", "revoked", "grant_revoke")]
 
 
 def test_application_access_audit_recovers_from_stale_derived_sequence(

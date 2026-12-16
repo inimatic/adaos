@@ -1,6 +1,8 @@
 """Core-owned, bounded semantic edits and retained transaction recovery.
 
-This slice supports existing labels and table column order. It does not execute
+This slice supports bounded presentation and fixture-local edits. Workspace
+composition topology operations are pure candidates for a reviewed design
+revision, never an implicit change of an accepted Brief. It does not execute
 Application commands, alter resource schemas, or provide distributed authorship.
 """
 from __future__ import annotations
@@ -25,6 +27,15 @@ SCHEMA = "adaos.builder.semantic_graph_change.v1"
 JOURNAL_SCHEMA = "adaos.builder.semantic_graph_transaction.v1"
 REDUCER = "semantic_graph.labels.v1"
 BOUNDED_REDUCER = "semantic_graph.bounded.v1"
+INSPECTION_SELECTION = "surface.inspection.selection.set"
+INSPECTION_PROPERTY = "fixture.initial_selection_ref"
+MOMENT_MEMBER_ORDER = "activity.moment.members.reorder"
+MOMENT_ADVICE_COPY = "activity.moment.advice.set"
+REVIEWED_ACTIVITY_OPERATIONS = frozenset({MOMENT_MEMBER_ORDER, MOMENT_ADVICE_COPY})
+WORKSPACE_LAYOUT_OPERATIONS = frozenset({
+    "workspace.group.members.reorder", "workspace.mode.regions.set", "workspace.initial_mode.set",
+    *REVIEWED_ACTIVITY_OPERATIONS,
+})
 _BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
 
@@ -98,15 +109,74 @@ def guard_values(document, ref):
         not any(scope_value_equal(value, other) for other in values[:index])]
 
 
+def fixture_surface(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
+    kind, _, identity = ref.partition(":")
+    from .semantic_surfaces import document_workspace_contract
+    mappings = document_workspace_contract(document)["surface_mappings"]
+    matches = [surface for surface in document.get("capability_surfaces", [])
+               if kind == "surface" and surface["id"] == identity
+               and surface.get("binding_mode") == "fixture" and surface["capability_ref"] in mappings]
+    if len(matches) != 1:
+        raise BuilderWorkflowError("semantic surface ref must resolve to an admitted fixture surface")
+    return matches[0]
+
+
+def inspection_surface(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
+    surface = fixture_surface(document, ref)
+    if surface["capability_ref"] != "ui.list":
+        raise BuilderWorkflowError("inspection edit requires an admitted fixture inspection")
+    return surface
+
+
+def inspection_values(document: Mapping[str, Any], ref: str) -> list[str | None]:
+    surface = inspection_surface(document, ref)
+    return [None, *[item["id"] for item in surface["fixture"]["items"] if item["eligible"]]]
+
+
+def label_property(ref: str) -> str:
+    return "title" if ref.startswith(("view:", "surface:")) else "label"
+
+
+def operation_property(operation: Mapping[str, Any]) -> str:
+    kind = operation["kind"]
+    if kind == "label.set":
+        return label_property(operation["ref"]) + "." + operation["locale"]
+    if kind == "command.guard.value.set":
+        return "guard.when.value"
+    if kind == "view.scope.value.set":
+        return scope_property(operation["field_ref"])
+    if kind == INSPECTION_SELECTION:
+        return INSPECTION_PROPERTY
+    if kind == "workspace.group.members.reorder":
+        return "members"
+    if kind == "workspace.mode.regions.set":
+        return "region_refs"
+    if kind == "workspace.initial_mode.set":
+        return "mode_switcher.initial_mode"
+    if kind == MOMENT_MEMBER_ORDER:
+        return operation["role"] + "_refs"
+    if kind == MOMENT_ADVICE_COPY:
+        return "advice." + operation["locale"]
+    return "field_refs"
+
+
 def operation_write_set(ops: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Derive actual property writes from checked operations, never caller claims."""
-    return [{"seq": item["seq"], "kind": item["kind"], "ref": item["ref"],
-             "property": ("title" if item["ref"].startswith("view:") else "label") + "." + item["locale"]
-                         if item["kind"] == "label.set" else 'guard.when.value' if item['kind'] == 'command.guard.value.set'
-                         else scope_property(item['field_ref']) if item['kind'] == 'view.scope.value.set' else "field_refs",
-             "before": copy.deepcopy(item["expected"]),
-             "after": copy.deepcopy(item["text"] if item["kind"] == "label.set" else item['value'] if item['kind'] in ('view.scope.value.set', 'command.guard.value.set') else item["field_refs"])}
-            for item in ops]
+    rows = []
+    for item in ops:
+        kind = item["kind"]
+        value_key = {"label.set": "text", MOMENT_ADVICE_COPY: "text", "view.fields.reorder": "field_refs",
+                     "workspace.group.members.reorder": "member_refs", MOMENT_MEMBER_ORDER: "member_refs",
+                     "workspace.mode.regions.set": "region_refs"}.get(kind, "value")
+        row = {"seq": item["seq"], "kind": kind, "ref": item["ref"],
+               "property": operation_property(item), "before": copy.deepcopy(item["expected"]),
+               "after": copy.deepcopy(item[value_key])}
+        if kind == INSPECTION_SELECTION:
+            # The representative proof is a deterministic consequence of the
+            # same local selection, never a separate model-supplied write.
+            row["derived_properties"] = ["proof.selected_ref"]
+        rows.append(row)
+    return rows
 
 
 def digest(value: Any) -> str:
@@ -131,6 +201,8 @@ def _label(document: Mapping[str, Any], ref: str) -> dict[str, Any]:
     kind, _, identity = ref.partition(":")
     if kind == "view":
         candidates = [item["title"] for item in document["views"] if item["id"] == identity]
+    elif kind == "surface":
+        candidates = [fixture_surface(document, ref)["title"]]
     elif kind == "field":
         candidates = [field["label"] for resource in document["resources"] for field in resource["fields"]
                       if (field['id'] if str(field['id']).startswith(f"{resource['id']}.")
@@ -183,6 +255,75 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             raise BuilderWorkflowError("semantic operation sequence must be contiguous")
         if operation["ref"] not in write_refs:
             raise BuilderWorkflowError("semantic operation is outside the admitted write scope")
+        kind = operation["kind"]
+        if kind == INSPECTION_SELECTION:
+            surface = inspection_surface(document, operation["ref"])
+            current = surface["fixture"]["initial_selection_ref"]
+            if current != operation["expected"]:
+                raise BuilderWorkflowError("semantic inspection precondition failed")
+            value = operation["value"]
+            if value not in inspection_values(document, operation["ref"]):
+                raise BuilderWorkflowError("inspection selection must retain an eligible exact fixture identity")
+            inverse.append({**operation, "expected": value, "value": current})
+            target = nodes[operation["ref"]]["payload"]
+            target["fixture"]["initial_selection_ref"] = value
+            target["proof"]["selected_ref"] = value
+            result = canonicalize_semantic_graph(result)
+            continue
+        if kind in WORKSPACE_LAYOUT_OPERATIONS:
+            # Pure graph edits preserve all owner payloads. A modified accepted
+            # design is validated/reviewed through the full candidate path
+            # before it can become the current Prototype.
+            node = nodes.get(operation["ref"])
+            if not node:
+                raise BuilderWorkflowError("workspace graph ref must resolve exactly once")
+            target = node["payload"]
+            if kind == MOMENT_MEMBER_ORDER:
+                if node["kind"] != "activity_moment":
+                    raise BuilderWorkflowError("activity order requires an existing moment")
+                role = operation_property(operation)
+                order = list(target[role])
+                if order != operation["expected"]:
+                    raise BuilderWorkflowError("semantic moment order precondition failed")
+                if set(order) != set(operation["member_refs"]):
+                    raise BuilderWorkflowError("moment reorder must preserve exactly the members of the same role")
+                inverse.append({**operation, "expected": list(operation["member_refs"]), "member_refs": order})
+                target[role] = list(operation["member_refs"])
+            elif kind == MOMENT_ADVICE_COPY:
+                from .activity_advice_revision import update_advice
+                if node["kind"] != "activity_moment":
+                    raise BuilderWorkflowError("tip edit requires an existing moment")
+                prior = update_advice(target, operation)
+                inverse.append({**operation, "expected": operation["text"], "text": prior})
+            elif kind == "workspace.group.members.reorder":
+                if node["kind"] != "workspace_group":
+                    raise BuilderWorkflowError("workspace edit requires an existing group")
+                members = {member["ref"]: member for member in target["members"]}
+                order = list(members)
+                if order != operation["expected"]:
+                    raise BuilderWorkflowError("semantic group order precondition failed")
+                if set(order) != set(operation["member_refs"]):
+                    raise BuilderWorkflowError("group reorder must preserve exactly the existing members and slots")
+                inverse.append({**operation, "expected": list(operation["member_refs"]), "member_refs": order})
+                target["members"] = [members[ref] for ref in operation["member_refs"]]
+            elif kind == "workspace.mode.regions.set":
+                if node["kind"] != "workspace_mode":
+                    raise BuilderWorkflowError("workspace edit requires an existing mode")
+                current = list(target["region_refs"])
+                if current != operation["expected"]:
+                    raise BuilderWorkflowError("semantic mode region precondition failed")
+                inverse.append({**operation, "expected": list(operation["region_refs"]), "region_refs": current})
+                target["region_refs"] = list(operation["region_refs"])
+            else:
+                if node["kind"] != "workspace_composition" or target.get("mode_switcher") is None:
+                    raise BuilderWorkflowError("workspace edit requires an existing mode switcher")
+                current = target["mode_switcher"]["initial_mode"]
+                if current != operation["expected"]:
+                    raise BuilderWorkflowError("semantic initial mode precondition failed")
+                inverse.append({**operation, "expected": operation["value"], "value": current})
+                target["mode_switcher"]["initial_mode"] = operation["value"]
+            result = canonicalize_semantic_graph(result)
+            continue
         if operation['kind'] == 'command.guard.value.set':
             condition = guard_condition(document, operation['ref'])
             if digest(condition['value']) != digest(operation['expected']):
@@ -235,7 +376,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
         if not operation["text"].strip():
             raise BuilderWorkflowError("semantic label cannot be blank")
         inverse.append({**operation, "expected": operation["text"], "text": label[locale]})
-        property_name = "title" if operation["ref"].startswith("view:") else "label"
+        property_name = label_property(operation["ref"])
         if operation["ref"] not in nodes or property_name not in nodes[operation["ref"]]["payload"]:
             raise BuilderWorkflowError("semantic graph label node is missing")
         nodes[operation["ref"]]["payload"][property_name][locale] = operation["text"]
@@ -350,7 +491,15 @@ def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page
 
 def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
                     runtime_root: Path | None = None) -> dict[str, Any]:
-    """Compare the effective UI with recompilation; a digest marker is insufficient."""
+    """Compare the effective UI with recompilation under its admitted profile."""
+    from adaos.services.ui_component_contracts import component_contract_for_webui
+    with component_contract_for_webui(webui) as projection:
+        result = _verify_baseline_profile(document, webui, project_ref=project_ref, runtime_root=runtime_root)
+        return {**result, "component_contract": projection["provenance"]}
+
+
+def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
+                             runtime_root: Path | None = None) -> dict[str, Any]:
     if document.get("schema") != "adaos.webui.semantic.v2":
         raise BuilderWorkflowError("semantic baseline requires v2 source")
     from .semantic_admission import compiler_digest
@@ -429,14 +578,26 @@ class SemanticGraphService:
                 atomic_write_bytes(path, base64.b64decode(encoded, validate=True))
 
     def _recover(self, root: Path, object_id: str) -> None:
+        from .publication_semantic_edits import NATIVE_JOURNAL, reconcile_journal
+
         for path in sorted(_operation_root(self.workflow, f"scenario:{object_id}").glob("*.json")):
             journal = _read(path)
             if journal.get("schema") != JOURNAL_SCHEMA or journal.get("status") != "prepared":
                 continue
-            current = self.workflow.describe("scenario", object_id)
+            current = self.workflow.lifecycle_state("scenario", object_id)
+            if journal.get("authority") == NATIVE_JOURNAL:
+                reconcile_journal(self.workflow, object_id, path, journal, current)
+                continue
             request = journal["request"]
             if request["project_ref"] != f"scenario:{object_id}" or digest(request) != journal["request_digest"]:
                 raise BuilderWorkflowError("semantic transaction recovery identity mismatch")
+            if (current.get("prototype") or {}).get("publication_ref"):
+                # The same numerical revision can now belong to a native
+                # publication. A pre-cutover journal cannot restore a DEV
+                # mirror or claim this revision as its own completed operation.
+                journal["status"] = "aborted"
+                atomic_write_json(path, journal)
+                continue
             if (current.get("change") or {}).get("change_id") != request["change_id"]:
                 raise BuilderWorkflowError("pending semantic transaction has a conflicting Change")
             canonical = self.workflow._read_state("scenario", object_id).get("workflow", {})
@@ -460,6 +621,8 @@ class SemanticGraphService:
 
     def inspect(self, *, project_ref: str) -> dict[str, Any]:
         """On-demand source/ref/write-set inspection; never recovers or selects UI."""
+        from .publication_edit_basis import PublicationEditBasis
+        from .publication_semantic_edits import read_current_edit
         from .semantic_inspector import semantic_refs, dependency_refs, write_rows
         if not re.fullmatch(r"scenario:[A-Za-z0-9_.-]{1,160}", project_ref):
             raise BuilderWorkflowError("semantic inspector requires a scenario ref")
@@ -473,23 +636,37 @@ class SemanticGraphService:
                   "supported_operations": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set"],
                   "supported_operations_text": "label.set, view.fields.reorder, view.scope.value.set, command.guard.value.set"}
         with _LOCK:
-            if not self._file(root, "semantic.webui.json").is_file():
-                packet["status_label"] = "Semantic source is missing"
-                return packet
             stage = "source_verification"
             try:
-                document = _read(self._file(root, "semantic.webui.json"))
-                baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-                stage = "locale_verification"
-                self.verify_locale_assets(root, baseline)
+                published = PublicationEditBasis.current(self.workflow, object_id)
+                if published is not None:
+                    document, revision = published.document, published.revision
+                    packet.update(source_authority="immutable_prototype_publication", publication_ref=published.publication_ref)
+                else:
+                    if not self._file(root, "semantic.webui.json").is_file():
+                        packet["status_label"] = "Semantic source is missing"
+                        return packet
+                    document = _read(self._file(root, "semantic.webui.json"))
+                    baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
+                    stage = "locale_verification"
+                    self.verify_locale_assets(root, baseline)
+                    revision = self.workflow.current_prototype_revision("scenario", object_id)
                 stage = "reference_inventory"
                 refs = semantic_refs(document)
-                revision = self.workflow.current_prototype_revision("scenario", object_id)
                 packet.update(status="verified", source_revision=revision, base_hash=digest(document),
                               refs=refs, ref_count=len(refs), read_refs=sorted(item["ref"] for item in refs))
-                path = self._file(root, f"ui_revisions/{revision}.json")
-                retained = _read(path) if path.is_file() else {}
+                if any(item["kind"] == "surface" for item in refs):
+                    packet["inventory_scope"] = "resources_fields_views_relationships_commands_surfaces"
+                    if any(INSPECTION_PROPERTY in item["supported_writes"] for item in refs):
+                        packet["supported_operations"].append(INSPECTION_SELECTION)
+                        packet["supported_operations_text"] += ", " + INSPECTION_SELECTION
+                path = self._file(root, f"ui_revisions/{revision}.json") if published is None else None
+                retained = _read(path) if path is not None and path.is_file() else {}
                 receipt = retained.get("semantic_transaction") or {}
+                verified = None
+                if published is not None:
+                    stage = "transaction_verification"
+                    verified = read_current_edit(self.workflow, published)
                 if receipt:
                     stage = "transaction_verification"
                     patch = retained.get("patch") or {}
@@ -520,11 +697,27 @@ class SemanticGraphService:
                             or receipt.get("semantic_graph_diff", replayed["graph_diff"]) != replayed["graph_diff"]
                             or receipt["write_refs"] != request["write_refs"]):
                         raise BuilderWorkflowError("semantic receipt does not replay to its retained result")
+                    verified = {"request": request, "result": receipt, "status": journal["status"]}
+                if verified:
+                    request, receipt = verified["request"], verified["result"]
+                    if len(request["ops"]) == 1 and request["ops"][0]["kind"] in REVIEWED_ACTIVITY_OPERATIONS:
+                        from .activity_advice_revision import advice_descriptor
+                        from .activity_order_revision import order_descriptor
+                        op = request["ops"][0]
+                        describe = order_descriptor if op["kind"] == MOMENT_MEMBER_ORDER else advice_descriptor
+                        descriptor = describe(document, op, visible_refs=packet["read_refs"])
+                        refs.append(descriptor)
+                        packet.update(ref_count=len(refs), read_refs=sorted([*packet["read_refs"], descriptor["ref"]]))
                     stage = "dependency_closure"
-                    packet.update(transaction={"transaction_id": request["transaction_id"], "change_id": request["change_id"],
-                                               "source_revision": request["source_revision"], "revision": revision,
-                                               "base_hash": request["base_hash"], "semantic_digest": receipt["semantic_digest"],
-                                               "reducer": receipt["reducer"], "status": journal["status"]},
+                    transaction = {"transaction_id": request["transaction_id"], "change_id": request["change_id"],
+                                   "source_revision": request["source_revision"], "revision": revision,
+                                   "base_hash": request["base_hash"], "semantic_digest": receipt["semantic_digest"],
+                                   "reducer": receipt["reducer"], "status": verified["status"]}
+                    if published is not None:
+                        transaction.update(base_publication_ref=request["base_publication_ref"], publication_ref=published.publication_ref)
+                    if "design_revision" in receipt:
+                        transaction["design_revision"] = receipt["design_revision"]
+                    packet.update(transaction=transaction,
                                   write_set=write_rows(request["ops"]),
                                   admitted_write_refs=list(request["write_refs"]),
                                   dependency_refs=dependency_refs(refs, list(request["write_refs"])))
@@ -558,6 +751,8 @@ class SemanticGraphService:
         Caller intake may update the workflow generation but must not change the
         admitted source/revision/write set. apply still verifies the entire base.
         """
+        from .publication_edit_basis import PublicationEditBasis
+        from .publication_semantic_edits import read_current_edit
         from .semantic_edit_requests import parse_request, plan
         parsed = parse_request(instruction)
         if parsed is None:
@@ -589,28 +784,40 @@ class SemanticGraphService:
                 if expected_revision and expected_revision != journal["request"]["source_revision"]:
                     raise BuilderWorkflowError("semantic retry revision conflicts with retained request")
                 return {"status": "planned", "request": journal["request"], "replayed": True}
-            revision = self.workflow.current_prototype_revision("scenario", object_id)
+            published = PublicationEditBasis.current(self.workflow, object_id)
+            revision = published.revision if published is not None else self.workflow.current_prototype_revision("scenario", object_id)
             if expected_revision and expected_revision != revision:
                 raise BuilderWorkflowError("stale label request revision")
-            document = _read(self._file(root, "semantic.webui.json"))
-            baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-            self.verify_locale_assets(root, baseline)
+            if published is not None:
+                document = published.document
+            else:
+                document = _read(self._file(root, "semantic.webui.json"))
+                baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
+                self.verify_locale_assets(root, baseline)
             if parsed["kind"] == "undo":
-                retained = _read(self._file(root, f"ui_revisions/{revision}.json"))
-                previous = retained.get("semantic_transaction") or {}
-                if previous.get("semantic_digest") != digest(document) or not previous.get("inverse_ops"):
-                    raise BuilderWorkflowError("current revision has no exact semantic inverse")
-                patch = retained.get("patch") or {}
-                previous_path = operation_root / (digest([patch.get("change_id"), previous.get("transaction_id")])[7:] + ".json")
-                journal = _read(previous_path)
-                if journal["status"] != "committed" or patch.get("change_id") != change_id:
-                    raise BuilderWorkflowError("undo requires a committed label operation in the active Change")
-                if journal["result"] != previous or previous.get("revision") != revision:
-                    raise BuilderWorkflowError("undo revision differs from its exact retained transaction")
+                if published is not None:
+                    native = read_current_edit(self.workflow, published)
+                    if native is None or native["request"]["change_id"] != change_id:
+                        return {"status": "clarification_required", "reason": "no_exact_inverse_in_active_change"}
+                    previous = native["result"]
+                else:
+                    retained = _read(self._file(root, f"ui_revisions/{revision}.json"))
+                    previous = retained.get("semantic_transaction") or {}
+                    if previous.get("semantic_digest") != digest(document) or not previous.get("inverse_ops"):
+                        raise BuilderWorkflowError("current revision has no exact semantic inverse")
+                    patch = retained.get("patch") or {}
+                    previous_path = operation_root / (digest([patch.get("change_id"), previous.get("transaction_id")])[7:] + ".json")
+                    journal = _read(previous_path)
+                    if journal["status"] != "committed" or patch.get("change_id") != change_id:
+                        raise BuilderWorkflowError("undo requires a committed label operation in the active Change")
+                    if journal["result"] != previous or previous.get("revision") != revision:
+                        raise BuilderWorkflowError("undo revision differs from its exact retained transaction")
                 family = parsed.get("undo_family")
                 kinds = {item["kind"] for item in previous["inverse_ops"]}
                 if ((family == "labels" and kinds != {"label.set"})
                         or (family == "columns" and kinds != {"view.fields.reorder"})):
+                    if published is not None:
+                        return {"status": "clarification_required", "reason": "latest_edit_has_another_family"}
                     raise BuilderWorkflowError("undo request does not match the last semantic operation family")
                 reduced = reduce_graph(document, previous["inverse_ops"], write_refs=previous["write_refs"])
                 planned = {"status": "planned", "ops": previous["inverse_ops"], "write_refs": previous["write_refs"],
@@ -623,17 +830,29 @@ class SemanticGraphService:
                        "transaction_id": transaction_id, "source_revision": revision, "base_hash": digest(document),
                        "expected_generation": state["generation"], "write_refs": planned["write_refs"],
                        "ops": planned["ops"], "source_request": origin}
+            if published is not None:
+                request["base_publication_ref"] = published.publication_ref
             Draft202012Validator(_contract()).validate(request)
             return {"status": "planned", "request": request, "replayed": False}
 
     def apply(self, request: Mapping[str, Any], *, execution_metrics: Mapping[str, Any] | None = None) -> dict[str, Any]:
         value = copy.deepcopy(dict(request))
+        from .publication_semantic_edits import (
+            NATIVE_JOURNAL, apply_publication_edit, observe_committed_replay,
+            validate_journal, validate_prepared_result, write_receipt_address,
+        )
         from .run_observability import validate_execution_metrics
         metrics = validate_execution_metrics(execution_metrics)
         try:
             Draft202012Validator(_contract()).validate(value)
         except ValidationError as exc:
             raise BuilderWorkflowError(f"invalid semantic transaction: {exc.message}") from exc
+        if any(op["kind"] in WORKSPACE_LAYOUT_OPERATIONS for op in value["ops"]):
+            if not (len(value["ops"]) == 1 and value["ops"][0]["kind"] in REVIEWED_ACTIVITY_OPERATIONS
+                    and "admission" in value and "base_publication_ref" in value):
+                raise BuilderWorkflowError("workspace composition changes require a reviewed accepted design")
+        if any(op["ref"].startswith("surface:") for op in value["ops"]) and "admission" not in value:
+            raise BuilderWorkflowError("fixture surface edits require an explicit Core-issued property admission")
         object_id = value["project_ref"].partition(":")[2]
         root = self.workflow.project_root("scenario", object_id)
         operation_root = _operation_root(self.workflow, value["project_ref"])
@@ -641,19 +860,36 @@ class SemanticGraphService:
             projection = self.workflow.prototype_edit_context("scenario", object_id)
             if (projection.get("change") or {}).get("change_id") != value["change_id"] or not projection["capabilities"].get("can_edit_prototype"):
                 raise BuilderWorkflowError("semantic transaction requires its active editable Change")
+            path = operation_root / (digest([value["change_id"], value["transaction_id"]])[7:] + ".json")
+            committed = (observe_committed_replay(self.workflow, object_id, path, value)
+                         if "base_publication_ref" in value else None)
             if 'admission' in value:
                 from .semantic_admission import SemanticAdmissionService
-                SemanticAdmissionService(self).verify_request(value)
+                SemanticAdmissionService(self).verify_request(value, require_current_compiler=committed is None)
+            if committed is not None:
+                # The compiler can change while a previously accepted response
+                # is being reconciled. This branch only reports an owner-proven
+                # effect; it cannot rebase or create an effect with old scope.
+                write_receipt_address(operation_root, committed)
+                return {**committed["result"], "replayed": True}
             self._recover(root, object_id)
             projection = self.workflow.prototype_edit_context("scenario", object_id)
-            path = operation_root / (digest([value["change_id"], value["transaction_id"]])[7:] + ".json")
             if path.is_file():
                 journal = _read(path)
                 if journal.get("request_digest") != digest(value):
                     raise BuilderWorkflowError("semantic transaction identity conflicts with retained payload")
+                if journal.get("authority") == NATIVE_JOURNAL:
+                    validate_journal(journal, value["project_ref"])
                 if journal["status"] == "committed":
+                    if journal.get("authority") == NATIVE_JOURNAL:
+                        validate_prepared_result(self.workflow, journal)
                     return {**journal["result"], "replayed": True}
-                raise BuilderWorkflowError("aborted semantic transaction requires a new explicit identity")
+                if journal.get("authority") != NATIVE_JOURNAL or journal["status"] != "prepared":
+                    raise BuilderWorkflowError("aborted semantic transaction requires a new explicit identity")
+            if "base_publication_ref" in value:
+                return apply_publication_edit(self.workflow, object_id, value, path=path, gate=projection, metrics=metrics)
+            if self.workflow._committed_prototype_publication("scenario", object_id, include_snapshot=False) is not None:
+                raise BuilderWorkflowError("Immutable Prototype requires its exact publication-bound request")
             if projection["generation"] != value["expected_generation"] or self.workflow.current_prototype_revision("scenario", object_id) != value["source_revision"]:
                 raise BuilderWorkflowError("stale semantic transaction base or workflow generation")
             document = _read(self._file(root, "semantic.webui.json"))
@@ -665,8 +901,10 @@ class SemanticGraphService:
             baseline = verify_baseline(document, before_ui, project_ref=compilation_ref, runtime_root=root)
             self.verify_locale_assets(root, baseline)
             reduced = reduce_graph(document, value["ops"], write_refs=value["write_refs"])
-            compiled = compile_semantic_prototype(reduced["semantic_document"], project_ref=compilation_ref,
-                                                  primary_locale=baseline["primary_locale"])
+            from adaos.services.ui_component_contracts import component_contract_for_webui
+            with component_contract_for_webui(before_ui):
+                compiled = compile_semantic_prototype(reduced["semantic_document"], project_ref=compilation_ref,
+                                                      primary_locale=baseline["primary_locale"])
             if compiled["semantic_digest"] != reduced["semantic_digest"]:
                 raise BuilderWorkflowError("semantic operation changes compiler normalization outside the admitted write set")
             after_ui = copy.deepcopy(compiled["webui"])

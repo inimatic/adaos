@@ -1,4 +1,4 @@
-"""Exact local executor declaration and binding checks.
+"""Exact executor declaration and binding checks.
 
 The Application authority is independent of the selected provider. These
 checks consume the provider's *actual active slot* and the same resolved
@@ -11,18 +11,23 @@ from datetime import datetime, timezone
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Any, Mapping
+import threading
+from typing import Any, Mapping, TYPE_CHECKING
 
+from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import (
     ComponentBinding, InvocationAdmissionError, InvocationEnvelope, InvocationLaunch, InvocationPrincipal,
-    InvocationRequest,
+    InvocationRequest, LogicalOperationAddress,
 )
+from adaos.domain.resource_declaration import LocalResourceDeclarationBinding
 from adaos.services.skill.tool_contract import tool_contract_from_manifest
 from .invocation_authority import ComponentRequirement, SelectedAuthority
 
+if TYPE_CHECKING:
+    from .cbs_activation import ActiveApplicationBindingObservation
 
-_MAX_RESOLVED_MANIFEST_BYTES = 8 * 1024 * 1024
+
 # The UI and tool bridge still attach these routing/context fields to the
 # argument mapping. A closed application input schema does not have to repeat
 # them. If the application declares a field, validate it like any other input.
@@ -32,6 +37,18 @@ _TRANSPORT_INPUT_FIELDS = frozenset({
     "controller_surface_instance_id", "controller_device_ref",
     "controller_playback_target_id",
 })
+_WORKSPACE_LOCKS_GUARD = threading.RLock()
+_WORKSPACE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def workspace_execution_lock(skill_name: str) -> threading.RLock:
+    key = str(skill_name or "").strip()
+    with _WORKSPACE_LOCKS_GUARD:
+        lock = _WORKSPACE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _WORKSPACE_LOCKS[key] = lock
+        return lock
 
 
 def _input_validation_reason(error: Any) -> str:
@@ -110,11 +127,15 @@ def validate_component_input(
     Format checks use the local standard checker; references may resolve within
     this schema, never by fetching a document from the network.
     """
+    tool = manifest["tools"][public_tool]
+    validate_operation_input((tool.get("schema") or {}).get("input"), payload)
+
+
+def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
+    """Apply the same input rule to an exact prepared or actual declaration."""
     from jsonschema.exceptions import SchemaError
     from referencing.exceptions import Unresolvable
 
-    tool = manifest["tools"][public_tool]
-    schema = (tool.get("schema") or {}).get("input")
     if schema is None or schema == {}:
         return
     if not isinstance(schema, (dict, bool)):
@@ -140,30 +161,68 @@ def validate_component_input(
 
 @dataclass(frozen=True, slots=True)
 class PreparedInvocation:
+    """Current launch and effect declaration, not an accepted execution."""
+
     launch: InvocationLaunch
     principal: InvocationPrincipal
     selected: SelectedAuthority
     requirement: ComponentRequirement
-    binding: ComponentBinding
+    # Only the exact prepared logical profile may enter policy evaluation
+    # without a runtime slot. An executable envelope always has a binding.
+    binding: ComponentBinding | None
     contract: Mapping[str, Any]
     deadline_at: float | None
     request: InvocationRequest
+    logical_address: LogicalOperationAddress | None = None
+    logical_binding: ActiveApplicationBindingObservation | None = None
+
+
+def _validate_logical_output_schema(schema: Any) -> None:
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        raise InvocationAdmissionError("binding_unavailable", "logical_output_schema_invalid") from exc
+
+
+def prepare_semantic_operation_contract(
+    requirement: ComponentRequirement, public_tool: str, logical_binding: ActiveApplicationBindingObservation,
+) -> dict[str, Any]:
+    """Project exact CBS policy for actor admission, without a local slot."""
+    if logical_binding.package != requirement.package or logical_binding.operation_tool != public_tool:
+        raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
+    if requirement.provider.identity.runtime_root_ref != "workspace" or logical_binding.operation_policy is None:
+        raise InvocationAdmissionError("binding_unavailable", "logical_operation_policy_unavailable")
+    contract = logical_binding.operation_policy.runtime_contract()
+    if not contract["side_effects"]:
+        raise InvocationAdmissionError("authority_invalid", "tool_effect_undeclared")
+    _validate_logical_output_schema(logical_binding.operation_contract["output_schema"])
+    return contract
 
 
 def _active_manifest(manager: Any, skill_name: str) -> tuple[dict[str, Any], dict[str, Any]]:
     try:
-        status = manager.runtime_status(skill_name)
-        path = Path(str(status.get("resolved_manifest") or ""))
-        if not path.is_file() or path.stat().st_size > _MAX_RESOLVED_MANIFEST_BYTES:
-            raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_unavailable")
-        manifest = json.loads(path.read_bytes().decode("utf-8"))
+        status, manifest = manager.observe_active_runtime(skill_name)
+        status = status if isinstance(status, dict) else {}
+        if status.get("ready") is not True:
+            reason = status.get("active_selection_reason")
+            if reason not in ("runtime_activation_pending", "runtime_activation_failed"):
+                reason = "resolved_manifest_unavailable"
+            raise InvocationAdmissionError("binding_unavailable", reason)
         if not isinstance(manifest, dict):
             raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_invalid")
         return status, manifest
     except InvocationAdmissionError:
         raise
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
         raise InvocationAdmissionError("binding_unavailable", "active_runtime_unavailable") from exc
+
+
+def _same_runtime_path(value: str, expected: Path) -> bool:
+    actual = Path(value)
+    return str(actual) == str(expected) or actual.resolve() == expected.resolve()
 
 
 def _verify_runtime_identity(
@@ -195,11 +254,9 @@ def _verify_runtime_identity(
     # a runtime path supplied by the InvocationRequest.
     try:
         paths = manager._runtime_env(skill_name).build_slot_paths(version, slot)
-        source = Path(str(manifest.get("source") or "")).resolve()
-        expected_source = (paths.src_dir / "skills" / skill_name).resolve()
         if (
-            source != expected_source
-            or Path(str(status["resolved_manifest"])).resolve() != paths.resolved_manifest.resolve()
+            not _same_runtime_path(str(manifest.get("source") or ""), paths.src_dir / "skills" / skill_name)
+            or not _same_runtime_path(str(status["resolved_manifest"]), paths.resolved_manifest)
         ):
             raise InvocationAdmissionError("binding_mismatch", "active_slot_source_mismatch")
     except InvocationAdmissionError:
@@ -210,7 +267,8 @@ def _verify_runtime_identity(
 
 
 def prepare_component_binding(
-    manager: Any, requirement: ComponentRequirement, public_tool: str,
+    manager: Any, requirement: ComponentRequirement, public_tool: str, *,
+    logical_binding: ActiveApplicationBindingObservation | None = None,
 ) -> tuple[ComponentBinding, dict[str, Any]]:
     skill_name = requirement.component_ref.removeprefix("skill:")
     package = requirement.package
@@ -227,6 +285,26 @@ def prepare_component_binding(
     contract = tool_contract_from_manifest(manifest, public_tool)
     if not contract["side_effects"]:
         raise InvocationAdmissionError("authority_invalid", "tool_effect_undeclared")
+    if logical_binding is not None:
+        operation = logical_binding.operation_contract
+        schema = tools[public_tool].get("schema")
+        if (
+            logical_binding.package != package
+            or logical_binding.operation_tool != public_tool
+            or not isinstance(schema, Mapping)
+            or schema.get("input") != operation["input_schema"]
+            or schema.get("output") != operation["output_schema"]
+        ):
+            raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
+        # A prepared semantic declaration can be resolved without a local
+        # active runtime. The actual executor still must match it exactly.
+        prepared_policy = logical_binding.operation_policy
+        if prepared_policy is not None:
+            if canonical_payload_digest(contract) != prepared_policy.digest:
+                raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
+            contract = prepared_policy.runtime_contract()
+        # Also apply this check to old locally prepared deliveries.
+        _validate_logical_output_schema(operation["output_schema"])
     binding = ComponentBinding(
         component_ref=requirement.component_ref, package_digest=package.digest,
         package_version=package.version, entry_point=f"{skill_name}.{public_tool}",
@@ -238,10 +316,47 @@ def prepare_component_binding(
     return binding, contract
 
 
+def validate_logical_output(binding: ActiveApplicationBindingObservation, value: Any) -> None:
+    """Validate the exact selected operation's output without external schema reads."""
+    validate_operation_output(binding.operation_contract["output_schema"], value)
+
+
+def validate_operation_output(schema: Any, value: Any) -> None:
+    from jsonschema.exceptions import SchemaError
+    from referencing.exceptions import Unresolvable
+
+    try:
+        encoded = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        validator, _ = (_cached_input_contract(encoded) if len(encoded) <= 64 * 1024
+                        else _compile_input_contract(schema))
+        error = next(validator.iter_errors(value), None)
+    except (SchemaError, Unresolvable, TypeError, ValueError, RecursionError) as exc:
+        raise InvocationAdmissionError("execution_failed", "logical_output_schema_unavailable") from exc
+    if error is not None:
+        # Do not disclose returned data or dynamic schema error instance.
+        raise InvocationAdmissionError("execution_failed", "logical_output_contract_invalid")
+
+
+def validate_member_worker_output(manifest: Mapping[str, Any], public_tool: str, value: Any) -> Any:
+    from fastapi.encoders import jsonable_encoder
+    from adaos.services.policy.invocation import current_invocation_attempt
+    from .invocation_attempt import MemberInvocationAttempt
+
+    attempt = current_invocation_attempt()
+    if not isinstance(attempt, MemberInvocationAttempt):
+        raise InvocationAdmissionError("authority_invalid", "member_execution_identity_required")
+    result = jsonable_encoder(value)
+    schema = manifest["tools"][public_tool]["schema"]["output"]
+    validate_operation_output(schema, result)
+    attempt.validate_result(canonical_payload_digest({"result": result}))
+    return result
+
+
 def verify_component_binding(
     manager: Any, binding: ComponentBinding, *,
     status: Mapping[str, Any] | None = None, manifest: dict[str, Any] | None = None,
-) -> None:
+    resource_binding_sink: list[LocalResourceDeclarationBinding | None] | None = None,
+) -> dict[str, Any]:
     """Recheck at the receiver/actual execution fence, not a cached allow."""
     skill_name = binding.component_ref.removeprefix("skill:")
     public_tool = binding.entry_point.removeprefix(skill_name + ".")
@@ -253,15 +368,62 @@ def verify_component_binding(
         version=binding.package_version, package_digest=binding.package_digest,
         package_manifest_digest=binding.package_manifest_digest,
     )
+    contract = tool_contract_from_manifest(manifest, public_tool)
     if (
         slot_ref != binding.runtime_slot_ref
         or canonical_payload_digest(manifest) != binding.resolved_manifest_digest
-        or canonical_payload_digest(tool_contract_from_manifest(manifest, public_tool)) != binding.contract_digest
+        or canonical_payload_digest(contract) != binding.contract_digest
     ):
         raise InvocationAdmissionError("binding_mismatch", "runtime_contract_changed")
+    if resource_binding_sink is not None:
+        resource_binding = None
+        if "resource_declaration_binding" in manifest:
+            try:
+                from adaos.services.resources.local import declaration_paths
+
+                resource_binding = LocalResourceDeclarationBinding.from_mapping(
+                    manifest["resource_declaration_binding"],
+                )
+                if (
+                    resource_binding.component_ref != binding.component_ref
+                    or resource_binding.package_digest != binding.package_digest
+                    or resource_binding.package_manifest_digest != binding.package_manifest_digest
+                    or {item.path for item in resource_binding.declarations} != set(declaration_paths(manifest))
+                ):
+                    raise ValueError("resource declaration binding differs from exact slot")
+            except (ValueError, TypeError, KeyError) as exc:
+                raise InvocationAdmissionError("binding_mismatch", "runtime_resource_declarations_changed") from exc
+        resource_binding_sink.append(resource_binding)
+    return contract
 
 
-def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> None:
+def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
+    """The existing actor fence also brackets any current logical route read."""
+    if envelope.executor_node_ref != envelope.admitted_by:
+        from .invocation_attempt import MemberInvocationAttempt
+        from adaos.domain.node_identity import node_identity_token
+        from adaos.services.policy.invocation import current_invocation_attempt, invocation_is_executing
+
+        attempt = current_invocation_attempt()
+        config = getattr(ctx, "config", None)
+        if (not invocation_is_executing() or not isinstance(attempt, MemberInvocationAttempt) or attempt.envelope != envelope
+                or getattr(config, "role", None) != "member"
+                or envelope.executor_node_ref != "node:" + node_identity_token(getattr(config, "node_id", ""))):
+            raise InvocationAdmissionError("binding_unavailable", "member_execution_required")
+        return attempt.verify_access()
+    grant = _verify_current_application_access(ctx, envelope)
+    if envelope.logical_target is not None:
+        from .logical_invocation import verify_current_logical_invocation
+
+        verify_current_logical_invocation(ctx, envelope)
+        # Logical placement can require several independent native owner
+        # observations. Do not lengthen the existing actor/subject/grant
+        # validity window by treating its first read as sufficient.
+        grant = _verify_current_application_access(ctx, envelope)
+    return grant
+
+
+def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """Fence the actual acceptance point against changed current policy inputs.
 
     The original evaluator observed the entire addressed subject grant set,
@@ -275,7 +437,10 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     from adaos.services.personalization_runtime import personalization_access_service
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.invocation import current_invocation_attempt, invocation_is_executing
     from adaos.services.scenario.webspace_runtime import observe_invocation_materialization
+    from .invocation_attempt import ContinuationInvocationAttempt
+    from .invocation_authority import ApplicationInvocationAuthority
 
     authority_ctx = getattr(ctx, "authority_context", None) or ctx
     state = Path(getattr(ctx, "authority_state_dir", None) or authority_ctx.paths.state_dir())
@@ -283,12 +448,17 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
     session_id = principal.session_ref.removeprefix("session:") if principal.session_ref else None
     try:
         origin = envelope.origin
-        observed = observe_invocation_materialization(
-            origin.webspace_id, origin.materialization_generation, origin.scenario_id,
-            modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
-        )
-        if observed.materialization_digest != origin.materialization_digest:
-            raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
+        attempt = current_invocation_attempt()
+        if isinstance(attempt, ContinuationInvocationAttempt) and attempt.envelope == envelope and invocation_is_executing():
+            attempt.verify_lease()
+            ApplicationInvocationAuthority(state).recheck(envelope.application)
+        else:
+            observed = observe_invocation_materialization(
+                origin.webspace_id, origin.materialization_generation, origin.scenario_id,
+                modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
+            )
+            if observed.materialization_digest != origin.materialization_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
         with use_ctx(authority_ctx):
             access = personalization_access_service(authority_ctx)
             desktop = DesktopAccessService(access=access)
@@ -322,6 +492,7 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
             and datetime.fromisoformat(grant.expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
         ):
             raise InvocationAdmissionError("not_authorized", "application_grant_no_longer_current")
+        return grant
     except InvocationAdmissionError:
         raise
     except CallerAccessDenied as exc:

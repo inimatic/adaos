@@ -15,6 +15,7 @@ from adaos.domain.artifact_release import (
     ProjectCompositionLock,
     ProjectMemberLock,
     canonical_payload_digest,
+    sha256_digest,
 )
 from adaos.domain.capability_binding_state import (
     ApplicationRequirement,
@@ -25,6 +26,7 @@ from adaos.services.applications.cbs_admission import (
     NativeApplicationCBSAdmissionService,
 )
 from adaos.services.applications.cbs_activation import (
+    CurrentCBSBindingUnavailable,
     NativeApplicationCBSActivationError,
     NativeApplicationCBSActivationService,
 )
@@ -81,7 +83,10 @@ def _scenario(root: Path):
     return _scenario_named(root, "mail_client")
 
 
-def _provider(root: Path, *, presentation_ref: str | None = None):
+def _provider(
+    root: Path, *, presentation_ref: str | None = None,
+    operation_id: str = "list_messages", stateful: bool = False,
+):
     source = root / "mail_provider"
     (source / "contracts").mkdir(parents=True)
     (source / "handlers").mkdir()
@@ -131,7 +136,7 @@ binding:
   profile_classes: [local]
   provider_features: [oauth_pkce]
   conformance_obligations: [capability_conformance]
-""",
+""".replace("operation_id: list_messages", f"operation_id: {operation_id}"),
         encoding="utf-8",
     )
     if presentation_ref:
@@ -152,6 +157,10 @@ binding:
             ),
             encoding="utf-8",
         )
+    if stateful:
+        from test_cbs_provider_authoring import _declare_state_contract
+
+        _declare_state_contract(source)
     return build_artifact_package(
         source, kind="skill", source_ref=_source("skills/mail_provider/")
     )
@@ -229,13 +238,15 @@ def _release(
     *,
     include_provider: bool = True,
     include_supporting_scenario: bool = False,
+    provider_operation_id: str = "list_messages",
+    stateful_provider: bool = False,
 ):
     scenario = _scenario(tmp_path / "source")
     packages = [scenario]
     if include_supporting_scenario:
         packages.append(_scenario_named(tmp_path / "source", "mail_settings"))
     if include_provider:
-        packages.append(_provider(tmp_path / "source"))
+        packages.append(_provider(tmp_path / "source", operation_id=provider_operation_id, stateful=stateful_provider))
     store = ContentAddressedPackageStore(tmp_path / "packages")
     for package in packages:
         store.put(package.archive_bytes, expected_digest=package.ref.digest)
@@ -270,6 +281,105 @@ def test_trial_preflight_checks_immutable_provider_without_importing_it(tmp_path
         owner.preflight_portable_contracts(plan, store)
     assert error.value.details["existing_digest"] == installed.digest
     assert owner.portable_catalog.index_path.read_bytes() == index
+
+
+def test_native_cbs_reuses_verified_package_provider_contracts(tmp_path, monkeypatch):
+    from adaos.services.applications import cbs_admission
+    from adaos.services.artifact_pipeline.cbs_authoring import BINDING_OUTPUT_PATH, CAPABILITY_OUTPUT_PATH
+
+    plan, store = _release(tmp_path)
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    read_json_member = cbs_admission._read_json_member
+    duplicate_reads = []
+
+    def observe_archive_read(archive, name):
+        if name in {BINDING_OUTPUT_PATH, CAPABILITY_OUTPUT_PATH}:
+            duplicate_reads.append(name)
+        return read_json_member(archive, name)
+
+    monkeypatch.setattr(cbs_admission, "_read_json_member", observe_archive_read)
+    owner.preflight_portable_contracts(plan, store)
+    assert not owner.portable_catalog.root.exists()
+    result = owner.admit(
+        application_ref="scenario:mail_client",
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+
+    assert result["status"] == "admitted"
+    assert result["requirements_resolved"] == result["requirements_total"] == 2
+    assert duplicate_reads == []
+
+
+def test_legacy_cbs_http_projects_an_exact_native_admission(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from adaos.apps.api import application_cbs
+    from adaos.services.agent_context import get_ctx
+
+    state = tmp_path / "state"
+    plan, packages = _release(tmp_path)
+    compilation = ApplicationCBSService(state).register(_compilation())
+    application_ref = compilation["application_ref"]
+    private_workspace = "trial:fixture-private-release-workspace"
+    native = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref=application_ref, compilation=compilation, release_plan=plan, package_store=packages,
+        workspace_ref=private_workspace,
+    )
+    assert native["status"] == "admitted" and native["workspace_ref"] == private_workspace
+
+    app = FastAPI()
+    app.include_router(application_cbs.router, prefix="/api")
+    app.dependency_overrides[get_ctx] = lambda: SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: state))
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-cbs-inspection-token")
+    monkeypatch.setattr("adaos.services.personalization_runtime.current_user_id", lambda: "fixture-owner")
+    with TestClient(app) as client:
+        route = f"/api/v1/applications/{application_ref}/cbs"
+        assert client.get(route).status_code == 401
+        response = client.get(route, headers={"X-AdaOS-Token": "fixture-cbs-inspection-token"})
+    assert response.status_code == 200 and private_workspace not in response.text
+    result = response.json()
+    assert result["requirement_source"] == result["compilation"]
+    assert result["compilation"]["requirements"] == [
+        {"requirement_digest": item["requirement_digest"], "capability_ref": item["capability_ref"]}
+        for item in compilation["requirements"]
+    ]
+    assert result["admission"] == {
+        "admission_digest": native["admission_digest"], "project_release_digest": native["project_release_digest"],
+        "compilation_digest": compilation["compilation_digest"], "status": "admitted",
+        "requirements_total": 2, "requirements_resolved": 2,
+    }
+    assert ApplicationCBSService(state).inspect_admission(application_ref) == native
+
+
+def test_native_cbs_admits_the_portable_state_contract_without_provisioning_a_space(tmp_path):
+    from adaos.domain.capability_binding_state import StateContract
+    from test_capability_binding_state_contracts import _state_contract
+
+    plan, store = _release(tmp_path, stateful_provider=True)
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    state = _state_contract()
+    owner.preflight_portable_contracts(plan, store)
+    assert not owner.portable_catalog.root.exists()
+
+    admission = owner.admit(
+        application_ref="scenario:mail_client",
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+
+    assert owner.portable_catalog.load(state.digest, StateContract) == state
+    assert admission["status"] == "unresolved"
+    assert admission["requirements_resolved"] == 1
+    unbound, = admission["unresolved"]
+    assert unbound["requirement_ref"] == "requirement:scenario.mail_client.mail"
+    assert any(item["code"] == "insufficient_guarantee" and "no compatible StateSpace" in item["message"]
+               for item in unbound["rejections"])
 
 
 @pytest.mark.parametrize("changed_source", [False, True])
@@ -463,7 +573,7 @@ def test_ui_admission_uses_physical_presentation_for_application_aggregate(
 
 
 def test_native_application_commits_all_requirement_resolutions_in_one_workspace_lock(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     plan, package_store = _release(tmp_path)
     compilation = _compilation()
@@ -533,6 +643,693 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
             str(item["ref"]), str(item["revision_digest"]), BindingInstance
         )
         assert observed.authority_epoch == item["authority_epoch"]
+
+    from jsonschema import Draft202012Validator
+    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema, observe_cbs_browser_summary
+    from test_application_registry_navigation import application, installation
+
+    store = ApplicationStore(state_dir)
+    app = store.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    release = ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
+        acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,))
+    store.put_release(release)
+    installed = store.save_installation(installation(release), expected_revision=0)
+    owner = SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: workspace_root))
+    observe = lambda: observe_cbs_browser_summary(owner, store, app.application_id)
+    summary = observe()
+    Draft202012Validator(cbs_browser_summary_schema()).validate(summary)
+    assert summary["state"] == "observed" and summary["selected_release_digest"] == release.release_digest
+    assert summary["stages"]["requirement"] == {"status": "compiled", "count": 2}
+    assert summary["stages"]["resolution"]["status"] == "admitted"
+    assert summary["stages"]["resolution"]["evidence"]["count"] == 2
+    assert summary["stages"]["plan"] == {"status": "ready", "count": 2}
+    assert summary["stages"]["activation"] == {"status": "active"}
+    assert summary["stages"]["lock"] == {"status": "committed"}
+
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies
+    from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
+
+    ApplicationRegistryProjection(state_dir).navigation.rebuild(store)
+    binding_digest = lock.cbs["binding_instances"][0]["revision_digest"]
+    row = {"application_id": app.application_id, "release_digest": release.release_digest,
+           "installation_revision": installed.revision, "admission_digest": admitted["admission_digest"]}
+    basis, impact = observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
+    assert basis == lock.to_dict()["lock_digest"] and impact.applications == (row,)
+    assessment = admitted["resolutions"][0]["evidence"][0]["assessment_digest"]
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+                                        offset=0, limit=2)[1].applications == (row,)
+
+    selected_resolution = admitted["resolutions"][0]
+    contract = selected_resolution["selected_contracts"][0]["digest"]
+    definition = selected_resolution["binding_definition"]["digest"]
+    with monkeypatch.context() as current:
+        current.setattr(NativeApplicationCBSAdmissionService, "get_exact", lambda *_: pytest.fail("prepared member opened admission"))
+        current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("prepared reverse read parsed the resolution set")))
+        current.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
+                        lambda *_: pytest.fail("prepared reverse read decoded the WorkspaceLock"))
+        for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+            assert observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)[1].applications == (row,)
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "state_contract", contract, offset=0, limit=2)[1].applications == ()
+
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "state_space", assessment,
+                                        offset=0, limit=2)[1].applications == ()
+    recompiled = {**compilation, "compiler_version": "1.2.0"}
+    recompiled["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in recompiled.items() if key != "compilation_digest"}
+    )
+    requalified = NativeApplicationCBSAdmissionService(state_dir, now=lambda: FIXED_NOW + timedelta(minutes=5)).admit(
+        application_ref=admitted["application_ref"], compilation=recompiled, release_plan=plan,
+        package_store=package_store, workspace_ref="workspace:home", evidence_context={"application_id": "mail_client"},
+    )
+    next_assessment = requalified["resolutions"][0]["evidence"][0]["assessment_digest"]
+    assert next_assessment != assessment
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", next_assessment,
+                                        offset=0, limit=2)[1].applications == ()
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+                                        offset=0, limit=2)[1].applications == (row,)
+
+    # A prior Workspace set still names the admitted resolution by its exact
+    # digest, even after the latest admission has moved to another revision.
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    resolution_dir = plan_record.parent.parent / "resolutions"
+    committed_source = resolution_dir / f"{activated.resolution_set_digest.removeprefix('sha256:')}.json"
+    committed_bytes = committed_source.read_bytes()
+    legacy = json.loads(committed_bytes)
+    reordered = replace(lock, components=tuple(reversed(lock.components)))
+    assert reordered.to_dict()["lock_digest"] == lock.to_dict()["lock_digest"]
+    registry_cbs_dependencies.publish_committed_cbs_dependencies(
+        state_dir, workspace_root, previous_lock=None, lock=reordered, resolution_set=legacy,
+        source_bytes_digest=sha256_digest(committed_bytes),
+        changed_application_ref=None,
+    )
+    committed_source.write_text(json.dumps({**legacy, "members": []}), encoding="utf-8")
+    with pytest.raises(NativeApplicationCBSActivationError, match="failed integrity validation"):
+        observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
+    committed_source.write_bytes(committed_bytes)
+    legacy.pop("resolution_set_digest")
+    legacy.pop("resolution_set_ref")
+    for member in legacy["members"]:
+        member.pop("contract_dependencies")
+    legacy["resolution_set_ref"] = "application-resolution:workspace-set/" + canonical_payload_digest(legacy)[7:31]
+    legacy_digest = canonical_payload_digest(legacy)
+    atomic_write_json(resolution_dir / f"{legacy_digest.removeprefix('sha256:')}.json",
+                      {**legacy, "resolution_set_digest": legacy_digest})
+    legacy_lock = replace(lock, cbs={**lock.cbs, "application_resolution_ref": legacy["resolution_set_ref"],
+                                  "application_resolution_digest": legacy_digest})
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", legacy_lock.to_dict())
+    for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+        basis, legacy_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
+        assert basis == legacy_lock.to_dict()["lock_digest"] and legacy_impact.applications == (row,)
+
+    omitted_slot = replace(lock, slots=tuple(slot for slot in lock.slots if slot.slot_id != "mail_client"))
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", omitted_slot.to_dict())
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
+                                        offset=0, limit=2)[1].applications == ()
+
+    atomic_write_json(workspace_root / ".adaos/workspace.lock.json", lock.to_dict())
+
+    updated = NativeApplicationCBSActivationService(
+        state_dir=state_dir, workspace_root=workspace_root, package_store=package_store,
+        now=lambda: FIXED_NOW + timedelta(minutes=5),
+    ).activate(admission=requalified, release_plan=plan, application_id="mail_client",
+               idempotency_key="mail-client-requalified", actor_ref="user:owner")
+    assert updated.activation.status == "completed" and updated.resolution_set_digest != activated.resolution_set_digest
+    with monkeypatch.context() as current:
+        current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("requalified reverse read parsed the resolution set")))
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", next_assessment,
+            offset=0, limit=2)[1].applications == ({**row, "admission_digest": requalified["admission_digest"]},)
+        assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
+            offset=0, limit=2)[1].applications == ()
+
+    build = ApplicationCBSService.lifecycle_projection
+
+    def remove_after_observation(*args, **kwargs):
+        value = build(*args, **kwargs)
+        store.save_installation(replace(installed, revision=2, status="removed"), expected_revision=1)
+        return value
+
+    monkeypatch.setattr(ApplicationCBSService, "lifecycle_projection", remove_after_observation)
+    changed = observe()
+    assert changed["state"] == "changing" and changed["selected_release_digest"] is None
+    assert all(stage["status"] == "not_available" for stage in changed["stages"].values())
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
+                                        offset=0, limit=2)[1].applications == ()
+
+
+@pytest.mark.parametrize("application_id", ["mail_client", "mail_focus"])
+def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch, application_id):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies
+    from adaos.services.applications.cbs_activation import read_committed_cbs_resolution_set
+    from test_application_registry_navigation import application, installation
+
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    manager = owner.activation_manager
+    neighbour = _scenario_named(tmp_path / "source", "other_app")
+    packages.put(neighbour.archive_bytes, expected_digest=neighbour.ref.digest)
+    other_plan = build_project_release(project_id="other_app", version=neighbour.ref.version,
+        source_ref=_source("projects/other_app/"), components=(neighbour.ref,), catalog=PackageCatalog())
+    policy = {"mode": "skip", "approved_by": "pytest", "reason": "no runtime in this fixture"}
+    manager.activate(other_plan, slot_id="other_app", idempotency_key="neighbour", reload_policy=policy, health_policy=policy)
+    project_id = plan.release.project_id
+    compilation = {**_compilation(), "application_ref": f"application:{application_id}"}
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"},
+    )
+    admitted = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW).admit(
+        application_ref=compilation["application_ref"], compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home",
+    )
+    applications = ApplicationStore(state)
+    app = applications.save_application(
+        replace(application(application_id, project_id), legacy_project_id=project_id), expected_revision=0,
+    )
+    release = applications.put_release(ApplicationRelease(application_id=app.application_id, publisher_ref=app.publisher_ref,
+        project_release=plan.release, accepted_candidate_id="candidate-mail", lifecycle="stable",
+        acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,)))
+    applications.save_installation(installation(release), expected_revision=0)
+    ApplicationRegistryProjection(state).navigation.rebuild(applications)
+    activation = owner.activate(admission=admitted, release_plan=plan, application_id=application_id,
+        idempotency_key="activate-cbs", actor_ref="user:owner")
+    previous = activation.activation.workspace_lock
+    binding_digest = previous.cbs["binding_instances"][0]["revision_digest"]
+    _, before = registry_cbs_dependencies.observe_installed_cbs_impact(
+        state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+    )
+    assert [row["application_id"] for row in before.applications] == [app.application_id]
+    if application_id != project_id:
+        navigation = ApplicationRegistryProjection(state).navigation
+        scope = registry_cbs_dependencies._indexed_scope(workspace)
+        legacy_scope = registry_cbs_dependencies._indexed_scope(workspace, canonical_project_slots=False)
+        with navigation._write() as connection:
+            connection.execute("UPDATE application_cbs_dependency_edge SET scope=?,slot_current=0 WHERE scope=?",
+                               (legacy_scope, scope))
+            connection.execute("UPDATE application_cbs_dependency_cut SET scope=? WHERE scope=?", (legacy_scope, scope))
+        with monkeypatch.context() as legacy:
+            legacy.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                           staticmethod(lambda *_: pytest.fail("legacy prepared cut scanned the resolution set")))
+            legacy_basis, legacy_impacts = registry_cbs_dependencies.observe_installed_cbs_impact(
+                state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+            )
+        assert legacy_basis == previous.to_dict()["lock_digest"]
+        assert legacy_impacts.applications == before.applications
+        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state, workspace)["status"] == "ready"
+
+    proof = owner.retire_workspace_slot(application_id=application_id, project_id=project_id,
+        release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
+    assert proof["status"] == "retired"
+    current = manager.load_lock()
+    assert current.slots == tuple(slot for slot in previous.slots if slot.project_id == "other_app")
+    assert current.components == (neighbour.ref,)
+    assert current.cbs["binding_instances"] == []
+    assert current.cbs["application_resolution_digest"] != previous.cbs["application_resolution_digest"]
+    retained, _ = read_committed_cbs_resolution_set(state, activation.resolution_set_ref, activation.resolution_set_digest)
+    assert retained["members"][0]["admission_digest"] == admitted["admission_digest"]
+    with monkeypatch.context() as guard:
+        guard.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
+                      lambda *_: pytest.fail("retirement did not publish the addressed reverse cut"))
+        basis, impacts = registry_cbs_dependencies.observe_installed_cbs_impact(
+            state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
+        )
+    assert basis == proof["workspace_lock_digest"] and impacts.applications == ()
+
+
+def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(tmp_path, monkeypatch):
+    from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import registry_cbs_dependencies as impact
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from test_application_registry_navigation import application, installation, release
+
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    store = ApplicationStore(state)
+    installed = {}
+    members, slots = [], []
+    target = sha256_digest(b"shared contract")
+    for application_id in ("a_no_slot", "b_other_release", "c_removed", "d_first", "e_second"):
+        value = store.save_application(application(application_id, application_id), expected_revision=0)
+        committed = store.put_release(release(value, application_id))
+        selected = (store.put_release(release(value, application_id, version="2.0.0"))
+                    if application_id == "b_other_release" else committed)
+        status = "removed" if application_id == "c_removed" else "active"
+        installed[application_id] = store.save_installation(installation(selected, status=status), expected_revision=0)
+        if application_id != "a_no_slot":
+            slots.append(WorkspaceSlot(application_id, application_id, "1.0.0", committed.release_digest))
+        members.append({
+            "application_ref": f"application:{application_id}", "project_release_digest": committed.release_digest,
+            "admission_digest": sha256_digest(application_id.encode()), "resolutions": [],
+            "binding_instances": [], "state_attachments": [], "evidence": [],
+            "contract_dependencies": {"capability_contract": [], "binding_definition": [], "state_contract": [target]},
+        })
+    workspace_set = {"schema": "adaos.application.cbs_resolution_set.v1", "workspace_ref": "workspace:home", "members": members}
+    workspace_set["resolution_set_ref"] = "application-resolution:workspace-set/" + canonical_payload_digest(workspace_set)[7:31]
+    digest = canonical_payload_digest(workspace_set)
+    workspace_set["resolution_set_digest"] = digest
+    source_path = state / "applications/cbs-activation-sets/resolutions" / f"{digest[7:]}.json"
+    source_digest = atomic_write_json(source_path, workspace_set, content_digest=True)
+    lock = WorkspaceLock(1, FIXED_NOW.isoformat(), slots=tuple(slots), cbs={
+        "application_resolution_ref": workspace_set["resolution_set_ref"], "application_resolution_digest": digest,
+        "resolution_plan_ref": "resolution-plan:application-set/test", "resolution_plan_digest": sha256_digest(b"plan"),
+        "writer_protocol": "cbs-single-writer-v1", "binding_instances": [], "state_spaces": [],
+        "state_attachments": [], "evidence_set_digest": sha256_digest(b"evidence"),
+    })
+    atomic_write_json(workspace / ".adaos/workspace.lock.json", lock.to_dict())
+    navigation = ApplicationRegistryProjection(state).navigation
+    navigation.rebuild(store)
+    impact.publish_committed_cbs_dependencies(state, workspace, previous_lock=None, lock=lock,
+        resolution_set=workspace_set, source_bytes_digest=source_digest, changed_application_ref=None)
+    monkeypatch.setattr(impact, "_read_compatibility_impact", lambda *_args, **_kwargs: pytest.fail("current cut fell back"))
+
+    def page(offset=0):
+        basis, result = impact.observe_installed_cbs_impact(state, workspace, "state_contract", target, offset=offset, limit=1)
+        assert basis == lock.to_dict()["lock_digest"]
+        return result.applications
+
+    for offset, application_id in enumerate(("d_first", "e_second")):
+        assert page(offset) == ({"application_id": application_id,
+            "release_digest": installed[application_id].installed_release_digest, "installation_revision": 1,
+            "admission_digest": sha256_digest(application_id.encode())},)
+    assert page(2) == ()
+    navigation.begin_installation(installed["a_no_slot"])
+    assert page()[0]["application_id"] == "d_first"
+    navigation.begin_installation(installed["e_second"])
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        page()
+    store.save_installation(replace(installed["e_second"], revision=2), expected_revision=1)
+    assert page()[0]["application_id"] == "d_first"
+    assert page(1)[0]["installation_revision"] == 2
+
+
+def test_browser_cbs_summary_excludes_private_source_fields() -> None:
+    from jsonschema import Draft202012Validator
+    from adaos.services.applications.cbs_browser import browser_cbs_summary, cbs_browser_summary_schema
+
+    private = "secret-credential:https://private.provider.invalid:C:/private/evidence:account"
+    value = browser_cbs_summary({
+        "application_ref": private, "compilation_digest": private,
+        "requirement": {"status": "compiled", "count": 12, "requirements": [{"endpoint": private}]},
+        "resolution": {"status": "rejected", "summary": private, "reason": private, "admission_digest": private,
+                       "evidence": {"status": "stale", "count": 1, "stale_count": 1, "private_evidence": private}},
+        "plan": {"status": "not_created", "plan_digests": [private]},
+        "activation": {"status": "blocked", "release_digest": private, "account": private},
+        "lock": {"status": private, "path": private},
+    })
+    Draft202012Validator(cbs_browser_summary_schema()).validate(value)
+    assert "private" not in json.dumps(value, sort_keys=True)
+    assert value["selected_release_digest"] is None
+    assert value["stages"]["resolution"]["status"] == "rejected"
+    assert value["stages"]["resolution"]["evidence"] == {"status": "stale", "count": 1, "stale_count": 1}
+    assert value["stages"]["activation"]["status"] == "blocked"
+    assert value["stages"]["lock"]["status"] == "not_available"
+
+
+@pytest.mark.parametrize("application_id", ["mail_client", "mail_focus"])
+def test_current_capability_binding_reads_committed_member_not_latest_admission(tmp_path, monkeypatch, application_id):
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    application_ref = f"application:{application_id}"
+    compilation = _compilation()
+    compilation["application_ref"] = application_ref
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"}
+    )
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    common = dict(application_ref=application_ref, compilation=compilation,
+                  release_plan=plan, package_store=packages)
+    admitted = admissions.admit(**common, workspace_ref="workspace:home")
+    service = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    address = dict(application_ref=application_ref, project_release_digest=plan.release.release_digest,
+                   capability_ref="capability:mail.messages.manage", operation_id="list_messages")
+    with pytest.raises(CurrentCBSBindingUnavailable, match="workspace_cbs_not_active"):
+        service.observe_current_binding(**address)
+    activation = service.activate(admission=admitted, release_plan=plan, application_id=application_id,
+        idempotency_key="logical-observation", actor_ref="user:owner")
+    assert service.current_status(application_ref=application_ref, project_release_digest=plan.release.release_digest,
+                                  admission_digest=admitted["admission_digest"])["current"]
+    repeated = service.activate(admission=admitted, release_plan=plan, application_id=application_id,
+                                idempotency_key="same-admission", actor_ref="user:owner")
+    assert repeated.activation.idempotent_replay
+    assert repeated.activation.workspace_lock == activation.activation.workspace_lock
+    initial = service.observe_current_binding(**address)
+    with pytest.raises(CurrentCBSBindingUnavailable):
+        service.observe_current_binding(**(address | {"application_ref": "application:unrelated"}))
+    committed = activation.activation.workspace_lock
+    active_slot, = committed.slots
+    ambiguous = replace(committed, slots=(active_slot, replace(active_slot, slot_id="other", project_id="other")))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="application_slot_changed"):
+        service.observe_workspace_admission(admissions, ambiguous, application_ref=application_ref,
+                                            project_release_digest=plan.release.release_digest)
+    provider = next(item for item in plan.packages if item.kind == "skill")
+    assert initial.package == provider
+    assert initial.operation_entry_point == "mail_provider.list_messages"
+    assert initial.capability.capability_ref == address["capability_ref"]
+    assert initial.instance.to_dict()["workspace_ref"] == "workspace:home"
+    assert initial.admission_digest == admitted["admission_digest"]
+    assert initial.resolution_set_digest == activation.resolution_set_digest
+    # A later candidate/admission is not activation, even with the same
+    # immutable release and provider package.
+    later = admissions.admit(**common, workspace_ref="trial:future")
+    assert later["admission_digest"] != admitted["admission_digest"]
+    assert admissions.inspect(address["application_ref"]) == later
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "inspect",
+        lambda *_: pytest.fail("current binding consulted latest admission"))
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release",
+        lambda *_, **__: pytest.fail("current binding scanned admission history"))
+    monkeypatch.setattr(PortableContractCatalog, "_read_index",
+        lambda *_: pytest.fail("current binding loaded the whole portable inventory"))
+    monkeypatch.setattr(LocalIdentityStore, "by_digest",
+        lambda *_, **__: pytest.fail("current binding searched identity history"))
+    assert service.observe_current_binding(**address) == initial
+    cbs = ApplicationCBSService(state)
+    cbs.register(compilation)
+    selected = {"source": "stable_installation", "release_digest": plan.release.release_digest, "revision": 1}
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationCBSService, "_inspect_requirement_source",
+                      lambda *args: pytest.fail("the exact admission already retains verified requirements"))
+        lifecycle = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
+        )
+    assert lifecycle["requirement"]["count"] == admitted["requirements_total"]
+    assert lifecycle["semantic_revision_digest"] == admitted["semantic_revision_digest"]
+    assert lifecycle["resolution"]["admission_digest"] == admitted["admission_digest"]
+    assert lifecycle["resolution"]["basis"] == "workspace_lock"
+    assert lifecycle["lock"]["status"] == "committed"
+    assert lifecycle["activation"]["dependency_freshness"] == {"binding_instances": "current", "state_spaces": "not_required"}
+
+    def unavailable_member(*_):
+        raise OSError("fixture resolution set unavailable")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(NativeApplicationCBSActivationService, "_load_current_members", staticmethod(unavailable_member))
+        unavailable = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=activation.activation.workspace_lock,
+        )
+    assert unavailable["resolution"]["status"] == "not_available"
+    assert unavailable["resolution"]["reason"] == "workspace_admission_unavailable"
+    assert unavailable["admission_digest"] is None
+    with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
+        service.observe_current_binding(**(address | {"operation_id": "unknown"}))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="logical_binding_absent"):
+        service.observe_current_binding(**(address | {"capability_ref": "capability:unrelated"}))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="application_slot_changed"):
+        service.observe_current_binding(**(address | {"project_release_digest": "sha256:" + "a"*64}))
+    assert service.observe_current_binding(**(address | {
+        "requirement_ref": "requirement:scenario.mail_client.mail"})).binding_digest == initial.binding_digest
+    with pytest.raises(CurrentCBSBindingUnavailable, match="logical_binding_absent"):
+        service.observe_current_binding(**(address | {"requirement_ref": "requirement:unrelated"}))
+
+    # A real unrelated owner activation during the read invalidates the
+    # observation cut. A new current read retains the same logical binding.
+    other = _scenario_named(tmp_path / "separate-logical", "notes")
+    packages.put(other.archive_bytes, expected_digest=other.ref.digest)
+    notes = build_project_release(project_id="notes", version="1.0.0", source_ref=_source("projects/notes/"),
+                                  components=(other.ref,), catalog=PackageCatalog())
+    original_load = PortableContractCatalog.load_committed_reference
+    changed = False
+    def change_workspace(catalog, digest, model):
+        nonlocal changed
+        result = original_load(catalog, digest, model)
+        if not changed:
+            changed = True
+            service.activation_manager.activate(notes, idempotency_key="unrelated-logical", slot_id="notes",
+                permission_decision=True, reload_runtime=lambda _: True, health_check=lambda _: True,
+                cbs_lock=activation.activation.workspace_lock.cbs,
+                application_resolution_digest=activation.resolution_set_digest,
+                resolution_plan_digest=activation.plan_set_digest,
+                expected_lock_digest=initial.workspace_lock_digest)
+        return result
+    with monkeypatch.context() as guard:
+        guard.setattr(PortableContractCatalog, "load_committed_reference", change_workspace)
+        with pytest.raises(CurrentCBSBindingUnavailable, match="binding_owner_changed_during_observation"):
+            service.observe_current_binding(**address)
+    observed = service.observe_current_binding(**address)
+    assert observed.binding_digest == initial.binding_digest
+    assert observed.workspace_lock_digest != initial.workspace_lock_digest
+
+    # A current binding owner revision/authority change cannot be satisfied
+    # by still-retained historical content or a matching package digest.
+    values = initial.instance.to_dict()
+    values.pop("schema")
+    values.pop("revision_digest")
+    values.update(revision=2, predecessor_digest=initial.instance.digest,
+                  authority_epoch=initial.instance.authority_epoch + 1)
+    values.setdefault("tenant_ref", None)
+    replacement = BindingInstance.create(**values)
+    native_latest = LocalIdentityStore.latest
+    observed_refs = []
+
+    def replace_during_observation(identity_store, stable_ref, model):
+        value = native_latest(identity_store, stable_ref, model)
+        observed_refs.append(stable_ref)
+        if stable_ref == initial.instance.stable_ref and value == initial.instance:
+            identity_store.append(replacement)
+        return value
+
+    with monkeypatch.context() as guard:
+        guard.setattr(LocalIdentityStore, "latest", replace_during_observation)
+        changing = cbs.lifecycle_projection(
+            address["application_ref"], runtime_selection=selected, workspace_lock=service.activation_manager.load_lock(),
+        )
+    assert changing["activation"]["status"] == "not_available"
+    assert changing["activation"]["reason"] == "LocalDependencyRevisionUnavailable"
+    assert set(observed_refs) == {item["ref"] for resolution in admitted["resolutions"]
+                                 for item in resolution["binding_instances"]}
+    stale = cbs.lifecycle_projection(
+        address["application_ref"], runtime_selection=selected, workspace_lock=service.activation_manager.load_lock(),
+    )
+    from adaos.services.applications.cbs_browser import browser_cbs_summary
+
+    assert stale["resolution"]["admission_digest"] == admitted["admission_digest"]
+    assert stale["lock"]["status"] == "committed"
+    assert stale["activation"]["reason"] == "LocalDependencyRevisionChanged"
+    assert browser_cbs_summary(stale)["stages"]["activation"] == {"status": "stale"}
+    with pytest.raises(CurrentCBSBindingUnavailable, match="binding_instance_changed"):
+        service.observe_current_binding(**address)
+
+
+def test_dependency_observation_uses_the_current_state_space_revision(tmp_path):
+    from adaos.domain.capability_binding_state import StateSpace
+    from test_capability_binding_state_local import _projection
+
+    _, _, _, source, *_ = _projection(tmp_path)
+    state = tmp_path / "state"
+    store = LocalIdentityStore(state / "capability-binding-state" / "local")
+    space = source.state_space
+    store.append(space)
+    retained = {"resolutions": [{"binding_instances": [], "state_attachments": [{
+        "state_space_ref": space.stable_ref, "revision_digest": space.digest, "authority_epoch": space.authority_epoch,
+    }]}]}
+    observe = NativeApplicationCBSActivationService.observe_workspace_dependency_revisions
+    assert observe(state, retained) == {"binding_instances": "not_required", "state_spaces": "current"}
+    next_value = {key: value for key, value in space.to_dict().items() if key not in {"schema", "revision_digest"}}
+    next_value.update(revision=space.revision + 1, generation=space.generation + 1, predecessor_digest=space.digest)
+    store.append(StateSpace.create(**next_value))
+    assert observe(state, retained) == {"binding_instances": "not_required", "state_spaces": "stale"}
+
+
+def test_lifecycle_distinguishes_unreadable_native_admission_from_unresolved(tmp_path):
+    import hashlib
+
+    plan, packages = _release(tmp_path)
+    state = tmp_path / "state"
+    compilation = _compilation()
+    app_ref = compilation["application_ref"]
+    cbs = ApplicationCBSService(state)
+    cbs.register(compilation)
+    selected = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
+    before = cbs.lifecycle_projection(app_ref, runtime_selection=selected)
+    assert before["resolution"]["status"] == "unresolved"
+    service = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    native = service.admit(application_ref=app_ref, compilation=compilation, release_plan=plan,
+                           package_store=packages, workspace_ref="trial:observed")
+    assert cbs.lifecycle_projection(app_ref, runtime_selection=selected)["resolution"]["status"] == "admitted"
+    key = hashlib.sha256(app_ref.encode()).hexdigest()
+    name = native["admission_digest"].removeprefix("sha256:") + ".json"
+    (service.root / key / "records" / name).write_text("{}", encoding="utf-8")
+
+    after = cbs.lifecycle_projection(app_ref, runtime_selection=selected)
+    assert after["requirement"]["status"] == "compiled"
+    assert after["resolution"]["status"] == "not_available"
+    assert after["resolution"]["reason"] == "native_admission_unavailable"
+    assert after["resolution"]["admission_digest"] is None
+
+
+def test_exact_cbs_admission_address_rejects_different_self_verified_record(tmp_path):
+    plan, packages = _release(tmp_path)
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    common = dict(application_ref="scenario:mail_client", compilation=_compilation(),
+                  release_plan=plan, package_store=packages)
+    first = service.admit(**common, workspace_ref="trial:first")
+    later = service.admit(**common, workspace_ref="trial:later")
+    assert service.get_exact(first["application_ref"], first["admission_digest"]) == first
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+    path = service.root / _key(first["application_ref"]) / "records" / (
+        first["admission_digest"].removeprefix("sha256:") + ".json")
+    path.write_text(json.dumps(later), encoding="utf8")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="address mismatch"):
+        service.get_exact(first["application_ref"], first["admission_digest"])
+
+
+def test_legacy_active_binding_has_no_remote_policy_without_exact_requirement(tmp_path):
+    plan, packages = _release(tmp_path)
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"})
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    admitted = admissions.admit(application_ref="application:mail_client", compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home")
+    # Actual previously supported immutable admission format, with only
+    # the selected requirement/policy digest, not its retained payload.
+    legacy = {key: value for key, value in admitted.items() if key not in {
+        "requirements", "skill_operation_deliveries", "admission_digest",
+    }}
+    legacy["admission_digest"] = canonical_payload_digest(legacy)
+    admissions._put(legacy)
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    owner.activate(admission=legacy, release_plan=plan, application_id="mail_client",
+        idempotency_key="legacy-binding-policy", actor_ref="user:owner")
+    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+        capability_ref="capability:mail.messages.manage", operation_id="list_messages")
+    before = owner.observe_current_binding(**address)
+    assert before.requirement is None
+    assert before.operation_entry_point is None
+    # Exact source already belonging to the committed admission, not a
+    # new current compilation or an inferred remote locality.
+    ApplicationCBSService(state).register(compilation, make_current=False)
+    current = owner.observe_current_binding(**address)
+    assert current.requirement.to_dict()["policy_constraints"]["locality"] == "remote_allowed"
+    assert current.operation_entry_point is None
+    assert current.binding_digest == before.binding_digest
+
+
+def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_path):
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+
+    plan, packages = _release(tmp_path)
+    admission = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW).admit(
+        application_ref="scenario:mail_client", compilation=_compilation(), release_plan=plan,
+        package_store=packages, workspace_ref="workspace:home")
+    tampered = copy.deepcopy(admission)
+    raw = tampered["requirements"][0]
+    values = {key: value for key, value in raw.items() if key not in {"schema", "requirement_digest"}}
+    values["policy_constraints"] = {**values["policy_constraints"], "locality": "remote_allowed"}
+    tampered["requirements"][0] = ApplicationRequirement.create(**values).to_dict()
+    tampered.pop("admission_digest")
+    tampered["admission_digest"] = canonical_payload_digest(tampered)
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="requirement policy mismatch"):
+        NativeApplicationCBSAdmissionService._validate_record(tampered, application_ref="scenario:mail_client")
+
+
+def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path, monkeypatch):
+    from collections import Counter
+    from adaos.domain.artifact_release import WorkspaceLock
+    from adaos.domain.capability_binding_state import ApplicationResolution
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
+
+    plan, packages = _release(tmp_path, provider_operation_id="messages.list")
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    compilation = _compilation()
+    compilation["application_ref"] = "application:mail_client"
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"})
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    common = dict(application_ref="application:mail_client", compilation=compilation,
+        release_plan=plan, package_store=packages, workspace_ref="workspace:home")
+    admitted = admissions.admit(**common)
+    maps = admitted["skill_operation_deliveries"]
+    assert len(maps) == 1
+    assert maps[0]["operations"] == [{"operation_id": "messages.list", "tool": "list_messages"}]
+    assert maps[0]["component_ref"] == "skill:mail_provider"
+    policy_record = maps[0]["policy_contracts"][0]
+    assert policy_record["operation_id"] == "messages.list"
+    assert policy_record["contract_digest"] == canonical_payload_digest(policy_record["contract"])
+    assert policy_record["contract"]["permissions"] == ["providers.google.gmail"]
+    assert policy_record["contract"]["side_effects"] == ""
+    from adaos.services.applications.cbs_admission import AdmittedSkillOperationDelivery
+    older_map = {key: value for key, value in maps[0].items() if key != "policy_contracts"}
+    older_delivery = AdmittedSkillOperationDelivery.from_mapping(older_map)
+    assert not older_delivery.policy_contracts and older_delivery.to_dict() == older_map
+    assert any(
+        resolution["resolution_digest"] == maps[0]["resolution_digest"]
+        and resolution["delivery"]["delivery_digest"] == maps[0]["delivery_digest"]
+        for resolution in admitted["resolutions"]
+    )
+    # The same immutable admission is idempotent; current observation need
+    # not reopen a package archive or recompile its authoring descriptor.
+    owner = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: FIXED_NOW)
+    owner.activate(admission=admitted, release_plan=plan, application_id="mail_client",
+        idempotency_key="alias-operation-delivery", actor_ref="user:owner")
+    monkeypatch.setattr(ContentAddressedPackageStore, "read_verified",
+        lambda *_, **__: pytest.fail("prepared operation consulted a package archive"))
+    monkeypatch.setattr(ContentAddressedPackageStore, "read",
+        lambda *_, **__: pytest.fail("prepared operation read package bytes"))
+    assert admissions.admit(**common) == admitted
+    address = dict(application_ref="application:mail_client", project_release_digest=plan.release.release_digest,
+        capability_ref="capability:mail.messages.manage", operation_id="messages.list")
+    parsed_resolutions, parsed_requirements, parsed_deliveries = Counter(), Counter(), Counter()
+    parsed_locks = Counter()
+    lock_path = owner.activation_manager.lock_path
+    lock = observe_workspace_lock(lock_path)
+
+    def observe_decode(model, field, observed_counts):
+        decode = model.from_mapping
+
+        def capture(payload):
+            observed_counts[payload[field]] += 1
+            return decode(payload)
+
+        return staticmethod(capture)
+
+    with monkeypatch.context() as observed_read:
+        observed_read.setattr(ApplicationResolution, "from_mapping",
+            observe_decode(ApplicationResolution, "resolution_digest", parsed_resolutions))
+        observed_read.setattr(ApplicationRequirement, "from_mapping",
+            observe_decode(ApplicationRequirement, "requirement_digest", parsed_requirements))
+        observed_read.setattr(AdmittedSkillOperationDelivery, "from_mapping",
+            observe_decode(AdmittedSkillOperationDelivery, "resolution_digest", parsed_deliveries))
+        observed_read.setattr(WorkspaceLock, "from_mapping", observe_decode(WorkspaceLock, "lock_digest", parsed_locks))
+        observed = owner.observe_current_binding(**address)
+    assert parsed_resolutions == Counter(row["resolution_digest"] for row in admitted["resolutions"])
+    assert parsed_requirements == Counter(row["requirement_digest"] for row in admitted["requirements"])
+    assert parsed_deliveries == Counter(row["resolution_digest"] for row in maps)
+    assert parsed_locks == Counter({lock.lock_digest: 1})
+    assert observed.operation_entry_point == "mail_provider.list_messages"
+    assert observed.operation_policy.digest == policy_record["contract_digest"]
+    assert observed.operation_policy.to_dict() == policy_record["contract"]
+    stored_lock = json.loads(lock_path.read_bytes())
+    for equivalent_digest in (f" {lock.lock_digest.upper()} ", None):
+        atomic_write_json(lock_path, stored_lock | {"lock_digest": equivalent_digest})
+        assert owner.observe_current_binding(**address) == observed
+    with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
+        owner.observe_current_binding(**(address | {"operation_id": "list_messages"}))
+
+    for change in (
+        {"resolution_digest": "sha256:" + "a" * 64},
+        {"delivery_digest": "sha256:" + "a" * 64},
+        {"component_ref": "skill:another"},
+        {"operations": [{"operation_id": "messages.list", "tool": "list_messages"}] * 2},
+        {"policy_contracts": [{**policy_record, "contract_digest": "sha256:" + "c" * 64}]},
+        {"policy_contracts": [{**policy_record, "operation_id": "another.operation"}]},
+        {"policy_contracts": [policy_record, policy_record]},
+    ):
+        altered = copy.deepcopy(admitted)
+        altered["skill_operation_deliveries"][0].update(change)
+        altered.pop("admission_digest")
+        altered["admission_digest"] = canonical_payload_digest(altered)
+        with pytest.raises(NativeApplicationCBSAdmissionError):
+            admissions._validate_record(altered, application_ref=common["application_ref"])
 
 
 def test_auto_reconciliation_restores_an_admitted_missing_provider_from_the_release_transport(tmp_path):
@@ -737,7 +1534,7 @@ def test_ui_admission_proves_logical_presentation_from_exact_skill_package(
 
 
 def test_exact_application_release_admits_every_requirement_and_plan(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan, store = _release(tmp_path)
     compilation = _compilation()
@@ -779,24 +1576,72 @@ def test_exact_application_release_admits_every_requirement_and_plan(
         for item in catalog["records"].values()
     )
 
-    projection = ApplicationCBSService(tmp_path / "state").lifecycle_projection(
-        "scenario:mail_client",
-        runtime_selection={
-            "source": "local_trial",
-            "release_digest": plan.release.release_digest,
-            "revision": 1,
-        },
-    )
+    exact_reads = []
+    native_read = NativeApplicationCBSAdmissionService.find_by_project_release
+
+    def observe_admission(owner, release_digest, *, application_ref=None):
+        exact_reads.append((application_ref, release_digest))
+        return native_read(owner, release_digest, application_ref=application_ref)
+
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", observe_admission)
+    cbs = ApplicationCBSService(tmp_path / "state")
+    selection = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
+    deadline = FIXED_NOW + timedelta(days=30)
+    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
     assert projection["resolution"]["status"] == "admitted"
     assert projection["resolution"]["requirements_resolved"] == 2
+    assert projection["resolution"]["evidence"] == {
+        "status": "assessed", "count": 2, "stale_count": 0, "declared_valid_until": deadline.isoformat(),
+    }
     assert projection["plan"]["status"] == "ready"
+    assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
+
+    exact_reads.clear()
+    assert cbs.lifecycle_projection(
+        "application:mail_client", compatibility_application_ref="scenario:mail_client",
+        runtime_selection=selection, observed_at=deadline,
+    ) == projection
+    assert exact_reads == [
+        ("application:mail_client", plan.release.release_digest), ("scenario:mail_client", plan.release.release_digest),
+    ]
+
+    exact_reads.clear()
+    expired = cbs.lifecycle_projection(
+        "scenario:mail_client", runtime_selection=selection, observed_at=deadline + timedelta(seconds=1),
+    )
+    assert expired["resolution"]["status"] == "admitted"
+    assert expired["resolution"]["evidence"] == {
+        "status": "stale", "count": 2, "stale_count": 2, "declared_valid_until": deadline.isoformat(),
+    }
+    assert "evidence needs revalidation" in expired["resolution"]["summary"]
+    assert expired["stages"][1]["evidence"] == expired["resolution"]["evidence"]
+    assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
+
+    # Older retained admissions may lack one of the pinned assessment records.
+    incomplete = {key: value for key, value in admitted.items() if key != "admission_digest"}
+    incomplete["evidence_assessments"] = []
+    incomplete["admission_digest"] = canonical_payload_digest(incomplete)
+    service._put(incomplete)
+    unavailable = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
+    assert unavailable["resolution"]["status"] == "admitted"
+    assert unavailable["resolution"]["evidence"] == {"status": "not_available"}
 
 
-def test_exact_release_publishes_and_imports_shared_semantic_registry(
-    tmp_path: Path,
-) -> None:
-    plan, store = _release(tmp_path)
+@pytest.mark.parametrize("stateful_provider", [False, True])
+def test_exact_release_publishes_and_imports_shared_semantic_registry(tmp_path: Path, monkeypatch, stateful_provider: bool) -> None:
+    from adaos.domain.capability_binding_state import StateContract
+    from test_capability_binding_state_contracts import _state_contract
+
+    plan, store = _release(tmp_path, stateful_provider=stateful_provider)
     compilation = _compilation()
+    if stateful_provider:
+        # Release the UI with a portable provider package. No local StateSpace
+        # is required by the selected UI requirement or exported with it.
+        requirements = compilation["requirements"][:1]
+        compilation.update(requirements=requirements, semantic_revision_digest=canonical_payload_digest(requirements))
+        compilation["viability"]["unresolved_requirement_refs"] = [requirements[0]["requirement_ref"]]
+        compilation.pop("compilation_digest")
+        compilation["compilation_digest"] = canonical_payload_digest(compilation)
     state_dir = tmp_path / "publisher-state"
     ApplicationCBSService(state_dir).register(compilation)
     admission_service = NativeApplicationCBSAdmissionService(
@@ -816,7 +1661,7 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
     published = projection.prepare_release(plan, package_store=store)
 
     assert published["status"] == "prepared"
-    assert published["record_count"] == 8
+    assert published["record_count"] == (9 if stateful_provider else 8)
     assert published["portable_evidence_count"] == 2
     assert published["omitted_local_evidence_count"] == 0
     assert published == projection.prepare_release(plan, package_store=store)
@@ -835,7 +1680,7 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
     imported = SemanticRegistryProjection(
         registry, consumer_state
     ).import_to_local_catalog()
-    assert imported["record_count"] == 8
+    assert imported["record_count"] == published["record_count"]
     catalog = PortableContractCatalog(
         consumer_state / "capability-binding-state" / "portable"
     )
@@ -854,6 +1699,29 @@ def test_exact_release_publishes_and_imports_shared_semantic_registry(
         catalog.load_mapping(digest)["schema"] == "adaos.evidence.claim.v1"
         for digest in imported["record_digests"]
     ) == 2
+    if stateful_provider:
+        state_contract = _state_contract()
+        observed = projection.read_application_release(plan.release.project_id, plan.release.release_digest)
+        assert observed["portable_artifacts"][state_contract.SCHEMA] == [state_contract.digest]
+        assert state_contract.digest in observed["distribution"]["resolved"]["portable_artifact_digests"]
+        assert state_contract.digest in imported["record_digests"]
+        assert catalog.load(state_contract.digest, StateContract) == state_contract
+
+        legacy = SemanticRegistryProjection(tmp_path / "legacy-registry", state_dir)
+        read_verified = store.read_verified
+
+        def verify_legacy_package(digest):
+            data, verified = read_verified(digest)
+            return data, replace(verified, cbs_state_contracts=())
+
+        with monkeypatch.context() as previous:
+            previous.setattr(store, "read_verified", verify_legacy_package)
+            legacy_publication = legacy.prepare_release(plan, package_store=store)
+        assert legacy_publication["record_count"] == 8
+        assert legacy.prepare_release(plan, package_store=store) == legacy_publication
+        assert state_contract.SCHEMA not in legacy.read_application_release(
+            plan.release.project_id, plan.release.release_digest,
+        )["portable_artifacts"]
 
 
 def test_registry_import_retains_local_identity_conflict_and_imports_rest(
@@ -1003,6 +1871,205 @@ def test_exact_release_selects_latest_admission_revision_for_one_identity(
         == latest
     )
     assert service.find_by_project_release(plan.release.release_digest) == latest
+
+
+def test_scoped_historical_admission_survives_an_unrelated_damaged_record(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+
+    plan, store = _release(tmp_path)
+    application_ref = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    admission = service.admit(
+        application_ref=application_ref,
+        compilation=_compilation(),
+        release_plan=plan,
+        package_store=store,
+        workspace_ref="trial:mail-client",
+    )
+    (service.root / _key(application_ref) / "latest.json").unlink()
+    unrelated = service.root / _key("application:unrelated") / "records" / "damaged.json"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("{", encoding="utf-8")
+
+    assert service.find_by_project_release(
+        plan.release.release_digest, application_ref=application_ref,
+    ) == admission
+    assert service.find_by_project_release(
+        plan.release.release_digest, application_ref="application:missing",
+    ) is None
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="cannot read CBS admission record"):
+        service.find_by_project_release(plan.release.release_digest)
+
+
+def test_scoped_historical_admission_reads_only_its_committed_release_address(tmp_path: Path, monkeypatch) -> None:
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                  package_store=store, workspace_ref="trial:current")
+    read_text = Path.read_text
+    reads = []
+
+    def track(path, *args, **kwargs):
+        if path.parent.name == "records" and path.is_relative_to(service.root):
+            reads.append(path.stem)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track)
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+    assert reads == [first["admission_digest"].removeprefix("sha256:")]
+
+
+def test_scoped_historical_admission_awaits_the_owner_pointer_after_an_interrupted_append(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services.applications import cbs_admission
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    write = cbs_admission.atomic_write_json
+
+    def hold_pointer(path, value):
+        if path.name == "latest.json":
+            raise OSError("fixture interrupted admission publication")
+        write(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(cbs_admission, "atomic_write_json", hold_pointer)
+        with pytest.raises(OSError, match="interrupted admission publication"):
+            service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                          package_store=store, workspace_ref="trial:current")
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+    assert service.find_by_project_release(successor.release.release_digest, application_ref=owner) is None
+    current = service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                            package_store=store, workspace_ref="trial:current")
+    assert service.find_by_project_release(current["project_release_digest"], application_ref=owner) == current
+
+
+def test_scoped_historical_admission_keeps_ambiguity_after_the_current_release_moves(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    for room in ("trial:first", "trial:reassessed"):
+        service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                      package_store=store, workspace_ref=room)
+    service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                  package_store=store, workspace_ref="trial:current")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="more than one CBS admission revision"):
+        service.find_by_project_release(plan.release.release_digest, application_ref=owner)
+
+
+def test_native_republication_prepares_and_repairs_legacy_release_addresses(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError, _key
+
+    plan, store = _release(tmp_path)
+    successor = replace(plan, release=replace(plan.release, version="1.0.1", release_digest=None).seal())
+    owner = "scenario:mail_client"
+    service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)
+    first = service.admit(application_ref=owner, compilation=_compilation(), release_plan=plan,
+                          package_store=store, workspace_ref="trial:previous")
+    current = service.admit(application_ref=owner, compilation=_compilation(), release_plan=successor,
+                            package_store=store, workspace_ref="trial:current")
+    pointer = service.root / _key(owner) / "latest.json"
+    legacy = json.loads(pointer.read_text(encoding="utf-8"))
+    legacy.pop("release_addresses")
+    legacy.pop("release_addresses_digest")
+    pointer.write_text(json.dumps(legacy), encoding="utf-8")
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+
+    service._put(current)
+    prepared = json.loads(pointer.read_text(encoding="utf-8"))
+    assert prepared["release_addresses"][plan.release.release_digest] == first["admission_digest"]
+    prepared["release_addresses"][plan.release.release_digest] = "sha256:" + "0" * 64
+    pointer.write_text(json.dumps(prepared), encoding="utf-8")
+    with pytest.raises(NativeApplicationCBSAdmissionError, match="release address index is invalid"):
+        service.find_by_project_release(plan.release.release_digest, application_ref=owner)
+    service._put(current)
+    assert service.find_by_project_release(plan.release.release_digest, application_ref=owner) == first
+
+
+def _imported_requirement_projection(application_ref: str, release_digest: str) -> dict:
+    compilation = _compilation()
+    projection = {
+        "schema": "adaos.semantic_registry.application_release.v1",
+        "application_ref": application_ref,
+        "project_id": "mail_client",
+        "project_release_digest": release_digest,
+        "compilation_digest": compilation["compilation_digest"],
+        "semantic_revision_digest": canonical_payload_digest({"application_ref": application_ref}),
+        "requirements": compilation["requirements"],
+    }
+    return {**projection, "projection_digest": canonical_payload_digest(projection)}
+
+
+def test_imported_requirement_source_stays_with_its_release_after_the_alias_moves(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    first_release = "sha256:" + "a" * 64
+    next_release = "sha256:" + "b" * 64
+    first = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("scenario:mail_client", first_release),
+    )
+    other_owner = service.import_semantic_requirement_set(
+        application_id="different_app", semantic_release=_imported_requirement_projection("scenario:mail_client", first_release),
+    )
+    latest = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("application:mail_client", next_release),
+    )
+    (service.semantic_sources_root / "records" / "unrelated.json").write_text("{", encoding="utf-8")
+
+    assert service.inspect_requirement_source("application:mail_client") == latest
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=first_release) == first
+    assert service.inspect_requirement_source("application:different_app", project_release_digest=first_release) == other_owner
+    assert service.resolve_release_application_ref("mail_client", project_release_digest=first_release) == "scenario:mail_client"
+    view = service.lifecycle_projection("application:mail_client", runtime_selection={"release_digest": first_release})
+    assert view["semantic_revision_digest"] == first["semantic_revision_digest"]
+    assert view["requirement"]["status"] == "compiled"
+    assert view["resolution"]["status"] == "unresolved"
+
+
+def test_imported_release_requirement_pointer_is_verified_before_using_its_record(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    release = "sha256:" + "a" * 64
+    semantic = _imported_requirement_projection("scenario:mail_client", release)
+    service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    service.import_semantic_requirement_set(application_id="other", semantic_release=semantic)
+    service.import_semantic_requirement_set(
+        application_id="mail_client",
+        semantic_release=_imported_requirement_projection("application:mail_client", "sha256:" + "b" * 64),
+    )
+    path = service._imported_release_pointer_path("application:mail_client", release)
+    other_path = service._imported_release_pointer_path("application:other", release)
+    path.write_bytes(other_path.read_bytes())
+
+    with pytest.raises(ValueError, match="pointer does not match the addressed release"):
+        service.inspect_requirement_source("application:mail_client", project_release_digest=release)
+
+    path.write_text("{", encoding="utf-8")
+    repaired = service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == repaired
+
+
+def test_previously_imported_requirement_set_can_still_be_read_without_release_pointer(tmp_path: Path) -> None:
+    service = ApplicationCBSService(tmp_path)
+    release = "sha256:" + "a" * 64
+    first = service.import_semantic_requirement_set(
+        application_id="mail_client", semantic_release=_imported_requirement_projection("scenario:mail_client", release),
+    )
+    service._imported_release_pointer_path("application:mail_client", release).unlink()
+    service.import_semantic_requirement_set(
+        application_id="mail_client",
+        semantic_release=_imported_requirement_projection("scenario:mail_client", "sha256:" + "b" * 64),
+    )
+
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == first
 
 
 def test_public_application_catalog_imports_installable_aggregate_without_installing(

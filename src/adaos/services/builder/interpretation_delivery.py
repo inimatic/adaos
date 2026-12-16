@@ -32,6 +32,7 @@ CLAUSE_TYPED_NAME = "adaos_builder_task_interpretation_clause_refs_v2"
 BOUND_CLAUSE_TYPED_NAME = "adaos_builder_task_interpretation_bound_clause_refs_v2"
 QUOTE_TYPED_NAME = "adaos_builder_task_interpretation_clause_quotes_v3"
 BOUND_QUOTE_TYPED_NAME = "adaos_builder_task_interpretation_bound_clause_quotes_v3"
+DISPLAY_AUTHORITY_TYPED_NAME = "adaos_builder_task_interpretation_display_authority_v1"
 CANONICAL_SCHEMA = "adaos.builder.task_interpretation.v1"
 CORE_OWNED_FIELDS = frozenset({"schema", "source_digest"})
 
@@ -107,7 +108,7 @@ def _bound_contract(contract, task):
 
 def request_packet(task, *, previous_brief=None, output_mode=None):
     mode = output_mode if output_mode is not None else os.getenv("ADAOS_BUILDER_INTERPRETATION_OUTPUT_MODE", "typed")
-    if mode not in {"typed", "json_text_envelope", "bound_json_text", "bound_typed"}:
+    if mode not in {"typed", "json_text_envelope", "bound_json_text", "bound_typed", "typed_display_authority"}:
         raise TaskInterpretationRejected(
             [
                 {
@@ -118,18 +119,19 @@ def request_packet(task, *, previous_brief=None, output_mode=None):
                 }
             ]
         )
-    source_references = mode in {'typed', 'bound_typed'}
+    display_authority = mode == "typed_display_authority"
+    source_references = mode in {'typed', 'bound_typed'} or display_authority
     contract = interpretation_contract(
         provider=True, task=task, previous_brief=previous_brief, source_references=source_references,
-        source_quotes=source_references
+        source_quotes=source_references, source_display_authority=display_authority
     )
     messages = interpretation_messages(task, previous_brief=previous_brief, source_references=source_references,
-                                       source_quotes=source_references)
-    if mode == "typed":
+                                       source_quotes=source_references, source_display_authority=display_authority)
+    if mode == "typed" or display_authority:
         return {
             "mode": mode,
             "messages": messages,
-            "wire_name": QUOTE_TYPED_NAME,
+            "wire_name": DISPLAY_AUTHORITY_TYPED_NAME if display_authority else QUOTE_TYPED_NAME,
             "wire_schema": contract,
         }
     before = "Return only the typed proposal. "
@@ -211,6 +213,7 @@ def decode_proposal(record):
         BOUND_CLAUSE_TYPED_NAME,
         QUOTE_TYPED_NAME,
         BOUND_QUOTE_TYPED_NAME,
+        DISPLAY_AUTHORITY_TYPED_NAME,
     ):
         raise TaskInterpretationRejected(
             [
@@ -225,7 +228,7 @@ def decode_proposal(record):
     # Context corruption is not model output and must retain its G5 owner.
     # TaskInterpretationRejected subclasses ValueError, so do not bind inside
     # the JSON decoding exception boundary below.
-    source_quotes = name in {QUOTE_TYPED_NAME, BOUND_QUOTE_TYPED_NAME}
+    source_quotes = name in {QUOTE_TYPED_NAME, BOUND_QUOTE_TYPED_NAME, DISPLAY_AUTHORITY_TYPED_NAME}
     source_references = source_quotes or name in {CLAUSE_TYPED_NAME, BOUND_CLAUSE_TYPED_NAME}
     bound = name in {BOUND_TEXT_NAME, BOUND_TYPED_NAME, BOUND_CLAUSE_TYPED_NAME, BOUND_QUOTE_TYPED_NAME}
     binding = (

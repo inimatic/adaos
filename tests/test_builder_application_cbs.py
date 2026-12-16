@@ -542,7 +542,7 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
         evaluated_at="2026-09-23T12:00:00+00:00",
         policy_digest=DIGEST_A,
         status="stale",
-        reasons=("external renderer dependency changed",),
+        reasons=("external renderer dependency changed at https://cbs-private-provider.example.test",),
     )
     explained = client.post(
         "/api/v1/applications/scenario:applications/cbs/semantic-viability",
@@ -560,6 +560,8 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
     )
     assert obligation["status"] == "stale"
     assert "historically verified but is stale" in obligation["explanation"]["message"]
+    assert obligation["explanation"]["reasons"] == []
+    assert "cbs-private-provider" not in explained.text
 
     identities = LocalIdentityStore(
         tmp_path / "capability-binding-state" / "identities"
@@ -580,6 +582,7 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
         authority_epoch=1,
     )
     identities.append(binding)
+    raw_locator = "file:C:/rcp-protected-cbs-state/records.json"
     state_space = StateSpace.create(
         state_space_ref="state-space:applications/records",
         revision=1,
@@ -589,11 +592,11 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
         state_contract_digest=DIGEST_A,
         workspace_ref="workspace:applications",
         tenant_ref="tenant:test",
-        logical_owner_ref="application:applications",
+        logical_owner_ref="user:owner@example.test",
         lifecycle_authority_ref="application:applications",
         custodian_binding_instance_ref=binding.stable_ref,
         mutation_authority_ref="workspace:applications",
-        locator_ref="local-resource-registry:applications",
+        locator_ref=raw_locator,
         generation=4,
         authority_epoch=1,
         portability_class="portable",
@@ -609,7 +612,9 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
             observation_kind="backup",
             status="ready",
             observed_at="2026-09-23T12:00:00+00:00",
-            details={"backup_ref": "backup:applications/latest", "restore_tested": True},
+            details={"backup_ref": "backup:applications/latest", "restore_tested": True,
+                     "endpoint": "https://cbs-private-provider.example.test", "private_evidence": "fixture-cbs-credential",
+                     "protected_account": "owner@example.test", "local_path": raw_locator},
         )
     )
     inspected_state = client.get(
@@ -619,5 +624,11 @@ def test_application_api_compiles_and_assesses_without_activation(tmp_path) -> N
     assert inspected_state.status_code == 200, inspected_state.text
     state_payload = inspected_state.json()["inspection"]
     assert state_payload["state_space_ref"] == state_space.stable_ref
-    assert state_payload["observations"]["backup"]["details"]["restore_tested"] is True
+    assert state_payload["observations"]["backup"]["details"] == {
+        "backup_ref": "backup:applications/latest", "restore_tested": True,
+    }
+    assert raw_locator not in inspected_state.text
+    for protected in ("cbs-private-provider", "fixture-cbs-credential", "owner@example.test"):
+        assert protected not in inspected_state.text
+    assert identities.latest(state_space.stable_ref, StateSpace) == state_space
     assert inspected_state.json()["activation_performed"] is False

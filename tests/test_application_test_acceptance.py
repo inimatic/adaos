@@ -12,6 +12,7 @@ from adaos.services.applications.trial_runtime import NativeTrialRuntime
 from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore
 from adaos.services.artifact_pipeline.project_source_sync import capture_project
 from adaos.services.artifact_pipeline import source_validation
+from adaos.services.root.service import RootDeveloperService
 from test_application_service import _release
 from test_project_source_sync import source
 
@@ -38,7 +39,10 @@ def candidate_basis(source, tmp_path, monkeypatch):
         verified_source=lambda package: verified.append(package.digest))
     monkeypatch.setattr(NativeTrialRuntime, 'resolve', lambda *args: runtime)
     monkeypatch.setattr(acceptance, 'source_policy', lambda _: {'branch': 'main', 'revision': 1, 'confirmed': True})
-    monkeypatch.setattr(source_validation, 'validation_environment', lambda: {'environment': 'qualified-local-core'})
+    def publish(_developer, candidate_id, *, release_digest):
+        assert candidate_id == candidate.candidate_id and release_digest == candidate.release_digest
+        return release_digest
+    monkeypatch.setattr(RootDeveloperService, 'publish_candidate_package', publish)
     activations = TrialActivationStore(state / 'artifact_pipeline/trial-activations')
     activations.save({'schema': 'adaos.trial.activation.v1', 'status': 'active', 'data_mode': 'empty',
         'candidate_ref': {'candidate_id': candidate.candidate_id, 'release_digest': release.release_digest},
@@ -52,11 +56,39 @@ def test_publication_executes_project_and_owned_component_suites(candidate_basis
     owner, candidate, _, state, verified = candidate_basis
     receipt = acceptance.qualify_candidate_tests(owner, candidate)
     assert receipt['status'] == 'passed'
+    assert receipt['published_release_digest'] == candidate.release_digest
     assert receipt['test_identity']['test_plan']['suites'] == ['project:demo', 'skill:worker']
     assert verified == [candidate.package_digest, candidate.package_digest]
     stored = json.loads((state / 'artifact_pipeline/test-acceptance/frozen-candidate.json').read_text())
     assert stored == receipt
     assert acceptance.require_candidate_test_acceptance(owner, candidate) == receipt
+
+
+def test_app_runs_tests_after_package_publication_and_ignores_core_source_edits(candidate_basis, monkeypatch):
+    owner, candidate, *_ = candidate_basis
+    events = []
+    run = source_validation.run_tests
+
+    def publish(_developer, candidate_id, *, release_digest):
+        assert (candidate_id, release_digest) == (candidate.candidate_id, candidate.release_digest)
+        events.append('published')
+        return release_digest
+
+    def run_tests(path, **kwargs):
+        assert events[0] == 'published'
+        events.append(path.name)
+        monkeypatch.setattr(source_validation, '_core_input_digest',
+                            lambda _source: pytest.fail('Application tests inspected live Core sources'))
+        return run(path, **kwargs)
+
+    monkeypatch.setattr(RootDeveloperService, 'publish_candidate_package', publish)
+    monkeypatch.setattr(source_validation, 'run_tests', run_tests)
+    receipt = acceptance.require_candidate_test_acceptance(owner, candidate)
+    assert events == ['published', 'demo', 'worker']
+    assert 'core_digest' not in receipt['test_identity']['environment']
+    assert receipt['test_identity']['published_release_digest'] == candidate.release_digest
+    assert acceptance.require_candidate_test_acceptance(owner, candidate) == receipt
+    assert events == ['published', 'demo', 'worker']
 
 
 def test_portable_catalog_proof_keeps_complete_results_without_private_logs(candidate_basis, tmp_path):
@@ -138,8 +170,7 @@ def component_only_trial(candidate_basis, monkeypatch):
             calls.append(destination)
             source.materialize(destination)
             return {'commit': custody['commit'], 'snapshot_digest': source.digest}
-    monkeypatch.setattr('adaos.services.root.service.RootDeveloperService',
-        lambda **kwargs: SimpleNamespace(project_source_sync=lambda: Sync()))
+    monkeypatch.setattr(RootDeveloperService, 'project_source_sync', lambda _developer: Sync())
     return owner, candidate, workspace, state, receipt, calls
 
 
@@ -174,7 +205,7 @@ def test_changed_environment_requalifies_the_exact_candidate(candidate_basis, mo
     owner, candidate, *_ = candidate_basis
     first = acceptance.qualify_candidate_tests(owner, candidate)
     monkeypatch.setattr(source_validation, 'validation_environment',
-                        lambda: {'environment': 'different-core-or-dependencies'})
+                        lambda **_options: {'environment': 'different-dependencies'})
     current = acceptance.require_candidate_test_acceptance(owner, candidate)
     assert current['test_identity']['environment'] != first['test_identity']['environment']
     assert current['release_digest'] == first['release_digest']
@@ -191,7 +222,7 @@ def test_changed_trial_lock_invalidates_old_test_acceptance(candidate_basis):
     assert current['workspace_lock_digest'] != first['workspace_lock_digest']
 
 
-@pytest.mark.parametrize('fault', ['incomplete_plan', 'missing_package', 'failed_result'])
+@pytest.mark.parametrize('fault', ['incomplete_plan', 'missing_package', 'failed_result', 'before_upload'])
 def test_top_level_pass_cannot_hide_incomplete_test_execution(candidate_basis, monkeypatch, fault):
     owner, candidate, _, state, _ = candidate_basis
     binding = acceptance.qualify_candidate_tests(owner, candidate)
@@ -203,8 +234,10 @@ def test_top_level_pass_cannot_hide_incomplete_test_execution(candidate_basis, m
         tests['identity'] = binding['test_identity']
     elif fault == 'missing_package':
         tests['packages'].pop()
-    else:
+    elif fault == 'failed_result':
         tests['packages'][0]['results'][0]['status'] = 'failed'
+    else:
+        binding.pop('published_release_digest')
     directory = state / 'artifact_pipeline/source-validation' / acceptance.canonical_payload_digest(binding['test_identity'])[7:]
     directory.mkdir(exist_ok=True)
     tests['receipt_digest'] = acceptance.canonical_payload_digest({k:v for k,v in tests.items() if k != 'receipt_digest'})

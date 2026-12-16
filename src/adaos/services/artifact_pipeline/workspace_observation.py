@@ -22,6 +22,7 @@ from adaos.domain.artifact_release import (
 
 _MAX_BYTES = 8 * 1024 * 1024
 _CACHEABLE_BYTES = 1024 * 1024
+_CACHEABLE_LARGE_BYTES = 4 * 1024 * 1024
 
 
 class WorkspaceLockObservationError(ValueError):
@@ -55,9 +56,10 @@ def _decode(raw: bytes) -> WorkspaceLockObservation:
     )
 
 
-# Bytes are the key, not a path, revision or allow decision. Bound the
-# reusable decode to 16 small snapshots; larger valid locks are not cached.
+# Bytes are the key, not a path, revision or allow decision. Keep one
+# larger verified Workspace separately from the smaller Trial snapshots.
 _decode_identical = lru_cache(maxsize=16)(_decode)
+_decode_large_identical = lru_cache(maxsize=1)(_decode)
 
 
 def observe_workspace_lock(path: Path) -> WorkspaceLockObservation | None:
@@ -73,7 +75,11 @@ def observe_workspace_lock(path: Path) -> WorkspaceLockObservation | None:
             raw = stream.read(_MAX_BYTES + 1)
         if len(raw) > _MAX_BYTES:
             raise WorkspaceLockObservationError("WorkspaceLock read bounds")
-        return _decode_identical(raw) if len(raw) <= _CACHEABLE_BYTES else _decode(raw)
+        if len(raw) <= _CACHEABLE_BYTES:
+            return _decode_identical(raw)
+        if len(raw) <= _CACHEABLE_LARGE_BYTES:
+            return _decode_large_identical(raw)
+        return _decode(raw)
     except WorkspaceLockObservationError:
         raise
     except (OSError, ValueError, KeyError, TypeError) as exc:

@@ -21,14 +21,14 @@ from zipfile import BadZipFile, ZipFile
 
 from adaos.domain.artifact_release import sha256_digest
 from adaos.domain.invocation import (
-    InvocationAdmissionError, InvocationLaunch, InvocationOrigin, InvocationPrincipal,
+    ApplicationExecutionIdentity, InvocationAdmissionError, InvocationLaunch, InvocationOrigin, InvocationPrincipal,
     valid_invocation_context_ref,
 )
 from adaos.services.artifact_pipeline.packages import (
     ContentAddressedPackageStore, PackageVerificationError,
 )
 from adaos.services.scenario.invocation_surfaces import MaterializedLauncher
-from adaos.services.yjs.projection_convergence import MaterializationLaunchObservation
+from adaos.services.yjs.projection_convergence import InvocationPublicationCut, MaterializationLaunchObservation
 from .invocation_authority import ApplicationInvocationAuthority, SelectedAuthority
 
 
@@ -149,6 +149,22 @@ class InvocationContextService:
         if principal.subject.kind != "user" or observation.user_id != principal.subject.id:
             raise InvocationAdmissionError("not_authorized", "materialization_subject_mismatch")
 
+    def _recheck_launch_authority(
+        self, identity: ApplicationExecutionIdentity, observation: MaterializationLaunchObservation,
+    ) -> SelectedAuthority:
+        runtime_digest = observation.runtime_authority_digest
+        if runtime_digest is not None:
+            application_id = observation.application_id
+            release_digest = observation.application_release_digest
+            if not application_id or not release_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed")
+            if (application_id, release_digest) == (identity.application_id, identity.release_digest):
+                return self.authority.recheck(identity, materialization=(observation.scenario_id, runtime_digest))
+            self.authority.require_materialized_scenario(
+                observation.webspace_id, observation.scenario_id, application_id, release_digest, runtime_digest,
+            )
+        return self.authority.recheck(identity)
+
     def _verify_launcher_package(self, selected: SelectedAuthority, launcher: MaterializedLauncher) -> None:
         # The logical launcher must be declared by the exact Application and
         # rendered by one of its *owned* packages, not some dependency that
@@ -197,11 +213,15 @@ class InvocationContextService:
         modal_id: str | None = None, launcher_id: str | None = None,
         claimed_application_id: str | None = None, claimed_release_digest: str | None = None,
         session_expires_at: float | None = None,
+        expected_publication: InvocationPublicationCut | None = None,
     ) -> IssuedInvocationContext:
+        publication_scope = {"expected_publication": expected_publication} if expected_publication is not None else {}
         observation = self.observe(
             webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
+            **publication_scope,
         )
         self._check_subject(observation, principal)
+        materialization = None
         if observation.launcher is not None:
             presentation = observation.launcher.presentation_ref
             selected = self.authority.presentation(webspace_id, presentation)
@@ -210,10 +230,13 @@ class InvocationContextService:
             presentation = f"scenario:{scenario_id}"
             if not observation.application_id or not observation.application_release_digest:
                 raise InvocationAdmissionError("context_missing", "materialized_application_missing")
+            if observation.runtime_authority_digest is not None:
+                materialization = (scenario_id, observation.runtime_authority_digest)
             selected = self.authority.presentation(
                 webspace_id, presentation,
                 materialized_application_id=observation.application_id,
                 materialized_release_digest=observation.application_release_digest,
+                materialization=materialization,
             )
         self._check_claims(selected, claimed_application_id, claimed_release_digest)
         origin = InvocationOrigin(
@@ -224,14 +247,17 @@ class InvocationContextService:
             launcher_ref=observation.launcher.launcher_id if observation.launcher else None,
         )
         launch = InvocationLaunch(principal.actor, principal.subject, principal.session_ref, selected.identity, origin)
-        # Long immutable-package verification must not issue a reference for
-        # a navigation/selection that changed while the file was read.
+        # A bound scenario selection has already verified the published native
+        # authority digest. Recheck the resolver after native I/O in every case.
         latest = self.observe(
             webspace_id, generation, scenario_id, modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
+            **publication_scope,
         )
         if latest.materialization_digest != observation.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
-        self.authority.recheck(selected.identity)
+        if materialization is None:
+            # A modal package verification can outlast the initial selection.
+            self._recheck_launch_authority(selected.identity, latest)
         return self.references.issue(self.namespace, launch, expires_at=session_expires_at)
 
     @staticmethod
@@ -262,6 +288,6 @@ class InvocationContextService:
         self._check_subject(observed, principal)
         if observed.materialization_digest != origin.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
-        selected = self.authority.recheck(launch.application)
+        selected = self._recheck_launch_authority(launch.application, observed)
         self._check_claims(selected, claimed_application_id, claimed_release_digest)
         return launch, selected

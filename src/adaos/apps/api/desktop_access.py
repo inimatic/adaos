@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+import time
 from fastapi import HTTPException, Request
 
 from adaos.apps.api.auth import _expected_token, resolve_presented_token
@@ -12,6 +15,66 @@ from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 
 _PRINCIPAL: ContextVar[DesktopPrincipal | None] = ContextVar("http_desktop_principal", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class DesktopIngressTiming:
+    started: float
+    finished: float
+    phases_ms: dict[str, float]
+
+
+_SWITCH_INGRESS_TIMING: ContextVar[DesktopIngressTiming | None] = ContextVar(
+    "switch_observation_ingress_timing", default=None,
+)
+
+
+async def _observed_desktop_thread(timings, phase, function, *args, **kwargs):
+    if timings is None:
+        return await asyncio.to_thread(function, *args, **kwargs)
+    submitted = time.perf_counter()
+
+    def run():
+        started = time.perf_counter()
+        timings[f"{phase}.queue"] = round((started - submitted) * 1000, 3)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            timings[f"{phase}.run"] = round((time.perf_counter() - started) * 1000, 3)
+
+    return await asyncio.to_thread(run)
+
+
+async def _authenticate_desktop_request(request: Request, timings: dict[str, float] | None):
+    principal = await _observed_desktop_thread(timings, "authentication", connection_principal, request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail='desktop_authentication_required')
+    policy = DesktopAccessService()
+    request.state.adaos_desktop_principal = principal
+    request.state.adaos_verified_caller = principal.actor
+    request.state.adaos_owner_node_credential = principal.actor == policy.access.owner
+    return principal, policy
+
+
+@contextmanager
+def _desktop_request_scope(principal, desktop, started: float, timings: dict[str, float] | None):
+    with verified_caller(principal.actor, ScopeRef('webspace', desktop) if desktop else None):
+        binding = _PRINCIPAL.set(principal)
+        timing_binding = _SWITCH_INGRESS_TIMING.set(
+            DesktopIngressTiming(started, time.perf_counter(), timings) if timings is not None else None
+        )
+        try:
+            yield principal
+        except CallerAccessDenied as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        finally:
+            _SWITCH_INGRESS_TIMING.reset(timing_binding)
+            _PRINCIPAL.reset(binding)
+
+
+def current_switch_ingress_timing() -> DesktopIngressTiming | None:
+    """Process-local attribution only; no caller or credential fields."""
+    return _SWITCH_INGRESS_TIMING.get()
 
 
 def connection_principal(connection) -> DesktopPrincipal | None:
@@ -34,14 +97,14 @@ def connection_principal(connection) -> DesktopPrincipal | None:
 
 
 async def require_desktop_caller(request: Request):
+    observe_switch = request.method == "GET" and (
+        request.url.path.endswith("/application-switches")
+        or "/application-launchers/" in request.url.path
+    )
+    ingress_started = time.perf_counter() if observe_switch else 0.0
+    timings: dict[str, float] | None = {} if observe_switch else None
     try:
-        principal = await asyncio.to_thread(connection_principal, request)
-        if principal is None:
-            raise HTTPException(status_code=401, detail='desktop_authentication_required')
-        request.state.adaos_desktop_principal = principal
-        request.state.adaos_verified_caller = principal.actor
-        policy = DesktopAccessService()
-        request.state.adaos_owner_node_credential = principal.actor == policy.access.owner
+        principal, policy = await _authenticate_desktop_request(request, timings)
         desktop = request.path_params.get('webspace_id')
         home_catalog = request.url.path.endswith('/yjs/home-applications')
         if home_catalog:
@@ -84,20 +147,37 @@ async def require_desktop_caller(request: Request):
             if administrative:
                 await asyncio.to_thread(policy.require, principal, desktop, administer=True)
             if desktop:
-                await asyncio.to_thread(policy.require_attachment, principal, desktop)
+                if request.method == "GET" and suffix == f"/{desktop}/application-switches":
+                    request.state.adaos_switch_workspace_manifest = await _observed_desktop_thread(
+                        timings, "attachment", policy.require_attachment_manifest, principal, desktop,
+                    )
+                else:
+                    await _observed_desktop_thread(timings, "attachment", policy.require_attachment, principal, desktop)
         if request.method in {'POST', 'PATCH'} and request.headers.get('content-type', '').startswith('application/json'):
             if isinstance(payload, dict) and (payload.get('set_home') or payload.get('persist_home') or payload.get('recreate_room')):
                 await asyncio.to_thread(policy.require, principal, desktop, administer=True)
     except CallerAccessDenied as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    with verified_caller(principal.actor, ScopeRef('webspace', desktop) if desktop else None):
-        binding = _PRINCIPAL.set(principal)
-        try:
-            yield principal
-        except CallerAccessDenied as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        finally:
-            _PRINCIPAL.reset(binding)
+    with _desktop_request_scope(principal, desktop, ingress_started, timings):
+        yield principal
+
+
+async def require_desktop_launch_caller(request: Request):
+    """Authenticate the transport. Issuance checks current attachment in its worker."""
+    from adaos.services.yjs.webspace import coerce_webspace_id
+
+    started = time.perf_counter()
+    timings: dict[str, float] = {}
+    desktop = request.path_params['webspace_id']
+    try:
+        principal, policy = await _authenticate_desktop_request(request, timings)
+        if desktop != coerce_webspace_id(desktop):
+            # Keep the existing raw-address check for compatibility aliases.
+            await _observed_desktop_thread(timings, "attachment", policy.require_attachment, principal, desktop)
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    with _desktop_request_scope(principal, desktop, started, timings):
+        yield principal
 
 
 def current_desktop_principal() -> DesktopPrincipal:
@@ -108,3 +188,8 @@ def current_desktop_principal() -> DesktopPrincipal:
         return _PRINCIPAL.get()
     actor = current_caller() or SubjectRef('user', current_user_id())
     return DesktopPrincipal(actor, actor.id if actor.kind == 'session' else None)
+
+
+def current_verified_desktop_principal() -> DesktopPrincipal | None:
+    """Actual HTTP ingress binding, without the trusted internal owner fallback."""
+    return _PRINCIPAL.get()

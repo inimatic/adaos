@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import multiprocessing
 import sqlite3
 import threading
@@ -90,6 +91,66 @@ def test_sqlite_context_manager_closes_connection(tmp_path: Path) -> None:
         assert "closed" in str(exc).lower()
     else:
         raise AssertionError("SQLite connection remained usable after context exit")
+
+
+def test_addressed_read_reuses_only_idle_readonly_connections(tmp_path: Path, monkeypatch) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    with sql.connect() as con:
+        con.execute("CREATE TABLE desktop_probe(id TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO desktop_probe VALUES ('desktop')")
+        con.commit()
+
+    opened = []
+    connect = sql._connect_raw
+
+    def observe_open(*, read_only=False, reusable_reader=False):
+        reader = connect(read_only=read_only, reusable_reader=reusable_reader)
+        if read_only:
+            opened.append(reader)
+        return reader
+
+    monkeypatch.setattr(sql, "_connect_raw", observe_open)
+    statement = "SELECT id FROM desktop_probe WHERE id=?"
+    try:
+        assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            opened[0].execute("DELETE FROM desktop_probe")
+        opened[0].rollback()
+        with sql.connect() as writer:
+            writer.execute("DELETE FROM desktop_probe")
+            writer.commit()
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            assert worker.submit(sql.fetch_readonly, statement, ("desktop",)).result(timeout=3) == []
+        with sql.connect() as writer:
+            writer.execute("INSERT INTO desktop_probe VALUES ('desktop')")
+            writer.commit()
+        assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+        assert len(opened) == 1
+        assert not opened[0].in_transaction
+    finally:
+        sql.close_cached_readers()
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute(statement, ("desktop",))
+    assert sql.fetch_readonly(statement, ("desktop",)) == [("desktop",)]
+    assert len(opened) == 2
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[1].execute(statement, ("desktop",))
+
+
+def test_addressed_read_discards_a_reader_for_a_previous_file(tmp_path: Path) -> None:
+    sql = SQLite(_FakePaths(tmp_path))
+    try:
+        assert sql.fetch_readonly("SELECT 1", ()) == [(1,)]
+        (identity, reader), = sql._idle_readers
+        sql._idle_readers[0] = ((identity[0], identity[1] + 1), reader)
+        assert sql.fetch_readonly("SELECT 1", ()) == [(1,)]
+        assert sql._idle_readers[0][1] is not reader
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            reader.execute("SELECT 1")
+    finally:
+        sql.close_cached_readers()
 
 
 def test_sqlite_diagnostics_attribute_active_write_transaction(tmp_path: Path) -> None:
@@ -304,6 +365,46 @@ def test_secondary_persistence_write_gate_respects_explicit_wait_budget(tmp_path
         assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (0,)
         con.execute("INSERT INTO gate_probe DEFAULT VALUES")
         con.commit()
+
+
+@pytest.mark.parametrize("delayed_phase", ["waiter_observation", "kernel_acquisition"])
+def test_bounded_write_cannot_start_after_process_admission_consumes_budget(tmp_path: Path, monkeypatch, delayed_phase):
+    from adaos.adapters.db import sqlite_store
+
+    sql = SQLite(_FakePaths(tmp_path))
+    with sql.connect() as con:
+        con.execute("CREATE TABLE gate_probe(id INTEGER PRIMARY KEY)")
+        con.commit()
+        gate = con._adaos_write_gate
+        clock = [time.monotonic()]
+        first_waiter, try_lock = gate._first_live_waiter, sqlite_store._try_lock_file
+
+        def observe_waiter():
+            waiter = first_waiter()
+            if delayed_phase == "waiter_observation":
+                clock[0] += 0.1
+            return waiter
+
+        def acquire_kernel_lock(handle):
+            try_lock(handle)
+            if delayed_phase == "kernel_acquisition":
+                clock[0] += 0.1
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite_store.time, "monotonic", lambda: clock[0])
+            patch.setattr(gate, "_first_live_waiter", observe_waiter)
+            patch.setattr(sqlite_store, "_try_lock_file", acquire_kernel_lock)
+            con.set_write_gate_timeout(0.05)
+            with pytest.raises(sqlite3.OperationalError, match="bounded AdaOS write gate"):
+                con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+        assert not con.in_transaction
+        assert not tuple(gate._waiter_dir.glob("*.waiter"))
+        assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (0,)
+
+    with sql.connect() as con:
+        con.execute("INSERT INTO gate_probe DEFAULT VALUES")
+        con.commit()
+        assert con.execute("SELECT COUNT(*) FROM gate_probe").fetchone() == (1,)
 
 
 def test_sqlite_process_write_gate_serializes_separate_processes(tmp_path: Path, monkeypatch) -> None:

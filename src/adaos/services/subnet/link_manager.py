@@ -9,7 +9,7 @@ import time
 import uuid
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Awaitable, Callable, Dict
 
 from fastapi import WebSocket
 from packaging.version import InvalidVersion, Version
@@ -17,8 +17,9 @@ from packaging.version import InvalidVersion, Version
 from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match, node_identity_token
 from adaos.services.agent_context import get_ctx
+from adaos.services.applications.member_invocation import MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD
 from adaos.services.node_display import node_display_from_directory_node
-from adaos.services.subnet.rpc_errors import remote_member_rpc_error
+from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol, MemberRpcNotSent, remote_member_rpc_error
 from adaos.services.yjs.doc import apply_update_to_live_room, async_get_ydoc, mutate_live_room
 from adaos.services.yjs.store import get_ystore_for_webspace, suppress_ystore_write_notifications, ystore_write_metadata
 
@@ -589,6 +590,9 @@ class HubMemberLink:
     roles: list[str] = field(default_factory=list)
     node_names: list[str] = field(default_factory=list)
     connected_at: float = field(default_factory=lambda: time.time())
+    invocation_link_ref: str = field(default_factory=lambda: "member-link:" + uuid.uuid4().hex, init=False)
+    identity_verifier: str | None = field(default=None, repr=False, kw_only=True)
+    application_execution_version: int | None = field(default=None, kw_only=True)
     last_message_at: float = field(default_factory=lambda: time.time())
     last_hub_event_at: float | None = None
     last_hub_event_type: str | None = None
@@ -606,6 +610,9 @@ class HubMemberLink:
     last_runtime_status_at: float | None = None
     last_snapshot_fingerprint: str | None = None
     node_snapshot: dict[str, Any] = field(default_factory=dict)
+    # Current explicit deployment report on this physical link only. The
+    # general merged node_snapshot may contain retained previous-link facts.
+    deployment_snapshot: dict[str, Any] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_rpc: Dict[str, asyncio.Future] = field(default_factory=dict)
     send_seq: int = 0
@@ -672,7 +679,7 @@ class HubMemberLink:
         except Exception:
             _log.debug("failed to record hub-member send pressure", exc_info=True)
 
-    async def send_json(self, msg: dict[str, Any]) -> None:
+    async def send_json(self, msg: dict[str, Any], *, before_send: Callable[[], Awaitable[None]] | None = None) -> None:
         message_type, source = self._message_identity(msg)
         payload_bytes = len(json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         base_type = str(msg.get("t") or "unknown").strip() or "unknown"
@@ -726,6 +733,8 @@ class HubMemberLink:
                 lock_wait_s = max(0.0, lock_acquired_mono - started_mono)
                 entry["state"] = "sending"
                 entry["lock_wait_s"] = round(lock_wait_s, 6)
+                if before_send is not None:
+                    await before_send()
                 await self.websocket.send_json(msg)
                 socket_send_s = max(0.0, time.monotonic() - lock_acquired_mono)
 
@@ -998,6 +1007,8 @@ class HubLinkManager:
         hostname: str | None,
         roles: list[str] | None,
         node_names: list[str] | None = None,
+        identity_verifier: str | None = None,
+        application_execution_version: int | None = None,
     ) -> HubMemberLink:
         self._owner_loop = asyncio.get_running_loop()
         link = HubMemberLink(
@@ -1006,10 +1017,14 @@ class HubLinkManager:
             hostname=hostname,
             roles=list(roles or []),
             node_names=list(node_names or []),
+            identity_verifier=identity_verifier,
+            application_execution_version=application_execution_version if identity_verifier else None,
         )
         async with self._lock:
             # replace existing link if reconnecting
             prev = self._links.get(node_id)
+            if prev is not None and prev.identity_verifier and not identity_verifier:
+                raise PermissionError("member_link_identity_required")
             self._links[node_id] = link
         if prev is not None:
             try:
@@ -1137,6 +1152,7 @@ class HubLinkManager:
         if not link:
             return {"ok": False, "error": "member_not_connected"}
         incoming = dict(status or {})
+        _record_deployment_snapshot(link, incoming)
         previous = link.node_snapshot if isinstance(link.node_snapshot, dict) and link.node_snapshot else {}
         if not previous:
             previous = dict(self._member_snapshots.get(node_id) or {})
@@ -1401,6 +1417,8 @@ class HubLinkManager:
                     "roles": list(link.roles),
                     "node_names": list(link.node_names),
                     "connected_at": link.connected_at,
+                    "member_identity_version": 1 if link.identity_verifier else None,
+                    "application_execution_version": link.application_execution_version,
                     "connected_ago_s": round(max(0.0, now - float(link.connected_at or now)), 3),
                     "last_message_ago_s": round(max(0.0, now - float(link.last_message_at or now)), 3),
                     "last_hub_event_ago_s": (
@@ -1472,12 +1490,11 @@ class HubLinkManager:
             "updated_at": now,
         }
 
-    async def handle_rpc_response(self, node_id: str, msg: dict[str, Any]) -> bool:
+    async def handle_rpc_response(self, link: HubMemberLink, msg: dict[str, Any]) -> bool:
         rid = msg.get("id")
         if not isinstance(rid, str) or not rid:
             return False
-        link = await self._get_link(node_id)
-        if not link:
+        if await self._get_link(link.node_id) is not link:
             return False
         fut = link.pending_rpc.pop(rid, None)
         if not fut:
@@ -1521,6 +1538,16 @@ class HubLinkManager:
             timeout=timeout,
         )
 
+    def application_execution_link_ref(self, node_id: str, *, require_protocol: bool = False) -> str | None:
+        link = self._links.get(node_id)
+        if link is None:
+            return None
+        if link.application_execution_version != MEMBER_EXECUTION_VERSION:
+            if require_protocol:
+                raise MemberRpcIncompatibleProtocol("member_rpc_protocol_incompatible")
+            return None
+        return link.invocation_link_ref if link.identity_verifier else None
+
     async def rpc_call(
         self,
         node_id: str,
@@ -1528,28 +1555,96 @@ class HubLinkManager:
         method: str,
         params: dict[str, Any],
         timeout: float | None,
+        deadline: float | None = None,
+        reported_protocol: tuple[str, str] | None = None,
+        expected_link_ref: str | None = None,
+        record_dispatch: Callable[[], None] | None = None,
     ) -> Any:
-        link = await self._get_link(node_id)
-        if not link:
-            raise ConnectionError("member_not_connected")
-        rid = f"rpc_{uuid.uuid4().hex}"
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        link.pending_rpc[rid] = fut
-        await link.send_json(
-            {
-                "t": "rpc.req",
-                "id": rid,
-                "method": str(method or "").strip(),
-                "params": dict(params or {}),
-            }
-        )
-        try:
-            if timeout is None:
-                return await asyncio.wait_for(fut, timeout=30.0)
-            return await asyncio.wait_for(fut, timeout=float(timeout) + 5.0)
-        finally:
-            link.pending_rpc.pop(rid, None)
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("member_link_rpc_ack_timeout")
+        async with asyncio.timeout(remaining):
+            link = await self._get_link(node_id)
+            if not link:
+                raise MemberRpcNotSent("member_not_connected")
+            if expected_link_ref is not None and link.invocation_link_ref != expected_link_ref:
+                raise MemberRpcNotSent("member_link_replaced")
+            protected_application_call = method in {MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD}
+            if protected_application_call and (
+                expected_link_ref is None or (method == MEMBER_EXECUTION_METHOD and record_dispatch is None)
+                or self.application_execution_link_ref(node_id) != expected_link_ref
+            ):
+                raise MemberRpcNotSent("member_application_execution_unavailable")
+            if reported_protocol is not None:
+                deployment = link.deployment_snapshot.get("deployment", {})
+                protocols = deployment.get("protocols")
+                if not isinstance(protocols, dict):
+                    raise MemberRpcNotSent("member_deployment_report_unavailable")
+                name, version = reported_protocol
+                # Legacy reports may omit this capability while supporting the
+                # bounded v1 read. An explicit version must match exactly.
+                if name in protocols and protocols[name] != version:
+                    raise MemberRpcIncompatibleProtocol("member_rpc_protocol_incompatible")
+            rid = f"rpc_{uuid.uuid4().hex}"
+            fut = asyncio.get_running_loop().create_future()
+            link.pending_rpc[rid] = fut
+
+            async def require_current_application_link() -> None:
+                from adaos.services.access_links import member_connection_identity_current
+
+                if await self._get_link(node_id) is not link or not await asyncio.to_thread(
+                    member_connection_identity_current, node_id, get_ctx().config.subnet_id, link.identity_verifier,
+                ):
+                    raise MemberRpcNotSent("member_link_identity_changed")
+
+            async def before_application_send() -> None:
+                await require_current_application_link()
+                if record_dispatch is not None:
+                    await asyncio.to_thread(record_dispatch)
+                    await require_current_application_link()
+
+            try:
+                await link.send_json({
+                    "t": "rpc.req",
+                    "id": rid,
+                    "method": str(method or "").strip(),
+                    "params": dict(params or {}),
+                }, **({"before_send": before_application_send} if protected_application_call else {}))
+                if deadline is None:
+                    reply_timeout = 30.0 if timeout is None else float(timeout) + 5.0
+                    result = await asyncio.wait_for(fut, timeout=reply_timeout)
+                else:
+                    result = await fut
+                if method == MEMBER_OUTCOME_METHOD:
+                    await require_current_application_link()
+                elif deadline is not None and await self._get_link(node_id) is not link:
+                    raise ConnectionError("link_replaced")
+                return result
+            finally:
+                link.pending_rpc.pop(rid, None)
+                if not fut.done():
+                    fut.cancel()
+                elif not fut.cancelled():
+                    # The link may retire the waiter while sending is still pending.
+                    fut.exception()
+
+    async def rpc_call_on_owner_loop(
+        self, node_id: str, *, method: str, params: dict[str, Any], timeout: float, expected_link_ref: str,
+    ) -> Any:
+        loop = self._owner_loop
+        if loop is None or not loop.is_running():
+            raise MemberRpcNotSent("member_link_owner_loop_unavailable")
+        async with asyncio.timeout(timeout):
+            request = self.rpc_call(node_id, method=method, params=params, timeout=timeout,
+                                    deadline=time.monotonic() + timeout, expected_link_ref=expected_link_ref)
+            if loop is asyncio.get_running_loop():
+                return await request
+            try:
+                pending = asyncio.run_coroutine_threadsafe(request, loop)
+            except RuntimeError as exc:
+                request.close()
+                raise MemberRpcNotSent("member_link_owner_loop_unavailable") from exc
+            return await asyncio.wrap_future(pending)
 
     def rpc_call_sync(
         self,
@@ -1558,26 +1653,40 @@ class HubLinkManager:
         method: str,
         params: dict[str, Any],
         timeout: float | None,
+        end_to_end_timeout: bool = False,
+        reported_protocol: tuple[str, str] | None = None,
+        expected_link_ref: str | None = None,
+        record_dispatch: Callable[[], None] | None = None,
     ) -> Any:
         loop = self._owner_loop
         if loop is None or not loop.is_running():
-            raise ConnectionError("member_link_owner_loop_unavailable")
+            raise MemberRpcNotSent("member_link_owner_loop_unavailable")
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
         if running is loop:
             raise RuntimeError("member_link_sync_rpc_on_owner_loop")
+        deadline = None
+        if end_to_end_timeout:
+            deadline = time.monotonic() + (30.0 if timeout is None else float(timeout))
         future = asyncio.run_coroutine_threadsafe(
             self.rpc_call(
                 node_id,
                 method=method,
                 params=params,
                 timeout=timeout,
+                deadline=deadline,
+                reported_protocol=reported_protocol,
+                **({"expected_link_ref": expected_link_ref} if expected_link_ref is not None else {}),
+                **({"record_dispatch": record_dispatch} if record_dispatch is not None else {}),
             ),
             loop,
         )
-        wait_seconds = 35.0 if timeout is None else max(5.0, float(timeout) + 10.0)
+        if deadline is None:
+            wait_seconds = 35.0 if timeout is None else max(5.0, float(timeout) + 10.0)
+        else:
+            wait_seconds = max(0.0, deadline - time.monotonic())
         try:
             return future.result(timeout=wait_seconds)
         except FutureTimeoutError as exc:
@@ -1855,6 +1964,56 @@ def peek_hub_link_manager_snapshot() -> dict[str, Any]:
     """Observe the existing owner without constructing a network runtime."""
     manager = _HUB_MANAGER
     return manager.snapshot() if manager is not None else {}
+
+
+def _record_deployment_snapshot(link: HubMemberLink, incoming: dict[str, Any]) -> None:
+    # A catalog-only heartbeat does not change deployment eligibility. A
+    # relevant but incomplete new report invalidates the previous complete
+    # one; it cannot qualify a retained previous-link deployment.
+    relevant = {"node_id", "subnet_id", "ready", "draining", "build", "environment", "deployment"}
+    if not relevant.intersection(incoming):
+        return
+    deployment = incoming.get("deployment")
+    captured = incoming.get("captured_at")
+    if (incoming.get("node_id") != link.node_id or not incoming.get("subnet_id")
+            or type(incoming.get("ready")) is not bool
+            or incoming.get("draining") is True and incoming["ready"]
+            or not isinstance(deployment, dict)
+            or not isinstance(deployment.get("protocols"), dict)
+            or not isinstance(deployment.get("capabilities"), list)
+            or isinstance(captured, bool) or not isinstance(captured, (int, float))
+            or not 0 < captured < 1_000_000_000_000):
+        link.deployment_snapshot = {}
+        return
+    link.deployment_snapshot = {key: incoming[key] for key in
+        ("node_id", "subnet_id", "captured_at", "ready", "role", "build", "environment", "deployment")
+        if key in incoming}
+
+
+def peek_member_deployment_snapshot(node_id: str) -> dict[str, Any] | None:
+    """Address one existing authenticated live link, without diagnostics.
+
+    A reconnect must supply its own snapshot; the previous link's retained
+    status/catalog is not current deployment eligibility. The caller still
+    observes the existing member-departure/access law and actual receiver
+    activation/lease before using this bounded inventory observation.
+    """
+    manager = _HUB_MANAGER
+    if manager is None:
+        return None
+    link = manager._links.get(node_id)
+    if link is None or not link.deployment_snapshot:
+        return None
+    snapshot = link.deployment_snapshot
+    # Only fields consumed by the existing typed deployment inventory
+    # adapter; no other members or application/catalog/business payloads.
+    projected = {key: snapshot[key] for key in
+                 ("node_id", "subnet_id", "captured_at", "ready", "role", "build", "environment", "deployment")
+                 if key in snapshot}
+    if manager._links.get(node_id) is not link or link.deployment_snapshot is not snapshot:
+        return None
+    return {"node_id": link.node_id, "connected": True, "connected_at": link.connected_at,
+            "node_snapshot": projected}
 
 
 def peek_member_runtime_reports() -> dict[str, Any]:

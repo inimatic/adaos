@@ -38,7 +38,7 @@ def finalize_candidate_channel(owner, service, application_id: str, candidate_id
     return result
 
 
-def accept_selected_candidate(owner, application_id: str, *, webspace_id: str,
+def accept_selected_candidate(owner, application_id: str, *, webspace_id: str | None,
                               candidate_id: str, candidate_digest: str,
                               actor_ref: str, subnet_ref: str,
                               capability: str = "applications.publish") -> dict[str, Any]:
@@ -53,7 +53,10 @@ def accept_selected_candidate(owner, application_id: str, *, webspace_id: str,
     operations._authorize(actor_ref, subnet_ref, capability, "applications.publish")
     service, store = operations.service, operations.store
     application = store.get_application(application_id)
-    selection = store.get_runtime_selection(webspace_id, application_id)
+    selection = (store.read_application_runtime_channel(application_id).selected_edition
+                 if webspace_id is None else store.get_runtime_selection(webspace_id, application_id))
+    if selection is None:
+        raise ValueError("Exact selected publisher Candidate required for Stable acceptance")
     release = store.get_release(application_id, selection.release_digest)
     candidates = CandidateStore(operations.state / "artifact_pipeline/candidates")
     candidate = candidates.load(candidate_id)
@@ -78,7 +81,6 @@ def accept_selected_candidate(owner, application_id: str, *, webspace_id: str,
         candidate_id=candidate_id, package_digest=candidate_digest,
         release_digest=candidate.release_digest, allow_completed=True)
     from .publication_readiness import verify_candidate_publication_tests
-    test_acceptance = verify_candidate_publication_tests(owner, candidate)
     management = ApplicationAccessManagementService(service)
     publication_verification = management.promote_trial_verification_for_publication(
         application_id, release_digest=candidate.release_digest,
@@ -86,6 +88,7 @@ def accept_selected_candidate(owner, application_id: str, *, webspace_id: str,
         actor_ref=actor_ref)
     access_verification = management.admit_release_stage(
         application_id, release_digest=candidate.release_digest, stage="publication")
+    test_acceptance = verify_candidate_publication_tests(owner, candidate)
 
     root = RootDeveloperService(ctx=owner)
     if candidate.status != "accepted":

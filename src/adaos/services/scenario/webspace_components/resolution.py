@@ -6,6 +6,7 @@ import json
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -19,12 +20,16 @@ from adaos.services.yjs.scenario_projection import (
     projection_can_be_retained,
     projection_scope,
     retained_projection_matches,
+    write_prepared_projection_branch,
     write_projection_branch,
 )
 from adaos.services.scenario.invocation_surfaces import (
     MaterializedLauncher, local_immutable_ui_source, resolved_launch_surfaces,
 )
-from adaos.services.yjs.projection_convergence import detach_projection_contract, navigation_commit, navigation_target, publish
+from adaos.services.yjs.projection_convergence import (
+    detach_projection_contract, navigation_commit, navigation_target, publish,
+    runtime_refresh_status_write, stage_navigation_generation,
+)
 
 
 _SHARED_UI_CACHE_LOCK = RLock()
@@ -213,13 +218,26 @@ class MaterializationPublication:
     materialization: dict[str, Any]
 
 
+@contextmanager
+def _projection_request_commit(operations, webspace_id: str, request_id: str | None):
+    if str(request_id or "").startswith("refresh:"):
+        operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+        state = operations.describe_webspace_rebuild_state(webspace_id)
+        with runtime_refresh_status_write(webspace_id, state["refresh_navigation_fence"]):
+            operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
+            yield
+    else:
+        navigation_id = request_id if str(request_id or "").startswith("nav:") else None
+        with navigation_commit(webspace_id, navigation_id):
+            yield
+
+
 def publish_materialization_observation(
     operations: WebspaceResolutionOperations, webspace_id: str,
     publication: MaterializationPublication,
 ) -> None:
     request_id = publication.request_id
-    navigation_id = request_id if str(request_id or "").startswith("nav:") else None
-    with navigation_commit(webspace_id, navigation_id):
+    with _projection_request_commit(operations, webspace_id, request_id):
         operations.raise_if_rebuild_request_superseded(webspace_id, request_id)
         publish(webspace_id, publication.contract, launch_surfaces=publication.launch_surfaces)
         # Never use a newer request's ID for the result of an older apply.
@@ -646,13 +664,13 @@ class WebspaceResolutionService:
 
         stage_started = time.perf_counter()
         if isinstance(scenario_content_override, Mapping) and scenario_content_override:
-            scenario_app_ui, base_catalog, registry_entry = operations.extract_scenario_sections_from_content(
+            scenario_app_ui, base_catalog, registry_entry, scenario_defaults = operations.extract_scenario_sections_from_content(
                 scenario_content_override
             )
             scenario_source = "application_trial" if trial_active else "builder_preview_override"
             legacy_fallback = False
         else:
-            scenario_app_ui, base_catalog, registry_entry, scenario_source, legacy_fallback = operations.resolve_scenario_sections_in_doc(
+            scenario_app_ui, base_catalog, registry_entry, scenario_defaults, scenario_source, legacy_fallback = operations.resolve_scenario_sections_in_doc(
                 ydoc,
                 webspace_id=webspace_id,
                 scenario_id=scenario_id,
@@ -808,6 +826,7 @@ class WebspaceResolutionService:
             scenario_source=scenario_source,
             legacy_scenario_fallback=legacy_fallback,
             verified_scenario_root=verified_scenario_root,
+            scenario_ydoc_defaults=operations.coerce_dict(operations.clone_json_like(scenario_defaults)),
         )
 
 
@@ -845,6 +864,20 @@ class WebspaceResolutionService:
                 scenario_dir = inputs.verified_scenario_root
             elif raw_scenario_resources:
                 scenario_dir = selected.verified_source(selected.component("scenario", scenario_id))
+        # Semantic compiler sidecars are part of the selected source/package.
+        # Project their exact display text refs without changing authored
+        # WebUI or fetching mutable locale files for a historical Preview.
+        source_page = operations.coerce_dict(scenario_desktop.get("pageSchema") or {})
+        semantic_meta = operations.coerce_dict(operations.coerce_dict(source_page.get("meta") or {}).get("builder") or {})
+        if (scenario_dir is not None and (inputs.scenario_source.startswith("loader:") or inputs.scenario_source == "application_trial")
+                and str(semantic_meta.get("semantic_source") or "").startswith("adaos.webui.semantic.")
+                and semantic_meta.get("semantic_digest")):
+            from adaos.services.builder.semantic_locale_projection import read_semantic_locale_dictionaries, apply_display_localizations
+            dictionaries = read_semantic_locale_dictionaries(Path(scenario_dir))
+            if dictionaries:
+                scenario_application = operations.coerce_dict(operations.clone_json_like(scenario_application))
+                apply_display_localizations(scenario_application, dictionaries)
+                scenario_desktop = operations.coerce_dict(scenario_application.get("desktop") or {})
         for key, value in raw_scenario_resources.items():
             token = str(key or "").strip()
             if token:
@@ -1052,11 +1085,15 @@ class WebspaceResolutionService:
         ]
 
         extra_apps: List[Dict[str, Any]] = []
+        trial_editions: dict[tuple[str, str, str], Mapping[str, Any]] = {}
         for trial_app in inputs.metadata.get("trial_apps", []):
             extra_apps.append(operations.apply_node_display_to_entry(
                 operations.mark_entry(trial_app, source=f"scenario:{trial_app['scenario_id']}", dev=False),
                 local_display, node_id=operations.local_node_id()))
             auto_app_ids.add(trial_app["id"])
+            selection = trial_app.get("runtime_selection") or {}
+            if trial_app.get("application_id") and selection.get("release_digest"):
+                trial_editions[trial_app["scenario_id"], trial_app["application_id"], selection["release_digest"]] = trial_app
         for desktop_scenario in inputs.desktop_scenarios:
             sid, title = desktop_scenario[:2]
             icon = (
@@ -1067,6 +1104,12 @@ class WebspaceResolutionService:
             if sid == scenario_id:
                 continue
             app_id = f"scenario:{sid}"
+            application_id = desktop_scenario[4] if len(desktop_scenario) > 4 else None
+            release_digest = desktop_scenario[5] if len(desktop_scenario) > 5 and source_mode != "dev" else None
+            # The final launcher comes from the prepared Application catalog.
+            # Carry the Beta presentation only when both owner reads attest the
+            # same Application, entrypoint and release.
+            trial = trial_editions.get((sid, application_id, release_digest)) or {}
             extra_apps.append(
                 operations.apply_node_display_to_entry(
                     _apply_component_metadata(
@@ -1076,7 +1119,8 @@ class WebspaceResolutionService:
                                 "title": title,
                                 "icon": icon,
                                 **({"iconText": desktop_scenario[3]} if len(desktop_scenario) > 3 and desktop_scenario[3] else {}),
-                                **({"application_id": desktop_scenario[4]} if len(desktop_scenario) > 4 else {}),
+                                **({"application_id": application_id} if len(desktop_scenario) > 4 else {}),
+                                **({"application_release_digest": release_digest} if release_digest else {}),
                                 "scenario_id": sid,
                             },
                             source=f"scenario:{sid}",
@@ -1084,7 +1128,8 @@ class WebspaceResolutionService:
                         ),
                         component_type="scenario",
                         component_id=sid,
-                        component_update=scenario_updates.get(str(sid)),
+                        version=str(trial.get("version") or ""),
+                        component_update=trial.get("component_update") if trial else scenario_updates.get(str(sid)),
                     ),
                     local_display,
                     node_id=operations.local_node_id(),
@@ -1392,16 +1437,25 @@ class WebspaceResolutionService:
         routes = routing_dict.get("routes")
         routing_dict = {**routing_dict, "routes": operations.coerce_dict(routes)}
 
+        shared_catalog: dict[str, Any] = {
+            "apps": [dict(it) for it in merged_apps],
+            "widgets": [dict(it) for it in merged_widgets],
+            "resources": operations.clone_json_like(merged_resources),
+        }
+        if source_mode == "workspace":
+            # A room participant may inspect its whole Yjs document. Resolve
+            # exact local Application launchers through the authenticated
+            # catalog view, where Application grants can be applied.
+            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+            shared_catalog = shared_workspace_launcher_catalog(shared_catalog)
+
         resolved = operations.resolver_outputs_type(
             webspace_id=inputs.webspace_id,
             scenario_id=scenario_id,
             source_mode=source_mode,
             application=app_with_modals,
-            catalog={
-                "apps": [dict(it) for it in merged_apps],
-                "widgets": [dict(it) for it in merged_widgets],
-                "resources": operations.clone_json_like(merged_resources),
-            },
+            catalog=shared_catalog,
             registry={
                 "modals": list(merged_registry.get("modals") or []),
                 "widgets": list(merged_registry.get("widgets") or []),
@@ -1415,6 +1469,7 @@ class WebspaceResolutionService:
             routing=routing_dict,
             skill_decls=skill_decls,
             launch_surfaces=resolved_launch_surfaces(launchers, merged_apps, modal_sources),
+            scenario_ydoc_defaults=operations.clone_json_like(inputs.scenario_ydoc_defaults),
         )
         return resolved
 
@@ -1432,11 +1487,21 @@ class WebspaceResolutionService:
         expected_request_id: str | None = None,
         force_selector_write: bool = False,
         defer_publication: bool = False,
+        prepared_projection_branches: Mapping[str, Any] | None = None,
+        invocation_profile_prepared: bool = False,
+        prepared_invocation_profile: Mapping[str, Any] | None = None,
     ) -> None:
         runtime._last_projection_publication = None
         operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
+        refresh_request = str(expected_request_id or "").startswith("refresh:")
+        rebuild_status = (
+            operations.describe_webspace_rebuild_state(webspace_id)
+            if refresh_request or not expected_request_id else {}
+        )
+        if refresh_request and rebuild_status.get("scenario_id") != resolved.scenario_id:
+            raise RuntimeError("runtime_refresh_target_changed")
         status_request_id = expected_request_id or (
-            str(operations.describe_webspace_rebuild_state(webspace_id).get("request_id") or "").strip() or None
+            str(rebuild_status.get("request_id") or "").strip() or None
         )
         effective_inputs = inputs or operations.resolver_inputs_type(
             webspace_id=webspace_id,
@@ -1513,9 +1578,12 @@ class WebspaceResolutionService:
         # This is one APREG query over actual presentation refs, not a
         # per-widget authority lookup. Client-visible metadata is a hint
         # only; the issuer still consults the private resolver receipt.
-        invocation_profile = None
+        invocation_profile = (dict(prepared_invocation_profile)
+                              if invocation_profile_prepared and prepared_invocation_profile is not None else None)
         launch_surfaces = getattr(resolved, "launch_surfaces", None)
-        if isinstance(launch_surfaces, list) and str(resolved.source_mode).lower() != "dev":
+        if (not invocation_profile_prepared and isinstance(launch_surfaces, list)
+                and str(resolved.source_mode).lower() != "dev"
+                and (launch_surfaces or (identity.get("application_id") and identity.get("application_release_digest")))):
             try:
                 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -1537,14 +1605,23 @@ class WebspaceResolutionService:
             "branches": {key: value for key, value in resolved_branch_fingerprints.items()
                          if key not in {"runtime.environment", "runtime.materialization"}},
             **({"invocation_context_profile": invocation_profile} if invocation_profile is not None else {}),
+            **({"scenario_ydoc_defaults": operations.fingerprint_json_like(resolved.scenario_ydoc_defaults)}
+               if resolved.scenario_ydoc_defaults else {}),
         })
         previous_contract = operations.coerce_dict(runtime_map.get("materialization") or {})
         generation = (previous_contract.get("generation")
                       if previous_contract.get("payload_hash") == payload_hash else None)
+        navigation_id = expected_request_id
+        if refresh_request:
+            navigation_id = rebuild_status["refresh_navigation_fence"]
+        elif not navigation_id and not defer_publication:
+            navigation_id = materialization_contract.get("navigation_id")
+            if not navigation_id and previous_contract.get("scenario_id") == resolved.scenario_id:
+                navigation_id = previous_contract.get("navigation_id")
         materialization_contract = dict(materialization_contract) | {
             "generation": generation or uuid.uuid4().hex,
             "payload_hash": payload_hash,
-            "navigation_id": expected_request_id or materialization_contract.get("navigation_id") or previous_contract.get("navigation_id"),
+            "navigation_id": navigation_id,
             "complete": True,
         }
         runtime_environment["materialization"] = materialization_contract
@@ -1646,8 +1723,7 @@ class WebspaceResolutionService:
             "data.routing": resolved.routing,
         }
         combined_started = time.perf_counter()
-        navigation_id = expected_request_id if str(expected_request_id or "").startswith("nav:") else None
-        with navigation_commit(webspace_id, navigation_id), ydoc.begin_transaction() as txn:
+        with _projection_request_commit(operations, webspace_id, expected_request_id), ydoc.begin_transaction() as txn:
             operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
             try:
                 projections, node = open_projection(
@@ -1658,11 +1734,14 @@ class WebspaceResolutionService:
                     and ui_map.get("current_scenario") != projection_scenario
                     and retained_projection_matches(
                         node, payload_hash, structure_branches | interactive_branches,
+                        prepared=prepared_projection_branches,
                     )
                 )
                 phase_started = time.perf_counter()
                 try:
                     runtime._apply_ydoc_defaults_in_txn(ydoc, txn, resolved.skill_decls)
+                    if resolved.scenario_ydoc_defaults:
+                        runtime._apply_scenario_ydoc_defaults_in_txn(ydoc, txn, resolved.scenario_ydoc_defaults)
                 except Exception:
                     defaults_failed = True
                     operations.logger.warning("failed to apply ydoc_defaults for webspace=%s", webspace_id, exc_info=True)
@@ -1670,7 +1749,11 @@ class WebspaceResolutionService:
                     operations.raise_if_rebuild_request_superseded(webspace_id, expected_request_id)
                     for path, value in branches.items():
                         branch_started = time.perf_counter()
-                        changed = not reuse_projection and write_projection_branch(node, txn, path, value)
+                        changed = not reuse_projection and (
+                            write_prepared_projection_branch(node, txn, path, prepared_projection_branches[path])
+                            if prepared_projection_branches is not None
+                            else write_projection_branch(node, txn, path, value)
+                        )
                         branch_timings_ms[path] = {"apply": operations.elapsed_ms(branch_started)}
                         branch_apply_modes[path] = (
                             "retained:verified_projection" if reuse_projection
@@ -1722,6 +1805,11 @@ class WebspaceResolutionService:
             runtime._last_projection_publication = publication
             if not defer_publication:
                 publish_materialization_observation(operations, webspace_id, publication)
+            elif expected_request_id and detached_surfaces is not None:
+                # The real YDoc transaction can already be visible to a
+                # connected client. Record only the exact pending generation,
+                # not a ready/launch receipt before the owner append.
+                stage_navigation_generation(webspace_id, expected_request_id, publication.contract)
 
         runtime._last_apply_summary = {
             "branch_count": len(target_paths),

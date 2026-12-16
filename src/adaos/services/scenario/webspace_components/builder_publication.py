@@ -41,6 +41,7 @@ class WebspaceBuilderPublicationService:
         *,
         scenario_id: str | None,
         operations: BuilderPublicationOperations,
+        include_trial: bool = True,
     ) -> dict[str, Any]:
         """Recover a pinned source during room bootstrap or effective-branch repair."""
         from adaos.services.builder.workbench import BuilderWorkbenchService
@@ -49,6 +50,8 @@ class WebspaceBuilderPublicationService:
         if not target or target.get("stage") not in {"prototype", "automation", "trial"}:
             return {}
         stage = target["stage"]
+        if stage == "trial" and not include_trial:
+            return {}
         selected = str(target.get("scenario_id") or target.get("object_id") or "").strip()
         revision = str(target.get("candidate_id") or target.get("revision") or "").strip()
         if scenario_id and selected and scenario_id != selected:
@@ -80,12 +83,16 @@ class WebspaceBuilderPublicationService:
                     data_binding=data_binding,
                 ),
             }
-        activation, root = self.trial_workspace_for_preview(selected, revision=revision, operations=operations)
+        candidate = str(target.get("candidate_id") or "").strip() or None
+        activation, root = self.trial_workspace_for_preview(
+            selected, revision=revision, candidate_id=candidate, operations=operations,
+        )
         release_digest = str((activation.get("candidate_ref") or {}).get("release_digest") or "").strip()
         if not release_digest:
             raise ValueError("selected Trial release digest is missing")
         content, _ = self.preview_content_override(
-            selected, stage="trial", revision=revision, label=target.get("label"), operations=operations,
+            selected, stage="trial", revision=revision, candidate_id=candidate,
+            label=target.get("label"), operations=operations,
         )
         runtime = operations.scenario_runtime_type()
         declarations = runtime._collect_skill_decls_from_root(root / "skills")
@@ -207,6 +214,7 @@ class WebspaceBuilderPublicationService:
         *,
         revision: str | None,
         operations: BuilderPublicationOperations,
+        candidate_id: str | None = None,
     ) -> tuple[dict[str, Any], Path]:
         from adaos.services.artifact_pipeline.trial_activation import (
             TrialActivationStore,
@@ -222,6 +230,7 @@ class WebspaceBuilderPublicationService:
         activation = activations.find_for_target(
             scenario_id=scenario_id,
             revision=str(revision or "").strip() or None,
+            candidate_id=candidate_id,
         )
         if activation is None:
             raise ValueError(
@@ -306,6 +315,7 @@ class WebspaceBuilderPublicationService:
         revision: str | None,
         label: str | None,
         operations: BuilderPublicationOperations,
+        candidate_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         stage_token = str(stage or "").strip().lower()
         if stage_token not in {"prototype", "automation", "trial", "publication"}:
@@ -317,6 +327,7 @@ class WebspaceBuilderPublicationService:
             "publication": "workspace",
         }[stage_token]
         content: Mapping[str, Any] | None = None
+        locale_dictionaries: Mapping[str, Any] = {}
         revision_token = str(revision or "").strip()
         if stage_token == "prototype" and not revision_token:
             committed_revision = self._current_committed_prototype_revision(scenario_id)
@@ -361,6 +372,8 @@ class WebspaceBuilderPublicationService:
                 if isinstance(revision_payload, Mapping)
                 else None
             )
+            if isinstance(revision_payload, Mapping):
+                locale_dictionaries = revision_payload.get("locale_dictionaries") or {}
         elif stage_token == "automation":
             from adaos.services.runtime_paths import current_state_dir
             from adaos.services.builder.automation_snapshot import read_automation_ui
@@ -374,11 +387,12 @@ class WebspaceBuilderPublicationService:
                 / "automation"
                 / "webui.json"
             )
-            content = read_automation_ui(snapshot_path.parent, scenario_id, revision_token or None)
+            content = read_automation_ui(snapshot_path.parent, scenario_id, revision_token or None, runtime_presentation=True)
         elif stage_token == "trial":
             _, selected_root = self.trial_workspace_for_preview(
                 scenario_id,
                 revision=revision_token or None,
+                candidate_id=candidate_id,
                 operations=operations,
             )
             scenario_root = selected_root / "scenarios" / scenario_id
@@ -431,6 +445,9 @@ class WebspaceBuilderPublicationService:
             )
 
         override = operations.clone_json_like(content)
+        if locale_dictionaries:
+            from adaos.services.builder.semantic_locale_projection import apply_display_localizations
+            apply_display_localizations(override, locale_dictionaries)
         if stage_token == "automation":
             def without_prototype_fixtures(value: Any) -> Any:
                 if isinstance(value, Mapping):

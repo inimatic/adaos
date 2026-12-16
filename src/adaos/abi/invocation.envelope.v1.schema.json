@@ -187,6 +187,9 @@
           "minimum": 1,
           "maximum": 9223372036854775807
         },
+        "placement_generation": {
+          "$ref": "#/$defs/selected_application/properties/selection_revision"
+        },
         "installation_id": {
           "anyOf": [
             {
@@ -436,6 +439,9 @@
               "$ref": "#/$defs/selected_application"
             },
             {
+              "$ref": "#/$defs/selected_application_edition"
+            },
+            {
               "$ref": "#/$defs/runtime_closure"
             }
           ]
@@ -503,10 +509,67 @@
           "minLength": 1,
           "maxLength": 256,
           "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
-        }
+        },
+        "executor_node_ref": {"type": "string", "maxLength": 500, "pattern": "^node:.+$"}
+      }
+    },
+    "logical_target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema", "address", "binding_digest", "route_digest", "node_ref",
+        "instance_id", "activation_id", "group_revision", "topology_generation",
+        "runtime_generation"
+      ],
+      "properties": {
+        "schema": {"const": "adaos.invocation.logical_target.v1"},
+        "address": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["group_id", "capability_ref", "operation_id", "requirement_ref"],
+          "properties": {
+            "group_id": {"type": "string", "minLength": 1, "maxLength": 500},
+            "capability_ref": {"type": "string", "pattern": "^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$"},
+            "operation_id": {"type": "string", "maxLength": 200, "pattern": "^[a-z][a-z0-9_.-]*$"},
+            "requirement_ref": {"type": "string", "pattern": "^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$"}
+          }
+        },
+        "binding_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "route_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "node_ref": {"type": "string", "maxLength": 500, "pattern": "^node:.+$"},
+        "instance_id": {"type": "string", "minLength": 1, "maxLength": 500},
+        "activation_id": {"type": "string", "minLength": 1, "maxLength": 500},
+        "group_revision": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "topology_generation": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "runtime_generation": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807},
+        "group_resolution": {"const": "unique_binding"}
       }
     }
   },
+  "allOf": [{
+    "if": {"properties": {"admission": {"required": ["executor_node_ref"]}}},
+    "then": {
+      "required": ["logical_target"],
+      "properties": {"admission": {"properties": {"admitted_by": {"pattern": "^node:.+$"}}}}
+    }
+  }, {
+    "if": {"required": ["logical_target"]},
+    "then": {
+      "properties": {
+        "authority": {
+          "properties": {
+            "runtime_source": {"const": "stable_installation"},
+            "runtime_root_ref": {"const": "workspace"}
+          }
+        },
+        "binding": {
+          "properties": {
+            "provider": {"properties": {"runtime_root_ref": {"const": "workspace"}}}
+          }
+        }
+      }
+    }
+  }],
   "$defs": {
     "subject": {
       "type": "object",
@@ -594,6 +657,9 @@
           "minimum": 1,
           "maximum": 9223372036854775807
         },
+        "placement_generation": {
+          "$ref": "#/$defs/selected_application/properties/selection_revision"
+        },
         "installation_id": {
           "anyOf": [
             {
@@ -657,6 +723,35 @@
               }
             }
           }
+        }
+      ]
+    },
+    "selected_application_edition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind", "application_id", "release_digest", "permission_profile_digest",
+        "release_interface_digest", "runtime_root_ref", "runtime_source",
+        "edition_revision", "installation_id", "installation_revision"
+      ],
+      "properties": {
+        "kind": {"const": "selected_application_edition"},
+        "application_id": {"$ref": "#/$defs/selected_application/properties/application_id"},
+        "release_digest": {"$ref": "#/$defs/selected_application/properties/release_digest"},
+        "permission_profile_digest": {"$ref": "#/$defs/selected_application/properties/permission_profile_digest"},
+        "release_interface_digest": {"$ref": "#/$defs/selected_application/properties/release_interface_digest"},
+        "runtime_root_ref": {"$ref": "#/$defs/selected_application/properties/runtime_root_ref"},
+        "runtime_source": {"$ref": "#/$defs/selected_application/properties/runtime_source"},
+        "edition_revision": {"$ref": "#/$defs/selected_application/properties/selection_revision"},
+        "installation_id": {"$ref": "#/$defs/selected_application/properties/installation_id"},
+        "installation_revision": {"$ref": "#/$defs/selected_application/properties/installation_revision"}
+      },
+      "allOf": [
+        {"$ref": "#/$defs/selected_application/allOf/0"},
+        {
+          "if": {"properties": {"installation_id": {"type": "null"}}},
+          "then": {"properties": {"installation_revision": {"type": "null"}}},
+          "else": {"properties": {"installation_revision": {"type": "integer"}}}
         }
       ]
     },

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,6 +198,29 @@ class PortableContractCatalog:
         root = Path(self.root).resolve()
         if root != path and root not in path.parents:
             raise PortableContractConflict("portable catalog index escapes its root")
+        value = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(value, Mapping):
+            raise PortableContractConflict("portable catalog record must be an object")
+        result = model.from_mapping(value)
+        if result.digest != digest:
+            raise PortableContractConflict("portable catalog record digest mismatch")
+        return result
+
+    def load_committed_reference(self, digest: str, model: type[RecordT]) -> RecordT:
+        """Hydrate the exact immutable body named by a committed owner record.
+
+        Unlike discovery, this does not establish catalog membership or
+        permission from a digest. The caller must already have an exact
+        reference from an independently verified admission/activation.
+        No unrelated portable inventory is read on that path.
+        """
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise PortableContractConflict("invalid portable content address")
+        token = digest.removeprefix("sha256:")
+        root = self.records_root.resolve()
+        path = (root / token[:2] / f"{token}.json").resolve()
+        if root not in path.parents:
+            raise PortableContractConflict("portable content address escapes its root")
         value = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(value, Mapping):
             raise PortableContractConflict("portable catalog record must be an object")

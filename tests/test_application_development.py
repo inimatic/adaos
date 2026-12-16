@@ -56,6 +56,42 @@ def test_development_summary_cache_drops_heavy_results_and_tracks_authority_chan
     assert coordinator.get(operation["operation_id"])["result"]["evidence"] == ["large"] * 10000
 
 
+def test_authoring_publication_retains_the_reviewed_channel_across_exact_transport_replay(tmp_path):
+    from adaos.domain.application import RuntimeSelection
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.applications.publication_attempts import current_publication_channel_review
+    channel = ApplicationRuntimeChannel(tmp_path, "app_test")
+    placement = RuntimeSelection("desktop", "app_test", "local_trial", "sha256:" + "a" * 64,
+                                 "trial:candidate1", 1)
+    channel.select(placement, expected_revision=0)
+    before = channel.read_snapshot()
+    coordinator = ApplicationDevelopmentCoordinator(tmp_path)
+    args = dict(actor_ref="user:owner", subnet_ref="subnet:home", capability="applications.publish",
+                expected_revision=1, idempotency_key="publication-1", intent={"candidate_id": "candidate1"})
+    called = []
+    def effect():
+        reviewed = current_publication_channel_review("app_test", "candidate1")
+        called.append(reviewed.review_payload())
+        return {"ok": True}
+    original = coordinator.execute("promote_stable", "app_test", callback=effect, **args)
+    assert original["intent"]["expected_channel"] == before.review_payload()
+    assert original["intent"]["expected_selections"] == [placement.to_dict()]
+    channel.select(before.selected_edition.place("office"), expected_revision=0, join_existing=True,
+                   expected_edition_revision=before.edition_revision)
+    repeated = coordinator.execute("promote_stable", "app_test",
+        callback=lambda: pytest.fail("Transport replay must not use the new owner cut"), **args)
+    assert repeated == original and called == [before.review_payload()]
+    with pytest.raises(ApplicationDevelopmentError, match="channel changed"):
+        coordinator.execute("promote_stable", "app_test",
+            callback=lambda: pytest.fail("Stale supplied review may not execute"),
+            **{**args, "idempotency_key": "stale-new-review",
+               "intent": {"candidate_id": "candidate1", "expected_channel": before.review_payload()}})
+    new = coordinator.execute("promote_stable", "app_test", callback=effect,
+        **{**args, "idempotency_key": "publication-2"})
+    assert new["intent"]["expected_channel"] == channel.read_snapshot().review_payload()
+    assert called[-1] != called[0]
+
+
 def test_development_coordinator_is_idempotent_and_durable(tmp_path: Path) -> None:
     coordinator = ApplicationDevelopmentCoordinator(tmp_path)
     calls = []

@@ -1345,6 +1345,7 @@ def test_run_dev_tool_respects_timeout(monkeypatch, tmp_path: Path) -> None:
             runtime_root = self._root / "runtime" / str(slot_name or "A")
             runtime_root.mkdir(parents=True, exist_ok=True)
             return SimpleNamespace(
+                data_root=self.data_root(),
                 skill_env_path=runtime_root / "skill_env.json",
                 skill_memory_path=runtime_root / "skill_memory.json",
             )
@@ -1408,6 +1409,7 @@ def test_run_dev_ui_navigation_oneshot_stays_on_caller_thread(monkeypatch, tmp_p
             runtime_root = self._root / "runtime" / str(slot_name or "A")
             runtime_root.mkdir(parents=True, exist_ok=True)
             return SimpleNamespace(
+                data_root=self.data_root(),
                 skill_env_path=runtime_root / "skill_env.json",
                 skill_memory_path=runtime_root / "skill_memory.json",
             )

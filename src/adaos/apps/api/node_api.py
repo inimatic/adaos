@@ -33,11 +33,18 @@ from adaos.domain import (
     has_invocation_ref_claim,
 )
 from adaos.adapters.db import SqliteSkillRegistry
+from adaos.ports.resource_registry import (
+    DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CURSOR_LENGTH,
+    MAX_REGISTRY_RESOURCE_REF_LENGTH,
+)
 from adaos.apps.api.auth import ensure_token, require_token, resolve_presented_token
-from adaos.apps.api.desktop_access import current_desktop_principal, require_desktop_caller
+from adaos.apps.api.desktop_application_registry import router as desktop_application_registry_router
+from adaos.apps.api.desktop_access import (
+    current_desktop_principal, current_verified_desktop_principal, require_desktop_caller, require_desktop_launch_caller,
+)
 from adaos.apps.api.invocation_context import (
     BrowserInvocationContextRequest, BrowserInvocationObservationRequest,
-    issue_browser_invocation_context, observe_browser_invocation,
+    issue_browser_invocation_context, observe_browser_invocation, reconcile_browser_invocation,
 )
 from adaos.services.agent_context import get_ctx
 from adaos.services.bootstrap import (
@@ -208,6 +215,7 @@ from adaos.services.yjs.store import get_ystore_for_webspace
 from adaos.services.yjs.webspace import coerce_webspace_id, default_webspace_id
 
 router = APIRouter()
+router.include_router(desktop_application_registry_router)
 _log = logging.getLogger("adaos.api.node_api")
 
 _RELIABILITY_SUMMARY_METRICS_LOCK = threading.RLock()
@@ -592,13 +600,20 @@ def _coerce_node_webspace_id(value: Any = None) -> str:
     return coerce_webspace_id(value, fallback=default_webspace_id())
 
 
-def _read_ydoc_json_path(ydoc: Any, path: str) -> tuple[bool, Any]:
+def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool = False) -> tuple[bool, Any]:
     segments = [segment for segment in str(path or "").split("/") if segment]
     if len(segments) < 2:
         return False, None
     current: Any = effective_branch(ydoc, *segments[:2])
     if current is None:
         return False, None
+    if shared_workspace_catalog and segments[:2] == ["data", "catalog"]:
+        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+        catalog = _clone_json_like(current)
+        if not isinstance(catalog, Mapping):
+            return False, None
+        current = shared_workspace_launcher_catalog(catalog)
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
@@ -1820,6 +1835,59 @@ def _runtime_beacon_unavailable_response(*, reason: str, timeout_s: float) -> Re
             "X-AdaOS-Runtime-Timeout-Ms": str(round(max(0.0, float(timeout_s)) * 1000.0, 3)),
         },
     )
+
+
+def _desktop_runtime_reliability_response(
+    *,
+    webspace_id: str,
+    mode: str,
+    if_none_match: str | None,
+    started_at: float,
+    endpoint: str,
+) -> Response:
+    """Observe the admitted room without operator inventory or component metadata."""
+    config = _runtime_node_config()
+    runtime = yjs_sync_runtime_snapshot(
+        role=str(getattr(config, "role", "") or ""),
+        webspace_id=webspace_id,
+        prefer_cached_gateway=True,
+        compact_runtime=True,
+    )
+    # Other rooms' active carriers cannot qualify first Sync for this room.
+    transport = _coerce_dict(runtime.get("transport"))
+    scoped_runtime = {**runtime, "transport": {"server_ready": bool(transport.get("server_ready"))}}
+    state = _state_sync_snapshot(scoped_runtime)
+    if state.get("webspace_id") != webspace_id:
+        return _runtime_beacon_unavailable_response(reason="desktop_runtime_scope_unavailable", timeout_s=0)
+    materialization = _coerce_dict(state.get("materialization"))
+    readiness = materialization.get("readiness_state")
+    status = materialization.get("status")
+    payload = {
+        "ok": True,
+        "available": bool(runtime.get("available")),
+        "schema": "adaos.reliability_summary.runtime.v1",
+        "source": "api.node.reliability.summary",
+        "mode": mode,
+        "webspaceId": webspace_id,
+        "stateSync": {
+            "webspaceId": webspace_id,
+            "transportState": state["transport_state"],
+            "firstSyncState": state["first_sync_state"],
+            "semanticState": state["semantic_state"],
+            "freshnessState": state["freshness_state"],
+            "materialization": {
+                "ready": bool(materialization.get("ready")),
+                "pending": bool(materialization.get("pending")),
+                "transitionExpected": bool(materialization.get("transition_expected")),
+                "readinessState": readiness if readiness in {
+                    "pending_structure", "first_paint", "interactive", "hydrating", "ready",
+                } else None,
+                "status": status if status in {"scheduled", "running", "invalidated", "completed", "applied", "failed"} else None,
+            },
+        },
+    }
+    return _json_response_with_etag(payload, if_none_match=if_none_match, mode=mode,
+                                    started_at=started_at, endpoint=endpoint)
 
 
 def _compact_reliability_summary_payload(
@@ -3307,8 +3375,23 @@ async def _describe_yjs_materialization(
 ) -> dict[str, Any]:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     cached = _cached_materialization_from_rebuild(rebuild_state)
+    workspace_scenario = None
     if cached and not verify_live:
-        return cached
+        if recover_persisted:
+            from adaos.services.yjs.projection_convergence import (
+                current_navigation_projection, workspace_selection_replaced_navigation,
+            )
+
+            current = current_navigation_projection(target_webspace_id)
+            if current["ready"] and current["request_id"] is None:
+                rebuild = rebuild_state or {}
+                replaced = (rebuild.get("action") == "scenario_switch_rebuild"
+                            and rebuild.get("status") in {"running", "failed", "cancelled"}
+                            and workspace_selection_replaced_navigation(target_webspace_id, rebuild.get("request_id")))
+                if not rebuild.get("pending") or replaced:
+                    workspace_scenario = current["scenario_id"]
+        if not workspace_scenario or cached.get("current_scenario") == workspace_scenario:
+            return cached
     if not verify_live and recover_persisted:
         # Rebuild status is intentionally process-local and is empty after a
         # core restart, while the authoritative YDoc snapshot remains durable.
@@ -3333,7 +3416,7 @@ async def _describe_yjs_materialization(
                 rebuild_state=rebuild_state,
                 source="disk_snapshot_preflight",
             )
-            if bool(persisted.get("ready")):
+            if persisted.get("ready") and (not workspace_scenario or persisted.get("current_scenario") == workspace_scenario):
                 return persisted
         except Exception:
             _log.debug(
@@ -3929,6 +4012,7 @@ async def _materialize_catalog_items(webspace_id: str, kind: str) -> list[dict[s
                 "pinnable": installed_now or pinned_now,
                 "pinned": pinned_now,
                 "scenario_id": scenario_id or None,
+                **{key: raw[key] for key in ("application_id", "application_release_digest") if raw.get(key)},
                 "launchModal": launch_modal or None,
                 "source": source or None,
                 "origin": str(raw.get("origin") or "").strip() or None,
@@ -4028,6 +4112,7 @@ class WebspaceYjsActionRequest(BaseModel):
     scenario_id: str | None = None
     expected_application_id: str | None = Field(default=None, max_length=128)
     expected_release_digest: str | None = Field(default=None, max_length=71)
+    expected_runtime_authority_digest: str | None = Field(default=None, max_length=71)
     scenario_ref: dict[str, Any] | None = None
     home_scenario_ref: dict[str, Any] | None = None
     set_home: bool | None = None
@@ -4055,6 +4140,8 @@ class BuilderRevisionMaterializationRequest(BaseModel):
     draft_id: str | None = Field(default=None, max_length=256)
     request_id: str | None = Field(default=None, max_length=256)
     prewarm_room: bool = False
+    exact_preview_operation: bool = False
+    recover_preview_operation_id: str | None = Field(default=None, pattern=r"^preview-[a-f0-9]{16}$")
 
 
 class WebspaceMaterializationRepairRequest(BaseModel):
@@ -4460,7 +4547,11 @@ async def node_status(
     # Keep the authoritative status shape, but perform its blocking
     # filesystem/SQLite/psutil collection outside the ASGI event loop.
     payload = await asyncio.to_thread(_node_status_payload)
-    if not diagnostics:
+    if diagnostics:
+        from adaos.services.policy.invocation import tool_compatibility_snapshot
+
+        payload["runtime"] = {**payload.get("runtime", {}), "invocation_compatibility": tool_compatibility_snapshot()}
+    else:
         payload = compact_node_status_transport_payload(payload)
     return NodeStatus(**payload)
 
@@ -5101,18 +5192,47 @@ def _node_reliability_supervisor_channel_payload() -> dict[str, Any]:
 async def node_reliability_runtime(
     webspace_id: str | None = None,
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
+    request: Request = None,
 ) -> Response:
     started_at = time.time()
-    return await run_reliability_runtime_beacon(
-        _thin_runtime_reliability_response,
+    principal = getattr(request.state, "adaos_desktop_principal", None) if request is not None else None
+    owner_scope = True
+    if principal is not None:
+        from adaos.services.personalization_access import PersonalizationAccessError
+        from adaos.services.policy.caller import CallerAccessDenied
+
+        explicit_desktop = bool(str(webspace_id or "").strip())
+        webspace_id = _coerce_node_webspace_id(webspace_id)
+        policy = DesktopAccessService()
+
+        def require_scope() -> bool:
+            try:
+                owner_session = policy.is_owner_session(principal)
+                if not owner_session and not explicit_desktop:
+                    raise CallerAccessDenied("desktop_runtime_scope_required")
+                policy.require_attachment(principal, webspace_id)
+                return owner_session
+            except CallerAccessDenied as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except PersonalizationAccessError as exc:
+                raise HTTPException(status_code=503, detail="desktop_access_unavailable") from exc
+
+        owner_scope = await asyncio.to_thread(require_scope)
+    callback = _thin_runtime_reliability_response if owner_scope else _desktop_runtime_reliability_response
+    options = {"include_status_registry": False} if owner_scope else {}
+    response = await run_reliability_runtime_beacon(
+        callback,
         timeout_fallback=_runtime_beacon_unavailable_response,
         webspace_id=webspace_id,
         mode="runtime",
         if_none_match=if_none_match,
         started_at=started_at,
         endpoint="/api/node/reliability/runtime",
-        include_status_registry=False,
+        **options,
     )
+    if principal is not None and await asyncio.to_thread(require_scope) != owner_scope:
+        raise HTTPException(status_code=403, detail="desktop_runtime_scope_changed")
+    return response
 
 
 @router.get("/reliability/details", dependencies=[Depends(require_token)])
@@ -6205,60 +6325,63 @@ async def node_yjs_webspaces() -> dict[str, Any]:
             "accepted": False,
             "error": "hub_role_required",
         }
-    # Inventory must not verify every desktop's Application/Trial packages or
-    # open legacy YDocs. Admission validates the selected desktop separately.
-    def discoverable_workspaces():
-        from adaos.services.workspaces.relations import WebspaceRelationshipRegistry, preview_webspace_id
-
-        entries = WebspaceService().list(mode="mixed", validate=False)
-        previews = {
-            relation.target_webspace_id
-            for relation in WebspaceRelationshipRegistry().list()
-            if relation.target_webspace_id == preview_webspace_id(relation.source_webspace_id)
-        }
-        return [entry for entry in entries if entry.kind != "dev" or entry.id in previews]
-
-    catalog = await asyncio.to_thread(discoverable_workspaces)
-    items = [
-        {
-            "id": item.id,
-            "title": item.title,
-            "created_at": item.created_at,
-            "kind": item.kind,
-            "home_scenario": item.home_scenario,
-            "home_scenario_ref": getattr(item, "home_scenario_ref", None),
-            "source_mode": item.source_mode,
-            "node_id": getattr(item, "node_id", None) or _local_node_id(),
-            "node_label": getattr(item, "node_label", None) or _local_node_label(),
-            "node_compact_label": getattr(item, "node_compact_label", None),
-            "node_index": getattr(item, "node_index", None),
-            "node_color": getattr(item, "node_color", None),
-            "current_scenario": getattr(item, "current_scenario", None),
-            "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
-            "home_scenario_exists": getattr(item, "home_scenario_exists", True),
-            "current_scenario_exists": getattr(item, "current_scenario_exists", None),
-            "degraded": getattr(item, "degraded", False),
-            "validation_reason": getattr(item, "validation_reason", None),
-            "recommended_action": getattr(item, "recommended_action", None),
-        }
-        for item in catalog
-    ]
+    import sqlite3
     from adaos.services.desktop_access import DesktopAccessService
+
     principal = current_desktop_principal()
 
     def scoped_catalog():
         policy = DesktopAccessService()
-        # Apply visibility and system rights on one facts snapshot, off the
-        # event loop; a busy access store must not stall sibling HTTP/WS.
-        with policy.access.batch():
-            visible_items = policy.filter_catalog(principal, items)
-            can_create = policy.allowed(principal, None, administer=True)
-        visible_version = int(hashlib.sha256(json.dumps(visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
-        if can_create:
-            visible_version = workspace_index.workspace_catalog_version()
-        return visible_items, visible_version, can_create
+        # Authorize addresses before reading owner manifests/topology.
+        # Re-observe current policy before disclosing any hydrated row.
+        for _ in range(2):
+            initial = policy.observe_catalog_policy(principal)
+            scope = initial.addresses()
+            initial_admin = initial.permits(None, administer=True)
+            catalog, owner_version = WebspaceService().observe_desktop_catalog(
+                workspace_ids=scope, include_owner_version=initial_admin,
+            )
+            items = [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "created_at": item.created_at,
+                    "kind": item.kind,
+                    "home_scenario": item.home_scenario,
+                    "home_scenario_ref": getattr(item, "home_scenario_ref", None),
+                    "source_mode": item.source_mode,
+                    "node_id": getattr(item, "node_id", None) or _local_node_id(),
+                    "node_label": getattr(item, "node_label", None) or _local_node_label(),
+                    "node_compact_label": getattr(item, "node_compact_label", None),
+                    "node_index": getattr(item, "node_index", None),
+                    "node_color": getattr(item, "node_color", None),
+                    "current_scenario": getattr(item, "current_scenario", None),
+                    "stored_home_scenario_exists": getattr(item, "stored_home_scenario_exists", None),
+                    "home_scenario_exists": getattr(item, "home_scenario_exists", True),
+                    "current_scenario_exists": getattr(item, "current_scenario_exists", None),
+                    "degraded": getattr(item, "degraded", False),
+                    "validation_reason": getattr(item, "validation_reason", None),
+                    "recommended_action": getattr(item, "recommended_action", None),
+                }
+                for item in catalog
+            ]
+            current = policy.observe_catalog_policy(principal)
+            can_create = current.permits(None, administer=True)
+            if current.addresses() != scope or can_create != initial_admin:
+                continue
+            visible_items = current.filter_items(items)
+            # A finite delegated read never includes global revisions.
+            visible_version = int(hashlib.sha256(json.dumps(
+                visible_items, sort_keys=True, default=str).encode()).hexdigest()[:12], 16)
+            if can_create and owner_version is not None:
+                visible_version = owner_version
+            return visible_items, visible_version, can_create
+        raise HTTPException(status_code=409, detail="desktop_catalog_visibility_changed")
 
-    items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    try:
+        items, visible_version, can_create = await asyncio.to_thread(scoped_catalog)
+    except sqlite3.DatabaseError as exc:
+        raise HTTPException(status_code=503, detail="workspace_catalog_unavailable") from exc
     return {
         "ok": True,
         "accepted": True,
@@ -6266,6 +6389,53 @@ async def node_yjs_webspaces() -> dict[str, Any]:
         "can_create": can_create,
         "items": items,
     }
+
+
+@router.get("/yjs/workspace-registry", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_workspace_registry(
+    resource_ref: str | None = Query(default=None, max_length=MAX_REGISTRY_RESOURCE_REF_LENGTH),
+    view: str = Query(default="summary", max_length=32),
+    limit: int = Query(default=DEFAULT_REGISTRY_PAGE_ITEMS, ge=1, le=MAX_REGISTRY_PAGE_ITEMS),
+    cursor: str | None = Query(default=None, max_length=MAX_REGISTRY_CURSOR_LENGTH),
+    read: str = Query(default="{}", max_length=5000),
+) -> JSONResponse:
+    """Stable, filtered current descriptors on the existing Desktop ingress."""
+    from dataclasses import asdict
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.ports.resource_registry import RegistryCursorCodec, RegistryReadConstraint
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.personalization_runtime import current_subnet_id
+    from adaos.services.root_mcp.opaque_cursor import encode_opaque_cursor, decode_opaque_cursor
+    from adaos.services.workspaces.registry_read import WorkspaceRegistryReadProvider, workspace_registry_read_profile
+
+    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+        raise HTTPException(status_code=409, detail="hub_role_required")
+    try:
+        constraint = RegistryReadConstraint.from_mapping(json.loads(read))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail="invalid_registry_read") from exc
+    if resource_ref is not None and cursor:
+        raise HTTPException(status_code=422, detail="registry_get_cursor_conflict")
+    principal = current_desktop_principal()
+
+    def observe():
+        # The HTTP dependency establishes the caller. No query/body argument
+        # can assert identity, another subnet, or an authorization profile.
+        scope = ScopeRef("subnet", current_subnet_id())
+        provider = WorkspaceRegistryReadProvider(
+            principal=principal, scope=scope, policy=DesktopAccessService(subnet_id=scope.id),
+            cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor),
+        )
+        kwargs = {"actor": provider.actor, "scope": scope, "read": constraint}
+        if resource_ref is not None:
+            result = provider.get(resource_ref, view=view, **kwargs)
+        else:
+            result = provider.query({"view": view, "limit": limit, "cursor": cursor}, **kwargs)
+        return {"schema": "adaos.workspace.registry.page.v1", "profile": workspace_registry_read_profile(),
+                **asdict(result)}
+
+    result = await asyncio.to_thread(observe)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
@@ -6294,6 +6464,62 @@ def private_inference_status(webspace_id: str, ids: str = Query(max_length=2800)
     from adaos.services.conversation_inference import personal_notices
     return JSONResponse({"notices": personal_notices(webspace_id, ids.split(","))},
                         headers={"Cache-Control": "private, no-store"})
+
+
+def _exact_observation_address(value: str) -> dict[str, Any]:
+    def unique_object(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError("duplicate observation address property")
+            result[key] = item
+        return result
+    parsed = json.loads(value, object_pairs_hook=unique_object)
+    if not isinstance(parsed, dict):
+        raise ValueError("observation requires an exact object address")
+    return parsed
+
+
+@router.get("/yjs/webspaces/{webspace_id}/conversation/decision-observation", dependencies=[Depends(require_desktop_caller)])
+def exact_decision_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
+                               address: str = Query(min_length=1, max_length=4096)):
+    from adaos.services.pending_action_projection import observe_exact_pending_decision
+
+    principal = current_desktop_principal()
+    actor, _ = DesktopAccessService().invocation_subject(principal)
+    config = getattr(get_ctx(), "config", None)
+    if actor.kind != "user" or not node_id or node_id != getattr(config, "node_id", None):
+        raise HTTPException(status_code=404, detail="exact_decision_unavailable")
+    try:
+        observed = observe_exact_pending_decision(_exact_observation_address(address),
+            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()}, webspace_id=webspace_id)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise HTTPException(status_code=404, detail="exact_decision_unavailable") from exc
+    return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/yjs/webspaces/{webspace_id}/builder/preview-observation", dependencies=[Depends(require_desktop_caller)])
+def exact_workspace_preview_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
+                                        address: str = Query(min_length=1, max_length=4096)):
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+
+    principal = current_desktop_principal()
+    policy = DesktopAccessService()
+    actor, _ = policy.invocation_subject(principal)
+    config = getattr(get_ctx(), "config", None)
+    if actor.kind != "user" or not node_id or node_id != getattr(config, "node_id", None):
+        raise HTTPException(status_code=404, detail="exact_preview_unavailable")
+    policy.require(principal, webspace_id, administer=True)
+    try:
+        expected = _exact_observation_address(address)
+        # The service validates the complete closed Preview address, then
+        # reads the canonical owner. No source selection lives on this route.
+        observed = BuilderWorkbenchService.from_context().exact_preview_observation(webspace_id, expected)
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise HTTPException(status_code=404, detail="exact_preview_unavailable") from exc
+    if observed["status"] == "ready":
+        policy.require_attachment(principal, observed["destination"]["webspace_id"])
+    return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/yjs/webspaces/{webspace_id}/access", dependencies=[Depends(require_desktop_caller)])
@@ -6559,11 +6785,12 @@ async def node_yjs_webspace_rebuild_state(
 
 
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
-async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
+async def node_yjs_application_switches(webspace_id: str, request: Request = None) -> dict[str, Any]:
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive
     from adaos.services.scenario.application_switch_observation import (
-        observe_application_switches, unavailable_application_switches,
+        observe_application_switches, observe_delegated_application_switches, unavailable_application_switches,
     )
 
     target = _coerce_node_webspace_id(webspace_id)
@@ -6573,35 +6800,96 @@ async def node_yjs_application_switches(webspace_id: str) -> dict[str, Any]:
 
     submitted = time.perf_counter()
     timings: dict[str, float] = {}
+    ingress = current_switch_ingress_timing()
+    if ingress is not None:
+        timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
+        timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
+        timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
+    admitted_manifest = getattr(request.state, "adaos_switch_workspace_manifest", None) if request is not None else None
 
     def read():
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
-        # This first local profile has only owner/guest-shared materialization
-        # evidence. A delegated session must not learn another subject's
-        # execution state until application-level visibility is qualified.
-        if principal.actor != policy.access.owner:
-            return unavailable_application_switches(target, "visibility_profile_unqualified")
-        # Attachment already performs the ordinary current policy check.
-        # Keep the before/after checks, not two copies of each.
-        policy.require_attachment(principal, target)
+        subject, _ = policy.invocation_subject(principal)
+        # The HTTP ingress already authorized the exact manifest. Internal calls
+        # and a differently normalized address still need their own admission.
+        workspace_row = admitted_manifest
+        if workspace_row is None or workspace_row.workspace_id != target:
+            workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
-        result = observe_application_switches(target, timing_sink=timings)
+        if subject == policy.access.owner:
+            result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
+        else:
+            result = observe_delegated_application_switches(
+                target, principal, timing_sink=timings, workspace_row=workspace_row,
+            )
         started = time.perf_counter()
         policy.require_attachment(principal, target)
         timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
-        if principal.actor != policy.access.owner:
+        current_subject, _ = policy.invocation_subject(principal)
+        if current_subject != subject:
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
     result = await run_runtime_interactive(read)
     elapsed = (time.perf_counter() - submitted) * 1000
-    if elapsed >= 250:
+    if ingress is not None:
+        # Includes dependency authentication, attachment and handler work.
+        # Does not include HTTP carrier/server scheduling before ingress.
+        timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
+    if result.get("state") == "changing" or max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
         _log.info(
-            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f phases_ms=%s",
-            target, result.get("state"), len(result.get("entries", ())), elapsed, timings,
+            "application switch observation slow webspace=%s state=%s entries=%d total_ms=%.3f reason=%s condition=%s phases_ms=%s",
+            target, result.get("state"), len(result.get("entries", ())), elapsed,
+            result.get("reason"), result.get("condition"), timings,
         )
+    return result
+
+
+@router.get("/yjs/webspaces/{webspace_id}/application-launchers/{scenario_id}", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_application_launcher_observation(
+    webspace_id: str, scenario_id: str,
+    application_id: str = Query(...), release_digest: str = Query(...),
+) -> dict[str, Any]:
+    """Observe the exact current local Open precondition, without launching."""
+    from adaos.domain.application import ApplicationContractError, ApplicationReleaseExpectation
+    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.scenario.application_switch_observation import observe_application_launcher
+
+    try:
+        expectation = ApplicationReleaseExpectation(application_id, release_digest)
+    except ApplicationContractError as exc:
+        raise HTTPException(status_code=400, detail="invalid_application_release_expectation") from exc
+    scenario = str(scenario_id or "").strip()
+    if not scenario or len(scenario) > 256 or scenario != scenario_id:
+        raise HTTPException(status_code=400, detail="invalid_application_launcher")
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+
+    target = _coerce_node_webspace_id(webspace_id)
+    principal = current_desktop_principal()
+    submitted = time.perf_counter()
+    ingress = current_switch_ingress_timing()
+    timings: dict[str, float] = {}
+    if ingress is not None:
+        timings.update({f"ingress.{phase}": duration for phase, duration in ingress.phases_ms.items()})
+        timings["ingress.total"] = round((ingress.finished - ingress.started) * 1000, 3)
+
+    def read():
+        started = time.perf_counter()
+        timings["interactive_queue"] = round((started - submitted) * 1000, 3)
+        try:
+            return observe_application_launcher(target, scenario, expectation, principal)
+        finally:
+            timings["launcher_observation"] = round((time.perf_counter() - started) * 1000, 3)
+
+    result = await run_runtime_interactive(read)
+    elapsed = (time.perf_counter() - submitted) * 1000
+    if ingress is not None:
+        timings["authenticated_core_total"] = round((time.perf_counter() - ingress.started) * 1000, 3)
+    if result.get("state") == "changing" or max(elapsed, timings.get("authenticated_core_total", 0.0)) >= 250:
+        _log.info("application launcher observation slow webspace=%s state=%s total_ms=%.3f reason=%s phases_ms=%s",
+                  target, result.get("state"), elapsed, result.get("reason"), timings)
     return result
 
 
@@ -6611,7 +6899,6 @@ async def node_yjs_webspace_materialization_state(
     include_runtime: bool = False,
     verify_live: bool = False,
 ) -> dict[str, Any]:
-    conf = load_config()
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     rebuild = describe_webspace_rebuild_state(target_webspace_id)
     materialization = await _describe_yjs_materialization(
@@ -6633,22 +6920,41 @@ async def node_yjs_webspace_materialization_state(
     }
     if include_runtime:
         result["runtime"] = yjs_sync_runtime_snapshot(
-            role=conf.role,
+            role=load_config().role,
             webspace_id=target_webspace_id,
         )
     return result
 
 
-@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_caller)])
+@router.post("/yjs/webspaces/{webspace_id}/invocation-context", dependencies=[Depends(require_desktop_launch_caller)])
 async def node_yjs_webspace_invocation_context(
     webspace_id: str, payload: BrowserInvocationContextRequest, request: Request,
 ) -> Any:
+    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+
     # A per-principal short-lived reference must never be attached to the
     # shared encoded materialization HTTP cache or a Yjs document.
-    result = await issue_browser_invocation_context(
-        request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload,
-    )
-    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    timings: dict[str, float] = {}
+    ingress = current_switch_ingress_timing()
+    if ingress is not None:
+        timings["ingress"] = (ingress.finished - ingress.started) * 1000
+        for phase, duration in ingress.phases_ms.items():
+            timings[phase.replace(".run", "").replace(".", "-")] = duration
+    started = time.perf_counter()
+    try:
+        result = await issue_browser_invocation_context(
+            request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, timings=timings,
+        )
+    except HTTPException as exc:
+        timings["total"] = (time.perf_counter() - started) * 1000
+        exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store",
+                       "Server-Timing": ", ".join(f"{phase};dur={elapsed:.3f}" for phase, elapsed in timings.items())}
+        raise
+    timings["total"] = (time.perf_counter() - started) * 1000
+    return JSONResponse(result, headers={
+        "Cache-Control": "no-store",
+        "Server-Timing": ", ".join(f"{phase};dur={elapsed:.3f}" for phase, elapsed in timings.items()),
+    })
 
 
 @router.post("/yjs/webspaces/{webspace_id}/invocations/observe", dependencies=[Depends(require_desktop_caller)])
@@ -6666,6 +6972,14 @@ async def node_yjs_webspace_invocation_cancel(
     result = await observe_browser_invocation(
         request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload, cancel_unaccepted=True,
     )
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/yjs/webspaces/{webspace_id}/invocations/reconcile", dependencies=[Depends(require_desktop_caller)])
+async def node_yjs_webspace_invocation_reconcile(
+    webspace_id: str, payload: BrowserInvocationObservationRequest, request: Request,
+) -> Any:
+    result = await reconcile_browser_invocation(request, get_ctx(), _coerce_node_webspace_id(webspace_id), payload)
     return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
 
 
@@ -6702,8 +7016,10 @@ async def node_yjs_webspace_materialization_snapshot(
             # every request instead.
             return Response(content=cached_result, media_type="application/json")
     degraded = False
+    source_mode = "workspace"
     try:
         operational_state = await describe_webspace_operational_state(target_webspace_id)
+        source_mode = getattr(operational_state, "source_mode", "workspace")
         expected_effective_scenario = (
             str(getattr(operational_state, "current_scenario", None) or "").strip()
             or str(getattr(operational_state, "effective_home_scenario", None) or "").strip()
@@ -6875,6 +7191,14 @@ async def node_yjs_webspace_materialization_snapshot(
             "failed to attach exact application authority to materialization snapshot",
             exc_info=True,
         )
+    if source_mode == "workspace":
+        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+
+        # Disk, detached fallback and live first-paint snapshots share this
+        # read boundary. Apply the current catalog rule before encoding any.
+        data = _coerce_dict((snapshot or {}).get("data"))
+        if isinstance(data.get("catalog"), Mapping):
+            snapshot = {**snapshot, "data": {**data, "catalog": shared_workspace_launcher_catalog(data["catalog"])}}
     result = {
         "ok": True,
         "accepted": True,
@@ -6924,11 +7248,21 @@ async def node_yjs_webspace_path(
             detail="path must address a child of data, ui, registry, or runtime",
         )
 
+    from adaos.services.yjs_projection_codec import PROJECTIONS_KEY
+
+    shared_catalog = False
+    if segments[:2] in (["data", "catalog"], ["ui", PROJECTIONS_KEY]):
+        from adaos.services.workspaces.index import observe_workspace_manifest
+
+        manifest = await asyncio.to_thread(observe_workspace_manifest, target_webspace_id)
+        shared_catalog = manifest is None or manifest.effective_source_mode == "workspace"
+        if shared_catalog and segments[0] == "ui":
+            raise HTTPException(status_code=400, detail="path must address an effective branch")
     async with async_read_ydoc(
         target_webspace_id,
         prefer_live_room=True,
     ) as ydoc:
-        found, value = _read_ydoc_json_path(ydoc, normalized_path)
+        found, value = _read_ydoc_json_path(ydoc, normalized_path, shared_workspace_catalog=shared_catalog)
 
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     payload_bytes = len(encoded)
@@ -7290,6 +7624,22 @@ async def node_yjs_reload(webspace_id: str, payload: WebspaceYjsActionRequest, r
     return result
 
 
+async def _prewarm_committed_prototype_room(webspace_id: str) -> dict[str, Any] | None:
+    from adaos.services.yjs.gateway_ws import live_webspace_room_ready, prewarm_live_webspace_room
+
+    if live_webspace_room_ready(webspace_id):
+        return None
+    # A committed Prototype may exist only in the detached snapshot. Open
+    # the owner's current transport room so a cold exact Preview can sync.
+    try:
+        return await prewarm_live_webspace_room(webspace_id, timeout_s=10.0)
+    except Exception as exc:
+        _log.warning("Exact Prototype room did not prewarm webspace=%s error_type=%s",
+                     webspace_id, type(exc).__name__)
+        return {"ok": False, "ready": False, "webspace_id": webspace_id,
+                "reason": "prototype_transport_pending"}
+
+
 @router.post(
     "/yjs/webspaces/{webspace_id}/builder-materialize",
     dependencies=[Depends(require_desktop_caller)],
@@ -7331,7 +7681,24 @@ async def node_yjs_builder_materialize(
         meta["cmd_id"] = str(payload.request_id)
         meta["trace_id"] = str(payload.request_id)
     event_payload["_meta"] = meta
+    recovery_id = payload.recover_preview_operation_id
+    if recovery_id and not (payload.exact_preview_operation and payload.preview_stage == "prototype"
+                            and str(payload.revision or "").isdigit()):
+        raise HTTPException(status_code=409, detail="exact_prototype_recovery_required")
+    operation = None
     try:
+        if payload.exact_preview_operation:
+            from adaos.services.builder.workbench import BuilderWorkbenchService
+
+            if not payload.source_webspace_id:
+                raise ValueError("Exact Preview requires its source Webspace")
+            service = BuilderWorkbenchService.from_context()
+            operation = service.begin_exact_preview_materialization(
+                source_webspace_id=payload.source_webspace_id, preview_webspace_id=target_webspace_id,
+                scenario_id=scenario_id, stage=payload.preview_stage, revision=payload.revision,
+                **({"recover_operation_id": recovery_id} if recovery_id else {}),
+            )
+            event_payload["operation_id"] = operation["operation_id"]
         result = await apply_builder_revision_materialization(
             target_webspace_id,
             scenario_id=scenario_id,
@@ -7347,10 +7714,15 @@ async def node_yjs_builder_materialize(
     except ValueError as exc:
         # An unavailable/invalid pinned revision is an admission conflict,
         # not an internal server failure or permission to use another revision.
+        if operation is not None:
+            service.reconciler.fail_exact_request(payload.source_webspace_id,operation["operation_id"],str(exc))
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     response = dict(result) if isinstance(result, Mapping) else {}
     response.setdefault("ok", True)
     response["accepted"] = bool(response.get("ok"))
+    if operation is not None and not response["accepted"]:
+        service.reconciler.fail_exact_request(payload.source_webspace_id,operation["operation_id"],
+                                              str(response.get("error") or "exact Preview rejected"))
     response.setdefault("webspace_id", target_webspace_id)
     response.setdefault("scenario_id", scenario_id)
     response.setdefault("revision", str(payload.revision or "").strip() or None)
@@ -7361,7 +7733,15 @@ async def node_yjs_builder_materialize(
             target_webspace_id,
             timeout_s=60.0,
         )
+    elif (operation is not None and payload.preview_stage == "prototype"
+          and str(payload.revision or "").isdigit() and response.get("accepted")
+          and not response.get("skipped")):
+        room = await _prewarm_committed_prototype_room(target_webspace_id)
+        if room is not None:
+            response["room_prewarm"] = room
     response["delivery"] = "owner_control_api"
+    if operation is not None:
+        response["preview_operation_id"] = operation["operation_id"]
     return response
 
 
@@ -7374,53 +7754,122 @@ async def node_yjs_builder_materialization_observe(
 ) -> dict[str, Any]:
     """Reobserve a completed exact Preview and optionally prewarm its room.
 
-    Never reapply an admitted revision when its original response was lost.
-    Both the current Preview pin and the completed owner rebuild must match.
+    Confirm completion against the current pin and the owner's rebuild receipt.
+    An authoritative room or committed rebuild can invalidate retained evidence.
+    This endpoint does not apply or retry materialization.
     """
-    from adaos.sdk.builder.preview import match_retained_preview_materialization
+    from adaos.sdk.builder.preview import match_preview_snapshot_identity, match_retained_preview_materialization
     from adaos.services.builder.dev_dependencies import observe_dev_prototype_dependencies
     from adaos.services.builder.workbench import BuilderWorkbenchService
 
     target = _coerce_node_webspace_id(webspace_id)
     scenario = str(payload.scenario_id or "").strip()
     revision = str(payload.revision or "").strip()
+    stage = str(payload.preview_stage or "").strip()
     if str(load_config().role or "").strip().lower() != "hub":
         raise HTTPException(status_code=409, detail="hub_role_required")
-    if payload.preview_stage != "automation" or not revision.startswith("task."):
+    exact_prototype = stage == "prototype" and revision.isdigit() and payload.exact_preview_operation
+    if not exact_prototype and (stage != "automation" or not revision.startswith("task.")):
         raise HTTPException(status_code=409, detail="exact_automation_revision_required")
     workbench = BuilderWorkbenchService.from_context()
+    source = str(payload.source_webspace_id or "").strip()
+
+    async def exact_operation() -> dict[str, Any] | None:
+        if not source:
+            raise HTTPException(status_code=409, detail="exact_preview_source_required")
+        try:
+            selection = await asyncio.to_thread(workbench.exact_preview_selection,
+                source_webspace_id=source, preview_webspace_id=target, scenario_id=scenario)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        operation = await asyncio.to_thread(workbench.reconciler.describe, source)
+        if (operation.get("preview_webspace_id") != target
+                or operation.get("selected_project") != selection
+                or operation.get("desired_scenario") != scenario
+                or operation.get("exact_target") != {"stage": stage, "revision": revision}):
+            return None
+        return operation
 
     async def current_pin() -> bool:
-        pin = await asyncio.to_thread(workbench.existing_preview_target, target)
-        source = str(payload.source_webspace_id or "").strip()
-        if source and await asyncio.to_thread(workbench.resolve_source_webspace_id, target) != source:
-            return False
+        if payload.exact_preview_operation:
+            latest = await exact_operation()
+            return bool(operation_id and latest and latest.get("operation_id") == operation_id)
+        pin = await asyncio.to_thread(
+            workbench.existing_preview_target, target, expected_source_webspace_id=source or None,
+        )
         return bool(
             isinstance(pin, Mapping)
-            and pin.get("stage") == "automation"
+            and pin.get("stage") == stage
             and (pin.get("scenario_id") or pin.get("object_id")) == scenario
             and pin.get("revision") == revision
         )
 
+    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
+    operation = await exact_operation() if payload.exact_preview_operation else None
+    operation_id = (operation or {}).get("operation_id")
+    if payload.exact_preview_operation and not operation_id:
+        # A new explicit selection has no correlated delivery yet. This is
+        # not permission to accept an older materialization with other pins.
+        return absent
     if not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
-    absent = {"ok": False, "accepted": False, "status": "not_observed", "webspace_id": target}
     rebuild = describe_webspace_rebuild_state(target)
     receipt = rebuild.get("builder_preview_receipt") or {}
     identity = receipt.get("identity") or {}
-    if rebuild.get("scenario_id") == scenario and (
+    proof = (operation or {}).get("review_evidence") or {}
+    restore_checkpoint = (exact_prototype and rebuild.get("status") == "idle"
+                          and (operation or {}).get("status") == "ready"
+                          and proof.get("operation_id") == operation_id)
+    if (exact_prototype or rebuild.get("scenario_id") == scenario) and (
         rebuild.get("pending") is True or rebuild.get("status") in {"scheduled", "running", "pending", "rebuilding"}
     ):
         return {**absent, "status": "pending"}
-    if (
+    if exact_prototype and (operation or {}).get("status") == "ready":
+        from adaos.services.yjs.gateway_ws import live_webspace_materialization_identity
+
+        active = live_webspace_materialization_identity(target)
+        if active is None and rebuild.get("status") == "ready":
+            # A completed rebuild can replace the selected revision before a
+            # browser has opened this room. Use the committed resolver payload,
+            # never a cached or possibly incomplete disk snapshot.
+            committed = get_webspace_rebuild_materialized_payload(target) or {}
+            if committed.get("scenario_id") == scenario:
+                metadata = _coerce_dict(committed.get("metadata"))
+                active = _coerce_dict(_coerce_dict(metadata.get("materialization")).get("identity"))
+        if active:
+            current = await asyncio.to_thread(
+                workbench.reconciler.observe_exact_prototype_drift, source, operation_id, active,
+            )
+            if (current.get("operation_id") == operation_id and current.get("status") == "drifted"
+                    and (current.get("drift") or {}).get("reason") == "owner_materialization_identity_changed"):
+                return {**absent, "status": "drifted", "reason": "owner_materialization_identity_changed",
+                        "preview_operation_id": operation_id}
+    if not restore_checkpoint and (
         rebuild.get("status") != "ready"
+        or (payload.exact_preview_operation and receipt.get("operation_id") != operation_id)
         or identity.get("scenario_id") != scenario
         or identity.get("revision") != revision
-        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith("automation_"))
+        or (not payload.source_fingerprint and not str(identity.get("source_fingerprint") or "").startswith(stage + "_"))
     ):
         return absent
     observed = await node_yjs_webspace_materialization_snapshot(target, scope="essential")
-    result = match_retained_preview_materialization(observed, target, payload.model_dump())
+    if restore_checkpoint:
+        # A Core restart clears the in-memory rebuild receipt. The durable
+        # operation and a current owner checkpoint must agree before opening
+        # the room, and the same projection must be live before we return it.
+        active = match_preview_snapshot_identity(observed, target, payload.model_dump())
+        fingerprint = "prototype_" + str(proof.get("ui_digest") or "").replace(":", "_")
+        if active is None or active.get("source_fingerprint") != fingerprint:
+            return absent
+        runtime = _coerce_dict(_coerce_dict(observed.get("snapshot")).get("runtime"))
+        checkpoint = _coerce_dict(_coerce_dict(runtime.get("environment")).get("materialization"))
+        if checkpoint.get("complete") is not True or not checkpoint.get("generation") or not checkpoint.get("payload_hash"):
+            return absent
+        result = {"ok": True, "accepted": True, "action": "builder_revision_apply",
+                  "source_of_truth": "retained_builder_preview", "webspace_id": target, "scenario_id": scenario,
+                  "materialization_identity": active}
+    else:
+        result = match_retained_preview_materialization(observed, target, payload.model_dump())
     if result is None:
         return absent
     async def current_dependency_cut() -> bool:
@@ -7438,16 +7887,53 @@ async def node_yjs_builder_materialization_observe(
         from adaos.services.yjs.gateway_ws import prewarm_live_webspace_room
 
         result["room_prewarm"] = await prewarm_live_webspace_room(target, timeout_s=60.0)
+    elif exact_prototype and await current_pin():
+        room = await _prewarm_committed_prototype_room(target)
+        if room is not None:
+            result["room_prewarm"] = room
     latest = describe_webspace_rebuild_state(target)
-    if latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
+    if restore_checkpoint:
+        from adaos.services.yjs.gateway_ws import live_webspace_room_ready
+        from adaos.services.yjs.projection_convergence import observed_room_projection
+
+        if latest.get("status") != "idle" or not await current_pin():
+            raise HTTPException(status_code=409, detail="builder_preview_target_changed")
+        live = observed_room_projection(target, scenario) or {}
+        live_identity = _coerce_dict(live.get("identity"))
+        expected = result["materialization_identity"]
+        # The owner issues the address before a browser attaches. The
+        # browser checks its own live transport against this projection.
+        if (not live_webspace_room_ready(target)
+                or live.get("complete") is not True
+                or live.get("generation") != checkpoint["generation"]
+                or live.get("payload_hash") != checkpoint["payload_hash"]
+                or any(live_identity.get(key) != expected.get(key) for key in (
+                    "schema", "key_hash", "webspace_id", "scenario_id", "revision", "source_fingerprint",
+                    "dependencies_fingerprint", "data_binding", "user_id", "roles", "policy_fingerprint",
+                ))):
+            return {**absent, "status": "pending"}
+    elif latest.get("status") != "ready" or latest.get("request_id") != result["request_id"] or not await current_pin():
         raise HTTPException(status_code=409, detail="builder_preview_target_changed")
-    if payload.prewarm_room and not await current_dependency_cut():
+    if (restore_checkpoint or payload.prewarm_room or result.get("room_prewarm", {}).get("ready")) and not await current_dependency_cut():
         raise HTTPException(status_code=409, detail="builder_preview_dependency_cut_changed")
+    if exact_prototype:
+        # The same owner receipt can restore a lost bus observation. This is
+        # not another apply: both the correlated rebuild and live identity
+        # were independently checked above, including the mounted cut.
+        qualified = await asyncio.to_thread(workbench.reconciler.observe,
+            source_webspace_id=source, preview_webspace_id=target, observed_scenario=scenario,
+            operation_id=operation_id, materialization_identity=result["materialization_identity"],
+            reason="retained_owner_materialization")
+        evidence = qualified.get("review_evidence") or {}
+        if (qualified.get("status") != "ready" or qualified.get("operation_id") != operation_id
+                or evidence.get("revision") != revision or evidence.get("stage") != stage):
+            return absent
     return {
         **result,
         "status": "observed",
         "retained_owner_materialization": True,
         "delivery": "owner_control_api",
+        **({"preview_operation_id": operation_id} if operation_id else {}),
     }
 
 
@@ -7541,14 +8027,38 @@ async def node_yjs_set_desktop_icon_media(webspace_id: str, payload: WebspaceIco
             "items": WebDesktopService().get_icon_media(target)}
 
 
-@router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)])
-async def node_yjs_catalog_state(webspace_id: str, kind: str) -> dict[str, Any]:
-    conf = load_config()
+@router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)], response_model=None)
+async def node_yjs_catalog_state(webspace_id: str, kind: str, view: str = "",
+                                 application_id: str | None = None) -> dict[str, Any] | Response:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     normalized_kind = "widgets" if str(kind or "").strip().lower() == "widgets" else "apps"
+    if view == "application_launchers" and normalized_kind == "apps":
+        from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_launchers
+
+        if application_id is not None and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", application_id):
+            raise HTTPException(status_code=422, detail="invalid_application_id")
+        scope = {"application_id": application_id} if application_id is not None else {}
+        principal = current_desktop_principal()
+        try:
+            items = await asyncio.to_thread(desktop_application_launchers, target_webspace_id, principal, **scope)
+        except DesktopPinChoicesUnavailable as exc:
+            raise HTTPException(status_code=409, detail={"error": "desktop_launchers_unavailable",
+                                                        "reason_code": exc.reason_code,
+                                                        "retryable": True}) from exc
+        return JSONResponse(
+            {"ok": True, "webspace_id": target_webspace_id, "kind": normalized_kind, "items": items, **scope},
+            headers={"Cache-Control": "no-store"},
+        )
+    conf = load_config()
     rebuild = describe_webspace_rebuild_state(target_webspace_id)
     materialization = await _describe_yjs_materialization(target_webspace_id, rebuild_state=rebuild)
     items = await _materialize_catalog_items(target_webspace_id, normalized_kind)
+    if normalized_kind == "apps":
+        from adaos.services.applications.presentation import is_local_release_launcher
+
+        # A retained payload from a prior Core can still contain the original
+        # shared catalog. This compatibility read has no Application grant cut.
+        items = [item for item in items if not is_local_release_launcher(item)]
     return {
         "ok": True,
         "accepted": True,
@@ -7595,10 +8105,15 @@ async def node_yjs_set_pinned_widgets(
 
 @router.get("/yjs/webspaces/{webspace_id}/desktop/pinned-applications", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_pin_choices(webspace_id: str) -> dict[str, Any]:
-    from adaos.services.desktop_applications import desktop_application_choices
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_choices
     from adaos.services.desktop_access import DesktopAccessService
     principal = current_desktop_principal()
-    items = await asyncio.to_thread(desktop_application_choices, webspace_id, principal)
+    try:
+        items = await asyncio.to_thread(desktop_application_choices, webspace_id, principal)
+    except DesktopPinChoicesUnavailable as exc:
+        raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "reason_code": exc.reason_code,
+                                                     "retryable": True}) from exc
     can_edit = await asyncio.to_thread(DesktopAccessService().allowed, principal, webspace_id,
                                       capability='desktop.applications.pin')
     return {'ok': True, 'items': items, 'can_edit': can_edit}
@@ -7618,20 +8133,27 @@ async def node_yjs_set_pinned_applications(
             "webspace_id": target_webspace_id,
             "error": "hub_role_required",
         }
-    if payload.application_ids is not None:
-        from adaos.services.desktop_applications import set_desktop_application_pins
-        choices = await asyncio.to_thread(set_desktop_application_pins, target_webspace_id,
-                                           payload.application_ids, current_desktop_principal())
-        return {'ok': True, 'accepted': True, 'webspace_id': target_webspace_id, 'items': choices}
-    svc = WebDesktopService()
-    svc.set_pinned_applications_with_live_room(
-        [
-            str(item or "").strip()
-            for item in payload.pinnedApplications
-            if str(item or "").strip()
-        ],
-        target_webspace_id,
-    )
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, set_desktop_application_pins
+    try:
+        if payload.application_ids is not None:
+            choices = await asyncio.to_thread(set_desktop_application_pins, target_webspace_id,
+                                               payload.application_ids, current_desktop_principal())
+            return {'ok': True, 'accepted': True, 'webspace_id': target_webspace_id, 'items': choices}
+        svc = WebDesktopService()
+        svc.set_pinned_applications_with_live_room(
+            [
+                str(item or "").strip()
+                for item in payload.pinnedApplications
+                if str(item or "").strip()
+            ],
+            target_webspace_id,
+        )
+    except DesktopPinChoicesUnavailable as exc:
+        # The typed error is emitted only by the choice/access observation
+        # before the pin write. Never use it for an uncertain publication.
+        raise HTTPException(status_code=409, detail={"error": "desktop_pin_choices_unavailable",
+                                                     "reason_code": exc.reason_code,
+                                                     "retryable": True, "accepted": False}) from exc
     desktop = await svc.get_snapshot_async(target_webspace_id)
     return {
         "ok": True,
@@ -7756,6 +8278,7 @@ async def node_yjs_switch_scenario(
         target_webspace_id, scenario_id, request_id or "-", requested_wait_for_rebuild,
     )
     try:
+        principal = current_verified_desktop_principal()
         result = await switch_webspace_scenario(
             target_webspace_id,
             scenario_id,
@@ -7764,9 +8287,12 @@ async def node_yjs_switch_scenario(
             request_id=request_id,
             request_source=request_source,
             request_client=request_client,
+            **({"desktop_principal": principal} if principal is not None else {}),
             **({"expected_application_id": payload.expected_application_id,
                 "expected_release_digest": payload.expected_release_digest}
                if payload.expected_application_id is not None or payload.expected_release_digest is not None else {}),
+            **({"expected_runtime_authority_digest": payload.expected_runtime_authority_digest}
+               if payload.expected_runtime_authority_digest is not None else {}),
         )
     except NavigationSuperseded as exc:
         _log.info(
@@ -7829,11 +8355,13 @@ async def node_yjs_go_home(
     effective_wait_for_rebuild = False
     request_id = str((payload.navigation_id or payload.request_id or "") if payload else "").strip() or None
     try:
+        principal = current_verified_desktop_principal()
         result = await go_home_webspace(
             target_webspace_id,
             wait_for_rebuild=effective_wait_for_rebuild,
             request_id=request_id,
             request_source="api.node.yjs.go_home",
+            **({"desktop_principal": principal} if principal is not None else {}),
         )
     except NavigationSuperseded as exc:
         return {"ok": False, "accepted": False, "webspace_id": target_webspace_id,

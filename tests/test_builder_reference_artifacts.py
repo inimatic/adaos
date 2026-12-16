@@ -37,3 +37,43 @@ def test_reference_bounds_and_corruption_fail_before_context_submission(tmp_path
     path.write_text('corrupt',encoding='utf-8')
     with pytest.raises(ContextConflict,match='digest mismatch'):
         service.resolve(project_ref='scenario:retouch',receipts=[refs[0]])
+
+
+def test_named_design_variants_are_retained_independently(tmp_path):
+    service = BuilderReferenceArtifacts(state_dir=tmp_path)
+    html = ('<section data-variant="Очередь решений"></section>'
+            '<section data-variant="План &amp; решения"></section>'
+            '<script>const text = \'<section data-variant="Script"></section>\'</script>')
+    args = {'project_ref': 'scenario:review', 'name': 'mockup.html', 'media_type': 'text/html', 'text': html}
+    inbox = service.add(**args, selected_variant='Очередь решений')
+    plan = service.add(**args, selected_variant='План & решения')
+    assert inbox['digest'] != plan['digest']
+    assert inbox['content_sha256'] == plan['content_sha256']
+    assert service.resolve(project_ref='scenario:review', receipts=[inbox])[0]['selected_variant'] == 'Очередь решений'
+    with pytest.raises(ValueError, match='content identity mismatch'):
+        service.resolve(project_ref='scenario:review', receipts=[{**inbox, 'selected_variant': 'План & решения'}])
+    with pytest.raises(ValueError, match='one declaration'):
+        service.add(**args, selected_variant='Script')
+    with pytest.raises(ValueError, match='one declaration'):
+        service.add(**{**args, 'text': html + html}, selected_variant='Очередь решений')
+def test_compact_design_observation_is_bound_to_the_selected_source(tmp_path):
+    from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
+
+    references = BuilderReferenceArtifacts(state_dir=tmp_path)
+    project = 'scenario:product'
+    source = references.add(project_ref=project, name='review.html', media_type='text/html',
+                            text='<section data-variant="Queue">Evidence</section>', selected_variant='Queue')
+    compact = references.add(project_ref=project, name='review.json', media_type='application/json',
+                             text='{"layout":"Split review"}', source_reference=source)
+    resolved, = references.resolve(project_ref=project, receipts=[compact])
+    assert compact['selected_variant'] == 'Queue'
+    assert resolved['source_reference']['ref'] == source['ref']
+    assert resolved['text'] == '{"layout":"Split review"}'
+    with pytest.raises(ValueError, match='another project'):
+        references.add(project_ref='scenario:other', name='review.json', media_type='application/json',
+                       text='{}', source_reference=source)
+    with pytest.raises(ValueError, match='JSON object'):
+        references.add(project_ref=project, name='review.json', media_type='application/json',
+                       text='[]', source_reference=source)
+    with pytest.raises(ValueError, match='content identity'):
+        references.resolve(project_ref=project, receipts=[{**compact, 'source_reference': {}}])

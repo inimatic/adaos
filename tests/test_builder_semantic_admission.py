@@ -131,6 +131,72 @@ def test_prepared_request_cannot_escape_admission_by_changing_payload(graph_proj
         graph_project[0].apply(request)
 
 
+def test_frozen_options_supply_exact_review_fact_values_without_a_new_source_read(graph_project, monkeypatch):
+    service, packet = begin(graph_project, write_properties={'view:work-list': ['title.en']}, max_ops=2)
+    project, admission = packet['project_ref'], packet['admission_id']
+    title = next(row for row in graph_project[3]['views'] if row['id'] == 'work-list')['title']['en']
+    rename = lambda text: {'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'en', 'text': text}
+    proposals = [{
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': 'Model prose must not be used as evidence',
+        'ops': [rename('A transient title'), rename('The reviewed title')],
+    }, {
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': 'Another description',
+        'ops': [rename('A separate proposal')],
+    }]
+    option_set = service.prepare_options(project_ref=project, admission_id=admission, proposals=proposals)
+    with monkeypatch.context() as guarded:
+        guarded.setattr(SemanticAdmissionService, '_base', lambda *args: pytest.fail('must not inspect mutable source'))
+        review = service.read_option_review(project_ref=project, admission_id=admission, option_set_id=option_set['option_set_id'])
+    assert review['source'] == {'semantic_digest': packet['base_hash'], 'revision': packet['source_revision']}
+    first = option_set['options'][0]
+    assert review['alternatives'][0] == {'choice_id': first['option_id'], 'candidate_digest': first['semantic_digest'],
+        'effect_digest': first['operation_digest'], 'facts': [{
+            'kind': 'localized_text', 'subject_ref': 'view:work-list', 'property': 'title.en',
+            'before': title, 'after': 'The reviewed title', 'language': 'en',
+        }]}
+    assert graph_project[1].current_prototype_revision('scenario', 'semantic_labels') == '001'
+    assert 'Transient' not in json.dumps(review) and 'Model prose' not in json.dumps(review)
+
+    _root, path = service._location(project, admission)
+    stored = json.loads(path.read_text(encoding='utf-8'))
+    stored['option_set']['requests'][first['option_id']]['ops'][-1]['text'] = 'Tampered effect'
+    path.write_text(json.dumps(stored), encoding='utf-8')
+    with pytest.raises(BuilderWorkflowError, match='retained semantic option'):
+        service.read_option_review(project_ref=project, admission_id=admission, option_set_id=option_set['option_set_id'])
+
+
+def test_review_facts_join_the_exact_admitted_ui_choice_without_changing_transport_or_authority(graph_project, monkeypatch):
+    from adaos.services.conversation_interactions import negotiate_presentation, standard_capability_profile
+    from adaos.services.builder.semantic_options import present_options
+    from adaos.services.pending_action_projection import PendingActionProjectionError, project_pending_action_from_store
+
+    service, packet = begin(graph_project, write_properties={'view:work-list': ['title.ru']})
+    monkeypatch.setattr(SemanticAdmissionService, 'from_context', classmethod(lambda cls: service))
+    proposals = [{
+        'schema': PROPOSAL_SCHEMA, 'status': 'proposed', 'message': 'Uninformative summary',
+        'ops': [{'kind': 'label.set', 'ref': 'view:work-list', 'locale': 'ru', 'text': title}],
+    } for title in ('Первое значение', 'Второе значение')]
+    prepared = present_options(service, project_ref=packet['project_ref'], admission_id=packet['admission_id'],
+        proposals=proposals, conversation_id='review.effect.scope', principal_scope=['user:author', 'transport:telegram:author'])
+    interaction = prepared['interaction']
+    negotiate_presentation(interaction, standard_capability_profile('web'))
+    identity = interaction['interaction_id']
+
+    # Read transport first: it must neither receive the evidence nor prime a
+    # cache entry that would hide the facts from the granted local interface.
+    transport = project_pending_action_from_store(identity, principal={'kind': 'transport', 'id': 'telegram:author'})
+    user = project_pending_action_from_store(identity, principal={'kind': 'user', 'id': 'author'})
+    assert 'review_evidence' not in transport
+    assert transport['choices'] == user['choices'] and transport['plan_digest'] == user['plan_digest']
+    review = user['review_evidence']
+    assert [row['choice_id'] for row in review['alternatives']] == [row['option_id'] for row in prepared['option_set']['options']]
+    assert [row['facts'][0]['after'] for row in review['alternatives']] == ['Первое значение', 'Второе значение']
+    assert 'action_token' not in json.dumps(review) and 'Uninformative' not in json.dumps(review)
+    assert 'review_evidence' not in project_pending_action_from_store(identity, principal={'kind': 'transport', 'id': 'telegram:author'})
+    with pytest.raises(PendingActionProjectionError, match='not authorized'):
+        project_pending_action_from_store(identity, principal={'kind': 'user', 'id': 'someone-else'})
+
+
 @pytest.mark.parametrize("route", ["web", "telegram_button", "telegram_label", "telegram_ordinal", "restart"])
 def test_frozen_options_apply_the_same_candidate_through_canonical_channel_actions(graph_project, route, monkeypatch):
     import time

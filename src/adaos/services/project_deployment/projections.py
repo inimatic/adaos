@@ -15,16 +15,13 @@ def build_project_deployment_projection(
     """Build a bounded desired/observed operator projection, never raw package data."""
 
     deployments, next_cursor = store.list_deployments(cursor=cursor, limit=limit)
+    deployment_ids = tuple(desired.deployment_id for desired in deployments)
+    activation_pages = store.observe_activation_pages(deployment_ids, limit_per_deployment=100)
+    operation_pages = store.observe_operation_pages(deployment_ids, limit_per_deployment=100)
     items: list[dict[str, Any]] = []
     for desired in deployments:
-        activations, activation_cursor = store.list_activations(
-            deployment_id=desired.deployment_id,
-            limit=100,
-        )
-        operations, operation_cursor = store.list_operations(
-            deployment_id=desired.deployment_id,
-            limit=100,
-        )
+        activations = activation_pages.records[desired.deployment_id]
+        operations, operation_cursor = operation_pages[desired.deployment_id]
         activation_states = Counter(item.status for item in activations)
         operation_states = Counter(item.state for item in operations)
         latest_operation = max(
@@ -46,7 +43,7 @@ def build_project_deployment_projection(
                 "observed": {
                     "activation_total": len(activations),
                     "activation_states": dict(sorted(activation_states.items())),
-                    "activation_partial": activation_cursor is not None,
+                    "activation_partial": desired.deployment_id in activation_pages.partial,
                     "operation_total": len(operations),
                     "operation_states": dict(sorted(operation_states.items())),
                     "operation_partial": operation_cursor is not None,

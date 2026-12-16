@@ -1,0 +1,655 @@
+{
+  "schema": "adaos.ui.component_contract.v1",
+  "contract_id": "ui.workspace_observation",
+  "version": "1.10.0",
+  "owner": "adaos.core.ui",
+  "projection_version": "1",
+  "semantic_schema": "adaos.webui.semantic.v2",
+  "applicability": {
+    "stage": "prototype",
+    "mode": "local_reversible",
+    "environment": "web"
+  },
+  "state_ownership": {
+    "observation": "labelled bounded fixture; never real owner data",
+    "inspection": "independent scoped stable cursor; no approval or activation",
+    "mode": "page presentation only",
+    "real_owner_binding": "not admitted by this family version",
+    "activity": "Purpose, focus, supporting evidence and decision presentation only. Fixture journey observations and inspected cursor are independent; no owner transition.",
+    "copy": "Interface message templates and named data parameters are presentation-only. Parameters reference existing fixture surface fields; they cannot create a read, command or Automation obligation.",
+    "geometry": "Stable declared secondary region and exact Preview references only. User preferences are authenticated presentation state, never business data or owner commands; temporary compact clamps do not persist.",
+    "information": "Typed read-only fields and summary rows are display observations only. Unknown values remain unknown; no selection, edit, owner command or new Automation obligation is implied.",
+    "deferred_content": "An explicitly unavailable fixture journey moment may retain its essential navigation observation alone. No made-up focal content, data owner or effect is required; eligible moments still own a result.",
+    "advice": "Explicit supplemental moment advice is distinct from essential purpose, description, decision and exact owner status. It is localized display-only copy; compact disclosure is temporary renderer state, never a business fact or command.",
+    "structural_group": "A stack, row or grid may have an explicit null title: only its arrangement is authored. Named sections and disclosures still require a nonempty localized title. A titleless group adds no copy or data dependency; its exact members remain reachable."
+  },
+  "field_types": {
+    "short_text": "shortText",
+    "number": "number",
+    "boolean": "boolean"
+  },
+  "input_shapes": {
+    "ContractWorkspaceDetailField": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "unobservedText": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "shape_refs": {
+    "item.details": {
+      "fields": "ContractWorkspaceDetailField"
+    }
+  },
+  "realizations": {
+    "ui.list": {
+      "owner": "ui.collection_editor",
+      "implementation": "ListWidgetComponent",
+      "effects": [
+        "page.selection"
+      ],
+      "authority": "declared local selection only"
+    },
+    "ui.actions": {
+      "owner": "ui.collection_editor",
+      "implementation": "CommandBarWidgetComponent",
+      "effects": [
+        "page.selection"
+      ],
+      "authority": "declared local mode only"
+    },
+    "client.workspace_layout": {
+      "owner": "adaos.client.renderer",
+      "implementation": "WorkspaceLayoutComponent",
+      "effects": [
+        "presentation.peer"
+      ],
+      "authority": "no owner action"
+    },
+    "client.local_state": {
+      "owner": "adaos.client.action_runtime",
+      "implementation": "PageActionService.updateState",
+      "effects": [
+        "page.selection"
+      ],
+      "authority": "active page scope"
+    },
+    "ui.list.summary": {
+      "owner": "ui.collection_editor",
+      "implementation": "ListWidgetComponent",
+      "effects": [
+        "presentation.observation"
+      ],
+      "authority": "The existing ui.list summary variant; no selection or actions. This is a semantic role, not a new ABI widget type."
+    }
+  },
+  "components": [
+    {
+      "id": "ui.chat",
+      "role": "conversation",
+      "implementation": "ChatWidgetComponent",
+      "module": "../renderer/widgets/chat.widget.component",
+      "properties": {
+        "conversation": "object",
+        "multiline": "boolean",
+        "fillHeight": "boolean",
+        "draftOnly": "boolean"
+      },
+      "events": [
+        "send"
+      ],
+      "effects": [
+        "scoped.draft"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "common",
+      "registration": "verified_existing"
+    },
+    {
+      "id": "feedback.taskProgress",
+      "role": "operation_observation",
+      "implementation": "TaskProgressWidgetComponent",
+      "module": "../renderer/widgets/task-progress.widget.component",
+      "properties": {
+        "collection": "boolean",
+        "taskKey": "string",
+        "loadingText": "string"
+      },
+      "events": [
+        "cancel"
+      ],
+      "effects": [
+        "presentation.observation"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "common",
+      "registration": "verified_existing"
+    },
+    {
+      "id": "visual.metricTile",
+      "role": "summary",
+      "implementation": "MetricTileWidgetComponent",
+      "module": "../renderer/widgets/metric-tile.widget.component",
+      "properties": {},
+      "events": [
+        "click"
+      ],
+      "effects": [
+        "presentation.observation"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "common",
+      "registration": "verified_existing"
+    },
+    {
+      "id": "static.markdown",
+      "role": "summary",
+      "implementation": "MarkdownWidgetComponent",
+      "module": "../renderer/widgets/markdown.widget.component",
+      "properties": {},
+      "events": [],
+      "effects": [
+        "presentation.observation"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "common",
+      "registration": "verified_existing"
+    },
+    {
+      "id": "item.details",
+      "role": "inspection",
+      "implementation": "DetailsWidgetComponent",
+      "module": "../renderer/widgets/details.widget.component",
+      "properties": {
+        "selectedStateKey": "string",
+        "selectionMatch": "string",
+        "itemIdKey": "string",
+        "fields": "array",
+        "fieldStack": "boolean",
+        "readStatePresentation": "string"
+      },
+      "events": [
+        "click"
+      ],
+      "effects": [
+        "presentation.inspection"
+      ],
+      "required_inputs": [],
+      "dependencies": [
+        "ui.list",
+        "layout.group"
+      ],
+      "loading": "common",
+      "registration": "verified_existing"
+    },
+    {
+      "id": "layout.group",
+      "role": "composition",
+      "implementation": "GroupWidgetComponent",
+      "module": "../renderer/widgets/group.widget.component",
+      "properties": {
+        "layout": "string",
+        "gap": "string",
+        "columns": "number",
+        "expanded": "boolean",
+        "expandedStateKey": "string",
+        "surface": "string",
+        "headingSize": "string",
+        "description": "string",
+        "description_i18n": "object",
+        "headingLevel": "number",
+        "advice": "string",
+        "advice_i18n": "object"
+      },
+      "events": [],
+      "effects": [
+        "presentation.composition"
+      ],
+      "required_inputs": [],
+      "dependencies": [
+        "ui.actions",
+        "ui.list"
+      ],
+      "loading": "on_demand",
+      "registration": "verified_existing",
+      "context_mapping_refs": [
+        "workspace.mode",
+        "workspace.compact_peers",
+        "workspace.activity_focus",
+        "workspace.activity_journey",
+        "workspace.activity_geometry"
+      ]
+    },
+    {
+      "id": "visual.workspacePreview",
+      "role": "inspection",
+      "implementation": "WorkspacePreviewWidgetComponent",
+      "module": "../renderer/widgets/workspace-preview.widget.component",
+      "properties": {
+        "minHeight": "number",
+        "viewportSize": "object"
+      },
+      "events": [],
+      "effects": [
+        "presentation.inspection"
+      ],
+      "required_inputs": [],
+      "dependencies": [],
+      "loading": "on_demand",
+      "registration": "verified_existing"
+    }
+  ],
+  "surface_mappings": {
+    "ui.chat": {
+      "definition": "workspaceConversationSurface",
+      "fixture_shape": "workspaceConversationFixture",
+      "proof_shape": "workspaceConversationProof",
+      "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.conversation"
+    },
+    "feedback.taskProgress": {
+      "definition": "workspaceOperationSurface",
+      "fixture_shape": "workspaceOperationFixture",
+      "proof_shape": "workspaceOperationProof",
+      "binding_contract": "adaos.ui.task_progress.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.operation"
+    },
+    "ui.list": {
+      "definition": "workspaceInspectionSurface",
+      "fixture_shape": "workspaceInspectionFixture",
+      "proof_shape": "workspaceInspectionProof",
+      "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.inspection"
+    },
+    "static.markdown": {
+      "definition": "workspaceSummarySurface",
+      "fixture_shape": "workspaceSummaryFixture",
+      "proof_shape": "workspaceSummaryProof",
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.summary"
+    },
+    "visual.metricTile": {
+      "definition": "workspaceMetricSurface",
+      "fixture_shape": "workspaceMetricFixture",
+      "proof_shape": "workspaceMetricProof",
+      "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.metric"
+    },
+    "visual.workspacePreview": {
+      "definition": "workspacePreviewSurface",
+      "fixture_shape": "workspacePreviewFixture",
+      "proof_shape": "workspacePreviewProof",
+      "binding_contract": "adaos.ui.workspace_preview.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.preview"
+    },
+    "item.details": {
+      "definition": "workspaceFieldStackSurface",
+      "fixture_shape": "workspaceFieldStackFixture",
+      "proof_shape": "workspaceFieldStackProof",
+      "binding_contract": "adaos.ui.workspace_field_stack_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.field_stack"
+    },
+    "ui.list.summary": {
+      "definition": "workspaceReadOnlySummarySurface",
+      "fixture_shape": "workspaceReadOnlySummaryFixture",
+      "proof_shape": "workspaceReadOnlySummaryProof",
+      "binding_contract": "adaos.ui.workspace_readonly_summary_fixture.v1",
+      "binding_modes": [
+        "fixture"
+      ],
+      "mapping_id": "workspace.read_only_summary"
+    }
+  },
+  "mappings": [
+    {
+      "id": "workspace.conversation",
+      "relation": "projection",
+      "source_roles": [
+        "conversation"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "ui.chat"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "conversation.draft_scoped"
+      ]
+    },
+    {
+      "id": "workspace.operation",
+      "relation": "projection",
+      "source_roles": [
+        "operation_observation"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "feedback.taskProgress"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent"
+      ]
+    },
+    {
+      "id": "workspace.inspection",
+      "relation": "projection",
+      "source_roles": [
+        "inspection"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "ui.list",
+        "item.details",
+        "layout.group",
+        "client.local_state"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "selection.stable_id",
+        "selection.current_independent",
+        "inspection.exact_subject"
+      ]
+    },
+    {
+      "id": "workspace.summary",
+      "relation": "projection",
+      "source_roles": [
+        "summary"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "static.markdown"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent"
+      ]
+    },
+    {
+      "id": "workspace.metric",
+      "relation": "projection",
+      "source_roles": [
+        "summary"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "visual.metricTile"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent"
+      ]
+    },
+    {
+      "id": "workspace.group",
+      "relation": "projection",
+      "source_roles": [
+        "composition"
+      ],
+      "condition": "layout.workspace.groups",
+      "required": [
+        "layout.group"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "composition.source_preserved",
+        "composition.reachability"
+      ]
+    },
+    {
+      "id": "workspace.mode",
+      "relation": "projection",
+      "source_roles": [
+        "composition"
+      ],
+      "condition": "layout.workspace.mode_switcher",
+      "required": [
+        "ui.actions",
+        "client.local_state"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "composition.reachability",
+        "composition.local_only"
+      ]
+    },
+    {
+      "id": "workspace.compact_peers",
+      "relation": "projection",
+      "source_roles": [
+        "composition"
+      ],
+      "condition": "layout.workspace.compact_peers",
+      "required": [
+        "client.workspace_layout"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "composition.reachability",
+        "composition.local_only"
+      ]
+    },
+    {
+      "id": "workspace.preview",
+      "relation": "projection",
+      "source_roles": [
+        "inspection"
+      ],
+      "condition": "binding_mode.fixture",
+      "required": [
+        "visual.workspacePreview"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "preview.fixture_unavailable"
+      ]
+    },
+    {
+      "id": "workspace.activity_focus",
+      "relation": "projection",
+      "source_roles": [
+        "activity_experience",
+        "activity_moment"
+      ],
+      "condition": "layout.activity.kind=focus: one purpose, focal result, supporting evidence, contextual decision, persistent companion; parallel owners remain independent, no journey inferred.",
+      "required": [
+        "layout.group",
+        "client.workspace_layout"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "activity.purpose_focus",
+        "activity.owner_independent",
+        "composition.source_preserved",
+        "composition.reachability",
+        "activity.contextual_field_value_exact",
+        "activity.advice_reachable"
+      ]
+    },
+    {
+      "id": "workspace.activity_journey",
+      "relation": "projection",
+      "source_roles": [
+        "activity_experience",
+        "activity_moment"
+      ],
+      "condition": "layout.activity.kind=journey: independently observed current, eligible, completion and local inspection. Only the current moment exposes its existing decision. No stage advancement from clicking a step.",
+      "required": [
+        "layout.group",
+        "ui.list",
+        "client.workspace_layout",
+        "client.local_state"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "activity.purpose_focus",
+        "activity.owner_independent",
+        "activity.decision_current",
+        "activity.fixture_disclosed",
+        "composition.source_preserved",
+        "composition.reachability",
+        "activity.unavailable_navigation_only",
+        "activity.contextual_field_value_exact",
+        "activity.advice_reachable"
+      ]
+    },
+    {
+      "id": "workspace.activity_geometry",
+      "relation": "projection",
+      "source_roles": [
+        "activity_experience"
+      ],
+      "condition": "layout.activity.geometry: bounded adjustable secondary region and exact Preview surface references; no action or owner observation changes.",
+      "required": [
+        "client.workspace_layout"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "geometry.preference_only",
+        "composition.source_preserved",
+        "composition.reachability",
+        "surface.owner_effects_absent"
+      ]
+    },
+    {
+      "id": "workspace.field_stack",
+      "relation": "projection",
+      "source_roles": [
+        "labelled_values"
+      ],
+      "condition": "binding_mode.fixture: typed displayed values only; never selection, edit or owner action",
+      "required": [
+        "item.details"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "information.read_only_no_selection"
+      ]
+    },
+    {
+      "id": "workspace.read_only_summary",
+      "relation": "projection",
+      "source_roles": [
+        "read_only_summary"
+      ],
+      "condition": "binding_mode.fixture: typed displayed values only; never selection, edit or owner action",
+      "required": [
+        "layout.group",
+        "ui.list"
+      ],
+      "alternatives": [],
+      "obligations": [
+        "surface.fixture_disclosed",
+        "surface.typed_observation",
+        "surface.owner_effects_absent",
+        "information.read_only_no_selection"
+      ]
+    }
+  ],
+  "constraints": {
+    "i18n": [
+      "en",
+      "ru",
+      "Typed activity messages keep the same unique parameter names in every locale. The exact existing scalar or localized field is resolved independently of the message wording.",
+      "A fixture parameter remains a fixture; a caption is not a new functional requirement.",
+      "A message may use one existing fieldStack value by stable identity; explicit null is unobserved, a missing field or wrong surface refuses. The message creates no new data port."
+    ],
+    "responsive": [
+      "wide",
+      "compact"
+    ],
+    "external_effects": "unsupported",
+    "mutation_authority": "active_preview",
+    "confirmation": "declared_or_legacy_safety_default",
+    "risk": "local_reversible"
+  },
+  "fixtures": [
+    "testing/fixtures/composable-workspaces/builder.webui.json",
+    "testing/fixtures/composable-workspaces/pm.webui.json",
+    "tests/test_semantic_workspace.py"
+  ],
+  "obligations": [
+    "surface.fixture_disclosed",
+    "surface.typed_observation",
+    "surface.owner_effects_absent",
+    "conversation.draft_scoped",
+    "selection.stable_id",
+    "selection.current_independent",
+    "inspection.exact_subject",
+    "composition.source_preserved",
+    "composition.reachability",
+    "composition.local_only",
+    "preview.fixture_unavailable",
+    "activity.purpose_focus",
+    "activity.owner_independent",
+    "activity.decision_current",
+    "activity.fixture_disclosed",
+    "geometry.preference_only",
+    "information.read_only_no_selection",
+    "activity.unavailable_navigation_only",
+    "activity.contextual_field_value_exact",
+    "activity.advice_reachable"
+  ],
+  "discovery_policy": {
+    "inline": "Start with the human objective and meaningful activity; select focus or a genuinely guided journey. Reuse exact functional surfaces and expose only admitted typed bindings; do not invent owner truth or effects. For a reviewed typed message preserve translations, named data parameter refs and exact fields. Do not invent a service to satisfy display copy. If adjustable work space is actually requested, preserve the admitted activity.geometry references; region limits must be explicit and ordered, and a Preview remains unavailable without an owner observation. The shared renderer owns all gesture, preference and feedback realization. Use labelled read-only fields or numbered summary rows when the person only needs to understand the result; reserve inspection for an actual separate local selection. These semantic roles lower to existing ordinary components without synthetic controls. Navigation-only future moments retain exact labels/status/eligibility without inventing hidden result surfaces; an eligible moment always needs focal work.",
+    "known_locator": "Read the exact capability descriptor with the selected family source digest.",
+    "unknown_identity": "Report an unadmitted realization instead of inventing a renderer or owner port.",
+    "unavailable": "No real owner effects are available from this fixture-only family."
+  }
+}

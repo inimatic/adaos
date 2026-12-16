@@ -306,6 +306,149 @@ def test_relocated_worktree_stays_in_inventory_and_cleanup_protects_it(project, 
     assert checkout.exists()
 
 
+def registered_scratch_root(project, tmp_path, *, register=True, volume_id=None):
+    physical = tmp_path / "registered-scratch"
+    physical.mkdir()
+    logical = project / ".tmp"
+    directory_link(physical, logical)
+    if register:
+        hygiene._atomic_write_json(project / ".adaos/state/maintenance/storage-settings.json", {
+            "schema": "adaos.node.storage_settings.v1",
+            "roles": {"repository_temp": {
+                "active_path": str(physical.resolve()),
+                "compatibility_path": str(logical),
+                "active_volume_id": volume_id or str(physical.stat().st_dev),
+            }},
+        })
+    return logical, physical.resolve()
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_external_archive_link_does_not_block_workspace_cleanup(project, tmp_path, kind):
+    _, scratch = registered_scratch_root(project, tmp_path)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    evidence = archive / "keep.txt"
+    evidence.write_text("retained", encoding="utf-8")
+    alias = scratch / "archived"
+    target = archive if kind == "directory" else evidence
+    if kind == "directory":
+        directory_link(target, alias)
+    else:
+        try:
+            alias.symlink_to(target)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows file symlink privilege is unavailable")
+            raise
+
+    completed = scratch / "completed"
+    complete(completed)
+    preview = storage.maintain_workspace_storage(project)
+    assert preview["ok"]
+    assert preview["scratch_skipped"]["linked_scratch_requires_owner"] == 1
+    assert [item["path"] for item in preview["scratch_candidates"]] == [str(completed)]
+
+    result = storage.maintain_workspace_storage(project, apply=True)
+    assert result["ok"] and result["cleanup_job"]["status"] == "complete"
+    assert not completed.exists()
+    assert alias.resolve(strict=True) == target.resolve()
+    assert evidence.read_text(encoding="utf-8") == "retained"
+
+
+@pytest.mark.parametrize("registration", ["logical", "physical"])
+def test_registered_scratch_root_clean_worktree_removes_via_git(project, tmp_path, registration):
+    logical, physical = registered_scratch_root(project, tmp_path)
+    task = physical / "task"
+    task.mkdir()
+    checkout = (logical if registration == "logical" else physical) / "task/release"
+    git(project, "worktree", "add", "--detach", str(checkout), "HEAD")
+    complete(task)
+
+    plan = storage.plan_workspace_worktrees(project)
+    assert plan["eligible_count"] == 1
+    result = storage.maintain_workspace_storage(project, apply=True)
+    assert result["worktree_results"][0]["status"] == "removed"
+    assert not checkout.exists()
+    assert not task.exists()
+    assert logical.resolve() == physical
+    assert (project / "source.txt").read_text(encoding="utf-8") == "retained"
+
+
+def test_registered_root_does_not_admit_nested_relocated_task(project, tmp_path):
+    _, physical = registered_scratch_root(project, tmp_path)
+    task = physical / "task"
+    task.mkdir()
+    checkout = task / "release"
+    git(project, "worktree", "add", "--detach", str(checkout), "HEAD")
+    complete(task)
+    nested_target = tmp_path / "nested-unregistered-task"
+    task.rename(nested_target)
+    directory_link(nested_target, task)
+
+    plan = storage.plan_workspace_worktrees(project)
+    assert plan["eligible_count"] == 0
+    assert plan["worktrees"][0]["reason"] == "unsafe_worktree_path"
+    assert checkout.exists()
+
+
+@pytest.mark.parametrize("register,volume_id", [(False, None), (True, "wrong-volume")])
+def test_scratch_root_requires_matching_relocation_receipt(project, tmp_path, register, volume_id):
+    logical, physical = registered_scratch_root(project, tmp_path, register=register, volume_id=volume_id)
+    task = physical / "task"
+    task.mkdir()
+    checkout = logical / "task/release"
+    git(project, "worktree", "add", "--detach", str(checkout), "HEAD")
+    complete(task)
+
+    plan = storage.plan_workspace_worktrees(project)
+    assert plan["eligible_count"] == 0
+    assert all(item["reason"] == "unsafe_worktree_path" for item in plan["worktrees"])
+    assert checkout.exists()
+
+
+def test_relocated_removal_intent_protects_physical_task_from_generic_cleanup(project, tmp_path):
+    logical, physical = registered_scratch_root(project, tmp_path)
+    task = physical / "task"
+    task.mkdir()
+    checkout = logical / "task/release"
+    git(project, "worktree", "add", "--detach", str(checkout), "HEAD")
+    complete(task)
+    base = project / ".adaos"
+    storage._write_intent(base, {
+        "path": str(checkout), "repository": str(project), "HEAD": git(checkout, "rev-parse", "HEAD"),
+    })
+
+    assert storage.repository_guard(task, intent_base=base) == "unfinished_git_removal_requires_review"
+    assert storage.plan_workspace_worktrees(project)["eligible_count"] == 0
+    assert checkout.exists()
+
+
+def test_workspace_cleanup_retains_expired_failed_run(project):
+    task = project / ".tmp/failed-task"
+    complete(task)
+    hygiene.update_storage_manifest(task, status="failed", retain_seconds=0)
+    before = storage.maintain_workspace_storage(project)
+    assert not before["scratch_candidates"]
+    assert before["scratch_skipped"]["owner_not_complete"] == 1
+    storage.maintain_workspace_storage(project, apply=True)
+    assert task.exists()
+
+
+def test_workspace_cleanup_rechecks_required_completion_after_plan(project):
+    task = project / ".tmp/completed-task"
+    complete(task)
+    before = storage.maintain_workspace_storage(project)
+    assert len(before["scratch_candidates"]) == 1
+    exact = hygiene.create_storage_cleanup_plan(
+        before["scratch_candidates"], workspace_root=project, source="workspace_storage",
+    )
+    hygiene.update_storage_manifest(task, status="failed", retain_seconds=0)
+    result = hygiene.apply_storage_cleanup_plan(exact["plan_digest"], workspace_root=project)
+    assert result["items"][0]["reason"] == "required_manifest_status_changed"
+    assert task.exists()
+
+
 def test_external_scratch_volume_reserve_is_checked(project, monkeypatch):
     monkeypatch.setattr(storage, "_policy", lambda _: {**storage.DEFAULT_POLICY, "min_free_bytes": 100})
     external = project / "external-volume"

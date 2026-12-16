@@ -1,4 +1,7 @@
 import asyncio
+from contextlib import contextmanager
+import logging
+import sqlite3
 import threading
 import time
 
@@ -7,7 +10,9 @@ import pytest
 from adaos.domain.personalization_access import SubjectRef
 from adaos.services import desktop_access as desktop
 from adaos.services import personalization_runtime, runtime_executor
-from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
+from adaos.services.personalization_access import (
+    PersonalizationAccessError, PersonalizationAccessService, PersonalizationAccessStore,
+)
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.workspaces import index
 
@@ -40,6 +45,207 @@ def test_same_observation_is_coalesced_without_caching_later_allow(policy, monke
 
     asyncio.run(run())
     assert batches == [1, 1]
+
+
+def test_revocation_dispatches_when_queue_wait_has_used_the_coalescing_window(policy, monkeypatch):
+    check = desktop._DesktopAccessCheck(desktop.DesktopPrincipal(policy.access.owner), "desktop", False)
+    clock = [1.0]
+    monkeypatch.setattr(desktop.time, "perf_counter", lambda: clock[0])
+    dispatched = []
+
+    async def run():
+        coordinator = desktop._DesktopRevocationCoordinator()
+
+        async def native(checks, _stamps):
+            dispatched.extend(checks)
+            return dict.fromkeys(checks)
+
+        monkeypatch.setattr(coordinator, "_observe_native", native)
+        waiter = asyncio.create_task(coordinator.observe(check))
+        await asyncio.sleep(0)  # waiter queued, worker ready to take its turn
+        clock[0] += 1.0
+        await asyncio.sleep(0)
+        assert dispatched == [check]
+        await waiter
+
+    asyncio.run(run())
+
+
+def test_revocation_phase_observation_separates_native_work_from_delivery(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    observations = []
+    original = desktop._check_desktop_access_batch
+    native_checks = []
+
+    def checked(checks):
+        native_checks.append(len(checks))
+        return original(checks)
+
+    async def separated_lane(fn, checks):
+        await asyncio.sleep(0.025)  # admitted native queue, not policy work
+        result = await asyncio.to_thread(fn, checks)
+        await asyncio.sleep(0.035)  # delayed delivery on the owner loop
+        return result
+
+    monkeypatch.setattr(desktop, "_check_desktop_access_batch", checked)
+    monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", separated_lane)
+    monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_record_batch",
+                        lambda self, **row: observations.append(row))
+
+    timing = desktop._DesktopAccessObservationTiming()
+
+    async def run():
+        await desktop.observe_desktop_access(owner, "desktop", timing=timing)
+        coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
+        assert coordinator.waiter_count == 0 and not coordinator._waiter_times
+
+    asyncio.run(run())
+    assert native_checks == [1]
+    assert len(observations) == 1
+    row = observations[0]
+    phases = row["phases"]
+    assert row["cancelled"] == 0 and row["failed"] is False
+    assert phases["native_queue_ms"] >= 20
+    assert phases["completion_delivery_ms"] >= 30
+    assert phases["native_execution_ms"] >= 0
+    assert phases["enqueue_to_delivery_max_ms"] >= phases["native_queue_ms"] + phases["completion_delivery_ms"]
+    timeline = timing.offsets_ms(timing.enqueued_at)
+    assert timeline["enqueued"] == 0
+    assert timeline["native_finished"] - timeline["submitted"] >= 20
+    assert timeline["result_delivered"] - timeline["native_finished"] >= 30
+    assert timing.native.decision[1] == {desktop._DesktopAccessCheck(owner, "desktop", False): None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case, checked_offset, expected", [
+    ("allow", -0.01, None),
+    ("revoked", -0.01, CallerAccessDenied),
+    ("other_desktop", -0.01, TimeoutError),
+    ("unfinished", 0, TimeoutError),
+    ("past_deadline", 0.01, TimeoutError),
+    ("stale", -3.0, TimeoutError),
+])
+async def test_idle_access_waiter_accepts_only_its_current_in_budget_native_decision(
+    policy, monkeypatch, case, checked_offset, expected,
+):
+    principal = desktop.DesktopPrincipal(policy.access.owner)
+    timing = desktop._DesktopAccessObservationTiming()
+    deadline = asyncio.get_running_loop().time()
+
+    async def pending_delivery(*args, **kwargs):
+        observation = desktop._DesktopAccessBatchObservation({})
+        if case != "unfinished":
+            room = "other_desktop" if case == "other_desktop" else "desktop"
+            error = CallerAccessDenied("desktop_access_revoked") if case == "revoked" else None
+            observation.decision = (deadline + checked_offset, {desktop._DesktopAccessCheck(principal, room, False): error})
+        timing.native = observation
+        await asyncio.get_running_loop().create_future()
+
+    monkeypatch.setattr(desktop, "observe_desktop_access", pending_delivery)
+    wait = desktop._watch_desktop_access_once(principal, "desktop", administer=False, deadline=deadline, timing=timing)
+    if expected is None:
+        assert await wait is True
+    else:
+        with pytest.raises(expected):
+            await wait
+
+
+def test_native_access_phases_distinguish_policy_snapshot_from_workspace_read(policy, monkeypatch, caplog):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    checks = tuple(desktop._DesktopAccessCheck(owner, room, False)
+                   for room in ("desktop", "missing-private-room"))
+    clock = [0.0]
+    monkeypatch.setattr(desktop.time, "perf_counter", lambda: clock[0])
+    read_batch = policy.access.read_batch
+    active = [0]
+    catalog_reads = []
+
+    @contextmanager
+    def measured_snapshot():
+        if active[0] == 0:
+            clock[0] += 0.3
+        active[0] += 1
+        try:
+            with read_batch():
+                yield
+        finally:
+            active[0] -= 1
+
+    def measured_catalog(ids):
+        catalog_reads.append(set(ids))
+        clock[0] += 2.1
+        return {"desktop"}
+
+    monkeypatch.setattr(policy.access, "read_batch", measured_snapshot)
+    monkeypatch.setattr(index, "existing_workspace_ids", measured_catalog)
+    logger = logging.getLogger(desktop.__name__)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    with caplog.at_level(logging.INFO, logger=desktop.__name__):
+        result = desktop._check_desktop_access_batch(checks)
+        frame = desktop._check_desktop_frame_access_batch(checks)
+
+    # Existing policy and attachment semantics, including a missing address.
+    assert result[checks[0]] is None and isinstance(result[checks[1]], CallerAccessDenied)
+    assert all(error is None for error in frame.values())
+    assert catalog_reads == [{"desktop", "missing-private-room"}]
+    native = [r for r in caplog.records if "Desktop native access observation" in r.msg]
+    assert len(native) == 2
+    assert native[0].args[1] is True and native[0].args[3] is None
+    assert native[0].args[-1]["policy_snapshot"] == 300
+    assert native[0].args[-1]["workspace_existence"] == 2100
+    assert native[1].args[1] is False and native[1].args[3] is None
+    assert native[1].args[-1]["policy_snapshot"] == 300
+    assert "workspace_existence" not in native[1].args[-1]
+    assert "missing-private-room" not in caplog.text
+
+
+def test_native_access_incomplete_workspace_observation_retains_fail_closed_error(policy, monkeypatch, caplog):
+    check = desktop._DesktopAccessCheck(desktop.DesktopPrincipal(policy.access.owner), "desktop", False)
+
+    def unavailable(_ids):
+        raise sqlite3.OperationalError("private owner error")
+
+    monkeypatch.setattr(index, "existing_workspace_ids", unavailable)
+    logger = logging.getLogger(desktop.__name__)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    with caplog.at_level(logging.INFO, logger=desktop.__name__):
+        with pytest.raises(PersonalizationAccessError, match="workspace_catalog_unavailable"):
+            desktop._check_desktop_access_batch((check,))
+    native = [r for r in caplog.records if "Desktop native access observation" in r.msg]
+    assert len(native) == 1 and native[0].args[3] == "workspace_existence"
+    assert "workspace_existence" in native[0].args[-1]
+    assert "private owner error" not in caplog.text
+
+
+def test_cancelled_dispatched_revocation_waiter_is_observed_without_late_allow(policy, monkeypatch):
+    owner = desktop.DesktopPrincipal(policy.access.owner)
+    observations = []
+
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def held_lane(fn, checks):
+            entered.set()
+            await release.wait()
+            return await asyncio.to_thread(fn, checks)
+
+        monkeypatch.setattr(runtime_executor, "run_runtime_revocation_control", held_lane)
+        monkeypatch.setattr(desktop._DesktopRevocationCoordinator, "_record_batch",
+                            lambda self, **row: observations.append(row))
+        waiter = asyncio.create_task(desktop.observe_desktop_access(owner, "desktop"))
+        await asyncio.wait_for(entered.wait(), 5)
+        coordinator = asyncio.get_running_loop()._adaos_desktop_revocation
+        worker = coordinator.worker
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await asyncio.wait_for(worker, 5)
+        assert coordinator.waiter_count == 0 and not coordinator.pending and not coordinator._waiter_times
+
+    asyncio.run(run())
+    assert len(observations) == 1 and observations[0]["cancelled"] == 1
+    assert observations[0]["phases"]["completion_delivery_ms"] >= 0
 
 
 def test_four_distinct_attachments_share_one_fresh_catalog_observation(policy, monkeypatch):

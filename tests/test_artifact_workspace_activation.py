@@ -757,6 +757,40 @@ def test_removed_dependency_is_pruned_from_lock_and_workspace(tmp_path: Path) ->
     assert operation["component_plan"]["removed"] == ["skill:shopping"]
 
 
+def test_retire_project_slot_releases_only_reviewed_packages_and_is_idempotent(tmp_path: Path) -> None:
+    consumer = _built_scenario(tmp_path, version="1.0.0", marker="retiring-consumer")
+    shared = _built_skill(tmp_path, version="1.0.0", marker="shared-provider")
+    successor = _built_skill(tmp_path, version="1.1.0", marker="updated-provider")
+    store, manager = _manager(tmp_path)
+    for package in (consumer, shared, successor):
+        store.put(package.archive_bytes)
+    _activate(manager, _skill_plan(shared), slot_id="shopping", idempotency_key="shared")
+    retired_release = _plan_with_skill(consumer, shared)
+    activated = _activate(manager, retired_release, slot_id="recipes", idempotency_key="dependent")
+    removable = {package.ref.key: package.ref.digest for package in (consumer, shared)}
+
+    with pytest.raises(ActivationConflictError, match="Workspace slot changed"):
+        manager.retire_project_slot("recipes", "sha256:" + "a" * 64, removable_packages=removable)
+    assert manager.load_lock().to_dict() == activated.workspace_lock.to_dict()
+
+    previous, current = manager.retire_project_slot(
+        "recipes", retired_release.release.release_digest, removable_packages=removable,
+    )
+    assert previous.to_dict() == activated.workspace_lock.to_dict()
+    assert current.lock_revision == previous.lock_revision + 1
+    assert current.previous_lock_revision == previous.lock_revision
+    assert current.slots == tuple(slot for slot in previous.slots if slot.project_id == "shopping")
+    assert current.components == (shared.ref,)
+    assert current.bindings == ()
+
+    seen, unchanged = manager.retire_project_slot(
+        "recipes", retired_release.release.release_digest, removable_packages=removable,
+    )
+    assert seen is unchanged and unchanged == manager.load_lock()
+    updated = _activate(manager, _skill_plan(successor), slot_id="shopping", idempotency_key="update-shared")
+    assert updated.workspace_lock.components == (successor.ref,)
+
+
 def test_retained_dependency_source_is_not_replaced_by_project_upgrade(tmp_path: Path) -> None:
     first = _built_scenario(tmp_path, version="1.0.0", marker="first")
     second = _built_scenario(tmp_path, version="1.1.0", marker="second")

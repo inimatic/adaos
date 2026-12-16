@@ -24,6 +24,7 @@ from adaos.services.artifact_pipeline.trial_activation import (
 )
 from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservationError, observe_workspace_lock
 from adaos.services.applications.operation_flights import keyed_operation_flight
+from adaos.services.applications.read_observation import observe_read, read_phase
 
 
 _READY_MANAGER_CACHE_LOCK = threading.Lock()
@@ -116,16 +117,42 @@ class NativeTrialRuntime:
     release_version: str = ""
 
     @classmethod
-    def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str) -> "NativeTrialRuntime":
-        runtime = cls._resolve_immutable(owner, candidate_id, release_digest)
+    @observe_read("application.trial_executor_authority")
+    def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str, *,
+                application_id: str | None = None) -> "NativeTrialRuntime":
         state = Path(owner.paths.state_dir())
-        record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
+        activations = TrialActivationStore(state / "artifact_pipeline/trial-activations")
+        with read_phase("trial_activation"):
+            observed = activations.load_observed(candidate_id)
+        if observed is None:
+            raise TrialRuntimeUnavailable("Trial is missing or inactive")
+        record, source = observed
+        runtime = cls._runtime_from_activation(owner, state, candidate_id, release_digest, record)
+        from .registry_navigation import NavigationProjectionUnavailable
         from .runtime_channel import ApplicationRuntimeChannel
         from .runtime_transition import ApplicationRuntimeTransition
+        from .store import ApplicationStore, ApplicationStoreError
 
-        application_id = runtime.project_id
+        with read_phase("trial_migration_owner"):
+            store = ApplicationStore(state)
+            try:
+                if application_id is None:
+                    definitions = store.list_source_applications(
+                        "project", runtime.project_id,
+                        require_addressed=bool(getattr(owner, "application_registry_profile_required", False)),
+                    )
+                    if len(definitions) > 1:
+                        raise TrialRuntimeUnavailable("Trial Project has multiple Application owners")
+                    # A standalone artifact Trial still uses its Project's
+                    # legacy journal when no Application owns that Project.
+                    application_id = definitions[0].application_id if definitions else runtime.project_id
+                elif store.get_application(application_id).legacy_project_id != runtime.project_id:
+                    raise TrialRuntimeUnavailable("Trial Project differs from the selected Application")
+            except (NavigationProjectionUnavailable, ApplicationStoreError, OSError) as exc:
+                raise TrialRuntimeUnavailable("Trial Application owner is unavailable") from exc
         operation_id = f"application-beta:{application_id}:{candidate_id}"
-        transition = ApplicationRuntimeTransition(ApplicationRuntimeChannel(state, application_id)).get(operation_id)
+        with read_phase("trial_migration_transition"):
+            transition = ApplicationRuntimeTransition(ApplicationRuntimeChannel(state, application_id)).get(operation_id)
         if transition and not transition["completed"]:
             raise TrialRuntimeUnavailable("Trial migration is pending or aborted; it cannot be executed as an empty Trial")
         if record.get("data_mode") == "snapshot":
@@ -138,6 +165,9 @@ class NativeTrialRuntime:
                 raise TrialRuntimeUnavailable("Trial snapshot migration is not committed; completion or recovery required")
         elif record.get("data_mode") != "empty":
             raise TrialRuntimeUnavailable("Native Trial data mode is not qualified")
+        with read_phase("trial_current_activation"):
+            if not activations.observation_current(candidate_id, source):
+                raise TrialRuntimeUnavailable("Trial activation changed during runtime resolution")
         return runtime
 
     @classmethod
@@ -145,26 +175,37 @@ class NativeTrialRuntime:
                            *, for_data_recovery: bool = False) -> "NativeTrialRuntime":
         """Verify Candidate metadata for preparation; this does not admit execution."""
         state = Path(owner.paths.state_dir())
-        record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
+        with read_phase("trial_activation"):
+            record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
+        return cls._runtime_from_activation(owner, state, candidate_id, release_digest, record,
+                                            for_data_recovery=for_data_recovery)
+
+    @classmethod
+    def _runtime_from_activation(cls, owner: AgentContext, state: Path, candidate_id: str, release_digest: str,
+                                 record: dict | None, *, for_data_recovery: bool = False) -> "NativeTrialRuntime":
         if not record or record.get("status") not in {"active", "completed"}:
             raise TrialRuntimeUnavailable("Trial is missing or inactive")
         expiry = record.get("expires_at")
         from .local_beta_admission import read_local_beta_admission
 
-        installed_beta = None if for_data_recovery else read_local_beta_admission(state, candidate_id, release_digest, record)
-        reviewed = _REVIEWED_BETA.get() == (str(state.resolve()), candidate_id, release_digest)
+        with read_phase("trial_beta_admission"):
+            installed_beta = None if for_data_recovery else read_local_beta_admission(state, candidate_id, release_digest, record)
+            review = _REVIEWED_BETA.get()
+            reviewed = review is not None and review == (str(state.resolve()), candidate_id, release_digest)
         if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc) and not for_data_recovery and not installed_beta and not reviewed:
             raise TrialRuntimeUnavailable("Trial has expired")
         identity = record.get("candidate_ref") or {}
         binding = record.get("runtime_binding") or {}
-        root = trial_workspace_root(Path(owner.paths.workspace_dir()), candidate_id).resolve()
-        if (identity.get("candidate_id") != candidate_id or identity.get("release_digest") != release_digest
-                or binding.get("authority") != "immutable_candidate"
-                or binding.get("kind") != "isolated_trial_workspace"
-                or Path(binding.get("path") or "").resolve() != root):
-            raise TrialRuntimeUnavailable("Trial binding does not match the exact Candidate")
+        with read_phase("trial_workspace_root"):
+            root = trial_workspace_root(Path(owner.paths.workspace_dir()), candidate_id).resolve()
+            if (identity.get("candidate_id") != candidate_id or identity.get("release_digest") != release_digest
+                    or binding.get("authority") != "immutable_candidate"
+                    or binding.get("kind") != "isolated_trial_workspace"
+                    or Path(binding.get("path") or "").resolve() != root):
+                raise TrialRuntimeUnavailable("Trial binding does not match the exact Candidate")
         try:
-            lock = observe_workspace_lock(root / ".adaos/workspace.lock.json")
+            with read_phase("trial_workspace_lock"):
+                lock = observe_workspace_lock(root / ".adaos/workspace.lock.json")
         except WorkspaceLockObservationError as exc:
             raise TrialRuntimeUnavailable("Trial WorkspaceLock is unavailable") from exc
         if lock is None or lock.lock_digest != binding.get("workspace_lock_digest"):
@@ -175,7 +216,8 @@ class NativeTrialRuntime:
         if {item.key: item for item in packages} != lock.packages:
             raise TrialRuntimeUnavailable("Trial package references differ from WorkspaceLock")
         release_path = root / ".adaos/releases" / f"{release_digest.split(':')[-1]}.json"
-        release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8"))).seal()
+        with read_phase("trial_release_manifest"):
+            release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8")))
         if release.release_digest != release_digest or any(item not in packages for item in release.components):
             raise TrialRuntimeUnavailable("Trial release differs from its locked packages")
         return cls(owner, candidate_id, release_digest, root, packages,

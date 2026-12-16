@@ -492,6 +492,12 @@ def test_generation_guidance_exposes_nested_authoring_bounds() -> None:
         "maxItems": 3, "uniqueItems": True,
     }
     for pointer, bounds in constraints.items():
+        if pointer == "#/properties/capability_surfaces":
+            # The shared authoring kernel keeps the original eight-surface
+            # budget. The reviewed activity family has its own larger bound.
+            assert bounds["maxItems"] == contract["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            assert contract["properties"]["capability_surfaces"]["maxItems"] == 24
+            continue
         node = contract
         for key in pointer.split("/")[1:]:
             node = node[int(key)] if isinstance(node, list) else node[key]
@@ -3066,6 +3072,143 @@ def test_semantic_v2_compiles_independent_resources_and_relationships() -> None:
     }
 
 
+def test_related_record_precondition_keeps_the_graph_and_guards_the_compiled_action(tmp_path):
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph, semantic_graph_to_document
+    from adaos.services.resources.prototype import (
+        COMMAND_AVAILABILITY_FIELD, COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceConflict, PrototypeResourceService,
+    )
+    from adaos.services.resources.workbench import ResourceWorkbenchService
+
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    command = next(row for row in candidate["commands"] if row["id"] == "complete")
+    command["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": "Alex"}
+    result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    document = result["semantic_document"]
+    projected = semantic_document_to_graph(document, brief=brief)
+    assert semantic_graph_to_document(projected, brief=brief) == document
+    assert any(edge["relation"] == "command.related_record" for edge in projected["edges"])
+
+    owner = PrototypeResourceService(state_dir=tmp_path)
+    for spec in developer_prototypes.derive_resource_specs(result["webui"], result["prototype_resources"]):
+        owner.materialize({"schema": "adaos.builder.prototype_resource.v1", "project_ref": "project:test",
+                           "change_id": "case", "revision": "002", "webui_digest": "sha256:" + "a" * 64, **spec})
+    resource = "prototype.project.test.work_items"
+    initial = owner.snapshot(resource)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, prototype_service=owner)
+    plain = workbench.query({"resource_type": resource})["items"]
+    assert all(COMMAND_AVAILABILITY_FIELD not in row for row in plain)
+    offered = workbench.query({"resource_type": resource, "include": [COMMAND_AVAILABILITY_INCLUDE]})["items"]
+    assert {row["id"]: row[COMMAND_AVAILABILITY_FIELD]["complete"] for row in offered} == {
+        "work-1": True, "work-2": False,
+    }
+    application = result["webui"]["ui"]["application"]
+    widgets = [*application["desktop"]["pageSchema"]["widgets"], *(
+        widget for modal in application.get("modals", {}).values() for widget in modal["schema"]["widgets"]
+    )]
+    editor = next(widget for widget in widgets if any(
+        button["id"] == "complete" for button in widget.get("inputs", {}).get("buttons", ())
+    ) and widget["type"] == "ui.form")
+    assert editor["dataSource"]["query"]["include"] == [COMMAND_AVAILABILITY_INCLUDE]
+    assert set(editor["dataSource"]["invalidationTags"]) == {
+        f"resource:{resource}", "resource:prototype.project.test.people",
+    }
+    assert COMMAND_AVAILABILITY_FIELD in next(
+        button["enabledIf"] for button in editor["inputs"]["buttons"] if button["id"] == "complete"
+    )
+    with pytest.raises(PrototypeResourceConflict, match="eligible related record"):
+        owner.operate(resource, "update", record_id="work-2", command_id="complete",
+                      payload={"patch": {"status": "complete"}})
+    assert owner.snapshot(resource) == initial
+    accepted = owner.operate(resource, "update", record_id="work-1", command_id="complete",
+                             payload={"patch": {"status": "complete", "comment": "Checked", "evidence": "fixture://final.jpg"}})
+    assert accepted["record"]["status"] == "complete"
+
+
+def test_reading_view_owns_one_primary_decision_on_its_exact_record(tmp_path):
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph
+    from adaos.services.resources.prototype import COMMAND_AVAILABILITY_FIELD, COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceService
+    from adaos.services.resources.workbench import ResourceWorkbenchService
+    from adaos.services.ui_component_contracts import component_contract_findings
+
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    listing, details, editor, _ = candidate["views"]
+    listing["scope_filters"] = [{"field_ref": "status", "value": "open"}]
+    listing["initial_selection_id"] = "work-1"
+    details.update(detail_presentation="reading", activation_source_view_ref=listing["id"], initially_open=True,
+                   decision_after_field_ref="title", supporting_field_refs=["status"])
+    details["record_title"] = {"translations": {"en": "Review {title}", "ru": "Проверьте {title}"},
+                               "parameters": [{"name": "title", "field_ref": "title"}]}
+    editor["surface"] = "side_sheet"
+    save, complete = candidate["commands"]
+    save["exposure"] = {"placement": "editor_primary", "presentation": "button"}
+    complete["exposure"] = {"placement": "details_action", "presentation": "button",
+                            "details_view_ref": details["id"], "primary": True}
+    complete["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": "Alex"}
+    result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    assert not component_contract_findings(result["webui"])
+    graph = semantic_document_to_graph(result["semantic_document"], brief=brief)
+    assert any(edge["relation"] == "command.details" for edge in graph["edges"])
+    application = result["webui"]["ui"]["application"]
+    page = application["desktop"]["pageSchema"]
+    views = {widget["id"]: widget for widget in page["widgets"]}
+    detail = views[details["id"]]
+    form = application["modals"]["editor-work-editor"]["schema"]["widgets"][0]
+    detail_selection = detail["inputs"]["selectedStateKey"]
+    form_selection = form["inputs"]["selectedStateKey"]
+    assert detail["inputs"]["presentation"] == "reading" and detail["inputs"]["selectionMatch"] == "exact"
+    assert detail["inputs"]["actionsAfterField"] == "title"
+    assert detail["inputs"]["supportingFields"] == ["status"]
+    assert detail["title_i18n"]["dataParams"]["title"]["path"] == "title"
+    assert page["initialState"]["__adaos_active_detail_source"] == listing["id"]
+    assert page["initialState"][detail_selection] == "work-1"
+    assert detail_selection != form_selection
+    assert detail["dataSource"]["query"]["filters"] == {"id": f"$state.{detail_selection}", "status": "open"}
+    assert detail["dataSource"]["query"]["include"] == [COMMAND_AVAILABILITY_INCLUDE]
+    assert "resource:prototype.project.test.people" in detail["dataSource"]["invalidationTags"]
+    opener = next(action for action in detail["actions"] if action.get("id") == "complete")
+    assert opener["variant"] == "primary" and opener["params"] == {form_selection: "$event.record.id"}
+    assert opener["recordAvailabilityKey"] == f"{COMMAND_AVAILABILITY_FIELD}.complete"
+    assert not any(action["on"] == "click:complete" for action in views[listing["id"]]["actions"])
+    assert next(action for action in form["actions"] if action["id"] == "complete")["params"]["record_id"] == f"$state.{form_selection}"
+
+    owner = PrototypeResourceService(state_dir=tmp_path)
+    for spec in developer_prototypes.derive_resource_specs(result["webui"], result["prototype_resources"]):
+        owner.materialize({"schema": "adaos.builder.prototype_resource.v1", "project_ref": "project:test",
+                           "change_id": "case", "revision": "002", "webui_digest": "sha256:" + "a" * 64, **spec})
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, prototype_service=owner)
+    query = {"resource_type": "prototype.project.test.work_items", "include": [COMMAND_AVAILABILITY_INCLUDE]}
+    for record_id, expected in (("work-1", True), ("work-2", False)):
+        rows = workbench.query({**query, "filters": {"id": record_id}})["items"]
+        assert len(rows) == 1 and rows[0][COMMAND_AVAILABILITY_FIELD]["complete"] is expected
+    assert not workbench.query({**query, "filters": {"id": "work-2", "status": "open"}})["items"]
+
+    bad_group = copy.deepcopy(candidate)
+    bad_group["views"][1]["supporting_field_refs"] = ["title"]
+    with pytest.raises(SemanticPrototypeValidationError, match="outside the decision anchor"):
+        compile_semantic_prototype_candidate(bad_group, brief=brief, project_ref="project:test")
+
+    save["exposure"] = copy.deepcopy(complete["exposure"])
+    with pytest.raises(SemanticPrototypeValidationError, match="one primary decision"):
+        compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    listing["initial_selection_id"] = None
+    with pytest.raises(SemanticPrototypeValidationError, match="explicit initial record"):
+        compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+
+
+def test_related_record_precondition_rejects_rebinding_and_wrong_target_type():
+    brief, source = _multi_resource_fixture()
+    command = next(row for row in source["commands"] if row["id"] == "complete")
+    command["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": True}
+    with pytest.raises(SemanticPrototypeValidationError, match="exact value"):
+        compile_semantic_prototype(source, brief=brief, project_ref="project:test")
+    command["related_record_precondition"]["equals"] = "Alex"
+    command["input_field_refs"].append("work_owner_id")
+    with pytest.raises(SemanticPrototypeValidationError, match="cannot also change"):
+        compile_semantic_prototype(source, brief=brief, project_ref="project:test")
+
+
 @pytest.mark.parametrize("role", ["details", "editor"])
 def test_selected_record_views_use_the_resource_query_filter_contract(role) -> None:
     brief, semantic = _multi_resource_fixture()
@@ -3811,7 +3954,8 @@ def test_candidate_normalizes_structured_output_suffix_in_choice_state_literal()
     )
 
 
-def test_query_empty_accepts_selection_filter_as_reachable_equality_control() -> None:
+@pytest.mark.parametrize("empty_selection", ["show_all", "hide"])
+def test_query_empty_accepts_selection_filter_as_reachable_equality_control(empty_selection) -> None:
     brief, semantic = _multi_resource_fixture()
     people = semantic["resources"][1]
     people["records"].append(
@@ -3822,6 +3966,7 @@ def test_query_empty_accepts_selection_filter_as_reachable_equality_control() ->
         "field_ref": "work_owner_id",
         "source_view_ref": "people-list",
         "source_field_ref": None,
+        "empty_selection": empty_selection,
     }
     state = semantic["representative_states"][0]
     state.update(
@@ -3840,6 +3985,13 @@ def test_query_empty_accepts_selection_filter_as_reachable_equality_control() ->
     check = result["representative_state_checks"][0]
     assert check["proof"]["kind"] == "query_empty"
     assert check["matching_record_count"] == 0
+    page = result["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widget = next(widget for widget in page["widgets"] if widget["id"] == "work-list")
+    selection = widget["dataSource"]["query"]["filters"]["work_owner_id"]
+    if empty_selection == "hide":
+        assert widget["visibleIf"] == f"{selection} != null && {selection} !== ''"
+    else:
+        assert "visibleIf" not in widget
 
 
 def test_numeric_filter_compiles_to_number_input() -> None:
@@ -4281,6 +4433,33 @@ def test_media_binding_renders_actual_media_and_resolves_only_explicit_samples()
     assert widget["inputs"]["mediaKey"] == "evidence"
     assert compiled["prototype_resources"][0]["records"][0]["evidence"] == "/assets/prototype/sample-image.jpg"
     assert candidate["resources"][0]["records"][0]["values"][index] == "sample://image"
+
+
+def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_compilation() -> None:
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    details = next(view for view in candidate["views"] if view["role"] == "details")
+    details["media"] = {"source_field_ref": "evidence", "kind_field_ref": None,
+                        "poster_field_ref": None, "timeline_field_ref": "audio-chart"}
+    resource = candidate["resources"][0]
+    resource["fields"].append({"id": "audio-chart", "label": {"en": "Audio timeline", "ru": "Шкала записи"}, "value_type": "audio_timeline",
+                               "required": False, "editable": False, "options": [], "visible_when": None})
+    source_index = next(i for i, field in enumerate(resource["fields"]) if field["id"] == "evidence")
+    timeline = {"start_ms": 91_000, "end_ms": 92_000, "peaks": [0.2, 0.5, 0.1],
+                "markers": [{"start_ms": 91_200, "end_ms": 91_600}]}
+    for record in resource["records"]:
+        record["values"][source_index] = "https://example.test/recording.mp3"
+        record["values"].append(timeline)
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widget = next(item for item in page["widgets"] if item["id"] == details["id"])
+    assert widget["type"] == "item.details"
+    assert widget["inputs"]["mediaKey"] == "evidence" and widget["inputs"]["mediaTimelineKey"] == "audio-chart"
+    assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
+
+    timeline["end_ms"] = timeline["start_ms"]
+    with pytest.raises(BuilderWorkflowError, match="invalid audio_timeline"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
 
 
 def test_query_empty_proof_has_no_records_and_requires_a_reachable_filter() -> None:

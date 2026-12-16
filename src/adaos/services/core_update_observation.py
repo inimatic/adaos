@@ -110,15 +110,16 @@ def catch_up(registry, last_write):
         record_attempt(journal, json.loads(attempt.read_bytes()), replay=last_write is None)
     if not journal.path.is_file():
         return stamp, 0
-    with journal.connect() as source, registry.connect() as index, index:
-        cursor = registry.cursor(index, "supervisor")
+    with registry.read_connection() as reader:
+        cursor = registry.cursor(reader, "supervisor")
+    with journal.read_connection() as source:
         page = journal.local_page(source, cursor)
-        if not page["rows"] and page["epoch"] == cursor["epoch"]:
-            return stamp, 0
-        index.execute("BEGIN IMMEDIATE")
+    if not page["rows"] and page["epoch"] == cursor["epoch"]:
+        return stamp, 0
+    with registry.connect() as index, index:
+        registry.begin_write(index)
         if registry.cursor(index, "supervisor") != cursor:
             return stamp, 0
-        for row in page["rows"]:
-            registry.store(index, row)
+        registry.store_many(index, page["rows"])
         registry.advance(index, "supervisor", page["epoch"], page["seq"])
     return stamp, len(page["rows"])

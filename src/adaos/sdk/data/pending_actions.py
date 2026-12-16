@@ -11,6 +11,7 @@ from adaos.sdk.core._ctx import require_ctx
 
 __all__ = [
     "get_pending_interaction",
+    "get_task_review_reference",
     "list_pending_interactions",
     "list_pending_actions",
     "publish_pending_action",
@@ -48,6 +49,24 @@ def get_pending_interaction(interaction_id: str) -> dict[str, Any]:
         interaction_id,
         principal=_verified_principal(),
     )
+
+
+@public_contract(
+    capabilities=("human_decision.read", "conversation.interaction"),
+    permissions=("workspace.read",),
+    effects=("read_only",),
+    errors=("caller_access_denied", "interaction_not_found"),
+    boundedness={"kind": "single_result"},
+    pagination={"supported": False, "arguments": []},
+    stability="beta",
+    since="1.5.0",
+    runtime_support={"owner": "pending_action_projection", "min_contract": 1},
+)
+def get_task_review_reference(interaction_id: str) -> dict[str, Any] | None:
+    """Admit a navigation-only TaskProgress review reference for this caller."""
+    from adaos.services.pending_action_projection import task_review_reference
+
+    return task_review_reference(get_pending_interaction(interaction_id))
 
 
 @public_contract(

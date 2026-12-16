@@ -877,6 +877,7 @@ def record_runtime_event_loop_stall(
     loop_thread_id: int,
     watchdog_thread_id: int,
     process_sample: dict[str, Any] | None = None,
+    owner_thread_window: dict[str, Any] | None = None,
     increment_occurrence: bool = True,
 ) -> dict[str, Any]:
     frames = [dict(frame) for frame in list(stack_frames)[-40:]]
@@ -903,6 +904,7 @@ def record_runtime_event_loop_stall(
             "watchdog_thread_id": int(watchdog_thread_id),
             "stack_frames": frames,
             "process_sample": process_sample or {},
+            "owner_thread_window": dict(owner_thread_window) if owner_thread_window is not None else None,
             "process_activity_history": process_activity_history_snapshot(limit=8),
             "skill_subscription_execution": skill_execution,
         },

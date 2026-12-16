@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 import time
 from collections.abc import Mapping
 from typing import Any
@@ -708,6 +709,58 @@ def _publish_host_selection(service: Any, source_webspace_id: str) -> dict[str, 
         }
 
 
+def _matches_current_exact_operation(
+    source: str, preview_id: str, scenario_id: str, *, kind: str,
+    project_id: str, stage: str, revision: str, operation_id: Any,
+) -> bool:
+    """An accepted materialization is not an address for another selection.
+
+    A mixed-version owner may return a materialization receipt without
+    the requested operation correlation. Such a receipt cannot establish
+    exact Preview delivery. Readiness remains the reconciler's own proof.
+    """
+    if not isinstance(operation_id, str) or not operation_id:
+        return False
+    owner = _service()
+    current = owner.reconciler.describe(source)
+    selected = {"kind": kind, "id": project_id}
+    if (
+        current.get("operation_id") != operation_id
+        or current.get("selected_project") != selected
+        or current.get("preview_webspace_id") != preview_id
+        or current.get("desired_scenario") != scenario_id
+        or current.get("exact_target") != {"stage": stage, "revision": revision}
+        or current.get("status") not in {"requested", "running", "accepted", "ready"}
+    ):
+        return False
+    try:
+        return owner.exact_preview_selection(
+            source_webspace_id=source, preview_webspace_id=preview_id, scenario_id=scenario_id,
+        ) == selected
+    except ValueError:
+        return False
+
+
+def _navigation_invocation():
+    from adaos.services.policy.invocation import current_envelope
+    from adaos.services.skill.tool_contract import normalize_side_effects
+
+    envelope = current_envelope()
+    return (
+        envelope if envelope is not None
+        and normalize_side_effects(envelope.effect) == "ui_navigation" else None
+    )
+
+
+def _follow_active_preview_stage(workflow: Mapping[str, Any], revision: str | None) -> str:
+    stage = str(workflow.get("active_phase") or "prototype")
+    capabilities = _plain(workflow.get("capabilities"))
+    if (stage == "automation" and not revision and not capabilities.get("can_preview_automation")
+            and capabilities.get("can_preview_prototype")):
+        return "prototype"
+    return stage
+
+
 def select_target(
     object_type: str,
     object_id: str,
@@ -737,6 +790,11 @@ def select_target(
     if not follow_active and stage_token not in {"prototype", "automation"}:
         raise ValueError("Preview is DEV-only; use production placement navigation")
     source = canonical_source_webspace_id(source_webspace_id)
+    navigation = _navigation_invocation()
+    if navigation is not None and (source != navigation.origin.webspace_id or not via_owner):
+        from adaos.services.policy.caller import CallerAccessDenied
+
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch")
 
     scenario_id = project_id
     if kind == "project":
@@ -753,15 +811,10 @@ def select_target(
 
     workflow = BuilderWorkflowService.from_context().describe("scenario", scenario_id)
     if follow_active:
-        stage_token = str(workflow.get("active_phase") or "prototype")
-        capabilities = _plain(workflow.get("capabilities"))
         # A running/waiting Automation task is not yet a previewable result.
         # Automatic project selection can retain its real Prototype; an explicit
         # Automation selection below must still report that it is unavailable.
-        if (stage_token == "automation" and not revision
-                and not capabilities.get("can_preview_automation")
-                and capabilities.get("can_preview_prototype")):
-            stage_token = "prototype"
+        stage_token = _follow_active_preview_stage(workflow, revision)
     if stage_token not in {"prototype", "automation"}:
         raise ValueError("Preview is DEV-only; open Trial or stable through its production placement")
     capability = {
@@ -795,6 +848,8 @@ def select_target(
             raise ValueError("only the current Automation result can be shown in Preview")
         target_revision = current_automation
         display_revision = current_automation_version or "current"
+    if navigation is not None and not target_revision:
+        raise ValueError("Preview navigation requires an exact revision")
     delivery_timings["resolve_identity"] = round((time.perf_counter() - delivery_started) * 1000, 3)
     stage_started = time.perf_counter()
     selected = select_project(
@@ -852,11 +907,22 @@ def select_target(
             "source_webspace_id": source,
             "preview_stage": stage_token,
             "preview_revision": target_revision or None,
+            **({"exact_preview_operation": True} if target_revision and via_owner else {}),
         },
     )
     delivery_timings["materialize_requested_revision"] = round((time.perf_counter() - stage_started) * 1000, 3)
-    if materialized.get("ok") is False or materialized.get("accepted") is False:
+    pending = (
+        via_owner and bool(target_revision) and materialized.get("status") == "pending"
+        and bool(materialized.get("preview_operation_id"))
+    )
+    if not pending and (materialized.get("ok") is False or materialized.get("accepted") is False):
         return {"ok": False, "materialization": materialized, "preview_webspace_id": preview_id}
+    if via_owner and target_revision and not _matches_current_exact_operation(
+        source, preview_id, scenario_id, kind=kind, project_id=project_id,
+        stage=stage_token, revision=target_revision, operation_id=materialized.get("preview_operation_id"),
+    ):
+        return {"ok": False, "reason": "preview_operation_unconfirmed",
+                "materialization": materialized, "preview_webspace_id": preview_id}
     target = {
         "schema": "adaos.builder.preview_target.v1",
         "object_type": kind,
@@ -872,7 +938,8 @@ def select_target(
     delivery_timings["persist_target"] = round((time.perf_counter() - stage_started) * 1000, 3)
     delivery_timings["total"] = round((time.perf_counter() - delivery_started) * 1000, 3)
     return {
-        "ok": bool(materialized.get("ok", True)),
+        "ok": not pending and bool(materialized.get("ok", True)),
+        **({"status": "pending", "reason": "preview_owner_delivery_pending"} if pending else {}),
         "target": target,
         "materialization": materialized,
         "binding": binding,
@@ -1006,7 +1073,9 @@ def deliver_generation_publication(
     def target_is_current() -> bool:
         current = get_binding(source)
         current_target = _plain(current.get("preview_target"))
-        return (str(current.get("preview_webspace_id") or current.get("dev_webspace_id") or "").strip() == preview_id
+        selection = _plain(current.get("selection"))
+        return ((not selection.get("object_type") or (selection.get("object_type")==target_kind and selection.get("object_id")==target_id))
+                and str(current.get("preview_webspace_id") or current.get("dev_webspace_id") or "").strip() == preview_id
                 and current_target.get("object_type") == target_kind
                 and current_target.get("object_id") == target_id
                 and current_target.get("stage") == "prototype"
@@ -1026,7 +1095,7 @@ def deliver_generation_publication(
             webspace_id=preview_id, scenario_id=scenario_id, revision=revision,
             preview_stage="prototype", preview_label=_plain(refreshed.get("target")).get("label"),
             event_payload={"source": "sdk.builder.preview.deliver_generation_publication",
-                           "source_webspace_id": source},
+                           "source_webspace_id": source, "exact_preview_operation": True},
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return {**result, "error": "preview_owner_delivery_unconfirmed", "error_type": type(exc).__name__}
@@ -1038,11 +1107,16 @@ def deliver_generation_publication(
                  and identity.get("webspace_id") == preview_id
                  and identity.get("scenario_id") == scenario_id
                  and identity.get("revision") == revision
-                 and str(identity.get("source_fingerprint") or "").startswith("prototype:sha256:")
-                 and not owner.get("scheduled") and target_is_current())
+                 and re.fullmatch(r"prototype(?:_sha256_|:sha256:)[a-f0-9]{64}",
+                                  str(identity.get("source_fingerprint") or "")) is not None
+                 and not owner.get("scheduled") and target_is_current()
+                 and _matches_current_exact_operation(
+                     source, preview_id, scenario_id, kind=target_kind, project_id=target_id,
+                     stage="prototype", revision=revision, operation_id=owner.get("preview_operation_id"),
+                 ))
     receipt = {key: owner[key] for key in (
         "ok", "accepted", "action", "webspace_id", "scenario_id", "request_id",
-        "materialization_identity", "source_of_truth", "switch_mode",
+        "materialization_identity", "source_of_truth", "switch_mode", "preview_operation_id",
     ) if key in owner}
     return {**result, "delivered": confirmed, "preview_webspace_id": preview_id,
             "owner_receipt": receipt,
@@ -1104,9 +1178,34 @@ def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, A
     preview_id = str(binding.get("preview_webspace_id") or binding.get("dev_webspace_id") or "").strip()
     exists = preview_id == preview_webspace_id(source) and get_workspace(preview_id) is not None
     if exists:
-        _service().relationships.require_preview_target(preview_id)
+        owner = _service()
+        owner.relationships.require_preview_target(preview_id)
+        scenario = target.get("scenario_id") or (target.get("object_id") if target.get("object_type") == "scenario" else None)
+        inspect_preview = getattr(owner, "preview_inspection", None)
         if not target.get("follow_active"):
-            return {"ok": True, "recreated": False, "preview_webspace_id": preview_id}
+            if not _confirmed_prototype_drift_before_navigation(source, preview_id, scenario, target):
+                return {"ok": True, "recreated": False, "preview_webspace_id": preview_id}
+        elif scenario and callable(inspect_preview) and target.get("revision"):
+            from adaos.services.builder.workflow import BuilderWorkflowService
+
+            state = BuilderWorkflowService.from_context().describe("scenario", scenario)
+            stage = _follow_active_preview_stage(state, None)
+            revision = (
+                _plain(state.get("prototype")).get("head_revision") if stage == "prototype"
+                else (_plain(state.get("automation")).get("snapshot_task_id") or _plain(state.get("automation")).get("head_task_id"))
+                if stage == "automation" else None
+            )
+            if (stage == target.get("stage") and str(revision or "") == target.get("revision")
+                    and _plain(state.get("capabilities")).get(f"can_preview_{stage}")):
+                observation = inspect_preview(source, scenario)
+                destination = _plain(observation.get("destination"))
+                if (observation.get("status") == "ready" and destination.get("webspace_id") == preview_id
+                        and destination.get("expected_scenario_id") == scenario
+                        and destination.get("expected_revision") == revision
+                        and destination.get("preview_stage") == stage and destination.get("expected_ui_digest")
+                        and not _confirmed_prototype_drift_before_navigation(source, preview_id, scenario, target)):
+                    return {"ok": True, "recreated": False, "preview_webspace_id": preview_id,
+                            "target": target, "binding": binding, "retained_review": True}
     if target.get("object_type") in {"project", "scenario"} and target.get("stage"):
         result = select_target(
             str(target["object_type"]), str(target["object_id"]), stage=str(target["stage"]),
@@ -1125,6 +1224,12 @@ def ensure_selected_target(source_webspace_id: str | None = None) -> dict[str, A
     if result.get("ok") is False:
         raise RuntimeError("Selected Preview could not be recreated")
     return {**result, "recreated": not exists}
+
+
+def inspection_projection(scenario_id: str, *, source_webspace_id: str | None = None) -> dict[str, Any]:
+    """Return the read-only exact selected Preview observation for this workbench."""
+    source = canonical_source_webspace_id(source_webspace_id)
+    return _plain(_service().preview_inspection(source, str(scenario_id or "").strip()))
 
 
 def navigation_link(
@@ -1157,6 +1262,13 @@ def navigation_link(
     if preview_id != paired_id:
         raise RuntimeError("Builder preview relation is missing")
     target = _plain(binding.get("preview_target"))
+    owner = _service()
+    scenario = target.get("scenario_id") or (target.get("object_id") if target.get("object_type") == "scenario" else None)
+    inspect_preview = getattr(owner, "preview_inspection", None)
+    if scenario and callable(inspect_preview):
+        observation = inspect_preview(source, scenario)
+        if observation.get("status") == "ready":
+            return owner.review_preview_destination(source, observation["operation_id"], base_url=base_url)
     scope = navigation.runtime_scope()
     zone = str(scope.get("zone") or "").strip()
     subnet_id = str(scope.get("subnet_id") or "").strip()
@@ -1258,16 +1370,13 @@ def materialize_revision(**kwargs: Any) -> dict[str, Any]:
     return {"ok": True, "scheduled": True} if scheduled else _plain(result)
 
 
-def match_retained_preview_materialization(
+def match_preview_snapshot_identity(
     observed: Mapping[str, Any],
     webspace_id: str,
     request: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Match the exact active Preview against the owner's completed rebuild."""
+    """Read the exact identity from a fresh owner snapshot."""
     ready = _plain(observed.get("materialization"))
-    rebuild = _plain(observed.get("rebuild"))
-    receipt = _plain(rebuild.get("builder_preview_receipt"))
-    identity = _plain(receipt.get("identity"))
     snapshot = _plain(observed.get("snapshot"))
     environment = _plain(_plain(snapshot.get("runtime")).get("environment"))
     active = _plain(_plain(environment.get("materialization")).get("identity"))
@@ -1278,23 +1387,44 @@ def match_retained_preview_materialization(
         "scenario_id": scenario_id,
         "revision": request["revision"],
     }
-    fingerprint = identity.get("source_fingerprint")
+    fingerprint = active.get("source_fingerprint")
     if (
         observed.get("state") != "ready"
         or observed.get("stale") is not False
         or observed.get("degraded") is not False
         or ready.get("ready") is not True
         or ready.get("current_scenario") != scenario_id
-        or rebuild.get("status") != "ready"
-        or not receipt.get("request_id")
-        or receipt["request_id"] != rebuild.get("request_id")
         or not fingerprint
-        or fingerprint != active.get("source_fingerprint")
         or (request.get("source_fingerprint") is not None and request["source_fingerprint"] != fingerprint)
-        or any(identity.get(key) != value or active.get(key) != value for key, value in required.items())
+        or any(active.get(key) != value for key, value in required.items())
         or active.get("user_id") != request["user_id"]
         or sorted(active.get("roles") or []) != sorted(request["roles"])
         or active.get("policy_fingerprint") != request["policy_fingerprint"]
+    ):
+        return None
+    return active
+
+
+def match_retained_preview_materialization(
+    observed: Mapping[str, Any],
+    webspace_id: str,
+    request: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Match the exact active Preview against the owner's completed rebuild."""
+    active = match_preview_snapshot_identity(observed, webspace_id, request)
+    if active is None:
+        return None
+    rebuild = _plain(observed.get("rebuild"))
+    receipt = _plain(rebuild.get("builder_preview_receipt"))
+    identity = _plain(receipt.get("identity"))
+    if (
+        rebuild.get("status") != "ready"
+        or not receipt.get("request_id")
+        or receipt["request_id"] != rebuild.get("request_id")
+        or (request.get("exact_preview_operation") is True and not receipt.get("operation_id"))
+        or any(identity.get(key) != active.get(key) for key in (
+            "schema", "webspace_id", "scenario_id", "revision", "source_fingerprint",
+        ))
     ):
         return None
     return {
@@ -1303,9 +1433,11 @@ def match_retained_preview_materialization(
         "action": "builder_revision_apply",
         "source_of_truth": "builder_revision",
         "webspace_id": webspace_id,
-        "scenario_id": scenario_id,
+        "scenario_id": request["scenario_id"],
         "request_id": receipt["request_id"],
         "materialization_identity": active,
+        **({"preview_operation_id": receipt["operation_id"]}
+           if request.get("exact_preview_operation") is True else {}),
     }
 
 
@@ -1322,6 +1454,166 @@ def _retained_experiment_materialization(
         return match_retained_preview_materialization(_plain(response.json()), webspace_id, request)
     except (RequestException, ValueError):
         return None
+
+
+def _retained_selected_prototype_materialization(
+    session: Any, owner_url: str, token: str, webspace_id: str,
+    request: Mapping[str, Any], *, timeout_s: float,
+) -> dict[str, Any] | None:
+    """Recover an ordinary exact Preview from a correlated owner receipt.
+
+    A still pending selected operation is not a new apply opportunity. This
+    path observes the current live room, its completed rebuild and dependency
+    cut. An explicit reopen can replace a completed operation whose current
+    materialization has drifted. A lost response only allows observation.
+    Unqualified/override-bearing requests retain their original write path.
+    """
+    from requests import RequestException
+
+    source = request.get("source_webspace_id")
+    revision = str(request.get("revision") or "")
+    scenario = request.get("scenario_id")
+    if (
+        request.get("exact_preview_operation") is not True or not source
+        or request.get("preview_stage") != "prototype" or not revision.isdigit()
+        or request.get("source_fingerprint") or request.get("policy_fingerprint")
+        or request.get("user_id") != "guest" or request.get("roles")
+        or request.get("draft_id") or request.get("prewarm_room")
+    ):
+        return None
+    owner = _service()
+
+    def selected_operation() -> dict[str, Any] | None:
+        current = owner.reconciler.describe(source)
+        if (
+            current.get("status") not in {"requested", "running", "accepted", "ready", "drifted"}
+            or not current.get("operation_id") or current.get("preview_webspace_id") != webspace_id
+            or current.get("desired_scenario") != scenario
+            or current.get("exact_target") != {"stage": "prototype", "revision": revision}
+        ):
+            return None
+        try:
+            selected = owner.exact_preview_selection(source_webspace_id=source,
+                preview_webspace_id=webspace_id, scenario_id=scenario)
+        except ValueError:
+            return None
+        return current if selected == current.get("selected_project") else None
+
+    operation = selected_operation()
+    if operation is None:
+        return None
+    identity = operation["operation_id"]
+    pending = {"ok": False, "accepted": False, "status": "pending",
+               "preview_operation_id": identity, "reason": "preview_owner_delivery_pending"}
+
+    def confirmed_drift(current: Mapping[str, Any]) -> bool:
+        return (current.get("operation_id") == identity and current.get("status") == "drifted"
+                and (current.get("drift") or {}).get("reason") == "owner_materialization_identity_changed")
+
+    drifted = {**pending, "status": "drifted", "reason": "owner_materialization_identity_changed"}
+    if timeout_s <= 0:
+        return pending
+    if operation.get("status") == "drifted":
+        return drifted if confirmed_drift(operation) else None
+    try:
+        # Only the live owner can observe its process-local mounted skill
+        # declarations. An SDK worker must not substitute its own runtime cut.
+        response = session.post(f"{owner_url}/builder-materialize/observe",
+            headers={"X-AdaOS-Token": token, "Accept": "application/json"},
+            json=dict(request), timeout=max(1.0, timeout_s))
+        response.raise_for_status()
+        retained = _plain(response.json())
+    except (RequestException, ValueError):
+        return pending
+    if (retained.get("status") == "drifted" and retained.get("preview_operation_id") == identity
+            and confirmed_drift(selected_operation() or {})):
+        return drifted
+    if (retained.get("ok") is not True or retained.get("accepted") is not True
+            or retained.get("retained_owner_materialization") is not True
+            or retained.get("preview_operation_id") != identity):
+        return pending
+    materialization = _plain(retained.get("materialization_identity"))
+    fingerprint = str(materialization.get("source_fingerprint") or "")
+    if (materialization.get("webspace_id") != webspace_id or materialization.get("scenario_id") != scenario
+            or materialization.get("revision") != revision
+            or re.fullmatch(r"prototype_sha256_[a-f0-9]{64}", fingerprint) is None):
+        return pending
+    current = selected_operation()
+    if (current is None or current.get("operation_id") != identity
+            or current.get("status") != "ready"
+            or (current.get("review_evidence") or {}).get("ui_digest") != "sha256:" + fingerprint.removeprefix("prototype_sha256_")):
+        return {**pending, "reason": "preview_selection_changed"}
+    return retained
+
+
+def _require_owner_materialization_access(webspace_id: str, body: Mapping[str, Any]) -> None:
+    """Navigation may deliver only an exact Preview owned by its origin.
+
+    The general materializer retains the primary development permission and
+    mutation-effect gate. A navigation tool must not use it to override the
+    room's identity, policy, source bytes or another Webspace's selection.
+    Verify scope before resolving any owner-control credential.
+    """
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.invocation import current_envelope
+
+    envelope = current_envelope()
+    if envelope is None:
+        return  # The normal SDK wrapper governs trusted local callers.
+    navigation = _navigation_invocation()
+    if navigation is None:
+        _require_authoring_access(effect="primary")
+        return
+    source = body.get("source_webspace_id")
+    if (
+        body.get("exact_preview_operation") is not True
+        or not source or source != navigation.origin.webspace_id
+        or body.get("preview_stage") not in {"prototype", "automation"}
+        or not body.get("revision") or not body.get("scenario_id")
+        or body.get("user_id") != "guest" or body.get("roles")
+        or body.get("source_fingerprint") or body.get("policy_fingerprint")
+        or body.get("draft_id") or body.get("prewarm_room")
+        or body.get("request_id") not in {None, navigation.control.request_id}
+    ):
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch")
+    try:
+        _service().exact_preview_selection(
+            source_webspace_id=source,
+            preview_webspace_id=webspace_id,
+            scenario_id=body["scenario_id"],
+        )
+    except ValueError as exc:
+        raise CallerAccessDenied("invocation_preview_navigation_scope_mismatch") from exc
+
+
+def _confirmed_prototype_drift_before_navigation(
+    source: str, preview_id: str, scenario: str | None, target: Mapping[str, Any],
+) -> bool:
+    """Let opening the existing Preview recover an owner-confirmed mismatch."""
+    revision = str(target.get("revision") or "")
+    if not scenario or target.get("stage") != "prototype" or not revision.isdigit():
+        return False
+
+    import requests
+
+    from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
+
+    request = {"source_webspace_id": source, "scenario_id": scenario, "preview_stage": "prototype",
+               "revision": revision, "exact_preview_operation": True, "user_id": "guest", "roles": []}
+    _require_owner_materialization_access(preview_id, request)
+    try:
+        base = resolve_control_base_url(prefer_local=True)
+        token = resolve_control_token(base_url=base)
+    except RuntimeError:
+        return False
+    with requests.Session() as session:
+        session.trust_env = False
+        retained = _retained_selected_prototype_materialization(
+            session, f"{base.rstrip('/')}/api/node/yjs/webspaces/{preview_id}", token,
+            preview_id, request, timeout_s=8.0,
+        )
+    return bool(retained and retained.get("status") == "drifted")
 
 
 def materialize_revision_via_owner(
@@ -1349,8 +1641,6 @@ def materialize_revision_via_owner(
 
     from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
 
-    base_url = resolve_control_base_url(prefer_local=True)
-    token = resolve_control_token(base_url=base_url)
     if preview_stage not in {None, "prototype", "automation"}:
         raise ValueError("Preview is DEV-only; use production placement navigation")
     source_event = event_payload if isinstance(event_payload, Mapping) else {}
@@ -1369,14 +1659,33 @@ def materialize_revision_via_owner(
         "request_id": str(meta.get("cmd_id") or "").strip() or None,
         "prewarm_room": bool(prewarm_room),
     }
+    if source_event.get("exact_preview_operation") is True:
+        body["exact_preview_operation"] = True
+    _require_owner_materialization_access(webspace_id, body)
+    base_url = resolve_control_base_url(prefer_local=True)
+    token = resolve_control_token(base_url=base_url)
     session = requests.Session()
     session.trust_env = False
     try:
+        from adaos.services.policy.invocation import current_envelope
         from adaos.services.builder.environment_recovery import connection_was_refused
         owner_url = f"{base_url.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}"
         experiment = preview_stage == "prototype" and str(body["revision"] or "").startswith("EXP-")
         exact_automation = preview_stage == "automation" and str(body["revision"] or "").startswith("task.")
         snapshot_url = f"{owner_url}/materialization/snapshot?scope=essential"
+        envelope = current_envelope()
+        def observation_budget(maximum: float, *, reserve: float = 3.0) -> float:
+            if envelope is None or envelope.control.deadline_at is None:
+                return maximum
+            return max(0.0, min(maximum, envelope.control.deadline_at - time.time() - reserve))
+
+        retained = _retained_selected_prototype_materialization(
+            session, owner_url, token, webspace_id, body, timeout_s=observation_budget(45.0),
+        )
+        if retained is not None:
+            if retained.get("status") != "drifted":
+                return retained
+            body["recover_preview_operation_id"] = retained["preview_operation_id"]
         if experiment and not prewarm_room:
             retained = _retained_experiment_materialization(session, snapshot_url, token, webspace_id, body)
             if retained is not None:
@@ -1430,6 +1739,10 @@ def materialize_revision_via_owner(
                         raise RuntimeError("builder_materialization_pending: observe the retained task before reapplying")
                 return retained
         wait_budget = max(1.0, min(float(timeout_s), 120.0))
+        if preview_stage == "prototype" and body.get("exact_preview_operation") and str(body["revision"] or "").isdigit():
+            # Keep a small part of the actual admitted deadline for observation.
+            # A slow cold apply can be reported pending, never retried blindly.
+            wait_budget = max(1.0, observation_budget(wait_budget, reserve=15.0))
         deadline = time.monotonic() + wait_budget
         retry = 0
         while True:
@@ -1442,6 +1755,11 @@ def materialize_revision_via_owner(
                 )
                 break
             except requests.ReadTimeout:
+                retained = _retained_selected_prototype_materialization(
+                    session, owner_url, token, webspace_id, body, timeout_s=observation_budget(12.0),
+                )
+                if retained is not None and retained.get("status") != "drifted":
+                    return retained
                 if exact_automation:
                     # Accepted HTTP work can finish after the caller deadline.
                     # Observe boundedly; never resend an ambiguous apply.

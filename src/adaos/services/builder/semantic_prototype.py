@@ -14,6 +14,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, ValidationError
 
+from adaos.services.ui_audio_timeline import audio_timeline_field_schema, is_audio_timeline
 from adaos.services.ui_capabilities import validate_webui_capabilities
 
 from .prototype_context import prototype_requirement_inventory, prototype_process_constraints
@@ -24,6 +25,10 @@ from .semantic_presentations import (
     apply_table_presentation, compile_presentations, legacy_view, presentation_findings, view_extras,
 )
 from .semantic_query_scope import compile_query_scopes, legacy_state, scope_findings, scoped_predicates
+from .semantic_related_preconditions import (
+    compile_related_preconditions, project_related_command_availability, related_precondition_findings,
+    related_precondition_provider_profile, retained_related_precondition_findings,
+)
 from .semantic_selection import compile_selection_filters, selection_findings
 
 
@@ -237,6 +242,8 @@ def _matching_state_records(
 
 def _field_value_is_valid(field: Mapping[str, Any], field_value: Any) -> bool:
     kind = str(field["value_type"])
+    if kind == "audio_timeline":
+        return is_audio_timeline(field_value)
     if kind == "attachment" and field.get("multiple"):
         valid = isinstance(field_value, list) and all(
             isinstance(item, str) for item in field_value
@@ -547,6 +554,8 @@ def _validate_semantic_prototype_v1(
     for field in fields.values():
         if field["id"] == "id" and (field["editable"] or field["value_type"] != "short_text"):
             _fail("the explicit id field is read-only string record metadata; use a business field for editable identifiers")
+        if field["value_type"] == "audio_timeline" and field["editable"]:
+            _fail("An audio_timeline field is read-only playback data")
         options = field.get("options")
         if field["value_type"] in {"choice", "multi_choice"} and not options:
             _fail(f"choice field {field['id']!r} requires options")
@@ -609,6 +618,8 @@ def _validate_semantic_prototype_v1(
         unknown_fields = sorted(set(view["field_refs"]) - set(fields))
         if unknown_fields:
             _fail(f"view {view['id']!r} references unknown fields {unknown_fields}")
+        if any(fields[field_id]["value_type"] == "audio_timeline" for field_id in view["field_refs"]):
+            _fail("Bind audio_timeline through media.timeline_field_ref, outside the visible field list")
         filter_value = view.get("filter")
         if (
             isinstance(filter_value, Mapping)
@@ -887,12 +898,10 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
     return copy.deepcopy(_validator(filename).schema)
 
 
-_PROVIDER_OMITTED_ASSERTIONS = frozenset({
-    "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum", "pattern", "uniqueItems",
-})
+from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit") -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -900,6 +909,10 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
     if requirement_mode in {"owner_local", "total"} and (version != "v2" or brief is None):
         raise ValueError("Bound evidence output requires an admitted v2 Brief")
     contract = semantic_prototype_candidate_contract(version=version)
+    if _strict_objects:
+        contract["$defs"]["audioTimelineValue"]["required"].append("markers")
+        if version == "v2":
+            contract["$defs"]["media"]["required"].append("timeline_field_ref")
     if version=='v2':
         # Ordinary creation/evolution cannot opt into fixed-point reuse. The
         # pipeline supplies that separate grammar only after exact admission.
@@ -920,13 +933,33 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
     text_schema["required"] = requested_locales
     text_schema["properties"] = {locale: text_schema["properties"][locale] for locale in requested_locales}
     if version == "v2":
+        from .semantic_workspace import workspace_provider_profile
+        from .semantic_activity import activity_provider_profile
+        from .semantic_surfaces import surface_provider_profile
+        from .semantic_record_copy import record_copy_profile
+        related_precondition_provider_profile(contract, enabled=related_record_preconditions, strict=_strict_objects)
+        record_copy = _record_copy_candidate or record_copy_profile(brief)
+        if not (record_copy or review_details):
+            # Older exact candidate wires keep their original fields and
+            # definition closure; selected-record copy is explicitly opt-in.
+            contract["$defs"]["view"]["properties"].pop("record_title")
+            contract["$defs"].pop("recordTitleMessage")
+        if not record_copy:
+            contract["$defs"]["sourceTransitionCommand"]["properties"].pop("presentation_label")
+        elif _strict_objects:
+            contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
+        workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate,
+                                   candidate_untitled_groups=_workspace_candidate_untitled)
+        activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
+        surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
         # Bounded repair uses the unpartitioned view grammar, but still sends
         # a strict provider schema. Optional authoring properties must be
         # explicit there just as they are in ordinary generation.
         if _strict_objects:
             from .semantic_construction import OWNER_SCHEMAS
             for name in OWNER_SCHEMAS:
-                contract["$defs"][name]["required"].append("fulfills")
+                if name in contract["$defs"]:
+                    contract["$defs"][name]["required"].append("fulfills")
         if requirement_mode in {"owner_local", "total"}:
             contract["properties"]["requirement_bindings"]["maxItems"] = 0
         transitions = (brief or {}).get("task_contract", {}).get("transitions", [])
@@ -967,6 +1000,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         contract["$defs"]["command"]["required"].append("exposure")
         if _strict_objects:
             contract["$defs"]["commandExposure"]["required"].append("collection_view_ref")
+        from .semantic_details import DETAIL_PROPERTIES, detail_choice_provider_profile
+        detail_choice_provider_profile(contract, enabled=review_details, strict=_strict_objects)
         if _view_variants:
             # Record projections cannot use collection presentations or query links.
             # Keep retained authoring/patch shapes compatible; constrain fresh output.
@@ -977,6 +1012,9 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             collection["properties"]["role"] = {"type": "string", "enum": ["collection"]}
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
+            collection["properties"].pop("record_title", None)
+            for key in DETAIL_PROPERTIES:
+                collection["properties"].pop(key, None)
             collection["properties"]["presentation"] = copy.deepcopy(
                 collection["properties"]["presentation"]["anyOf"][0]
             )
@@ -988,13 +1026,22 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             details = copy.deepcopy(record)
             details["properties"]["role"] = {"type": "string", "enum": ["details"]}
             details["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
+            if (record_copy or review_details) and _strict_objects:
+                details["required"].append("record_title")
+            if review_details and _strict_objects:
+                details["required"].extend(DETAIL_PROPERTIES)
             editor = copy.deepcopy(record)
             editor["properties"]["role"] = {"type": "string", "enum": ["editor"]}
             editor["properties"]["activation_source_view_ref"] = {"type": "null"}
+            editor["properties"].pop("record_title", None)
+            for key in DETAIL_PROPERTIES:
+                editor["properties"].pop(key, None)
             editor['properties']['media'] = {'type': 'null'}
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
                 *collection_variants(collection, contract['$defs']), details, editor]}
+        elif review_details and _strict_objects:
+            contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
         if brief is not None:
             from .prototype_context import prototype_model_requirement_inventory
             inventory = prototype_model_requirement_inventory(brief)
@@ -1024,6 +1071,10 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         if requirement_mode=='total':
             from .semantic_construction import total_coverage_provider_contract
             total_coverage_provider_contract(contract,brief)
+        from .semantic_surfaces import restrict_functional_only_provider
+        restrict_functional_only_provider(contract, brief)
+        from .activity_design_proposal import project_candidate_layout_contract
+        project_candidate_layout_contract(contract,brief)
     schema_map_keys = {"$defs", "definitions", "properties"}
     schema_list_keys = {"allOf", "anyOf", "oneOf", "prefixItems"}
     schema_value_keys = {
@@ -1050,6 +1101,21 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                     node.pop(keyword, None)
                 if set(node) != {"$ref"}:
                     _fail("provider schema reference has unsupported assertion siblings")
+            # A JSON Schema enum/const can imply its type, but the strict
+            # provider dialect requires an explicit type at each such leaf.
+            # Preserve the exact admitted values; do not widen a literal or
+            # remove its assertion to obtain a provider-compatible shape.
+            # Workspace layout and functional-surface proof discriminators
+            # deliberately use the more concise Core schema spelling.
+            if "type" not in node and ("const" in node or "enum" in node):
+                values = [node["const"]] if "const" in node else node["enum"]
+                scalar_types = {str: "string", bool: "boolean", int: "integer", float: "number", type(None): "null"}
+                if not values or any(type(value) not in scalar_types for value in values):
+                    _fail("provider enum/const needs an explicit scalar type")
+                types = {scalar_types[type(value)] for value in values}
+                if "number" in types:
+                    types.discard("integer")
+                node["type"] = next(iter(types)) if len(types) == 1 else sorted(types)
             for key, child in node.items():
                 if key in schema_map_keys and isinstance(child, dict):
                     for property_schema in child.values():
@@ -1067,28 +1133,25 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
 def semantic_prototype_generation_guidance() -> dict[str, Any]:
     from .semantic_construction import source_transition_guidance
     contract = semantic_prototype_candidate_contract(version="v2")
-    constraints: dict[str, Any] = {}
-
-    def collect_bounds(node: Any, pointer: str) -> None:
-        if not isinstance(node, dict):
-            return
-        bounds = {key: value for key, value in node.items() if key in _PROVIDER_OMITTED_ASSERTIONS}
-        if bounds:
-            constraints[pointer] = bounds
-        for key, value in node.items():
-            if isinstance(value, dict):
-                collect_bounds(value, f"{pointer}/{key}")
-            elif isinstance(value, list):
-                for index, branch in enumerate(value):
-                    collect_bounds(branch, f"{pointer}/{key}/{index}")
-
-    collect_bounds(contract, "#")
+    # The shared legacy authoring kernel must not grow with every family.
+    # Workspace-specific omitted assertions travel in the selected C2 units,
+    # sealed with the accepted Brief, rather than in all resource tasks.
+    from .semantic_surfaces import SURFACE_DEFINITIONS
+    from .semantic_workspace import WORKSPACE_DEFINITIONS
+    from .semantic_activity import ACTIVITY_DEFINITIONS
+    guidance_schema = copy.deepcopy(contract)
+    guidance_schema.pop("if", None)
+    guidance_schema.pop("else", None)
+    guidance_schema["properties"]["capability_surfaces"]["maxItems"] = 8
+    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *ACTIVITY_DEFINITIONS):
+        guidance_schema["$defs"].pop(name, None)
+    constraints = provider_schema_bounds(guidance_schema)
     return {
         "contract": SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA,
         "stage": copy.deepcopy(PROTOTYPE_STAGE_CONTRACT),
         "limits": {
             key: {name: value for name, value in descriptor.items() if name in {"minItems", "maxItems"}}
-            for key, descriptor in contract["properties"].items() if descriptor.get("type") == "array"
+            for key, descriptor in guidance_schema["properties"].items() if descriptor.get("type") == "array"
         },
         "records_per_resource": contract["$defs"]["resource"]["properties"]["records"]["maxItems"],
         "authoring_constraints": constraints,
@@ -1129,16 +1192,17 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         "command_ownership": "Every command belongs to one editor view, while command.exposure declares where the user invokes it. exposure.collection_view_ref names the EXACT same-resource collection for a row/header opener, including a technical modal editor's origin. Null is safe only with one collection; multiple views of one resource never imply the first collection. A source_transition_context targeting a collection derives this ref; targeting an existing editor during evolution must retain the exact ref. Use collection_header for create, row_action for explicit record edit/action, and editor_danger for destructive commands that share an editor with the record update. Never turn row selection into edit unless row_activation explicitly requests it. Editable inputs must be included in both the editor's field_refs and the command's input_field_refs. Stored-state locks remain provider-enforced; Core also hides a row opener when the not_equals record-lock eligibility is false.",
         "view_roles": "A collection browses repeated records and owns its presentation, query controls, empty state, explicit selection policy and selection links. Details projects fields from one selected record of the SAME resource. When a row opens details, set details.activation_source_view_ref to that collection and set its selection.row_activation=open_details; the selection marker still changes selection without opening details. Collections/editors use activation_source_view_ref=null. An editor owns commands and their inputs. Details/editor have presentation=null, compact_presentation=null, presentation_options=null, selection=null, selection_filter=null, filter=null, empty_state=null and query_controls=[], field_display=[], scope_filters=[]. Use a collection for selectable or grouped summaries.",
         "revision_scope": "When current_semantic is supplied, treat it as the baseline: preserve unrelated resources, records, relationships, views, commands, IDs, executable flows and requirement evidence. Change or remove an existing element only when the current request requires it. A revision is not permission to redesign the whole application.",
-        "selection_links": "For every collection declare selection={mode,indicator,row_activation}. Charts do not select records: use mode=none, indicator=none, row_activation=none and initial_selection_id=null; they cannot drive selection_filter. For selectable collections use single/radio/select when a row only selects; use single/radio/open_details plus a same-resource details.activation_source_view_ref when a row also reveals details. The radio marker always selects without opening details. Edit/delete remain explicit command exposures. When selecting a row changes another collection, set the target selection_filter with field_ref, source_view_ref, source_field_ref (null means id), effect and empty_selection. Use effect=emphasize with empty_selection=show_all for a global TABLE child pool whose related rows should be highlighted without disappearing; other presentation targets support effect=filter only. Use filter only when selection is intended to narrow the child collection. Both endpoints must match one declared singular relationship. Links are acyclic and Core owns their state.",
+        "selection_links": "For every collection declare selection={mode,indicator,row_activation}. Charts do not select records: use mode=none, indicator=none, row_activation=none and initial_selection_id=null; they cannot drive selection_filter. For selectable collections use single/radio/select when a row only selects; use single/radio/open_details plus a same-resource details.activation_source_view_ref when a row also reveals details. The radio marker always selects without opening details. Edit/delete remain explicit command exposures. When selecting a row changes another collection, set the target selection_filter with field_ref, source_view_ref, source_field_ref (null means id), effect and empty_selection. Use effect=emphasize with empty_selection=show_all for a global TABLE child pool whose related rows should be highlighted without disappearing; other presentation targets support effect=filter only. With effect=filter, use empty_selection=show_all for a directory or empty_selection=hide for dependent information such as an exact previous edition. Both endpoints must match one declared singular relationship. Links are acyclic and Core owns their state.",
         "deferred_computations": "When a requested computation or rule is deferred, show plausible representative OUTPUT values and their meaning in an inspectable view. A description or raw inputs alone do not illustrate the requested result. Clearly disclose that these values are fixtures, not live calculations. Do not build data concepts used only by future Automation.",
         "command_guards": "Guards reference fields of the command's own editor resource only. A predicate over several related records is not a single-record field guard; preserve such business rules for Automation with visible representative outcomes.",
+        "record_lifecycle": "When creation is requested, expose a create command reachable on an empty collection with no selected record. An update command requires an existing record and cannot satisfy first save. Demonstration records remain fixtures. Show the empty collection and first save on the same resource when the Brief requests that state.",
         "form_guidance": "Use localized field.help_text for persistent guidance and field.placeholder for non-submitted examples. When scale or format is not obvious, include a realistic example such as a host name, IP address, secret reference, image tag, CPU count, or memory size. Examples are guidance, never default values.",
         "field_validation": "An unconditionally mandatory input uses field.required=true, editable=true and belongs to the editor's field_refs and command.input_field_refs. This compiles to executable local form validation; conditional guards are for conditional obligations, not a substitute for required. Bind a validation requirement to the field and its editor/command, even if the Brief calls it a representative state. An invalid UNSAVED form is not a stored record state: never add empty/invalid records or a field_predicate fixture to demonstrate rejection. The browser must exercise invalid submit and cancel; structural bindings alone are not behavioral acceptance.",
         "state_proofs": copy.deepcopy(STATE_PROOF_RULES),
         "state_rules": STATE_EVALUATION_POLICY + " States are test cases of the same UI, not separate resources. Every independent state requirement from the Brief must bind exactly one distinct state proof; binding only a view or field is not state evidence. collection_empty runs that collection with an empty response fixture; keep its normal populated records and declare empty_state. Never clone a resource or add a separate Samples collection just to demonstrate emptiness. Other proofs count normal fixtures satisfying ALL predicates. States do not inherit other states' filters; view.filter is a user-controlled value, not a fixed base predicate. query_empty needs a reachable combination of equality filters with zero matches; choice values must be declared options. Before returning or repairing query_empty, count fixture records satisfying ALL predicates. Replacing an invalid choice literal with a declared option is not a repair when that option matches a fixture. If every option of the existing choice filter matches, add a visible filterable scalar field and query control with an exact typed absent value, or use a reachable multi-filter combination that has zero matches. Do not change query_empty into collection_empty. Predicate fields must be visible. An illustrative result is not a business computation. Choose proofs relevant to the request, not one of each kind.",
         "interactions": "Reuse local CRUD, live relationship selectors, query controls, confirmation and field guards. Commands belong to an editor; selection/details require a collection, but lookup-only resources need no standalone view. Foreign-key collections need a reachable selection_filter when the workflow requires inspecting one selected item's linked records: use effect=filter to narrow a contextual child collection, or effect=emphasize to retain a global pool and mark related rows. A raw list of foreign IDs does not provide that workflow. resource.read_only_when locks matching stored records against update/delete in the UI and local provider, independently of draft edits. Do not generate implementation code for these primitives. Details-only fields provide on-demand disclosure; markdown fields render sanitized formatted text and are edited as plain Markdown source.",
         "external_action_previews": "Collection views may declare preview_actions with id, localized label/description, primary and requirement_ref. These are invokable Prototype-only external action reviews, never local resource commands or production effects. Each requirement_ref must match an automation_requirements entry with reason=external_integration. At most two primary actions per collection; others open through More. Use separate scoped collections when different record kinds have different actions. Automation must replace these previews with real reviewed commands. Do not report an external action as a platform gap merely because its production integration is deferred; retain the exact obligation and demonstrate its review. Editors/details use preview_actions=[].",
-        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading.",
+        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading. For a seekable audio waveform use media.timeline_field_ref to bind a read-only audio_timeline field outside field_refs. Its value has start_ms, end_ms, real normalized peaks and markers on the same absolute clock. Use an empty markers array in a fixture with no marked ranges.",
         "ux_recommendations": {
             "collection_presentations": "Use list plus presentation_options.draggable=true and order_field_ref for a user-ordered flat collection backed by one editable numeric rank field; filtered, grouped and paginated collections are not reorderable. Use board for lanes of a choice field; board dragging persists moves between lanes, not ordering inside a lane. List/card/board titles use the first projected short_text or long_text field in field_refs (id fallback), not a field-name heuristic. Put the intended card title before other text fields; this view-role choice does not impose an ordering on another table. Use tree for nullable parent record ids, accordion for expandable groups, chart for one numeric point per record (group_field_ref=x, value_field_ref=y). Include rank/lane/group/x/y fields in field_refs; a chart has only x and y. Charts do not calculate aggregates. Plain lists/tables/cards remain valid choices. For a dense CRUD collection that should stay tabular on wide screens and become labeled cards only on narrow screens, use presentation=table with compact_presentation=cards. These are capabilities, not a mandatory checklist. When interface_context.region_content_budgets is present, treat wide_inner_width_px as the real content box, keep tables within max_table_columns, choose only collection_presentations listed for that region, and keep forms within form_columns.",
             "sections": "Plan the requested content partitions before filling views. view.section is a visibility partition, NOT a resource or application category. If the user requests separate views of the same records, give each requested tab its own section.id and title while reusing resource_ref. Views with the SAME section.id are visible TOGETHER; null is visible across ALL tabs. Put contextual details and editor openers in the appropriate section unless intentionally shared. Settings contain real local resources/commands, not automatically implemented external effects; even a single settings record currently needs a collection for selection plus its editor. Do not invent additional sections just to fill the screen.",
@@ -1359,7 +1423,7 @@ def _canonicalize_semantic_prototype_candidate(
         field.setdefault("help_text", None)
         field.setdefault("placeholder", None)
     try:
-        Draft202012Validator(semantic_prototype_provider_contract(locales=_text_locales(candidate["title"]))).validate(
+        Draft202012Validator(semantic_prototype_provider_contract(locales=_text_locales(candidate["title"]), _strict_objects=False)).validate(
             candidate
         )
     except ValidationError as exc:
@@ -2179,8 +2243,8 @@ def _guard_expression(guard: Mapping[str, Any], fields: Mapping[str, Any]) -> st
     return f"{inverse} || ({condition} && {requirement})"
 
 
-def _prototype_command_policies(commands: Sequence[Mapping[str, Any]], resource: Mapping[str, Any]) -> dict[str, Any]:
-    if not any(command.get("guard") for command in commands):
+def _prototype_command_policies(commands: Sequence[Mapping[str, Any]], resource: Mapping[str, Any], *, required=False) -> dict[str, Any]:
+    if not required and not any(command.get("guard") for command in commands):
         return {}
     required = {field["id"] for field in resource["fields"] if field["required"]}
     return {str(command["id"]): {**{key: copy.deepcopy(command[key]) for key in
@@ -2200,6 +2264,9 @@ def _prototype_record_schema(resource: Mapping[str, Any]) -> dict[str, Any]:
     }
     for field in resource["fields"]:
         kind = field["value_type"]
+        if kind == "audio_timeline":
+            properties[field["id"]] = audio_timeline_field_schema()
+            continue
         scalar = "number" if kind == "number" else "boolean" if kind == "boolean" else "string"
         descriptor: dict[str, Any] = {"type": [scalar, "null"]}
         if kind == "multi_choice" or (kind == "attachment" and field.get("multiple")):
@@ -2826,7 +2893,13 @@ def _unique_v2_ids(values: Sequence[Mapping[str, Any]], label: str) -> None:
         seen.add(identifier)
 
 
-def _candidate_v2_field_namespaces(resources: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
+def _candidate_v2_field_namespaces(
+    resources: Sequence[Mapping[str, Any]],
+    *,
+    retained_resources: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, dict[str, str]]:
+    retained_owners = {field["id"]: resource["id"] for resource in retained_resources
+                       for field in resource["fields"]}
     local_maps: dict[str, dict[str, str]] = {}
     counts: dict[str, int] = {}
     for resource in resources:
@@ -2839,13 +2912,15 @@ def _candidate_v2_field_namespaces(resources: Sequence[Mapping[str, Any]]) -> di
         for value in mapping.values():
             counts[value] = counts.get(value, 0) + 1
     for owner, mapping in local_maps.items():
+        canonical_owner = _canonical_candidate_identifier(owner, namespace="resource")
         for key, value in mapping.items():
-            if counts[value] > 1:
-                if value == "id":
-                    continue
-                if value == "revision":
-                    _fail(f"field {value!r} conflicts with record metadata; use an explicit business field name")
-                mapping[key] = f"{_canonical_candidate_identifier(owner, namespace='resource')}.{value}"
+            if counts[value] <= 1 or value == "id":
+                continue
+            if value == "revision":
+                _fail(f"field {value!r} conflicts with record metadata; use an explicit business field name")
+            # Adding a scoped field must preserve storage keys already owned by a retained resource.
+            if retained_owners.get(value) != canonical_owner:
+                mapping[key] = f"{canonical_owner}.{value}"
     _unique_v2_ids([{"id": value} for mapping in local_maps.values() for value in mapping.values() if value != "id"], "qualified field")
     return local_maps
 
@@ -2975,6 +3050,8 @@ def _merge_candidate_automation_requirements(
 
 def _canonicalize_semantic_prototype_candidate_v2(
     value: Mapping[str, Any],
+    *,
+    retained_resources: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[dict[str, Any], list[dict[str, str]]]:
     candidate = copy.deepcopy(dict(value))
     normalizations: list[dict[str, str]] = []
@@ -3132,7 +3209,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
             placement = str(exposure.get("placement") or "")
             canonical_placement = (
                 "collection_header"
-                if kind == "create"
+                if kind == "create" and placement != "details_action"
                 else "row_action"
                 if placement == "collection_header"
                 or (placement == "editor_danger" and kind != "delete")
@@ -3148,9 +3225,21 @@ def _canonicalize_semantic_prototype_candidate_v2(
                         "target": f"$.commands[{command_index}].exposure.placement",
                     }
                 )
+    from .semantic_details import uses_detail_choices
+    from .semantic_workspace import has_untitled_workspace_groups
+    candidate_layout = candidate.get("layout")
     try:
         Draft202012Validator(
-            semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False)
+            semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False,
+                _workspace_candidate=isinstance(candidate_layout, Mapping) and "workspace" in candidate_layout,
+                _workspace_candidate_untitled=isinstance(candidate_layout, Mapping) and
+                    has_untitled_workspace_groups(candidate_layout.get("workspace")),
+                _activity_candidate=candidate_layout.get("activity") if isinstance(candidate_layout, Mapping) else None,
+                related_record_preconditions=any("related_record_precondition" in row
+                                                 for row in candidate.get("commands") or []),
+                _record_copy_candidate=any(isinstance(view, Mapping) and "record_title" in view for view in candidate.get("views") or []),
+                review_details=uses_detail_choices(candidate),
+                _surface_candidate_refs={str(surface.get("capability_ref")) for surface in candidate.get("capability_surfaces") or [] if isinstance(surface, Mapping)})
         ).validate(candidate)
     except ValidationError as exc:
         path = ".".join(str(item) for item in exc.absolute_path)
@@ -3160,8 +3249,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
     normalizations.extend(_merge_candidate_automation_requirements(candidate))
     resources = [dict(item) for item in candidate.get("resources") or []]
     _validate_candidate_bounds(candidate)
-    if not resources:
-        _fail("candidate requires at least one resource")
+    if not resources and not candidate.get("capability_surfaces"):
+        _fail("candidate requires at least one resource or admitted functional surface")
     _unique_v2_ids(resources, "resource")
     from .semantic_owner_references import owner_reference_findings, collection_owner_findings
     owner_findings = owner_reference_findings(candidate)
@@ -3172,7 +3261,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
         if not any(row['path'].startswith('$.views[') for row in owner_findings):
             owner_findings.extend(collection_owner_findings(candidate))
         raise SemanticPrototypeValidationError(owner_findings)
-    field_ids_by_resource = _candidate_v2_field_namespaces(resources)
+    field_ids_by_resource = _candidate_v2_field_namespaces(resources, retained_resources=retained_resources)
     field_refs_by_resource = {
         owner: _candidate_field_reference_ids(owner, mapping)
         for owner, mapping in field_ids_by_resource.items()
@@ -3224,7 +3313,11 @@ def _canonicalize_semantic_prototype_candidate_v2(
             "resource": legacy_resource,
             "views": [_provider_legacy_view(item) for item in resource_views],
             "commands": [
-                {key: copy.deepcopy(item_value) for key, item_value in item.items() if key not in {"exposure", "fulfills"}}
+                {
+                    key: copy.deepcopy(item_value)
+                    for key, item_value in item.items()
+                    if key not in {"exposure", "fulfills", "related_record_precondition"}
+                }
                 for item in resource_commands
             ],
             "representative_states": [
@@ -3321,6 +3414,21 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 else None
             )
             normalized_view["region_role"] = str(raw_view["region_role"])
+            if raw_view.get("detail_presentation") is not None:
+                normalized_view["detail_presentation"] = raw_view["detail_presentation"]
+            if raw_view.get("initially_open") is True:
+                normalized_view["initially_open"] = True
+            if anchor := raw_view.get("decision_after_field_ref"):
+                normalized_view["decision_after_field_ref"] = field_refs_by_resource[raw_resource_id].get(anchor, anchor)
+            if supporting := raw_view.get("supporting_field_refs"):
+                fields = field_refs_by_resource[raw_resource_id]
+                normalized_view["supporting_field_refs"] = [fields.get(field, field) for field in supporting]
+            if raw_view.get("record_title"):
+                message = raw_view["record_title"]
+                normalized_view["record_title"] = {"key": f"view.{normalized_view['id']}.record_title",
+                    "translations": copy.deepcopy(message["translations"]),
+                    "parameters": [{**row,"field_ref":field_refs_by_resource[raw_resource_id].get(row["field_ref"],row["field_ref"])}
+                                   for row in message["parameters"]]}
             normalized_view["activation_source_view_ref"] = (
                 _canonical_candidate_identifier(
                     raw_view["activation_source_view_ref"], namespace="view"
@@ -3366,9 +3474,14 @@ def _canonicalize_semantic_prototype_candidate_v2(
             command_ids[str(raw_command.get("id") or "")] = str(
                 normalized_command["id"]
             )
-            normalized_commands.append(
-                {**dict(normalized_command), "exposure": copy.deepcopy(raw_command["exposure"])}
-            )
+            exposure = copy.deepcopy(raw_command["exposure"])
+            if "details_view_ref" in exposure:
+                exposure["details_view_ref"] = _canonical_candidate_identifier(exposure["details_view_ref"], namespace="view")
+            normalized_command = {**normalized_command, "exposure": exposure}
+            related = raw_command.get("related_record_precondition")
+            if related is not None:
+                normalized_command["related_record_precondition"] = copy.deepcopy(related)
+            normalized_commands.append(normalized_command)
 
         for raw_state, normalized_state in zip(
             resource_states, normalized["representative_states"], strict=True
@@ -3466,9 +3579,11 @@ def _canonicalize_semantic_prototype_candidate_v2(
         ],
     )
     normalized_relationships: list[dict[str, Any]] = []
+    raw_relationship_targets = {}
     for relationship in candidate.get("relationships") or []:
         normalized_relationship = copy.deepcopy(dict(relationship))
         normalized_relationship["id"] = relationship_ids[str(relationship["id"])]
+        raw_relationship_targets[relationship["id"]] = relationship["to_resource_ref"]
         if "label_field_refs" in relationship:
             normalized_relationship["label_field_refs"] = [
                 field_refs_by_resource.get(relationship["to_resource_ref"], {}).get(str(ref), _canonical_candidate_identifier(ref, namespace="field"))
@@ -3597,6 +3712,20 @@ def _canonicalize_semantic_prototype_candidate_v2(
         normalized_relationships.append(normalized_relationship)
     _unique_v2_ids(normalized_relationships, "relationship")
 
+    from .semantic_workspace import normalize_workspace_members, workspace_refs
+    from .semantic_activity import normalize_activity_members, activity_refs
+    normalize_workspace_members(candidate.get("layout"), view_ids, surface_ids)
+    normalize_activity_members(candidate.get("layout"), view_ids, surface_ids)
+    for command in normalized_commands:
+        related = command.get("related_record_precondition")
+        if related is None:
+            continue
+        relationship_ref = related["relationship_ref"]
+        field_ref = related["target_field_ref"]
+        target_fields = field_refs_by_resource.get(raw_relationship_targets.get(relationship_ref), {})
+        related["relationship_ref"] = relationship_ids.get(relationship_ref, relationship_ref)
+        related["target_field_ref"] = target_fields.get(field_ref, field_ref)
+
     semantic_namespaces = {
         "resource": resource_ids,
         "relationship": relationship_ids,
@@ -3606,6 +3735,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
         "surface": surface_ids,
         "command": command_ids,
         "state": state_ids,
+        **workspace_refs(candidate["layout"] if isinstance(candidate["layout"], Mapping) else {}),
+        **activity_refs(candidate["layout"] if isinstance(candidate["layout"], Mapping) else {}),
     }
     merged_bindings: list[dict[str, Any]] = []
     bindings_by_requirement: dict[str, dict[str, Any]] = {}
@@ -3897,7 +4028,8 @@ def _lower_semantic_prototype_candidate_v2(
                 "resource": copy.deepcopy(resource),
                 "views": [_provider_legacy_view(item) for item in views],
                 "commands": [
-                    {key: copy.deepcopy(item_value) for key, item_value in item.items() if key != "exposure"}
+                    {key: copy.deepcopy(item_value) for key, item_value in item.items()
+                     if key not in {"exposure", "related_record_precondition"}}
                     for item in commands
                 ],
                 "representative_states": [
@@ -3919,7 +4051,9 @@ def _lower_semantic_prototype_candidate_v2(
             })
         for original, command in zip(commands, lowered["commands"], strict=True):
             lowered_commands.append(
-                {**dict(command), "exposure": copy.deepcopy(original["exposure"])}
+                {**dict(command), "exposure": copy.deepcopy(original["exposure"]),
+                 **({"related_record_precondition": copy.deepcopy(original["related_record_precondition"])}
+                    if original.get("related_record_precondition") is not None else {})}
             )
         for original, state in zip(states, lowered["representative_states"], strict=True):
             lowered_states.append(
@@ -4061,6 +4195,17 @@ def _semantic_v2_model_findings(
     """Collect independent model-correctable defects before fail-fast compile."""
 
     findings: list[dict[str, Any]] = _layout_reference_findings(document)
+    from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
+    from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    layout_owners = {
+        **{f"view:{item['id']}": item for item in document.get("views") or []},
+        **{f"surface:{item['id']}": item for item in document.get("capability_surfaces") or []},
+    }
+    findings.extend(workspace_layout_findings(document["layout"], layout_owners))
+    findings.extend(activity_layout_findings(document["layout"], layout_owners, list(document.get("commands") or [])))
+    from .semantic_surfaces import surface_fixture_findings
+    findings.extend(surface_fixture_findings(document))
+    findings.extend(related_precondition_findings(document, valid_value=_field_value_is_valid))
     resources = {
         str(item.get("id") or ""): dict(item)
         for item in document.get("resources") or []
@@ -4080,6 +4225,8 @@ def _semantic_v2_model_findings(
         for resource_id in resources
     }
     known_refs = {
+        *workspace_semantic_refs(document["layout"]),
+        *activity_semantic_refs(document["layout"]),
         *(f"resource:{key}" for key in resources),
         *(f"view:{key}" for key in views),
         *(
@@ -4202,7 +4349,7 @@ def _semantic_v2_model_findings(
         elif placement == "editor_danger" and not any(
             other is not command
             and other.get("view_ref") == view_ref
-            and (other.get("exposure") or {}).get("placement") in {"collection_header", "row_action"}
+            and (other.get("exposure") or {}).get("placement") in {"collection_header", "row_action", "details_action"}
             for other in document.get("commands") or []
         ):
             exposure_error = "a modal editor_danger command needs a sibling command that opens the same editor"
@@ -4404,6 +4551,10 @@ def _validate_semantic_prototype_v2(
         suffix = f" at {path}" if path else ""
         _fail(f"{exc.message}{suffix}")
 
+    related_findings = related_precondition_findings(document, valid_value=_field_value_is_valid)
+    if related_findings:
+        raise SemanticPrototypeValidationError(related_findings)
+
     interface_context = (
         brief.get("interface_context")
         if isinstance(brief, Mapping)
@@ -4445,6 +4596,17 @@ def _validate_semantic_prototype_v2(
                 "semantic capability surfaces are outside the accepted Prototype "
                 f"interface context: {undeclared}"
             )
+        from .semantic_surfaces import admitted_fixture_surface_refs
+        admitted_fixtures = admitted_fixture_surface_refs(brief)
+        fixture_caps = {surface["capability_ref"] for surface in document["capability_surfaces"]
+                        if surface.get("binding_mode") == "fixture"}
+        if fixture_caps - admitted_fixtures:
+            _fail("semantic fixture surfaces require the accepted functional workspace profile")
+        if set(interface_context.get("functional_surface_refs") or []) - fixture_caps:
+            _fail("semantic capability surfaces must include the explicitly accepted functional surfaces")
+        if interface_context.get("functional_only") and any(document.get(name) for name in (
+                "resources", "views", "commands", "relationships", "representative_states")):
+            _fail("semantic resource content is outside the accepted functional-only workspace profile")
         if "visual.sitePreview" in accepted_capabilities and "visual.sitePreview" not in declared_capabilities:
             _fail(
                 "semantic capability surfaces must include visual.sitePreview from the "
@@ -4459,8 +4621,31 @@ def _validate_semantic_prototype_v2(
     from .semantic_action_previews import validate_action_previews
     validate_action_previews(document)
     surfaces = _unique(document["capability_surfaces"], "capability surface")
+    if not resources and not surfaces:
+        _fail("semantic Prototype requires a resource view or admitted functional surface")
+    from .semantic_surfaces import surface_fixture_findings
+    surface_findings = surface_fixture_findings(document)
+    if interface_context and interface_context.get("authority") == "admitted_prototype_design":
+        from .activity_design_proposal import planned_surface_findings, planned_view_findings
+        surface_findings += planned_surface_findings(document, interface_context)
+        surface_findings += planned_view_findings(document, interface_context)
+    if surface_findings:
+        raise SemanticPrototypeValidationError(surface_findings)
     commands = _unique(document["commands"], "command")
     states = _unique(document["representative_states"], "state")
+    from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
+    from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    layout_owners = {
+        **{f"view:{key}": value for key, value in views.items()},
+        **{f"surface:{key}": value for key, value in surfaces.items()},
+    }
+    workspace_findings = workspace_layout_findings(document["layout"], layout_owners) + activity_layout_findings(document["layout"], layout_owners, list(commands.values()))
+    if workspace_findings:
+        raise SemanticPrototypeValidationError(workspace_findings)
+    from .semantic_record_copy import record_title_findings
+    from .semantic_details import detail_choice_findings
+    if detail_findings := record_title_findings(document) + detail_choice_findings(document):
+        raise SemanticPrototypeValidationError(detail_findings)
     all_fields: dict[str, dict[str, Any]] = {}
     for resource in resources.values():
         for field in resource["fields"]:
@@ -4658,7 +4843,7 @@ def _validate_semantic_prototype_v2(
                 {
                     key: copy.deepcopy(value)
                     for key, value in item.items()
-                    if key != "exposure"
+                    if key not in {"exposure", "related_record_precondition"}
                 }
                 for item in commands.values()
                 if str(item["view_ref"]) in view_ids
@@ -4689,6 +4874,8 @@ def _validate_semantic_prototype_v2(
         for control in view.get("query_controls") or []
     }
     refs = {
+        *workspace_semantic_refs(document["layout"]),
+        *activity_semantic_refs(document["layout"]),
         *(f"resource:{identifier}" for identifier in resources),
         *(f"relationship:{identifier}" for identifier in relationships),
         *(f"field:{identifier}" for identifier in all_fields),
@@ -4929,6 +5116,11 @@ def _compile_declared_editor_exposure(
         return False
     selection = str(editor["inputs"]["selectedStateKey"])
     surface = str(view.get("surface", "inline"))
+    if any(command["exposure"]["placement"] == "details_action" for command in commands):
+        from .semantic_details import bind_detail_editor
+        selection = f"{selection}__editor_{_digest(view['id'])[7:19]}"
+        bind_detail_editor(editor, selection)
+        application["desktop"]["pageSchema"].setdefault("initialState", {})[selection] = ""
     collections = [
         item
         for item in document["views"]
@@ -4998,6 +5190,13 @@ def _compile_declared_editor_exposure(
         if placement in {"editor_primary", "editor_danger"}:
             if form_button:
                 form_button["kind"] = "danger" if placement == "editor_danger" else "primary"
+            continue
+        if placement == "details_action":
+            from .semantic_details import compile_detail_opener
+            detail = next(widget for widget in widgets if widget["id"] == exposure["details_view_ref"])
+            compile_detail_opener(detail, command, form_button, selection=selection, modal_id=modal_id, source_map=source_map)
+            external_openers += 1
+            record_openers += 1
             continue
         if not collection_widgets:
             raise BuilderWorkflowError(
@@ -5258,6 +5457,7 @@ def _compile_semantic_prototype_v2(
             for item in document["representative_states"]
             if str(item["view_ref"]) in view_ids
         ]
+        resource_commands = [item for item in document["commands"] if str(item["view_ref"]) in view_ids]
         slice_document = {
             "schema": SEMANTIC_PROTOTYPE_SCHEMA,
             "document_id": document["document_id"],
@@ -5271,10 +5471,9 @@ def _compile_semantic_prototype_v2(
                 {
                     key: copy.deepcopy(value)
                     for key, value in item.items()
-                    if key != "exposure"
+                    if key not in {"exposure", "related_record_precondition"}
                 }
-                for item in document["commands"]
-                if str(item["view_ref"]) in view_ids
+                for item in resource_commands
             ],
             "representative_states": [
                 legacy_state(item, views)
@@ -5294,9 +5493,18 @@ def _compile_semantic_prototype_v2(
         )
         runtime_type = _runtime_resource_type(resource_id, project_ref, runtime_scope_ref)
         policy = {"read_only_when": copy.deepcopy(resource["read_only_when"])} if resource.get("read_only_when") else {}
-        command_policies = _prototype_command_policies(slice_document["commands"], resource)
+        related_preconditions = compile_related_preconditions(
+            resource_commands, document["relationships"],
+            resource_type=lambda identity: _runtime_resource_type(identity, project_ref, runtime_scope_ref),
+        )
+        details_actions = any((command.get("exposure") or {}).get("placement") == "details_action"
+                              for command in resource_commands)
+        command_policies = _prototype_command_policies(slice_document["commands"], resource,
+                                                       required=bool(related_preconditions) or details_actions)
         if command_policies:
             policy["commands"] = command_policies
+        if related_preconditions:
+            policy["related_record_preconditions"] = related_preconditions
         relationships = [
             {
                 "field_ref": item["from_field_ref"],
@@ -5476,9 +5684,13 @@ def _compile_semantic_prototype_v2(
     compile_query_toolbars(document, webui, source_map)
     compile_query_scopes(document, webui, source_map)
     compile_selection_filters(document, webui, source_map)
+    from .semantic_details import compile_detail_choices
+    compile_detail_choices(document, webui, source_map)
     from .semantic_media import compile_media
     compile_media(document, webui, prototype_resources, source_map)
     compile_presentations(document, webui, source_map)
+    from .semantic_record_copy import compile_record_titles
+    compile_record_titles(document, webui, source_map, dictionaries, localize=_localized)
     if collection_presentations:
         widgets_by_id = {widget["id"]: widget for widget in page_schema["widgets"]}
         for view_ref, presentation in sorted(collection_presentations.items()):
@@ -5493,12 +5705,26 @@ def _compile_semantic_prototype_v2(
             apply_table_presentation(widgets_by_id[view_id], presentation)
     from .semantic_action_previews import compile_action_previews
     compile_action_previews(document, webui, source_map, dictionaries, localize=_localized)
+    project_related_command_availability(webui, resource_policies)
     from .semantic_surfaces import compile_capability_surfaces
-    compile_capability_surfaces(
+    surface_checks = compile_capability_surfaces(
         document, webui, source_map, dictionaries, localize=_localized
     )
     from .semantic_sections import compile_sections
     compile_sections(document, webui, source_map, dictionaries, localize=_localized)
+    from .semantic_workspace import compile_workspace_layout, has_untitled_workspace_groups, STRUCTURAL_GROUP_PROFILE
+    compile_workspace_layout(document, webui, source_map, dictionaries, localize=_localized)
+    from .semantic_activity import compile_activity_experience
+    compile_activity_experience(document, webui, source_map, dictionaries, localize=_localized)
+    if (document["layout"].get("workspace") or document["layout"].get("activity")) and "workspace_component_contract" not in page_schema["meta"]["builder"]:
+        from adaos.services.ui_component_contracts import project_workspace_component_contract
+        if has_untitled_workspace_groups(document["layout"].get("workspace")):
+            version = STRUCTURAL_GROUP_PROFILE
+        else:
+            version = "1.3.0" if document["layout"].get("activity") else "1.1.0"
+        page_schema["meta"]["builder"]["workspace_component_contract"] = project_workspace_component_contract(version)["provenance"]
+    for check in surface_checks:
+        check["observable_runtime_refs"] = copy.deepcopy(source_map.get(f"surface:{check['surface_ref']}") or [])
     for check in state_checks:
         check["observable_runtime_refs"] = copy.deepcopy(source_map.get(f"state:{check['state_id']}") or [])
     try:
@@ -5574,6 +5800,8 @@ def _compile_semantic_prototype_v2(
         "process_constraints": prototype_process_constraints(brief or {}),
         "validation": validation,
     }
+    if surface_checks:
+        result["representative_surface_checks"] = surface_checks
     if len(prototype_resources) == 1:
         result["prototype_records"] = copy.deepcopy(
             prototype_resources[0]["records"]
@@ -5598,6 +5826,8 @@ def normalize_semantic_prototype_candidate(
         _fail('A preservation constructor requires full compilation with its exact Core baseline')
     if value.get("schema") != SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA:
         return _normalize_semantic_prototype_candidate_v1(value, brief=brief)
+    from .semantic_record_copy import validate_record_copy_candidate
+    validate_record_copy_candidate(value, brief)
     from .semantic_construction import lower_constructions
     value, _ = lower_constructions(value, brief, semantic_prototype_candidate_contract(version="v2"))
     from .prototype_context import expand_prototype_requirement_aliases
@@ -5689,6 +5919,10 @@ def compile_semantic_prototype_candidate(
     previous: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .prototype_context import expand_prototype_requirement_aliases
+    from .activity_design_proposal import bind_candidate_layout
+    from .semantic_record_copy import validate_record_copy_candidate
+    validate_record_copy_candidate(value, brief)
+    value, layout_normalizations = bind_candidate_layout(value, brief)
 
     if value.get('schema')==SEMANTIC_PROTOTYPE_CANDIDATE_V2_SCHEMA and 'preserve_baseline' in value:
         from .semantic_preservation import compile_preservation_candidate
@@ -5701,7 +5935,7 @@ def compile_semantic_prototype_candidate(
         value, construction_receipts = lower_constructions(
             value, brief, semantic_prototype_candidate_contract(version="v2"))
     expanded = expand_prototype_requirement_aliases(value, brief)
-    alias_normalizations = []
+    alias_normalizations = list(layout_normalizations)
     if expanded != value:
         def bound_refs(candidate, group):
             rows = candidate.get(group)
@@ -5723,7 +5957,10 @@ def compile_semantic_prototype_candidate(
         if alias_normalizations:
             result['normalizations'] = alias_normalizations + result.get('normalizations', [])
         return result
-    candidate, normalizations = _canonicalize_semantic_prototype_candidate_v2(value)
+    retained_document = (previous or {}).get("document") or {}
+    candidate, normalizations = _canonicalize_semantic_prototype_candidate_v2(
+        value, retained_resources=retained_document.get("resources") or (),
+    )
     normalizations = construction_receipts + alias_normalizations + normalizations
     normalizations.extend(_normalize_v2_explicit_view_intent(candidate))
     normalizations.extend(
@@ -5743,6 +5980,7 @@ def compile_semantic_prototype_candidate(
         model_findings.extend(binding_findings(semantic_document, brief))
         from .task_acceptance import task_candidate_findings
         model_findings.extend(task_candidate_findings(semantic_document, brief, previous=previous))
+        model_findings.extend(retained_related_precondition_findings(previous, semantic_document))
         from .semantic_reaffirmation import candidate_findings as reaffirmation_findings
         model_findings.extend(reaffirmation_findings(semantic_document, brief, previous))
         preservation_scope = None

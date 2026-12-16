@@ -137,15 +137,18 @@ def test_pending_source_relation_is_not_absence(addressed_source, monkeypatch):
 
 def test_delivery_candidates_must_match_exact_current_channel(addressed_source, monkeypatch):
     f = addressed_source
-    original = f.store.list_application_runtime_selections
+    original = f.store.read_application_runtime_channel
     def changed(application_id, **kwargs):
+        snapshot = original(application_id, **kwargs)
         if application_id == f.provider.application_id:
             # Even a candidate that was previously only a shared dependency
             # could change ownership. Do not report a unique owner from its
             # stale delivery witness.
-            return (replace(f.selected, revision=f.selected.revision + 1),)
-        return original(application_id, **kwargs)
-    monkeypatch.setattr(f.store, "list_application_runtime_selections", changed)
+            return snapshot.with_edition(snapshot.selected_edition, (
+                replace(f.selected, revision=f.selected.revision + 1),
+            ))
+        return snapshot
+    monkeypatch.setattr(f.store, "read_application_runtime_channel", changed)
     forbid_global_discovery(monkeypatch, f.store)
     assert f.service.for_source("skill", "worker")["reason"] == "ApplicationRegistryUnavailable"
 

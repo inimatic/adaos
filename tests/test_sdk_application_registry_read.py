@@ -34,6 +34,14 @@ def registry_sdk(monkeypatch):
     def call(tool_id, *, arguments, capability_profile, actor, **_kwargs):
         calls.append((tool_id, arguments, capability_profile, actor))
         if tool_id == "applications.list":
+            collection = "applications:catalog"
+            if arguments.get("aggregate_only"):
+                if arguments.get("installed_only"):
+                    collection = "applications:installed_aggregate_catalog"
+                elif arguments.get("catalog_only"):
+                    collection = "applications:public_aggregate_catalog"
+                else:
+                    collection = "applications:aggregate_catalog"
             return {
                 "response": {
                     "ok": True,
@@ -44,11 +52,7 @@ def registry_sdk(monkeypatch):
                             "cut": arguments["read"].get("cut")
                             or {
                                 "authority_ref": "subnet:local",
-                                "collection_ref": (
-                                    "applications:aggregate_catalog"
-                                    if arguments.get("aggregate_only")
-                                    else "applications:catalog"
-                                ),
+                                "collection_ref": collection,
                                 "token": "current-cut-token",
                             },
                         },
@@ -206,23 +210,27 @@ def test_sdk_catalog_entry_rejects_out_of_range_id_before_root_call(registry_sdk
     assert calls == []
 
 
-def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk):
+@pytest.mark.parametrize(("installed_only", "catalog_only", "collection"), [
+    (False, False, "applications:aggregate_catalog"),
+    (True, False, "applications:installed_aggregate_catalog"),
+    (False, True, "applications:public_aggregate_catalog"),
+])
+def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk, installed_only, catalog_only, collection):
     calls, capabilities = registry_sdk
 
-    response = applications.read_application_catalog_change_snapshot(limit=25)
+    response = applications.read_application_catalog_change_snapshot(limit=25, installed_only=installed_only,
+                                                                     catalog_only=catalog_only)
 
     assert response["ok"] is True
-    assert response["result"]["page"]["cut"]["collection_ref"] == (
-        "applications:aggregate_catalog"
-    )
+    assert response["result"]["page"]["cut"]["collection_ref"] == collection
     assert calls == [
         (
             "applications.list",
             {
                 "view": "summary",
                 "read": {"mode": "current"},
-                "installed_only": False,
-                "catalog_only": False,
+                "installed_only": installed_only,
+                "catalog_only": catalog_only,
                 "available_only": False,
                 "include_projects": True,
                 "limit": 25,
@@ -322,6 +330,10 @@ def test_sdk_registry_requires_an_active_skill_identity(monkeypatch, registry_sd
 
 
 def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
+    from jsonschema import Draft202012Validator
+    from adaos.services.root_mcp.applications_plane import contracts
+    from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+
     metadata = export(level="std", query="application catalog registry page", limit=100)
     tools = {
         item["name"]: item
@@ -370,6 +382,90 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
         "application_registry_unavailable",
         "registry_resync_required",
     }
+    changes = tools["adaos.sdk.applications.read_application_catalog_changes"]
+    profile = changes["contract"]["runtime_support"]["registry_read_profile"]
+    mcp = next(tool for tool in contracts() if tool.id == "applications.changes")
+    assert profile == mcp.metadata["registry_read_profile"]
+    Draft202012Validator(registry_read_profile_schema()).validate(profile)
+    assert profile["public_catalog_changes"]["snapshot_query"]["catalog_only"] is True
+    assert profile["public_catalog_changes"]["collection_ref"] == "applications:public_aggregate_catalog"
+
+
+def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():
+    from jsonschema import Draft202012Validator
+    from adaos.services.root_mcp.applications_plane import contracts
+    from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+    from test_application_trusted_metadata import _component_disclosure
+
+    name = "adaos.sdk.applications.read_federated_application_release"
+    tool = next(item for item in export(level="std", query="read_federated_application_release", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.observe_federated_release")
+    profile = tool["contract"]["runtime_support"]["registry_read_profile"]
+    assert profile == mcp.metadata["registry_read_profile"]
+    Draft202012Validator(registry_read_profile_schema()).validate(profile)
+    assert profile["read_modes"] == ["current", "exact"]
+    assert profile["page"]["supported"] is False
+    for field in ("metadata_root_key_id", "release_digest", "application_id"):
+        assert tool["input_schema"]["properties"][field]["pattern"] == mcp.input_schema["properties"][field]["pattern"]
+    summary = _component_disclosure()
+    for output in (tool["output_schema"], mcp.output_schema):
+        result = output["properties"]["result"]["properties"]
+        release = result["observation"]["properties"]["release"]["properties"]
+        schema = release["component_summary"]
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(summary)
+        assert not validator.is_valid({"items": [dict(summary["items"][0], exposure="project_only")], "count": 1})
+        assert not validator.is_valid({"items": [dict(summary["items"][0], local_path="fixture")], "count": 1})
+
+
+def test_cbs_summary_sdk_exports_the_same_bounded_stages_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.read_application_cbs_summary"
+    tool = next(item for item in export(level="std", query="read_application_cbs_summary", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.observe_cbs")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    assert (tool["output_schema"]["properties"]["result"]["properties"]["summary"] ==
+            mcp.output_schema["properties"]["result"]["properties"]["summary"])
+
+
+def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_requirements"
+    tool = next(item for item in export(level="std", query="list_application_cbs_requirements", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirements")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    assert (tool["output_schema"]["properties"]["result"]["properties"]["requirements"] ==
+            mcp.output_schema["properties"]["result"]["properties"]["requirements"])
+
+
+def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registry_sdk):
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_dependency_impact"
+    tool = next(item for item in export(level="std", query="list_application_cbs_dependency_impact", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_dependency_impact")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    for field in ("dependency_kind", "dependency_digest"):
+        sdk_field = tool["input_schema"]["properties"][field]
+        root_field = mcp.input_schema["properties"][field]
+        assert all(sdk_field[key] == root_field[key] for key in root_field)
+    sdk_rows = tool["output_schema"]["properties"]["result"]["properties"]["applications"]
+    root_rows = mcp.output_schema["properties"]["result"]["properties"]["applications"]
+    assert sdk_rows["maxItems"] == root_rows["maxItems"] == MAX_REGISTRY_PAGE_ITEMS
+    assert sdk_rows["items"]["properties"] == root_rows["items"]["properties"]
+    calls, capabilities = registry_sdk
+    digest = "sha256:" + "a" * 64
+    applications.list_application_cbs_dependency_impact("binding_instance", digest, limit=3)
+    assert capabilities == ["applications.read"]
+    assert calls == [("applications.list_cbs_dependency_impact", {"dependency_kind": "binding_instance",
+                     "dependency_digest": digest, "limit": 3, "read": {"mode": "current"}},
+                     "ApplicationsCatalogReader", "skill:mail_reader")]
 
 
 def test_sdk_application_read_bounds_match_root_mcp_contracts():
@@ -439,6 +535,7 @@ def test_sdk_application_change_contracts_match_root_mcp_bounds():
     assert snapshot_input["limit"]["default"] == DEFAULT_REGISTRY_PAGE_ITEMS
     assert snapshot_input["cursor"]["maxLength"] == root_list_input["cursor"]["maxLength"] == MAX_REGISTRY_CURSOR_LENGTH
     assert snapshot_input["read"]["default"] == {"mode": "current"}
+    assert snapshot_input["installed_only"]["type"] == root_list_input["installed_only"]["type"] == "boolean"
 
     root_change = root["applications.changes"]
     changes_input = changes["input_schema"]["properties"]

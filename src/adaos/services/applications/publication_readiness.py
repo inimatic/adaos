@@ -16,15 +16,17 @@ class PublicationPreconditionFailed(ValueError):
         "TrialIdentityMismatch": "The Trial does not match the reviewed Candidate and release.",
         "TrialHealthUnverified": "The exact Trial has no successful health verification.",
         "TrialRuntimeNotSelected": "The reviewed release is not selected in this Webspace.",
+        "ReviewedApplicationChannelChanged": "The reviewed selected edition or its placement cut changed. Review the current Application before publishing.",
         "TrialWorkspaceLockUnavailable": "The Trial has no immutable WorkspaceLock evidence.",
         "TrialPackageUnavailable": "An exact package required by this Beta is missing from the local archive. Restore the package before renewing or accepting the Beta.",
+        "CandidateReleasePlanUnavailable": "The exact Candidate release plan is missing locally. Restore it and review Stable acceptance again.",
         "CandidateSourceUnavailable": "The reviewed source snapshot is unavailable.",
         "CandidateTestsUnverified": "Builder needs to qualify the complete Project test plan for this Beta.",
         "CandidateTestSourceListChanged": "Prepare and qualify a Beta from the currently selected source list in Builder.",
         "CandidateTestSourceUnavailable": "This Beta lacks a verified full-Project test snapshot. Qualify the Project in Builder.",
         "CandidateTestPlanMissing": "The frozen Project is missing a complete executable test plan.",
         "CandidateTestsFailed": "Tests failed for the exact Candidate. Inspect the retained test evidence in Builder.",
-        "CandidateTestEnvironmentChanged": "Core or the test environment changed during validation. Resume publication to repeat checks for this release.",
+        "CandidateTestEnvironmentChanged": "The test environment changed during validation. Resume publication to repeat checks for this release.",
         "CandidateTestExecutionUnavailable": "The full test plan could not run in this environment. Inspect the test execution.",
         "PublicationVerificationRequired": "Verify the exact active Beta for publication and retry.",
         "RecoveryRelocationInProgress": "Application recovery relocation is in progress. The confirmed acceptance will resume after storage admission reopens.",
@@ -53,13 +55,14 @@ def missing_trial_package(state: Path, activation: dict) -> ArtifactPackageRef |
 
 
 def verify_trial_publication(store, activation: dict, *, application_id: str,
-                             webspace_id: str, candidate_id: str, package_digest: str,
+                             webspace_id: str | None, candidate_id: str, package_digest: str,
                              release_digest: str, allow_completed: bool = False) -> str:
     """Verify identity and placement separately from the Trial's origin Webspace.
 
-    A Trial may be placed in several Webspaces without being rebuilt. Its
-    activation target is provenance, while RuntimeSelection is current authority.
-    NativeTrialRuntime still verifies the immutable tree and data transition.
+    A Trial may have zero or more placements. Its activation target is
+    provenance. Owner-reviewed logical publication uses the edition (None
+    scope); an explicitly scoped compatibility caller must still name its
+    actual placement. Neither observation grants execution/access.
     """
     identity = activation.get("candidate_ref") or {}
     binding = activation.get("runtime_binding") or {}
@@ -71,14 +74,18 @@ def verify_trial_publication(store, activation: dict, *, application_id: str,
         raise PublicationPreconditionFailed("TrialIdentityMismatch")
     if (activation.get("health_evidence") or {}).get("status") != "passed":
         raise PublicationPreconditionFailed("TrialHealthUnverified")
-    try:
-        selected = store.get_runtime_selection(webspace_id, application_id)
-    except FileNotFoundError:
-        raise PublicationPreconditionFailed("TrialRuntimeNotSelected") from None
+    if webspace_id is None:
+        selected = store.read_application_runtime_channel(application_id).selected_edition
+    else:
+        try:
+            selected = store.get_runtime_selection(webspace_id, application_id)
+        except FileNotFoundError:
+            raise PublicationPreconditionFailed("TrialRuntimeNotSelected") from None
     allowed = {("local_trial", f"trial:{candidate_id}")}
     if allow_completed:
         allowed.add(("stable_installation", "workspace"))
-    if (selected.application_id != application_id or selected.webspace_id != webspace_id
+    if (selected is None or selected.application_id != application_id
+            or (webspace_id is not None and selected.webspace_id != webspace_id)
             or selected.release_digest != release_digest
             or (selected.source, selected.runtime_root_ref) not in allowed):
         raise PublicationPreconditionFailed("TrialRuntimeNotSelected")
@@ -90,7 +97,7 @@ def verify_trial_publication(store, activation: dict, *, application_id: str,
 
 
 def verify_candidate_publication_tests(owner, candidate) -> dict[str, Any]:
-    """Qualify before publication effects; health evidence is a separate gate."""
+    """Qualify the published package before channel and Workspace cutover."""
     from .test_acceptance import CandidateTestSourceListChanged, CandidateTestSourceUnavailable, require_candidate_test_acceptance
     from adaos.services.artifact_pipeline.source_validation import (
         SourceValidationEnvironmentChanged, SourceValidationError, SourceValidationTimeout, SourceValidationUnavailable,

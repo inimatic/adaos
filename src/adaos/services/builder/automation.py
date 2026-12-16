@@ -29,7 +29,7 @@ from adaos.domain.development_budget import (
     execution_prompt_token_limit,
     with_effective_billable_token_limit,
 )
-from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock, read_atomic_json
+from adaos.services.artifact_pipeline.storage import atomic_json_file_identity, atomic_write_json, mutation_lock, read_atomic_json
 from adaos.services.builder.workspace import BuilderWorkspaceService
 from adaos.services.builder.workflow import (
     BuilderWorkflowService,
@@ -705,23 +705,6 @@ def _context_margin_envelope(
             else "not_requested"
         ),
     }
-
-
-@lru_cache(maxsize=128)
-def _saved_execution_stages(
-    path: Path, task_id: str, file_identity: tuple[int, ...],
-) -> list[dict[str, Any]]:
-    """Project a pre-timeline snapshot once per atomic file revision."""
-    try:
-        saved = read_atomic_json(path)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-    if not isinstance(saved, Mapping) or saved.get("current_task_id") != task_id:
-        return []
-    task = saved.get("task")
-    if not isinstance(task, Mapping) or task.get("task_id") != task_id:
-        return []
-    return task_execution_stages(task)[-64:]
 
 
 def _safe_token(value: Any, *, fallback: str = "project") -> str:
@@ -1933,6 +1916,97 @@ def _compact_automation_path(state_dir, kind, identifier):
     return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
 
 
+def _automation_session_path(state_dir, kind, identifier):
+    return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.json"
+
+
+def _automation_source_witness(path: Path) -> list[int]:
+    """Identity of an actual atomic primary commit, not the summary's age."""
+    return list(atomic_json_file_identity(path))
+
+
+@dataclass(frozen=True, slots=True)
+class SavedAutomationObservation:
+    state: str
+    payload: dict[str, Any] | None = None
+    reason: str | None = None
+    _primary: Path | None = field(default=None, repr=False)
+    _source_identity: tuple[int, ...] | None = field(default=None, repr=False)
+
+    def source_is_current(self) -> bool:
+        if self._primary is None or self._source_identity is None:
+            return False
+        try:
+            return tuple(_automation_source_witness(self._primary)) == self._source_identity
+        except OSError:
+            return False
+
+
+def observe_saved_automation_status(
+    state_dir: Path, kind: str, identifier: str, *, review_permission: bool = False,
+) -> SavedAutomationObservation:
+    """Observe one native session without DEV discovery, hydration or repair.
+
+    The owner writes the derived summary after committing the primary. Only
+    a matching file identity certifies a current summary. Older summaries and
+    an interrupted two-file commit use the exact addressed primary, in a
+    bounded read/recheck; never reassert old busy/recoverable status.
+    """
+    if kind not in {"scenario", "skill"} or _safe_token(identifier, fallback="") != identifier:
+        return SavedAutomationObservation("unavailable", reason="invalid_automation_ref")
+    primary = _automation_session_path(state_dir, kind, identifier)
+    summary = _compact_automation_path(state_dir, kind, identifier)
+    for _ in range(2):
+        try:
+            before = _automation_source_witness(primary)
+        except FileNotFoundError:
+            return SavedAutomationObservation("unavailable", reason="automation_session_not_found")
+        except OSError:
+            return SavedAutomationObservation("unavailable", reason="automation_session_unavailable")
+        try:
+            try:
+                saved = read_atomic_json(summary)
+            except (OSError, ValueError):
+                saved = None
+            compact = None
+            if (isinstance(saved, Mapping)
+                    and saved.get("source_witness") == {"schema": "adaos.builder.automation_source.v1", "file_identity": before}
+                    and isinstance(saved.get("automation"), Mapping)
+                    and isinstance(saved.get("session"), Mapping)
+                    and (saved["session"].get("object_type"), saved["session"].get("object_id")) == (kind, identifier)
+                    and "model_activity" in saved["automation"]
+                    and "execution_stages" in saved["session"]
+                    and "publication_permission_ticket_id" in saved["session"]
+                    and saved["automation"].get("error") != "RuntimeError: Browser feedback infrastructure failed; no UI repair was queued"):
+                compact = {key: value for key, value in saved.items() if key != "source_witness"}
+            if compact is None:
+                raw = read_atomic_json(primary)
+                if not isinstance(raw, Mapping) or (raw.get("object_type"), raw.get("object_id")) != (kind, identifier):
+                    return SavedAutomationObservation("unavailable", reason="automation_session_identity_changed")
+                if failure := retained_browser_environment_failure(raw):
+                    raw = {**raw, "last_failure": failure}
+                compact = BuilderAutomationService._compact_status_payload(raw)
+            if review_permission:
+                compact = _with_saved_trial_permission_review(state_dir, compact)
+            if before == _automation_source_witness(primary):
+                return SavedAutomationObservation("current", compact, _primary=primary, _source_identity=tuple(before))
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            try:
+                if before == _automation_source_witness(primary):
+                    return SavedAutomationObservation("unavailable", reason="automation_session_unavailable")
+            except OSError:
+                pass
+    return SavedAutomationObservation("changing", reason="automation_session_changed")
+
+
+def _write_current_automation_summary(primary: Path, summary: Path, session: Mapping[str, Any]) -> None:
+    """Called under the same existing automation owner mutation lock."""
+    payload = BuilderAutomationService._compact_status_payload(session)
+    payload["source_witness"] = {"schema": "adaos.builder.automation_source.v1",
+                                 "file_identity": _automation_source_witness(primary)}
+    _write_json(summary, payload)
+
+
 def _planned_result_stage(worker, task_id):
     progress = worker.get("progress") or {}
     if (worker.get("status") == "commit_ready" and task_id and isinstance(progress, Mapping)
@@ -1962,6 +2036,35 @@ def _pending_trial_permission_ticket(state_dir, session):
         )) and ticket["metadata"].get("session_id") == session.get("session_id"):
             return ticket["ticket_id"]
     return None
+
+
+def _with_saved_trial_permission_review(state_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    ticket_id = _pending_trial_permission_ticket(state_dir, payload["session"])
+    if not ticket_id:
+        return payload
+
+    automation = payload["automation"]
+    message = "The validated result is ready. Review Trial permissions to continue the transition to Beta."
+    return {**payload, "automation": {
+        **automation,
+        "status": "awaiting_input",
+        "phase": "trial_permission",
+        "waiting_for_input": True,
+        "busy": False,
+        "terminal": False,
+        "can_submit": False,
+        "retryable": False,
+        "error": None,
+        "failure_id": None,
+        "failure_stage": None,
+        "steps": BuilderAutomationService._step_projection("commit_ready"),
+        "progress": {
+            **(automation.get("progress") or {}),
+            "status": "awaiting_input", "stage": "trial_permission", "message": message,
+        },
+        "diagnostic_hint": "Builder resumes the saved result after approval.",
+        "next_action": {"type": "review_trial_permissions", "ticket_id": ticket_id},
+    }}
 
 
 def _same_revalidated_package(state_dir, target, worker, link, history):
@@ -1999,10 +2102,10 @@ def observe_planned_task(state_dir, target, package_id, link):
     """Read the saved worker phase only when the package, task and reused session all match."""
     if not link.get("task_id") or not link.get("session_id"):
         return None
-    try:
-        result = read_atomic_json(_compact_automation_path(state_dir, *target))
-    except (FileNotFoundError, json.JSONDecodeError):
+    observation = observe_saved_automation_status(state_dir, *target)
+    if observation.state != "current":
         return None
+    result = observation.payload
     worker = result.get("automation") or {}
     if (worker.get("session_id") != link["session_id"]
             or (worker.get("links") or {}).get("builder_package_id") != package_id):
@@ -3425,6 +3528,7 @@ class BuilderAutomationService:
         mcp: Mapping[str, Any] | None = None,
         ui_change_authorization: Mapping[str, Any] | None = None,
         companion_manifest_changes: Mapping[str, Any] | None = None,
+        expected_prototype_acceptance_digest: str | None = None,
     ) -> dict[str, Any]:
         requested_object_type = str(object_type or "").strip().lower().rstrip("s")
         kind, project_id = self._project_ref(object_type, object_id)
@@ -3556,6 +3660,9 @@ class BuilderAutomationService:
                 project_id,
             )
         )
+        if (expected_prototype_acceptance_digest is not None
+                and (prototype_acceptance or {}).get("digest") != expected_prototype_acceptance_digest):
+            raise ValueError("Prototype approval changed before Automation started")
         # Compile and register the accepted semantic revision before any
         # implementation task is admitted. This is package-neutral evidence;
         # it does not resolve or activate a binding.
@@ -4084,6 +4191,10 @@ class BuilderAutomationService:
                 raise ValueError(
                     "Automation is already the active process; submit a new Automation iteration instead"
                 )
+            from .workspace_owner_bindings import selected_observation_profile, current_observation_owner_scope
+            workspace_observation_profile = selected_observation_profile(workflow_before)
+            workspace_observation_scope = (current_observation_owner_scope(self.state_dir)
+                                           if workspace_observation_profile is not None else None)
             portable_cbs_artifacts = self._ensure_portable_cbs_dependencies(
                 kind=kind,
                 project_id=project_id,
@@ -4165,6 +4276,9 @@ class BuilderAutomationService:
                     kind, project_id
                 ),
                 "prototype_acceptance": prototype_acceptance,
+                **({"workspace_observation_profile": copy.deepcopy(workspace_observation_profile),
+                    "workspace_observation_scope": {key: getattr(workspace_observation_scope, key) for key in
+                        ("actor_ref", "subnet_ref", "webspace_id", "node_id")}} if workspace_observation_scope else {}),
                 "cbs_compilation": cbs_compilation,
                 "prototype_handoff": admitted_handoff,
                 "development_session_id": admitted_development_session_id,
@@ -6221,6 +6335,54 @@ class BuilderAutomationService:
             == str(session.get("object_id") or "").strip()
         )
 
+    def validation_retry_offer(self, session: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A bounded, exact candidate offer for the attended Repeat checks action.
+
+        Only requested by the explicit diagnosis/review surface. The full
+        preflight is deliberately not part of routine status polling.
+        """
+        from adaos.domain.development_validation import (
+            MAX_PACKAGED_PYTEST_WALL_SECONDS, MAX_PRESERVED_PYTEST_WALL_SECONDS, preserved_test_wall_limit,
+        )
+
+        task_id = str(session.get("current_task_id") or "").strip()
+        failure = session.get("last_failure") or {}
+        failure_id = str(failure.get("failure_id") or "").strip()
+        session_id = str(session.get("session_id") or "").strip()
+        if (session.get("status") != "failed" or not task_id or not session_id or not failure_id
+                or failure.get("task_id") != task_id):
+            return None
+        run = Path(self.runs_root) / _safe_token(task_id)
+        timeout = retained_test_timeout_seconds(run)
+        if not timeout or not _retained_validation_boundary(run, failure):
+            return None
+        wall = preserved_test_wall_limit(session.get("execution_budget"))
+        next_timeout = min(max(timeout * 2, MAX_PACKAGED_PYTEST_WALL_SECONDS),
+                           wall, MAX_PRESERVED_PYTEST_WALL_SECONDS)
+        if next_timeout <= timeout:
+            return None
+        try:
+            checked = self.preflight_preserved_candidate(object_type=session["object_type"],
+                object_id=session["object_id"], source_task_id=task_id)
+        except (KeyError, ValueError):
+            return None
+        admission = checked.get("preflight") or {}
+        checkpoint = admission.get("checkpoint") or {}
+        if (not admission.get("eligible") or checkpoint.get("model_policy") != "forbid"
+                or checkpoint.get("source_task_id") != task_id or checkpoint.get("failure_id") != failure_id
+                or checked.get("session_id") != session_id
+                or checked.get("iteration") != int(session.get("iteration") or 0)):
+            return None
+        return {
+            "schema": "adaos.builder.validation_retry_offer.v1", "model_policy": "forbid",
+            "session_id": session_id, "iteration": checked["iteration"],
+            "source_task_id": task_id, "failure_id": failure_id,
+            "candidate_digest": checkpoint["candidate_digest"],
+            "source_snapshot_digest": checkpoint["source_snapshot_digest"],
+            "preflight_digest": checkpoint["preflight_digest"],
+            "timeout_seconds": timeout, "next_timeout_seconds": next_timeout,
+        }
+
     def validate_preserved_candidate(
         self,
         *,
@@ -6392,11 +6554,13 @@ class BuilderAutomationService:
 
     def _admit_followup_ui_change(self, session: Mapping[str, Any], value: Mapping[str, Any]) -> dict[str, Any]:
         """Bind explicit UI authority without accepting/replacing a working Prototype."""
-        from .ui_change_authorization import admit_ui_change
+        from .ui_change_authorization import admit_ui_change, webui_source_revision
         if session.get("object_type") == "scenario":
-            return admit_ui_change(value, project_id=str(session["object_id"]),
-                prototype_revision=str(dict(session.get("prototype_acceptance") or {}).get("revision")
-                                       or session.get("source_prototype_version") or ""))
+            scenario_id = str(session["object_id"])
+            revision = str(dict(session.get("prototype_acceptance") or {}).get("revision") or "")
+            if not revision:
+                revision = webui_source_revision((self.dev_scenarios_root / scenario_id / "webui.json").read_bytes())
+            return admit_ui_change(value, project_id=scenario_id, prototype_revision=revision)
         project_ref = str(session.get("project_ref") or "")
         if session.get("object_type") != "skill" or not project_ref.startswith("project:"):
             raise ValueError("UI change authorization requires an owned application scenario")
@@ -7297,11 +7461,26 @@ class BuilderAutomationService:
         execution_budget: Mapping[str, Any] | None = None,
         agent_profile: Mapping[str, Any] | None = None,
         expected_retained_recovery: Mapping[str, Any] | None = None,
+        expected_validation_retry: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Retry the unchanged governed request after a terminal executor failure."""
 
         kind, project_id = self._project_ref(object_type, object_id)
         observed = self.get_session(kind, project_id)
+        if expected_validation_retry is not None:
+            # The rendered Repeat checks action promises no new model turn.
+            # The exact displayed candidate/failed check must still be admitted.
+            if expected_retained_recovery is not None or execution_budget is not None or agent_profile is not None:
+                raise ValueError("Repeat checks cannot replace the admitted execution scope")
+            with _LOCK:
+                current = self.get_session(kind, project_id)
+                actual = self.validation_retry_offer(self.refresh_session(current)) if current else None
+                if not actual or actual != dict(expected_validation_retry):
+                    raise ValueError("The retained validation offer changed; review the current failed check")
+                result = self.validate_preserved_candidate(object_type=kind, object_id=project_id,
+                    source_task_id=actual["source_task_id"], validation_timeout_seconds=actual["next_timeout_seconds"])
+                result.update(retried_unchanged_request=True, model_started=False)
+                return result
         if expected_retained_recovery is not None:
             actual = self.retained_recovery_offer(kind, project_id, session=observed or {})
             if not actual or actual != dict(expected_retained_recovery):
@@ -7399,7 +7578,10 @@ class BuilderAutomationService:
                 return recovered
             task_id = str(observed.get("current_task_id") or "").strip()
             validate_retained = False
-            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and agent_profile is None:
+            unchanged_profile = agent_profile is None or (
+                isinstance(agent_profile, Mapping) and dict(agent_profile) == observed.get("agent_profile")
+            )
+            if task_id and observed.get("status") in {"failed", "expired"} and execution_budget is None and unchanged_profile:
                 run_root = Path(self.runs_root) / _safe_token(task_id)
                 if observed["status"] == "expired":
                     try:
@@ -7413,10 +7595,19 @@ class BuilderAutomationService:
                     # failed checks. Respect the owner's typed classification.
                     # A recovered terminal model result is independently
                     # qualified by its evidence contract.
+                    boundary = _retained_validation_boundary(run_root, observed_failure)
+                    # A complete worker report containing only packaged-test
+                    # timeouts proves an exhausted check allowance, not an
+                    # application-code defect. Older/generic failure
+                    # classifications may conservatively request a model
+                    # repair; first re-admit the exact retained candidate with
+                    # the bounded validation allowance. Mixed/actual findings
+                    # still follow the typed repair decision.
+                    exact_timeout = boundary and retained_test_timeout_seconds(run_root) is not None
                     validate_retained = (
-                        not _failure_requires_model_rerun(observed_failure)
-                        and _retained_validation_boundary(run_root, observed_failure)
-                    ) or bool(recovered_terminal_outcome_message(run_root, observed_failure))
+                        exact_timeout or (boundary and not _failure_requires_model_rerun(observed_failure))
+                        or bool(recovered_terminal_outcome_message(run_root, observed_failure))
+                    )
             if validate_retained:
                 # The mutation already ran. An ordinary retry must validate its
                 # exact retained result, rather than apply the old patch twice.
@@ -9656,13 +9847,7 @@ class BuilderAutomationService:
     ) -> dict[str, Any]:
         if not include_session:
             cached = self._read_compact_status(object_type, object_id)
-            cached_automation = (
-                cached.get("automation")
-                if isinstance(cached, Mapping)
-                and isinstance(cached.get("automation"), Mapping)
-                else {}
-            )
-            if str(cached_automation.get("run_status") or cached_automation.get("status") or "") in _TERMINAL_STATUSES:
+            if isinstance(cached, Mapping) and isinstance(cached.get("automation"), Mapping):
                 return dict(cached)
         session = self.get_session(object_type, object_id)
         if not session:
@@ -10556,8 +10741,7 @@ class BuilderAutomationService:
             if (identity.get('object_type') == str(object_type)
                     and identity.get('object_id') == str(object_id)
                     and isinstance((cached or {}).get('automation'), Mapping)
-                    and 'model_activity' in cached['automation']
-                    and cached['automation'].get('error') != 'RuntimeError: Browser feedback infrastructure failed; no UI repair was queued'):
+                    and 'model_activity' in cached['automation']):
                 return dict(cached)
         session = (
             self.get_session(str(object_type), str(object_id))
@@ -12845,6 +13029,10 @@ class BuilderAutomationService:
             state_dir=self.state_dir, runs_root=self.runs_root, factory=self.factory,
             object_type=kind, object_id=project_id, acceptance=session.get('prototype_acceptance'))
 
+        from .workspace_owner_bindings import ObservationOwnerScope
+        observation_profile = session.get("workspace_observation_profile")
+        observation_scope = (ObservationOwnerScope(**session["workspace_observation_scope"])
+                             if observation_profile is not None else None)
         source_snapshot = capture_automation_sources(
             workflow=self._workflow(), object_type=kind, object_id=project_id,
             acceptance=session.get("prototype_acceptance"),
@@ -12853,8 +13041,9 @@ class BuilderAutomationService:
             attachments=attachments,
             created_at=_now_iso(),
             preserve_materialized_source=preserve_materialized_source,
+            observation_profile=observation_profile, observation_scope=observation_scope,
         )
-        accepted_prototype_validation = _accepted_prototype_validation_brief(
+        accepted_prototype_validation = {} if observation_profile is not None else _accepted_prototype_validation_brief(
             kind=kind,
             object_id=project_id,
             source_root=(
@@ -13634,6 +13823,7 @@ class BuilderAutomationService:
             {
                 "status": handshake_status,
                 "worker_pid": handshake.get("pid"),
+                "worker_create_time": handshake.get("create_time"),
                 (
                     "ready_at" if handshake_status == "ready" else "booting_at"
                 ): handshake_at,
@@ -18410,7 +18600,7 @@ class BuilderAutomationService:
         )
 
     def _session_path(self, object_type: str, object_id: str) -> Path:
-        return self.root / f"{_safe_token(object_type)}.{_safe_token(object_id)}.json"
+        return _automation_session_path(self.state_dir, object_type, object_id)
 
     def _compact_status_path(self, object_type: str, object_id: str) -> Path:
         return _compact_automation_path(self.state_dir, object_type, object_id)
@@ -18424,74 +18614,14 @@ class BuilderAutomationService:
             kind, project_id = self._project_ref(object_type, object_id)
         except ValueError:
             return None
-        try:
-            payload = read_atomic_json(self._compact_status_path(kind, project_id))
-        except (FileNotFoundError, json.JSONDecodeError):
-            return None
-        if not isinstance(payload, Mapping):
-            return None
-        session = payload.get("session") or {}
-        if "execution_stages" not in session:
-            stages = []
-            if session.get("current_task_id"):
-                path = self._session_path(kind, project_id)
-                try:
-                    stat = path.stat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    identity = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                    stages = _saved_execution_stages(path, session["current_task_id"], identity)
-            session = {**session, "execution_stages": [dict(row) for row in stages]}
-            payload = {**payload, "session": session}
-        failure = session.get("failure") or {}
-        if (
-            session.get("status") == "failed"
-            and failure.get("stage") == "live_readiness"
-            and "publication_permission_ticket_id" not in session
-        ):
-            # Old compact snapshots lack the ticket reference. Read only the
-            # persisted session record, without hydrating its task artifacts.
-            try:
-                saved = read_atomic_json(self._session_path(kind, project_id))
-            except (FileNotFoundError, json.JSONDecodeError):
-                saved = None
-            if isinstance(saved, Mapping) and saved.get("current_task_id") == session.get("current_task_id"):
-                payload = {**payload, "session": {
-                    **session, "publication_permission_ticket_id": self._publication_permission_ticket_id(saved),
-                }}
-        return self._with_trial_permission_review(dict(payload))
+        return observe_saved_automation_status(self.state_dir, kind, project_id, review_permission=True).payload
 
     def _with_trial_permission_review(self, payload: dict[str, Any]) -> dict[str, Any]:
-        ticket_id = _pending_trial_permission_ticket(self.state_dir, payload["session"])
-        if not ticket_id:
-            return payload
+        return _with_saved_trial_permission_review(self.state_dir, payload)
 
-        automation = payload["automation"]
-        message = "The validated result is ready. Review Trial permissions to continue the transition to Beta."
-        return {**payload, "automation": {
-            **automation,
-            "status": "awaiting_input",
-            "phase": "trial_permission",
-            "waiting_for_input": True,
-            "busy": False,
-            "terminal": False,
-            "can_submit": False,
-            "retryable": False,
-            "error": None,
-            "failure_id": None,
-            "failure_stage": None,
-            "steps": self._step_projection("commit_ready"),
-            "progress": {
-                **(automation.get("progress") or {}),
-                "status": "awaiting_input", "stage": "trial_permission", "message": message,
-            },
-            "diagnostic_hint": "Builder resumes the saved result after approval.",
-            "next_action": {"type": "review_trial_permissions", "ticket_id": ticket_id},
-        }}
-
-    def _compact_status_payload(self, session: Mapping[str, Any]) -> dict[str, Any]:
-        worker = self.project_session(session)
+    @staticmethod
+    def _compact_status_payload(session: Mapping[str, Any]) -> dict[str, Any]:
+        worker = BuilderAutomationService.project_session(session)
         task = worker.get("task_id")
         sources = []
         for checkpoint in reversed(session.get("continuation_history") or []):
@@ -18508,7 +18638,7 @@ class BuilderAutomationService:
             worker["revalidation_source_tasks"] = sources
         return {
             "ok": True,
-            "session": self.compact_session(session),
+            "session": BuilderAutomationService.compact_session(session),
             "automation": worker,
             "detail_available": True,
         }
@@ -18853,17 +18983,17 @@ class BuilderAutomationService:
                 )
             ):
                 persisted = dict(previous)
-                _write_json(compact_path, self._compact_status_payload(persisted))
+                _write_current_automation_summary(path, compact_path, persisted)
                 compatible = self._hydrate_session_compatibility(persisted)
                 if isinstance(session, dict):
                     session.clear()
                     session.update(copy.deepcopy(compatible))
                 return compatible
             if previous == payload:
-                _write_json(compact_path, self._compact_status_payload(payload))
+                _write_current_automation_summary(path, compact_path, payload)
                 return self._hydrate_session_compatibility(payload)
             _write_json(path, payload)
-            _write_json(compact_path, self._compact_status_payload(payload))
+            _write_current_automation_summary(path, compact_path, payload)
         if emit_projection and self.event_sink is not None:
             self.event_sink(self.project_session(payload))
         if emit_projection:

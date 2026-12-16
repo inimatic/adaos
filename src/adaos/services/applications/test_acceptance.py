@@ -1,4 +1,4 @@
-"""Execute the frozen Application's whole test plan before publication effects."""
+"""Execute the frozen Application's whole test plan after package publication."""
 from __future__ import annotations
 
 import json
@@ -100,9 +100,16 @@ def qualify_candidate_tests(owner, candidate) -> dict[str, Any]:
         snapshot = capture_project(workspace, candidate.project_id)
         if qualified_snapshots != {snapshot.digest}:
             raise ValueError("Candidate requires its qualified whole-Project source snapshot")
+        from adaos.services.root.service import RootDeveloperService
+
+        published_digest = RootDeveloperService(ctx=owner).publish_candidate_package(
+            candidate.candidate_id, release_digest=candidate.release_digest,
+        )
+        if published_digest != candidate.release_digest:
+            raise ValueError("Published package differs from the Candidate selected for tests")
         tests = validate_restored_project(workspace=workspace, project_id=candidate.project_id,
             snapshot_digest=snapshot.digest, state_root=state / "artifact_pipeline",
-            timeout_seconds=600, max_wall_seconds=3600)
+            timeout_seconds=600, max_wall_seconds=3600, published_release_digest=published_digest)
         verified = NativeTrialRuntime.resolve(owner, candidate.candidate_id, candidate.release_digest)
         for package in verified.packages:
             verified.verified_source(package)
@@ -116,6 +123,7 @@ def qualify_candidate_tests(owner, candidate) -> dict[str, Any]:
     binding = {"schema": "adaos.application.test_acceptance.v1", "status": "passed",
         "candidate_id": candidate.candidate_id, "project_id": candidate.project_id,
         "package_digest": candidate.package_digest, "release_digest": candidate.release_digest,
+        "published_release_digest": published_digest,
         "workspace_lock_digest": lock_digest, "source_policy": selected,
         "source_snapshot_digest": snapshot.digest,
         "test_receipt_digest": tests["receipt_digest"], "test_identity": tests["identity"]}
@@ -133,7 +141,8 @@ def read_candidate_test_acceptance(owner, candidate) -> dict[str, Any] | None:
         binding = json.loads(path.read_text(encoding="utf-8"))
         unsigned = {key: value for key, value in binding.items() if key != "receipt_digest"}
         expected = {"candidate_id": candidate.candidate_id, "project_id": candidate.project_id,
-                    "package_digest": candidate.package_digest, "release_digest": candidate.release_digest}
+                    "package_digest": candidate.package_digest, "release_digest": candidate.release_digest,
+                    "published_release_digest": candidate.release_digest}
         if (binding.get("schema") != "adaos.application.test_acceptance.v1"
                 or binding.get("status") != "passed"
                 or binding.get("receipt_digest") != canonical_payload_digest(unsigned)
@@ -141,10 +150,11 @@ def read_candidate_test_acceptance(owner, candidate) -> dict[str, Any] | None:
                 or binding.get("source_policy") != source_policy(owner.config)):
             raise ValueError("Candidate test acceptance identity differs")
         identity = binding["test_identity"]
-        if identity.get("source_snapshot_digest") != binding["source_snapshot_digest"]:
+        if (identity.get("source_snapshot_digest") != binding["source_snapshot_digest"]
+                or identity.get("published_release_digest") != candidate.release_digest):
             raise ValueError("Candidate test source identity differs")
         from adaos.services.artifact_pipeline.source_validation import validation_environment
-        if identity.get("environment") != validation_environment():
+        if identity.get("environment") != validation_environment(bind_core_inputs=False):
             raise ValueError("Candidate test environment changed")
         activation = TrialActivationStore(root / "trial-activations").load(candidate.candidate_id)
         if ((activation.get("runtime_binding") or {}).get("workspace_lock_digest")

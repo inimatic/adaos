@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+from fastapi import HTTPException
+import pytest
+
 from adaos.apps.api import application_access
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
 
 class _Decision:
@@ -49,6 +53,18 @@ class _Management:
 
     def users_access(self):
         return {"people": [], "guests": [], "children": []}
+
+
+def test_application_reviews_report_the_pending_owner_cut(monkeypatch) -> None:
+    def reviews(*, application_id, stale_days):
+        assert application_id == "family_tasks"
+        raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+
+    monkeypatch.setattr(application_access, "_management", lambda _: SimpleNamespace(access_reviews=reviews))
+    with pytest.raises(HTTPException) as result:
+        application_access.access_reviews("family_tasks", stale_days=90, ctx=SimpleNamespace())
+    assert result.value.status_code == 409
+    assert result.value.detail["reason_code"] == "addressed_grant_projection_pending"
 
 
 def test_conversational_access_reads_explains_and_routes_sensitive_revoke(monkeypatch) -> None:

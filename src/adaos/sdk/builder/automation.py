@@ -105,6 +105,7 @@ def start(
     mcp: Mapping[str, Any] | None = None,
     ui_change_authorization: Mapping[str, Any] | None = None,
     companion_manifest_changes: Mapping[str, Any] | None = None,
+    expected_prototype_acceptance_digest: str | None = None,
 ) -> dict[str, Any]:
     """Start or resume implementation from an approved brief."""
 
@@ -137,6 +138,8 @@ def start(
             mcp=mcp,
             ui_change_authorization=ui_change_authorization,
             companion_manifest_changes=companion_manifest_changes,
+            **({"expected_prototype_acceptance_digest": expected_prototype_acceptance_digest}
+               if expected_prototype_acceptance_digest is not None else {}),
         )
         or {}
     )
@@ -283,8 +286,9 @@ def retry_failed(
     execution_budget: Mapping[str, Any] | None = None,
     agent_profile: Mapping[str, Any] | None = None,
     expected_retained_recovery: Mapping[str, Any] | None = None,
+    expected_validation_retry: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Retry a failed run without accepting a replacement user instruction."""
+    """Retry an exact failed run, or revalidate its attested retained candidate."""
 
     service = _service()
     result = (
@@ -296,6 +300,7 @@ def retry_failed(
             execution_budget=execution_budget,
             agent_profile=agent_profile,
             **({"expected_retained_recovery": expected_retained_recovery} if expected_retained_recovery is not None else {}),
+            **({"expected_validation_retry": expected_validation_retry} if expected_validation_retry is not None else {}),
         )
         or {}
     )
@@ -350,11 +355,13 @@ def get_state(
     object_id: str | None = None,
     webspace_id: str = "desktop",
     conversation_id: str | None = None,
+    include_validation_retry: bool = False,
 ) -> dict[str, Any]:
-    """Return the compact render-safe automation projection."""
+    """Return compact status; explicit review may request exact retained validation."""
 
+    service = _service()
     result = dict(
-        _service().projection(
+        service.projection(
             object_type=object_type,
             object_id=object_id,
             webspace_id=webspace_id,
@@ -370,7 +377,33 @@ def get_state(
         result.pop("error", None)
     elif result.get("ok"):
         result.setdefault("session_present", True)
+    if include_validation_retry:
+        result["validation_retry"] = None
+        shown = result.get("session")
+        # Routine reads may return the owner's compact status, which
+        # intentionally omits the retained validation inputs and budget.
+        # Hydrate only the exact failed session explicitly being reviewed.
+        if (isinstance(shown, Mapping) and shown.get("status") == "failed"
+                and all(shown.get(key) for key in (
+                    "object_type", "object_id", "session_id", "current_task_id"
+                ))):
+            retained = service.get_session(shown["object_type"], shown["object_id"])
+            address = ("object_type", "object_id", "session_id", "current_task_id",
+                       "iteration", "status")
+            shown_failure = shown.get("last_failure") or shown.get("failure") or {}
+            current_failure = (retained or {}).get("last_failure") or {}
+            if (isinstance(retained, Mapping) and all(
+                    retained.get(key) == shown.get(key) for key in address)
+                    and shown_failure.get("failure_id") == current_failure.get("failure_id")):
+                result["validation_retry"] = service.validation_retry_offer(retained)
     return result
+
+
+def project_activity_recovery(observation: Mapping[str, Any]) -> dict[str, Any]:
+    """Project localized help from the current status without obtaining a retry offer."""
+    from adaos.services.builder.activity_experience import project_automation_recovery_copy
+
+    return project_automation_recovery_copy(observation)
 
 
 def get_diagnostics(

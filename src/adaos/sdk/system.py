@@ -410,7 +410,7 @@ def _request_id(value: Any) -> str:
     return token
 
 
-def _post_local_admin(path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def _post_local_admin(path: str, payload: Mapping[str, Any], *, timeout_seconds: float = 30.0) -> dict[str, Any]:
     """Call the active local control owner without exposing its credential."""
 
     import requests
@@ -426,7 +426,7 @@ def _post_local_admin(path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
             f"{base_url.rstrip('/')}{path}",
             headers={"X-AdaOS-Token": token, "Accept": "application/json"},
             json=dict(payload),
-            timeout=30.0,
+            timeout=timeout_seconds,
         )
         response.raise_for_status()
         result = response.json()

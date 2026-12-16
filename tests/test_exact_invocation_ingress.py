@@ -96,6 +96,8 @@ def executor(world, desktop_authority, monkeypatch):
     app.dependency_overrides[get_ctx] = lambda: ctx
     app.add_api_route("/api/tools/call", tool_bridge.call_tool, methods=["POST"],
                       dependencies=[Depends(require_tool_caller)])
+    app.add_api_route("/api/tools/invoke-capability", tool_bridge._http_invoke_capability, methods=["POST"],
+                      dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/{skill_name}/{upload_tool}/attachments",
                       tool_bridge.upload_tool_attachment, methods=["PUT"], dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}",
@@ -103,11 +105,14 @@ def executor(world, desktop_authority, monkeypatch):
     from adaos.apps.api.desktop_access import require_desktop_caller
     from adaos.apps.api.node_api import (
         node_yjs_webspace_invocation_observe, node_yjs_webspace_invocation_cancel,
+        node_yjs_webspace_invocation_reconcile,
     )
     app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/observe",
                       node_yjs_webspace_invocation_observe, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
     app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/cancel",
                       node_yjs_webspace_invocation_cancel, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/invocations/reconcile",
+                      node_yjs_webspace_invocation_reconcile, methods=["POST"], dependencies=[Depends(require_desktop_caller)])
     with TestClient(app) as client:
         yield SimpleNamespace(
             world=world, ctx=ctx, manager=manager, env=env, slot=slot, resolved=resolved,
@@ -139,7 +144,9 @@ def no_discovery(*args, **kwargs):
 def test_actual_json_handler_observes_same_application_and_envelope(executor, monkeypatch):
     from adaos.services.applications import runtime_selection
     from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.policy import invocation as invocation_policy
 
+    monkeypatch.setattr(invocation_policy, "_COMPATIBILITY_COUNTS", {})
     ref = issue_modal(executor.world).ref
     monkeypatch.setattr(runtime_selection, "selected_trial", no_discovery)
     monkeypatch.setattr(ApplicationAccessManagementService, "resolve_runtime_context", no_discovery)
@@ -155,6 +162,45 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert result.headers["X-AdaOS-Release-Digest"] == executor.world.release.release_digest
     assert call(executor, "invalid-reference").status_code == 409
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
+    assert invocation_policy.tool_compatibility_snapshot()["counts"] == []
+
+
+def test_exact_production_read_reuses_workspace_classification_at_ingress(executor, monkeypatch):
+    from adaos.services.workspaces import index
+
+    ref = issue_modal(executor.world).ref
+    reads = {"kind": 0, "exists": 0, "preview": 0}
+    workspace_kind = "workspace"
+    workspace_exists = index.workspace_exists
+    preview_binding = tool_bridge._verified_preview_data_binding
+
+    def observe_kind(webspace_id):
+        assert webspace_id == "desktop"
+        reads["kind"] += 1
+        return workspace_kind
+
+    def observe_exists(webspace_id):
+        reads["exists"] += 1
+        return workspace_exists(webspace_id)
+
+    def observe_preview(**kwargs):
+        reads["preview"] += 1
+        return preview_binding(**kwargs)
+
+    monkeypatch.setattr(index, "get_workspace_kind", observe_kind)
+    monkeypatch.setattr(index, "workspace_exists", observe_exists)
+    monkeypatch.setattr(tool_bridge, "_verified_preview_data_binding", observe_preview)
+
+    result = call(executor, ref, args={"value": 5})
+    assert result.status_code == 200, result.text
+    assert result.json()["result"]["value"] == 5
+    # The worker independently checks current attachment before dispatch.
+    assert reads == {"kind": 1, "exists": 1, "preview": 0}
+
+    for workspace_kind in (None, "dev"):
+        refused = call(executor, ref)
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["detail"]["reason"] == "launch_cannot_execute_dev"
 
 
 def test_actual_toolcall_adapter_consumes_the_normalized_request_contract(executor, monkeypatch):
@@ -391,8 +437,60 @@ def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
 
 
+@pytest.mark.parametrize("world", [True], indirect=True)
+@pytest.mark.parametrize("revoke", [False, True])
+def test_exact_continuation_reconciles_without_browser_and_rechecks_grant(executor, monkeypatch, revoke):
+    import anyio
+    from adaos.services import tool_continuations
+    from adaos.services.invocation_journal import InvocationJournal
+    from adaos.services.scenario import webspace_runtime
+
+    initial = call(executor, issue_modal(executor.world).ref, tool="recover",
+                   args={"value": "immutable"}, request_id="resume-fixture")
+    assert initial.status_code == 200, initial.text
+    result = initial.json()
+    continuation_id = result["result"]["id"]
+    path = tool_continuations._database(executor.ctx)
+    with tool_continuations._connect(path) as db:
+        row = db.execute("SELECT id,binding,status FROM continuations WHERE id=?", (continuation_id,)).fetchone()
+        assert row["status"] == "waiting"
+        binding = json.loads(row["binding"])
+        assert binding["parent"]["invocation_id"] == result["invocation"]["invocation_id"]
+        assert binding["body"]["tool"] == "worker:recover"
+        assert binding["body"]["arguments"]["value"] == "immutable"
+        assert set(binding["body"]) == {"tool", "arguments"}
+        assert "invocation_context_ref" not in binding["body"]["arguments"]["_meta"]
+        db.execute("UPDATE continuations SET due=0 WHERE id=?", (continuation_id,))
+    monkeypatch.setattr(webspace_runtime, "observe_invocation_materialization", no_discovery)
+    if revoke:
+        executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                      issuer_ref="user:owner")
+
+    assert anyio.run(tool_continuations.run_once, executor.ctx)
+    with tool_continuations._connect(path) as db:
+        row = db.execute("SELECT status,error FROM continuations WHERE id=?", (continuation_id,)).fetchone()
+    output = executor.ctx.paths.state_dir() / "fixture-resumed.json"
+    if revoke:
+        assert row["status"] == "blocked" and "application_grant_set_changed" in row["error"]
+        assert not output.exists()
+    else:
+        assert row["status"] == "completed", row["error"]
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        identity = evidence["identity"]
+        assert evidence["value"] == "immutable"
+        assert identity["parent_invocation_id"] == result["invocation"]["invocation_id"]
+        assert identity["idempotency_key"] == "resume-fixture"
+        observed = InvocationJournal(executor.world.state).current(identity["invocation_id"])
+        assert observed.attempt.outcome == "completed"
+    assert not anyio.run(tool_continuations.run_once, executor.ctx)
+
+
 def test_durable_completion_and_redacted_status_survive_response_buffer_loss(executor, monkeypatch):
-    from adaos.services import invocation_journal
+    from adaos.domain.personalization_access import ScopeRef
+    from adaos.sdk.web import webspace_invocation_observe
+    from adaos.services import invocation_journal, node_config
+    from adaos.services.personalization_runtime import current_subnet_id
+    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 
     ref = issue_modal(executor.world).ref
     first = call(executor, ref, tool="write", args={"value": "private fixture value"}, request_id="durable-write")
@@ -439,6 +537,26 @@ def test_durable_completion_and_redacted_status_survive_response_buffer_loss(exe
     assert same_human.json()["detail"]["code"] == "result_unavailable"
     assert same_human.json()["detail"]["invocation_id"] == identity
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
+
+    monkeypatch.setattr(node_config, "load_config", lambda: executor.ctx.config)
+    scope = ScopeRef("subnet", current_subnet_id(executor.ctx))
+    with verified_caller(owner, scope):
+        assert webspace_invocation_observe("desktop", idempotency_key="durable-write") == observation
+        assert webspace_invocation_observe("desktop", invocation_id=identity) == observation
+        with pytest.raises(ValueError, match="invalid_invocation_address"):
+            webspace_invocation_observe("desktop", invocation_id=identity, idempotency_key="durable-write")
+    with verified_caller(guest, scope):
+        with pytest.raises(LookupError, match="invocation_not_found"):
+            webspace_invocation_observe("desktop", invocation_id=identity)
+    with verified_caller(owner, ScopeRef("webspace", "desktop")):
+        with pytest.raises(CallerAccessDenied):
+            webspace_invocation_observe("desktop", invocation_id=identity)
+    session = SubjectRef("session", "session-owner")
+    with verified_caller(session, scope):
+        assert webspace_invocation_observe("desktop", invocation_id=identity) == renewed.json()
+        executor.desktop_authority.access.store.update_session(session.id, {"expires_at": time.time() - 1})
+        with pytest.raises(CallerAccessDenied):
+            webspace_invocation_observe("desktop", invocation_id=identity)
 
 
 def test_concurrent_exact_mutation_delivery_reuses_one_durable_acceptance(executor):
@@ -572,6 +690,81 @@ def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch
     assert result.json()["detail"]["code"] == "binding_mismatch"
     assert result.json()["detail"]["attempt"]["accepted"] is False
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
+
+
+def test_exact_invocation_resolves_slot_path_aliases_and_rejects_a_different_source(executor):
+    ref = issue_modal(executor.world).ref
+    manifest = json.loads(executor.slot.resolved_manifest.read_text(encoding="utf-8"))
+    manifest["source"] = str(executor.slot.src_dir / "skills" / ".." / "skills" / "worker")
+    executor.manager._write_resolved_manifest(executor.slot, manifest)
+    accepted = call(executor, ref, args={"value": "same-slot"})
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["result"]["value"] == "same-slot"
+
+    manifest["source"] = str(executor.slot.src_dir / "skills" / "another-source")
+    executor.manager._write_resolved_manifest(executor.slot, manifest)
+    refused = call(executor, ref, args={"value": "different-slot"})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["reason"] == "active_slot_source_mismatch"
+
+
+def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypatch):
+    from adaos.services.skill import manager as manager_module
+
+    ref = issue_modal(executor.world).ref
+    dispatch_threads, handler_threads = [], []
+    run_tool = executor.manager.run_tool
+    execute_tool = manager_module.execute_tool
+
+    def observe_dispatch(*args, **kwargs):
+        dispatch_threads.append(threading.get_ident())
+        return run_tool(*args, **kwargs)
+
+    def observe_handler(*args, **kwargs):
+        handler_threads.append(threading.get_ident())
+        return execute_tool(*args, **kwargs)
+
+    monkeypatch.setattr(executor.manager, "run_tool", observe_dispatch)
+    monkeypatch.setattr(manager_module, "execute_tool", observe_handler)
+    result = call(executor, ref, args={"value": 5})
+
+    assert result.status_code == 200, result.text
+    assert result.json()["attempt"]["accepted"] is True
+    assert len(dispatch_threads) == 1
+    assert handler_threads == dispatch_threads
+
+
+@pytest.mark.parametrize("request_timeout,tool_timeout", [(2, None), (30, 2)])
+def test_exact_read_reports_deadline_while_accepted_worker_drains(executor, monkeypatch, request_timeout, tool_timeout):
+    from adaos.services.skill import manager as manager_module
+
+    if tool_timeout is not None:
+        executor.resolved["tools"]["read"]["timeout_seconds"] = tool_timeout
+        executor.manager._write_resolved_manifest(executor.slot, executor.resolved)
+    ref = issue_modal(executor.world).ref
+    started, release, completed = threading.Event(), threading.Event(), threading.Event()
+    execute_tool = manager_module.execute_tool
+
+    def held_handler(*args, **kwargs):
+        started.set()
+        try:
+            if not release.wait(timeout=8):
+                raise RuntimeError("test read handler was never released")
+            return execute_tool(*args, **kwargs)
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(manager_module, "execute_tool", held_handler)
+    try:
+        result = call(executor, ref, args={"value": 5}, request_id="read-deadline", timeout=request_timeout)
+        assert result.status_code == 408, result.text
+        detail = result.json()["detail"]
+        assert detail["code"] == "deadline_exceeded"
+        assert detail["attempt"]["accepted"] is True
+        assert started.is_set() and not completed.is_set()
+    finally:
+        release.set()
+        assert not started.is_set() or completed.wait(timeout=8)
 
 
 def test_accepted_timeout_does_not_repeat_mutation(executor):

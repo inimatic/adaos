@@ -1,0 +1,494 @@
+{
+  "automation_requirements": [],
+  "brief_digest": "sha256:af3ecb35f76e22d6c9ed5b7a4c9ababb19061bf8455c9b52a6bdf4e0f9d42f6d",
+  "brief_ref": "brief:af3ecb35f76e22d6c9ed5b7a",
+  "capability_gaps": [],
+  "capability_surfaces": [
+    {
+      "binding_contract": "adaos.ui.workspace_conversation_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "ui.chat",
+      "fixture": {
+        "agent_label": {
+          "en": "Fixture agent",
+          "ru": "Агент демонстрации"
+        },
+        "conversation_id": "builder-dialogue-thread",
+        "messages": [
+          {
+            "id": "question",
+            "sender": "user",
+            "text": {
+              "en": "Build a conference interpretation prototype",
+              "ru": "Соберите прототип синхронного перевода конференции"
+            },
+            "timestamp_ms": 1000
+          },
+          {
+            "id": "answer",
+            "sender": "assistant",
+            "text": {
+              "en": "The private Alpha is being checked. No release has been made.",
+              "ru": "Проверяется приватная Alpha. Релиз ещё не выполнен."
+            },
+            "timestamp_ms": 2000
+          }
+        ]
+      },
+      "id": "builder-dialogue",
+      "proof": {
+        "kind": "conversation_history",
+        "message_count": 2
+      },
+      "region_role": "dialogue",
+      "title": {
+        "en": "Dialogue",
+        "key": "surface.builder-dialogue.title",
+        "ru": "Диалог"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "static.markdown",
+      "fixture": {
+        "text": {
+          "en": "Working: revision:work-r2. Desktop: revision:old-r1. Public Beta v0.1.0; Public Stable v0.1.1.",
+          "ru": "Рабочая редакция: revision:work-r2. Рабочий стол: revision:old-r1. Публичная Beta v0.1.0; публичная Stable v0.1.1."
+        }
+      },
+      "id": "builder-authority",
+      "proof": {
+        "kind": "summary_present"
+      },
+      "region_role": "result",
+      "title": {
+        "en": "Independent edition facts",
+        "key": "surface.builder-authority.title",
+        "ru": "Независимые факты о редакциях"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_inspection_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "ui.list",
+      "details_title": {
+        "en": "Inspected result",
+        "ru": "Просматриваемый результат"
+      },
+      "fixture": {
+        "initial_selection_ref": "artifact-work-r2",
+        "items": [
+          {
+            "current": false,
+            "eligible": true,
+            "evidence": {
+              "en": "Trial verdict for old-r1",
+              "ru": "Решение по пробной версии old-r1"
+            },
+            "id": "artifact-old-r1",
+            "reference": "revision:old-r1",
+            "status": {
+              "en": "Trial completed",
+              "ru": "Пробная версия проверена"
+            },
+            "subtitle": {
+              "en": "On your Desktop",
+              "ru": "На вашем рабочем столе"
+            },
+            "title": {
+              "en": "Private Beta v0.1.0",
+              "ru": "Приватная Beta v0.1.0"
+            }
+          },
+          {
+            "current": true,
+            "eligible": true,
+            "evidence": {
+              "en": "Check receipt for work-r2",
+              "ru": "Отчёт проверки work-r2"
+            },
+            "id": "artifact-work-r2",
+            "reference": "revision:work-r2",
+            "status": {
+              "en": "Verification in progress",
+              "ru": "Идёт проверка"
+            },
+            "subtitle": {
+              "en": "Current working artifact",
+              "ru": "Текущая рабочая редакция"
+            },
+            "title": {
+              "en": "Private Alpha v0.2.0",
+              "ru": "Приватная Alpha v0.2.0"
+            }
+          },
+          {
+            "current": false,
+            "eligible": false,
+            "evidence": null,
+            "id": "artifact-future-r3",
+            "reference": "revision:future-r3",
+            "status": {
+              "en": "Not available",
+              "ru": "Недоступно"
+            },
+            "subtitle": {
+              "en": "No decision made",
+              "ru": "Решение не принято"
+            },
+            "title": {
+              "en": "Private Stable (unavailable)",
+              "ru": "Приватная Stable (недоступна)"
+            }
+          }
+        ]
+      },
+      "id": "editions",
+      "presentation": "list",
+      "proof": {
+        "item_count": 3,
+        "kind": "inspection_selection",
+        "selected_ref": "artifact-work-r2"
+      },
+      "region_role": "result",
+      "title": {
+        "en": "Editions",
+        "key": "surface.editions.title",
+        "ru": "Редакции"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.task_progress.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "feedback.taskProgress",
+      "fixture": {
+        "id": "operation-work-r2",
+        "label": {
+          "en": "Validate work-r2",
+          "ru": "Проверить work-r2"
+        },
+        "message": null,
+        "progress": {
+          "completed": 1,
+          "total": 3,
+          "unit": null
+        },
+        "revision": 2,
+        "stages": [
+          {
+            "id": "compile",
+            "label": {
+              "en": "Compile",
+              "ru": "Сборка"
+            },
+            "status": "completed"
+          },
+          {
+            "id": "verify",
+            "label": {
+              "en": "Verify",
+              "ru": "Проверка"
+            },
+            "status": "running"
+          },
+          {
+            "id": "review",
+            "label": {
+              "en": "Review",
+              "ru": "Согласование"
+            },
+            "status": "pending"
+          }
+        ],
+        "status": "running"
+      },
+      "id": "builder-operation",
+      "proof": {
+        "kind": "operation_observation",
+        "status": "running"
+      },
+      "region_role": "result",
+      "title": {
+        "en": "Operation observation",
+        "key": "surface.builder-operation.title",
+        "ru": "Наблюдение за операцией"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_metric_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "visual.metricTile",
+      "fixture": {
+        "label": {
+          "en": "Checks completed",
+          "ru": "Проверок завершено"
+        },
+        "unit": {
+          "en": "of 3",
+          "ru": "из 3"
+        },
+        "value": 1
+      },
+      "id": "builder-metric",
+      "proof": {
+        "kind": "metric_value",
+        "value": 1
+      },
+      "region_role": "result",
+      "title": {
+        "en": "Checks completed",
+        "key": "surface.builder-metric.title",
+        "ru": "Проверок завершено"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "static.markdown",
+      "fixture": {
+        "text": {
+          "en": "Source and permission evidence. Actual Preview and Trial are not bound.",
+          "ru": "Исходник и сведения о разрешениях. Реальные Preview и пробная версия не подключены."
+        }
+      },
+      "id": "builder-pro",
+      "proof": {
+        "kind": "summary_present"
+      },
+      "region_role": "inspector",
+      "title": {
+        "en": "Pro inspector",
+        "key": "surface.builder-pro.title",
+        "ru": "Профессиональный инспектор"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_summary_fixture.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "static.markdown",
+      "fixture": {
+        "text": {
+          "en": "Pending acceptance is unavailable: no real owner decision or invitation is bound.",
+          "ru": "Согласование недоступно: реальное решение владельца или приглашение не подключено."
+        }
+      },
+      "id": "builder-next",
+      "proof": {
+        "kind": "summary_present"
+      },
+      "region_role": "commands",
+      "title": {
+        "en": "Next decision",
+        "key": "surface.builder-next.title",
+        "ru": "Следующее решение"
+      }
+    },
+    {
+      "binding_contract": "adaos.ui.workspace_preview.v1",
+      "binding_mode": "fixture",
+      "capability_ref": "visual.workspacePreview",
+      "fixture": {
+        "status": "not_selected"
+      },
+      "id": "builder-preview-slot",
+      "min_height_px": 380,
+      "proof": {
+        "kind": "preview_availability",
+        "status": "not_selected"
+      },
+      "region_role": "result",
+      "title": {
+        "en": "Application Preview",
+        "key": "surface.builder-preview-slot.title",
+        "ru": "Предпросмотр приложения"
+      }
+    }
+  ],
+  "commands": [],
+  "document_id": "cw-builder-semantic-reference",
+  "layout": {
+    "content_width": "fluid",
+    "density": "comfortable",
+    "pattern": "workbench",
+    "regions": [
+      {
+        "compact": "stack",
+        "grow": 0,
+        "id": "toolbar",
+        "max_px": null,
+        "min_px": null,
+        "preferred_px": null,
+        "priority": 60,
+        "role": "toolbar",
+        "scroll": "none",
+        "wide": "pane"
+      },
+      {
+        "compact": "stack",
+        "grow": 1,
+        "id": "result",
+        "max_px": null,
+        "min_px": 300,
+        "preferred_px": 760,
+        "priority": 100,
+        "role": "main",
+        "scroll": "region",
+        "wide": "pane"
+      },
+      {
+        "compact": "stack",
+        "grow": 0,
+        "id": "dialogue",
+        "max_px": null,
+        "min_px": 280,
+        "preferred_px": 340,
+        "priority": 60,
+        "role": "detail",
+        "scroll": "region",
+        "wide": "pane"
+      },
+      {
+        "compact": "sheet",
+        "grow": 0,
+        "id": "inspector",
+        "max_px": null,
+        "min_px": 240,
+        "preferred_px": 300,
+        "priority": 60,
+        "role": "inspector",
+        "scroll": "region",
+        "wide": "pane"
+      },
+      {
+        "compact": "stack",
+        "grow": 0,
+        "id": "commands",
+        "max_px": null,
+        "min_px": null,
+        "preferred_px": null,
+        "priority": 60,
+        "role": "commands",
+        "scroll": "none",
+        "wide": "pane"
+      }
+    ],
+    "scroll": "regions",
+    "workspace": {
+      "compact_peers": {
+        "default_region_ref": "result",
+        "id": "work-area",
+        "members": [
+          {
+            "label": {
+              "en": "Result",
+              "ru": "Результат"
+            },
+            "region_ref": "result"
+          },
+          {
+            "label": {
+              "en": "Dialogue",
+              "ru": "Диалог"
+            },
+            "region_ref": "dialogue"
+          }
+        ]
+      },
+      "groups": [
+        {
+          "columns": null,
+          "expanded": null,
+          "gap": "sm",
+          "id": "results",
+          "layout": "section",
+          "members": [
+            {
+              "ref": "surface:builder-authority",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:editions",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:builder-operation",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:builder-metric",
+              "slot": "body"
+            },
+            {
+              "ref": "surface:builder-preview-slot",
+              "slot": "body"
+            }
+          ],
+          "region_ref": "result",
+          "title": {
+            "en": "Result review",
+            "ru": "Проверка результата"
+          }
+        }
+      ],
+      "mode_switcher": {
+        "initial_mode": "basic",
+        "modes": [
+          {
+            "id": "basic",
+            "label": {
+              "en": "Basic",
+              "ru": "Основной"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "dialogue",
+              "commands"
+            ]
+          },
+          {
+            "id": "pro",
+            "label": {
+              "en": "Pro",
+              "ru": "Профессиональный"
+            },
+            "region_refs": [
+              "toolbar",
+              "result",
+              "dialogue",
+              "inspector",
+              "commands"
+            ]
+          }
+        ],
+        "region_ref": "toolbar"
+      }
+    }
+  },
+  "relationships": [],
+  "representative_states": [],
+  "requirement_bindings": [
+    {
+      "requirement_ref": "residual:01",
+      "semantic_refs": [
+        "surface:builder-authority",
+        "surface:builder-dialogue",
+        "surface:builder-metric",
+        "surface:builder-next",
+        "surface:builder-operation",
+        "surface:builder-preview-slot",
+        "surface:builder-pro",
+        "surface:editions"
+      ]
+    }
+  ],
+  "resources": [],
+  "schema": "adaos.webui.semantic.v2",
+  "title": {
+    "en": "Builder reference",
+    "key": "prototype.cw-builder-semantic-reference.title",
+    "ru": "Образец Builder"
+  },
+  "views": []
+}

@@ -1,6 +1,6 @@
 """Immutable identity of an admitted invocation.
 
-This is the Application/local execution profile of the common invocation
+This is the Application execution profile of the common invocation
 spine. It does not represent a credential, a policy evaluator, or placement.
 In particular, a launch context is *not* an allow decision. The actual
 operation, binding and current policy must be admitted on every invocation.
@@ -19,6 +19,7 @@ from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
 ENVELOPE_SCHEMA = "adaos.invocation.envelope.v1"
+LOGICAL_TARGET_SCHEMA = "adaos.invocation.logical_target.v1"
 REQUEST_SCHEMA = "adaos.invocation.request.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
 ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
@@ -219,6 +220,26 @@ class InvocationPrincipal:
             raise InvocationContractError("invalid principal trust flags")
 
 
+def _validate_application_execution_edition(value: Any) -> None:
+    for name in ("application_id", "runtime_root_ref"):
+        _text(getattr(value, name), name, 200)
+    for name in ("release_digest", "permission_profile_digest", "release_interface_digest"):
+        _digest(getattr(value, name), name)
+    if value.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
+        raise InvocationContractError("invalid runtime source")
+    if (
+        value.runtime_source == "stable_installation" and value.runtime_root_ref != "workspace"
+        or value.runtime_source != "stable_installation" and not value.runtime_root_ref.startswith("trial:")
+    ):
+        raise InvocationContractError("runtime source/root mismatch")
+    _optional(value.installation_id, "installation")
+    _revision(value.installation_revision, "installation")
+    if (value.installation_id is None) != (value.installation_revision is None):
+        raise InvocationContractError("incomplete installation reference")
+    if value.runtime_source == "stable_installation" and value.installation_id is None:
+        raise InvocationContractError("Stable selection requires installation")
+
+
 @dataclass(frozen=True, slots=True)
 class ApplicationExecutionIdentity:
     """Exact release and selected runtime, not a component owner's identity."""
@@ -232,28 +253,56 @@ class ApplicationExecutionIdentity:
     selection_revision: int
     installation_id: str | None = None
     installation_revision: int | None = None
+    placement_generation: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("application_id", "webspace_id", "runtime_root_ref"):
-            _text(getattr(self, name), name, 200)
-        for name in ("release_digest", "permission_profile_digest", "release_interface_digest"):
-            _digest(getattr(self, name), name)
-        if self.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
-            raise InvocationContractError("invalid runtime source")
-        if (
-            self.runtime_source == "stable_installation" and self.runtime_root_ref != "workspace"
-            or self.runtime_source != "stable_installation" and not self.runtime_root_ref.startswith("trial:")
-        ):
-            raise InvocationContractError("runtime source/root mismatch")
+        _validate_application_execution_edition(self)
+        _text(self.webspace_id, "webspace_id", 200)
         _revision(self.selection_revision, "selection")
+        _revision(self.placement_generation, "placement generation")
         if self.selection_revision is None:
             raise InvocationContractError("exact selection required")
-        _optional(self.installation_id, "installation")
-        _revision(self.installation_revision, "installation")
-        if (self.installation_id is None) != (self.installation_revision is None):
-            raise InvocationContractError("incomplete installation reference")
-        if self.runtime_source == "stable_installation" and self.installation_id is None:
-            raise InvocationContractError("Stable selection requires installation")
+
+    @property
+    def application_ref(self) -> str:
+        return f"application:{self.application_id}"
+
+    def to_dict(self) -> dict[str, Any]:
+        value = asdict(self)
+        if self.placement_generation is None:
+            # Retained envelopes keep their original wire shape and digest.
+            value.pop("placement_generation")
+        return value
+
+    @classmethod
+    def _wire_keys(cls, value: Any) -> set[str]:
+        names = {item.name for item in fields(cls)}
+        if not isinstance(value, Mapping) or "placement_generation" not in value:
+            names.remove("placement_generation")
+        elif value["placement_generation"] is None:
+            raise InvocationContractError("invalid placement generation")
+        return names
+
+
+@dataclass(frozen=True, slots=True)
+class ApplicationEditionExecutionIdentity:
+    """Exact logical provider edition, not a caller, grant or room placement."""
+    application_id: str
+    release_digest: str
+    permission_profile_digest: str
+    release_interface_digest: str
+    runtime_root_ref: str
+    runtime_source: str
+    edition_revision: int
+    installation_id: str | None = None
+    installation_revision: int | None = None
+    kind: Literal["selected_application_edition"] = "selected_application_edition"
+
+    def __post_init__(self) -> None:
+        _validate_application_execution_edition(self)
+        _revision(self.edition_revision, "edition")
+        if self.edition_revision is None or self.kind != "selected_application_edition":
+            raise InvocationContractError("exact selected edition required")
 
     @property
     def application_ref(self) -> str:
@@ -342,7 +391,7 @@ class ComponentBinding:
     entry_point: str
     contract_digest: str
     runtime_slot_ref: str
-    provider: ApplicationExecutionIdentity | RuntimeClosureProviderIdentity
+    provider: ApplicationExecutionIdentity | ApplicationEditionExecutionIdentity | RuntimeClosureProviderIdentity
     package_manifest_digest: str
     resolved_manifest_digest: str
 
@@ -355,7 +404,8 @@ class ComponentBinding:
             _text(getattr(self, name), name)
         if not self.entry_point.startswith(self.component_ref.removeprefix("skill:") + "."):
             raise InvocationContractError("entry point/component mismatch")
-        if not isinstance(self.provider, (ApplicationExecutionIdentity, RuntimeClosureProviderIdentity)):
+        if not isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity,
+                                          RuntimeClosureProviderIdentity)):
             raise InvocationContractError("invalid provider identity")
 
     @property
@@ -364,11 +414,11 @@ class ComponentBinding:
 
     @property
     def provider_application_id(self) -> str | None:
-        return self.provider.application_id if isinstance(self.provider, ApplicationExecutionIdentity) else None
+        return self.provider.application_id if isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity)) else None
 
     @property
     def provider_release_digest(self) -> str | None:
-        return self.provider.release_digest if isinstance(self.provider, ApplicationExecutionIdentity) else None
+        return self.provider.release_digest if isinstance(self.provider, (ApplicationExecutionIdentity, ApplicationEditionExecutionIdentity)) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,12 +435,101 @@ class InvocationControl:
 
 
 @dataclass(frozen=True, slots=True)
+class LogicalOperationAddress:
+    """Placement-independent operation; requested group may be unresolved."""
+
+    group_id: str | None
+    capability_ref: str
+    operation_id: str
+    requirement_ref: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.group_id is not None:
+            _text(self.group_id, "logical service group", 500)
+        if not re.fullmatch(r"capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}",
+                            _text(self.capability_ref, "logical capability", 300)):
+            raise InvocationContractError("invalid logical capability")
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]*", _text(self.operation_id, "logical operation", 200)):
+            raise InvocationContractError("invalid logical operation")
+        if self.requirement_ref is not None and not re.fullmatch(
+            r"requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}",
+            _text(self.requirement_ref, "logical requirement", 300),
+        ):
+            raise InvocationContractError("invalid logical requirement")
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalInvocationTarget:
+    """Exact private logical/physical selection retained in the envelope.
+
+    It is an observation at admission, never a transferable route grant. The
+    actual executor re-observes it under the normal Application access fence.
+    """
+
+    address: LogicalOperationAddress
+    binding_digest: str
+    route_digest: str
+    node_ref: str
+    instance_id: str
+    activation_id: str
+    group_revision: int
+    topology_generation: int
+    runtime_generation: int
+    group_resolution: str | None = None
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.address, LogicalOperationAddress) or self.address.group_id is None
+                or self.address.requirement_ref is None):
+            raise InvocationContractError("exact logical group and requirement required")
+        if self.group_resolution is not None and self.group_resolution != "unique_binding":
+            raise InvocationContractError("invalid logical group resolution")
+        _digest(self.binding_digest, "logical binding")
+        _digest(self.route_digest, "logical route")
+        if (not _text(self.node_ref, "logical node", 500).startswith("node:")
+                or len(self.node_ref) == len("node:")):
+            raise InvocationContractError("invalid logical node")
+        _text(self.instance_id, "logical instance", 500)
+        _text(self.activation_id, "logical activation", 500)
+        for name in ("group_revision", "topology_generation", "runtime_generation"):
+            value = getattr(self, name)
+            if value is None:
+                raise InvocationContractError(f"missing logical {name}")
+            _revision(value, name)
+
+    def to_dict(self) -> dict[str, Any]:
+        result = {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+        if self.group_resolution is None:
+            result.pop("group_resolution")
+        return result
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "LogicalInvocationTarget":
+        expected = {"schema", *[item.name for item in fields(cls) if item.name != "group_resolution"]}
+        if isinstance(value, Mapping) and "group_resolution" in value:
+            if value["group_resolution"] != "unique_binding":
+                raise InvocationContractError("invalid logical group resolution")
+            expected.add("group_resolution")
+        document = _wire_fields(value, expected, "logical target")
+        if document.pop("schema") != LOGICAL_TARGET_SCHEMA:
+            raise InvocationContractError("invalid logical target schema")
+        document["address"] = LogicalOperationAddress(**_dataclass_fields(
+            document["address"], LogicalOperationAddress, "logical operation address",
+        ))
+        return cls(**document)
+
+    def projection(self) -> dict[str, Any]:
+        # No physical node, lease, activation, grants or routing witness.
+        return {**asdict(self.address), "binding_digest": self.binding_digest,
+                **({"group_resolution": self.group_resolution} if self.group_resolution is not None else {})}
+
+
+@dataclass(frozen=True, slots=True)
 class InvocationEnvelope:
     """Canonical admitted identity, with no arguments or mutable dicts.
 
-    The current profile is intentionally limited to Application-originated
-    local calls. Other authority kinds, remote attempts and child admission
-    require their own owner adapters, not fabricated Application records.
+    Application admission belongs to the originating authority. An exact
+    member target identifies the executor and still requires its own
+    authenticated acceptance.
     """
     invocation_id: str
     root_invocation_id: str
@@ -412,6 +551,7 @@ class InvocationEnvelope:
     admitted_by: str
     grant_revision: int | None = None
     grant_set_digest: str | None = None
+    logical_target: LogicalInvocationTarget | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -452,13 +592,39 @@ class InvocationEnvelope:
             or provider.runtime_root_ref != self.application.runtime_root_ref
         ):
             raise InvocationContractError("dependency consumer authority mismatch")
-        # A provider's Application-wide edition may be selected in a
-        # different Webspace. That placement is not the caller's scope.
+        # Logical provider identity does not carry a caller's Workspace.
+        # Historical scoped provider evidence remains decodable, but its
+        # placement is likewise not the invoking Application's scope.
         if self.control.deadline_at is not None and self.control.deadline_at <= self.created_at:
             raise InvocationContractError("deadline precedes admission")
+        if self.logical_target is not None and (
+            not isinstance(self.logical_target, LogicalInvocationTarget)
+            or self.application.runtime_source != "stable_installation"
+            or self.application.runtime_root_ref != "workspace"
+            or provider.runtime_root_ref != "workspace"
+        ):
+            raise InvocationContractError("logical target/authority mismatch")
+        if self.executor_node_ref != self.admitted_by and (
+            not self.admitted_by.startswith("node:") or not self.admitted_by.removeprefix("node:").strip()
+        ):
+            raise InvocationContractError("member invocation requires a node admission authority")
+
+    @property
+    def executor_node_ref(self) -> str:
+        return self.logical_target.node_ref if self.logical_target is not None else self.admitted_by
+
+    def _admission_record(self) -> dict[str, str]:
+        admission = {"admitted_by": self.admitted_by}
+        if self.executor_node_ref != self.admitted_by:
+            admission["executor_node_ref"] = self.executor_node_ref
+        return admission
 
     def to_dict(self) -> dict[str, Any]:
         """Private evidence profile. Public consumers use projection()."""
+        binding = asdict(self.binding)
+        if (isinstance(self.binding.provider, ApplicationExecutionIdentity)
+                and self.binding.provider.placement_generation is None):
+            binding["provider"].pop("placement_generation")
         return {
             "schema": ENVELOPE_SCHEMA,
             "invocation_id": self.invocation_id,
@@ -467,7 +633,7 @@ class InvocationEnvelope:
             "created_at": self.created_at,
             "principal": asdict(self.principal),
             "authority": {
-                "kind": "application", **asdict(self.application),
+                "kind": "application", **self.application.to_dict(),
                 "effective_scope": self.effective_scope.to_dict(),
                 "permission_id": self.permission_id,
                 "app_capability": self.app_capability,
@@ -480,33 +646,38 @@ class InvocationEnvelope:
             "origin": asdict(self.origin),
             "target": {"operation_ref": self.binding.entry_point, "input_digest": self.input_digest,
                        "effect": self.effect},
-            "binding": asdict(self.binding),
+            "binding": binding,
             "control": asdict(self.control),
-            "admission": {"admitted_by": self.admitted_by},
+            "admission": self._admission_record(),
+            **({"logical_target": self.logical_target.to_dict()} if self.logical_target is not None else {}),
         }
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationEnvelope":
         """Strict private evidence decoding; never establishes admission."""
-        document = _wire_fields(value, {
+        expected = {
             "schema", "invocation_id", "root_invocation_id", "parent_invocation_id", "created_at",
             "principal", "authority", "origin", "target", "binding", "control", "admission",
-        }, "envelope")
+        }
+        if isinstance(value, Mapping) and "logical_target" in value:
+            expected.add("logical_target")
+        document = _wire_fields(value, expected, "envelope")
         if document["schema"] != ENVELOPE_SCHEMA:
             raise InvocationContractError("invalid envelope schema")
         try:
             principal = _dataclass_fields(document["principal"], InvocationPrincipal, "principal")
             for name in ("actor", "subject"):
                 principal[name] = SubjectRef(**_dataclass_fields(principal[name], SubjectRef, name))
+            application_keys = ApplicationExecutionIdentity._wire_keys(document["authority"])
             authority = _wire_fields(document["authority"], {
-                "kind", *[item.name for item in fields(ApplicationExecutionIdentity)],
+                "kind", *application_keys,
                 "effective_scope", "permission_id", "app_capability", "decision_digest",
                 "grant_ref", "grant_revision", "grant_set_digest", "approval_ref",
             }, "authority")
             if authority["kind"] != "application":
-                raise InvocationContractError("unsupported local authority kind")
+                raise InvocationContractError("unsupported invocation authority kind")
             app = ApplicationExecutionIdentity(**{
-                item.name: authority[item.name] for item in fields(ApplicationExecutionIdentity)
+                name: authority[name] for name in application_keys
             })
             origin = InvocationOrigin(**_dataclass_fields(document["origin"], InvocationOrigin, "origin"))
             binding = _dataclass_fields(document["binding"], ComponentBinding, "binding")
@@ -515,16 +686,23 @@ class InvocationEnvelope:
                 binding["provider"] = RuntimeClosureProviderIdentity(**_dataclass_fields(
                     provider, RuntimeClosureProviderIdentity, "closure provider",
                 ))
+            elif isinstance(provider, Mapping) and provider.get("kind") == "selected_application_edition":
+                binding["provider"] = ApplicationEditionExecutionIdentity(**_dataclass_fields(
+                    provider, ApplicationEditionExecutionIdentity, "selected edition provider",
+                ))
             else:
-                binding["provider"] = ApplicationExecutionIdentity(**_dataclass_fields(
-                    provider, ApplicationExecutionIdentity, "selected provider",
+                binding["provider"] = ApplicationExecutionIdentity(**_wire_fields(
+                    provider, ApplicationExecutionIdentity._wire_keys(provider), "selected provider",
                 ))
             bound = ComponentBinding(**binding)
             target = _wire_fields(document["target"], {"operation_ref", "input_digest", "effect"}, "target")
             if target["operation_ref"] != bound.entry_point:
                 raise InvocationContractError("target/binding mismatch")
-            admission = _wire_fields(document["admission"], {"admitted_by"}, "admission")
-            return cls(
+            admission_fields = {"admitted_by"}
+            if isinstance(document["admission"], Mapping) and "executor_node_ref" in document["admission"]:
+                admission_fields.add("executor_node_ref")
+            admission = _wire_fields(document["admission"], admission_fields, "admission")
+            envelope = cls(
                 invocation_id=document["invocation_id"], root_invocation_id=document["root_invocation_id"],
                 parent_invocation_id=document["parent_invocation_id"], created_at=document["created_at"],
                 principal=InvocationPrincipal(**principal), application=app, origin=origin,
@@ -536,7 +714,12 @@ class InvocationEnvelope:
                     document["control"], InvocationControl, "control",
                 )), admitted_by=admission["admitted_by"], grant_revision=authority["grant_revision"],
                 grant_set_digest=authority["grant_set_digest"],
+                logical_target=(LogicalInvocationTarget.from_mapping(document["logical_target"])
+                                if "logical_target" in document else None),
             )
+            if admission != envelope._admission_record():
+                raise InvocationContractError("admission executor/route mismatch")
+            return envelope
         except InvocationContractError:
             raise
         except (TypeError, ValueError, KeyError) as exc:
@@ -561,12 +744,13 @@ class InvocationEnvelope:
             "scenario_id": self.origin.scenario_id,
             "modal_ref": self.origin.modal_ref,
             "materialization_generation": self.origin.materialization_generation,
+            **({"logical_target": self.logical_target.projection()} if self.logical_target is not None else {}),
         }
 
 
 @dataclass(frozen=True, slots=True)
 class InvocationAttempt:
-    """One local attempt; acceptance is separate from its transport result."""
+    """One executor attempt with distinct dispatch and acceptance evidence."""
     attempt_id: str
     invocation_id: str
     ordinal: int
@@ -578,6 +762,8 @@ class InvocationAttempt:
     outcome: str = "started"
     failure_code: str | None = None
     result_digest: str | None = None
+    dispatched_at: float | None = None
+    member_link_ref: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("attempt_id", "invocation_id", "node_ref", "runtime_root_ref"):
@@ -586,18 +772,31 @@ class InvocationAttempt:
         if self.ordinal is None:
             raise InvocationContractError("attempt ordinal required")
         _timestamp(self.started_at, "attempt start")
-        for name in ("accepted_at", "finished_at"):
+        for name in ("dispatched_at", "accepted_at", "finished_at"):
             value = getattr(self, name)
             if value is not None:
                 _timestamp(value, name)
                 if value < self.started_at:
                     raise InvocationContractError("attempt time ordering invalid")
+        if self.dispatched_at is not None and any(
+            value is not None and value < self.dispatched_at for value in (self.accepted_at, self.finished_at)
+        ):
+            raise InvocationContractError("attempt dispatch ordering invalid")
+        if (self.dispatched_at is None) != (self.member_link_ref is None) or (
+            self.member_link_ref is not None and (
+                not isinstance(self.member_link_ref, str)
+                or not re.fullmatch(r"member-link:[a-f0-9]{32}", self.member_link_ref)
+            )
+        ):
+            raise InvocationContractError("invalid attempt member link identity")
         if self.accepted_at is not None and self.finished_at is not None and self.accepted_at > self.finished_at:
             raise InvocationContractError("attempt acceptance ordering invalid")
         if self.outcome not in {"started", "accepted", "completed", "failed", "cancelled", "outcome_unknown"}:
             raise InvocationContractError("invalid attempt outcome")
-        if self.outcome in {"accepted", "completed", "outcome_unknown"} and self.accepted_at is None:
+        if self.outcome in {"accepted", "completed"} and self.accepted_at is None:
             raise InvocationContractError("attempt acceptance required")
+        if self.outcome == "outcome_unknown" and self.accepted_at is None and self.dispatched_at is None:
+            raise InvocationContractError("unknown outcome requires dispatch or acceptance")
         if self.outcome == "started" and self.accepted_at is not None:
             raise InvocationContractError("started attempt cannot be accepted")
         if (self.finished_at is None) != (self.outcome in {"started", "accepted"}):
@@ -618,11 +817,21 @@ class InvocationAttempt:
             raise InvocationContractError("nonterminal attempt cannot report failure")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"schema": ATTEMPT_SCHEMA, **asdict(self)}
+        result = {"schema": ATTEMPT_SCHEMA, **asdict(self)}
+        if self.dispatched_at is None:
+            result.pop("dispatched_at")
+            result.pop("member_link_ref")
+        return result
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "InvocationAttempt":
-        document = _wire_fields(value, {"schema", *[item.name for item in fields(cls)]}, "attempt")
+        delivery = {"dispatched_at", "member_link_ref"}
+        expected = {"schema", *[item.name for item in fields(cls) if item.name not in delivery]}
+        if isinstance(value, Mapping) and delivery.intersection(value):
+            if any(value.get(field) is None for field in delivery):
+                raise InvocationContractError("invalid attempt member dispatch")
+            expected.update(delivery)
+        document = _wire_fields(value, expected, "attempt")
         if document.pop("schema") != ATTEMPT_SCHEMA:
             raise InvocationContractError("invalid attempt schema")
         return cls(**document)

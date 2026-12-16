@@ -1773,14 +1773,15 @@ def test_reconcile_preserves_sqlite_install_with_selected_runtime(tmp_path: Path
 
 def test_reconcile_workspace_db_preserves_git_authoritative_catalog(tmp_path: Path, monkeypatch):
     workspace = tmp_path / "workspace"
-    skill_dir = workspace / "skills" / "weather_skill"
+    skill_dir = workspace / "skills" / "weather_slot"
     skill_dir.mkdir(parents=True, exist_ok=True)
-    (skill_dir / "skill.yaml").write_text("id: weather_skill\nversion: '1.2.3'\n", encoding="utf-8")
+    (skill_dir / "skill.yaml").write_text("id: weather_provider\nversion: '1.2.3'\n", encoding="utf-8")
     catalog = {
         "version": 2,
         "updated_at": "2026-08-14T00:00:00+00:00",
         "skills": [
-            {"kind": "skill", "id": "weather_skill", "name": "weather_skill", "version": "1.2.3"},
+            {"kind": "skill", "id": "weather_provider", "name": "weather_skill", "version": "1.2.3",
+             "install": {"name": "weather_slot"}},
             {"kind": "skill", "id": "remote_only", "name": "remote_only", "version": "9.0.0"},
         ],
         "scenarios": [],

@@ -65,6 +65,8 @@ from adaos.apps.supervisor_runtime.source import (
     CheckoutRuntimeSource, CHECKOUT_SOURCE_MODE, MANAGED_SLOT_SOURCE_MODE, SOURCE_MODE_ENV,
     RuntimeOwnershipConflict, same_node_source_profile,
 )
+from adaos.apps.supervisor_runtime.storage_owner import StorageOwnerController
+from adaos.services.storage.owner_protocol import selected as storage_index_selected
 from adaos.services.agent_context import get_ctx
 from adaos.services.process_resource_policy import protected_creationflags, ensure_protected_process_priority
 from adaos.services.bootstrap_update import SIDECAR_CONTROLLED_PATHS
@@ -2009,6 +2011,10 @@ def _listener_running(host: str, port: int, *, timeout: float = 0.35) -> bool:
     return _PROCESS_SUPERVISOR.listener_running(host, port, timeout=timeout)
 
 
+_RUNTIME_API_TRANSIENT_ERRORS = frozenset({"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"})
+_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC = 10.0
+
+
 def _runtime_api_probe(base_url: str, *, token: str | None, timeout: float = 0.75) -> dict[str, Any]:
     headers = {"Accept": "application/json"}
     if token:
@@ -2428,6 +2434,11 @@ class SupervisorManager:
             self._node_identity = {"node_id": str(config.node_id or ""), "subnet_id": str(config.subnet_id or "")}
         except Exception:
             self._node_identity = {"node_id": "", "subnet_id": ""}
+        self._storage_owner = StorageOwnerController(
+            Path(self._node_base_dir) / "state", self._node_identity["node_id"], self._node_identity["subnet_id"],
+            self.token, python=getattr(checkout_source, "python", None),
+            source_root=getattr(checkout_source, "repo_root", None),
+        )
         self._process_supervisor = ProcessSupervisor(psutil)
         self._monitoring = SupervisorMonitoringService()
         self._status_service = SupervisorStatusService()
@@ -2668,10 +2679,11 @@ class SupervisorManager:
         _write_json(_operator_stop_intent_path(), receipt)
         self._operator_stop_receipt = receipt
 
-    async def _prepare_checkout_source(self) -> dict[str, Any] | None:
+    async def _prepare_checkout_source(self, *, verify_api_import: bool = True) -> dict[str, Any] | None:
         if not self.checkout_source:
             return None
-        return await asyncio.to_thread(self.checkout_source.preflight, base_dir=Path(self._node_base_dir))
+        return await asyncio.to_thread(self.checkout_source.preflight, base_dir=Path(self._node_base_dir),
+                                       verify_api_import=verify_api_import)
 
     def _require_slot_profile(self) -> None:
         if self.uses_checkout:
@@ -6379,6 +6391,7 @@ class SupervisorManager:
         env["ADAOS_RUNTIME_PORT"] = str(slot_port)
         if self.token:
             env["ADAOS_TOKEN"] = self.token
+        self._storage_owner.runtime_environment(env)
         if slot:
             env["ADAOS_ACTIVE_CORE_SLOT"] = slot
             env["ADAOS_ACTIVE_CORE_SLOT_DIR"] = slot_dir
@@ -6419,11 +6432,13 @@ class SupervisorManager:
         )
 
     def _runtime_state_payload(self, *, runtime_api_timeout: float = 0.75) -> dict[str, Any]:
-        return self._status_service.runtime_state_payload(
+        payload = self._status_service.runtime_state_payload(
             self,
             self._status_operations(),
             runtime_api_timeout=runtime_api_timeout,
         )
+        payload["storage_owner"] = self._storage_owner.status()
+        return payload
 
     def _publish_status_snapshot(
         self,
@@ -6544,9 +6559,8 @@ class SupervisorManager:
         managed_cwd: str | None,
     ) -> tuple[str | None, str | None, bool | None]:
         if self.checkout_source:
-            # The actual checkout source + runtime instance receipt is verified
-            # from the serving process. A Windows venv wrapper can have a
-            # different executable path; do not invent an A/B match.
+            # The serving process proves its checkout runtime instance. A
+            # Windows venv wrapper can have a different executable path.
             return str(self.checkout_source.python), str(self.checkout_source.repo_root), None
         expected_executable = None
         expected_cwd = None
@@ -6590,7 +6604,8 @@ class SupervisorManager:
         reported_role = str(identity.get("transition_role") or "").strip().lower()
         reported_instance_id = str(identity.get("runtime_instance_id") or "").strip()
         expected_instance_id = str(self._managed_runtime_instance_id or "").strip()
-        if (not self.uses_checkout and not reported_slot) or not reported_role or not reported_instance_id:
+        installed_package = not self.uses_checkout and current_slot is None and self._managed_slot is None
+        if not reported_role or not reported_instance_id or (not self.uses_checkout and not installed_package and not reported_slot):
             return None
 
         self._managed_runtime_api_identity_observed_at = time.time()
@@ -6602,15 +6617,27 @@ class SupervisorManager:
             "runtime_port": identity.get("runtime_port"),
             "source": dict(identity["source"]) if isinstance(identity.get("source"), dict) else {},
         }
-        if self.uses_checkout:
+        if self.checkout_source is not None:
             source = self._managed_runtime_api_identity["source"]
             self._managed_runtime_api_identity_verified = bool(
                 not reported_slot and reported_role == "active" and expected_instance_id
                 and reported_instance_id == expected_instance_id
                 and source.get("mode") == CHECKOUT_SOURCE_MODE
                 and self._managed_checkout_receipt
-                and source.get("commit") == self._managed_checkout_receipt.get("commit")
                 and identity.get("shared_state_write_authorized") is True
+            )
+            if self._managed_runtime_api_identity_verified:
+                # Git metadata describes this boot of a mutable checkout.
+                self._managed_checkout_receipt = self.checkout_source.runtime_receipt(source)
+            return self._managed_runtime_api_identity_verified
+        if installed_package:
+            proc = self._proc
+            self._managed_runtime_api_identity_verified = bool(
+                self._managed_transition_role == "active"
+                and getattr(proc, "_adaos_runtime_instance_id", None) == expected_instance_id
+                and self._process_supervisor.installed_package_identity_matches(
+                    proc, identity, instance_id=expected_instance_id, runtime_port=self._managed_runtime_port,
+                )
             )
             return self._managed_runtime_api_identity_verified
         if not current_slot or not expected_instance_id:
@@ -6681,6 +6708,8 @@ class SupervisorManager:
         stage: str,
         proc: subprocess.Popen[Any] | None = None,
     ) -> dict[str, Any]:
+        from adaos.services.runtime_forced_stop import SCHEMA, record_forced_stop
+
         target_proc = proc or self._proc
         runtime_instance_id = str(
             getattr(target_proc, "_adaos_runtime_instance_id", None)
@@ -6698,7 +6727,7 @@ class SupervisorManager:
         except Exception:
             pid = None
         payload = {
-            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "schema": SCHEMA,
             "runtime_instance_id": runtime_instance_id,
             "stage": str(stage),
             "reason": str(reason or ""),
@@ -6706,7 +6735,7 @@ class SupervisorManager:
             "marked_at": time.time(),
         }
         path = _runtime_forced_stop_marker_path()
-        _write_json(path, payload)
+        record_forced_stop(path, payload)
         _LOG.warning(
             "marked Application registry snapshot untrusted after forced runtime stop stage=%s reason=%s runtime_instance_id=%s path=%s",
             stage,
@@ -7302,7 +7331,9 @@ class SupervisorManager:
             "runtime": self.memory_status(),
         }
 
-    def _runtime_self_heal_decision(self, *, now: float | None = None) -> dict[str, Any] | None:
+    def _runtime_self_heal_decision(
+        self, *, now: float | None = None, probe_timeout: float = 3.0,
+    ) -> dict[str, Any] | None:
         proc = self._proc
         if proc is None or proc.poll() is not None or self._stopping or not self._desired_running:
             with contextlib.suppress(Exception):
@@ -7341,11 +7372,54 @@ class SupervisorManager:
             # Health monitoring runs off the control event loop. Give the
             # current process a bounded observation budget even under host
             # paging/IO pressure; the shorter discovery probe is independent.
-            _runtime_api_probe(runtime_url, token=self.token, timeout=3.0)
+            _runtime_api_probe(runtime_url, token=self.token, timeout=probe_timeout)
             if listener_running
             else {"ready": False, "runtime": {}, "error_type": "listener_unavailable"}
         )
+        api_confirmation = None
+        unhealthy_since = self._runtime_unhealthy_since
+        observed_at = time.time() if now is None else float(now)
+        last_identity = self._managed_runtime_api_identity
+        # The 60s steady-state threshold also caught a live, repeatedly
+        # progressing Core on a saturated workstation. A fresh callback
+        # from the exact previously verified process justifies one final,
+        # bounded HTTP observation, not a new health/authority lease.
+        if (
+            listener_running
+            and api_probe.get("error_type") in _RUNTIME_API_TRANSIENT_ERRORS
+            and self._runtime_unhealthy_kind == "api_unready"
+            and unhealthy_since is not None
+            and observed_at - max(unhealthy_since, self._last_start_at or unhealthy_since)
+                >= _runtime_api_restart_timeout_sec()
+            and not self._managed_runtime_boot_pending
+            and not (update_state == "applying" and update_phase == "apply")
+            and managed_matches_active_slot is not False
+            and self._managed_transition_role == "active"
+            and self._managed_runtime_api_identity_verified
+            and last_identity.get("runtime_instance_id") == self._managed_runtime_instance_id
+            and last_identity.get("transition_role") == "active"
+            and last_identity.get("runtime_port") == runtime_port
+            and last_identity.get("shared_state_write_authorized") is True
+            and proc.poll() is None
+        ):
+            from adaos.services.runtime_work_budget import observe_runtime_loop_progress
+
+            live_progress = observe_runtime_loop_progress(
+                _supervisor_state_dir().parent,
+                expected_instance=self._managed_runtime_instance_id,
+                managed_pid=proc.pid,
+            )
+            if live_progress is not None:
+                api_confirmation = {**live_progress, "initial_error_type": api_probe.get("error_type"),
+                                    "timeout_sec": _RUNTIME_API_CONFIRMATION_TIMEOUT_SEC}
+                confirmation_started = time.monotonic()
+                api_probe = _runtime_api_probe(
+                    runtime_url, token=self.token, timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                api_confirmation.update({"elapsed_ms": round((time.monotonic() - confirmation_started) * 1000, 3),
+                                         "error_type": api_probe.get("error_type")})
         api_ready = bool(api_probe.get("ready"))
+        previous_checkout_receipt = self._managed_checkout_receipt
         api_identity_matches = self._refresh_managed_runtime_api_identity(
             current_slot=current_slot,
             probe=api_probe,
@@ -7361,6 +7435,12 @@ class SupervisorManager:
             and identity.get("runtime_port") == runtime_port
         )
         binding_ready = bool(api_ready and identity_current)
+        if api_confirmation is not None:
+            api_confirmation["current_ready"] = binding_ready
+            # A response without the expected authority is not confirmation.
+            # A definitive mismatch still goes through the existing fence.
+            api_ready = binding_ready
+            _LOG.info("runtime health final confirmation observation=%s", api_confirmation)
         if binding_ready:
             self._managed_runtime_boot_pending = False
         last_identity = self._managed_runtime_api_identity
@@ -7388,7 +7468,7 @@ class SupervisorManager:
             # its timestamp or retain it across a definitive negative result.
             previous = read_active_binding(binding_path) if (
                 previously_verified and not binding_ready
-                and api_probe.get("error_type") in {"ReadTimeout", "ConnectTimeout", "ConnectionError", "Timeout"}
+                and api_probe.get("error_type") in _RUNTIME_API_TRANSIENT_ERRORS
                 and proc.poll() is None and self._managed_transition_role == "active"
             ) else None
             retained = bool(
@@ -7443,13 +7523,19 @@ class SupervisorManager:
             )
         )
         decision = self._recovery_policy.record_evaluation(evaluation)
+        if decision is not None and api_confirmation is not None:
+            decision = {**decision, "api_confirmation": api_confirmation}
         if self.uses_checkout and decision and decision.get("reason") == "supervisor.runtime.slot_mismatch":
             decision = {**decision, "reason": "supervisor.runtime.checkout_source_mismatch",
-                        "message": "active runtime did not prove its admitted checkout source/instance"}
+                        "message": "active runtime did not prove its checkout instance and write authority"}
         runtime_state = "ready" if api_ready else ("starting" if listener_running else "spawned")
+        source_profile_update = {}
+        if self._managed_checkout_receipt != previous_checkout_receipt:
+            source_profile_update["source_profile"] = self.source_profile()
         self._publish_status_observation(
             reason="runtime_health_observation",
             fields={
+                **source_profile_update,
                 "active_slot": current_slot,
                 "runtime_url": runtime_url,
                 "runtime_port": runtime_port,
@@ -7460,12 +7546,13 @@ class SupervisorManager:
                 "runtime_state": runtime_state,
                 "runtime_serving_state": serving_state,
                 "runtime_authority_state": authority_state,
+                "runtime_health_confirmation": api_confirmation,
                 "runtime_boot_progress": progress,
                 "managed_executable": managed_executable,
                 "managed_cwd": managed_cwd,
                 "expected_managed_executable": expected_executable,
                 "expected_managed_cwd": expected_cwd,
-                "managed_matches_active_slot": None if self.uses_checkout else managed_matches_active_slot,
+                "managed_matches_active_slot": managed_matches_active_slot if current_slot else None,
                 "managed_matches_source": managed_matches_active_slot,
                 "managed_runtime_api_identity": {
                     "verified": bool(self._managed_runtime_api_identity_verified),
@@ -7502,6 +7589,30 @@ class SupervisorManager:
             reason=reason,
         )
 
+    async def _ensure_storage_owner_started(self, *, operator_hold=None):
+        if not self._storage_owner.configured:
+            return False
+        # Pilot qualification is checkout-only. An older slot binary lacks
+        # the durable backend fence. Never mix it with the selected owner.
+        if not self.uses_checkout:
+            raise RuntimeOwnershipConflict("storage_owner_requires_checkout_profile")
+        allow_import = False
+        durable = storage_index_selected(self._storage_owner.state, self._storage_owner.subnet_id)
+        if not durable:
+            # First selection is an offline operation, even if no SQLite
+            # index has been materialized yet.
+            if (_yjs_authority_handoff_guard_path().exists()
+                    or (operator_hold is not None and operator_hold.get("state") != "confirmed")
+                    or any(p is not None and p.poll() is None for p in (self._proc, self._candidate_proc))):
+                raise RuntimeOwnershipConflict("storage_owner_offline_selection_required")
+            ports = {self.active_runtime_port, self.slot_runtime_port("A"), self.slot_runtime_port("B")}
+            for port in ports:
+                if port and await asyncio.to_thread(_listener_running, self.runtime_host, port):
+                    raise RuntimeOwnershipConflict("storage_owner_offline_selection_required")
+            allow_import = operator_hold is not None and operator_hold.get("state") == "confirmed"
+        return await self._storage_owner.start(allow_legacy_import=allow_import,
+                                               handoff_wait_s=8 if durable else 0)
+
     async def _spawn_runtime_locked(
         self,
         *,
@@ -7512,6 +7623,7 @@ class SupervisorManager:
         if _yjs_authority_handoff_guard_path().exists():
             self._process_supervisor.desired_running=False
             raise RuntimeError("yjs_authority_handoff_reserved")
+        await self._ensure_storage_owner_started()
         if self._proc is not None and self._proc.poll() is None:
             return
         if adopt_existing and self._adopt_active_runtime_listener(reason="supervisor.adopt.active_listener"):
@@ -7520,7 +7632,7 @@ class SupervisorManager:
         if await asyncio.to_thread(_listener_running, self.runtime_host, self.active_runtime_port):
             raise RuntimeOwnershipConflict("runtime_listener_not_owned; retire the previous owner explicitly")
         if self.uses_checkout:
-            prepared_checkout = prepared_checkout or await self._prepare_checkout_source()
+            prepared_checkout = prepared_checkout or await self._prepare_checkout_source(verify_api_import=False)
         profile_mode = self._desired_memory_profile_mode()
         profile_session_id = str(self._memory_active_session_id or "").strip() or None
         profile_trigger_source = self._active_memory_profile_trigger_source() if profile_mode != "normal" else ""
@@ -7588,16 +7700,26 @@ class SupervisorManager:
         """
         from adaos.adapters.db.access_link_store import (
             ACCESS_LINK_FORMAT_ENV,
-            ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active,
+            ACCESS_LINK_FORMAT_INDEXED, ACCESS_LINK_FORMAT_MARKER, indexed_access_link_store_active,
             export_legacy_registry_for_offline_rollback,
         )
 
         env.pop(ACCESS_LINK_FORMAT_ENV, None)
         slot = str(env.get("ADAOS_ACTIVE_CORE_SLOT_DIR") or "").strip()
-        root = Path(cwd).resolve() if cwd else (
-            (Path(slot) / "repo").resolve() if slot else Path(__file__).resolve().parents[3]
-        )
-        target = self._access_link_target_format(root)
+        root = None
+        if cwd:
+            root = Path(cwd).resolve()
+        elif slot:
+            root = (Path(slot) / "repo").resolve()
+        marker = Path(ACCESS_LINK_FORMAT_MARKER)
+        if root is None:
+            # The fallback runner uses the Supervisor's own interpreter and package.
+            package = Path(__file__).resolve().parents[1]
+            target = self._access_link_target_format(package / marker.relative_to("src/adaos"))
+            if target != ACCESS_LINK_FORMAT_INDEXED:
+                raise RuntimeError("access_link_store_target_source_unverified")
+        else:
+            target = self._access_link_target_format(root / marker)
         sql = get_ctx().sql
         indexed = indexed_access_link_store_active(sql)
         if target == ACCESS_LINK_FORMAT_INDEXED:
@@ -7619,10 +7741,9 @@ class SupervisorManager:
         export_legacy_registry_for_offline_rollback(sql)
 
     @staticmethod
-    def _access_link_target_format(root: Path) -> str:
-        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_MARKER, ACCESS_LINK_FORMAT_INDEXED
+    def _access_link_target_format(marker: Path) -> str:
+        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_INDEXED
 
-        marker = root / ACCESS_LINK_FORMAT_MARKER
         if not marker.is_file():
             return "legacy-v0"
         if json.loads(marker.read_text(encoding="utf-8")) != {"format": ACCESS_LINK_FORMAT_INDEXED}:
@@ -7631,13 +7752,15 @@ class SupervisorManager:
 
     def _planned_access_link_format_transition(self, target_slot: str) -> str | None:
         """Detect a format change from the prepared, verified slot source."""
-        from adaos.adapters.db.access_link_store import ACCESS_LINK_FORMAT_INDEXED, indexed_access_link_store_active
+        from adaos.adapters.db.access_link_store import (
+            ACCESS_LINK_FORMAT_INDEXED, ACCESS_LINK_FORMAT_MARKER, indexed_access_link_store_active,
+        )
 
         manifest = read_slot_manifest(target_slot) or {}
         source = str(manifest.get("repo_dir") or "").strip()
         if not source or not (Path(source) / "src" / "adaos").is_dir():
             return None
-        target = self._access_link_target_format(Path(source))
+        target = self._access_link_target_format(Path(source) / ACCESS_LINK_FORMAT_MARKER)
         current = ACCESS_LINK_FORMAT_INDEXED if indexed_access_link_store_active(get_ctx().sql) else "legacy-v0"
         return f"{current} -> {target}" if current != target else None
 
@@ -7781,7 +7904,10 @@ class SupervisorManager:
                     if not await asyncio.to_thread(self._adopt_active_runtime_listener, reason="supervisor.adopt.active_listener"):
                         raise RuntimeOwnershipConflict("runtime_listener_not_owned")
                 elif self.uses_checkout:
-                    prepared_checkout = await self._prepare_checkout_source()
+                    prepared_checkout = await self._prepare_checkout_source(verify_api_import=False)
+            # Keep the verified stop receipt until the first selection/legacy
+            # import is complete. Core and transport launches cannot race it.
+            storage_started = await self._ensure_storage_owner_started(operator_hold=operator_hold)
             if operator_hold is not None and not reserved:
                 # Explicit start changes the node's desired state. Failure
                 # after that still follows the normal fenced start/recovery
@@ -7806,6 +7932,8 @@ class SupervisorManager:
                 self._last_error = str(exc)
                 # Do not leave a failed initial launch in a blind restart loop.
                 self._process_supervisor.desired_running = False
+                if storage_started and (self._proc is None or self._proc.poll() is not None):
+                    await self._storage_owner.stop()
                 self._persist_runtime_state()
                 raise
             self._persist_runtime_state()
@@ -8179,6 +8307,33 @@ class SupervisorManager:
             # A broken dev interpreter/import must not retire the healthy
             # current owner. The same prepared source is used for the spawn.
             prepared_checkout = await self._prepare_checkout_source()
+            recovered = False
+            if reason == "supervisor.runtime.startup_timeout" and expected_runtime_instance_id:
+                # The runtime can finish boot while diagnostics and checkout
+                # preflight run. Observe the same instance before retiring it.
+                confirmation = await asyncio.to_thread(
+                    self._runtime_self_heal_decision, probe_timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                recovered = confirmation is None
+            elif reason == "supervisor.runtime.api_unready" and expected_runtime_instance_id:
+                # The monitor already consumed the unhealthy window. Only
+                # a fresh successful probe of this owner can cancel retirement.
+                slot = self.active_runtime_slot()
+                probe = await asyncio.to_thread(
+                    _runtime_api_probe, self.slot_runtime_base_url(slot), token=self.token,
+                    timeout=_RUNTIME_API_CONFIRMATION_TIMEOUT_SEC,
+                )
+                recovered = bool(
+                    probe.get("ready") is True
+                    and self._proc is not None and self._proc.poll() is None
+                    and self._refresh_managed_runtime_api_identity(current_slot=slot, probe=probe) is True
+                    and self._managed_runtime_api_identity.get("runtime_port") == self.slot_runtime_port(slot)
+                )
+            if recovered:
+                _LOG.info("runtime recovered before retirement reason=%s instance=%s", reason, expected_runtime_instance_id)
+                self._last_error = None
+                self._persist_runtime_state()
+                return self._runtime_state_payload()
             self._process_supervisor.request_running()
             await self._terminate_proc_locked(proc=self._proc, graceful=True, reason=reason, lifecycle_scope="runtime_retire")
             self._last_stop_reason = str(reason or "supervisor.restart")
@@ -8224,6 +8379,7 @@ class SupervisorManager:
                     _listener_running, str(sidecar_before.get("host") or "127.0.0.1"),
                     int(sidecar_before.get("port") or 0))):
                 raise RuntimeOwnershipConflict("sidecar_listener_stop_unconfirmed")
+            await self._storage_owner.stop()
             if operator_stop:
                 self._operator_stop_intent()
                 self._record_operator_stop(reason, confirmed=True)
@@ -9174,6 +9330,9 @@ class SupervisorManager:
         await self._process_supervisor.stop_monitor()
         preserve_managed_children = self._service_restart_pending
         if preserve_managed_children:
+            # The storage worker has a parent-lifetime pipe, not a mutable
+            # slot ownership relationship. The successor reopens its DB.
+            await self._storage_owner.stop()
             reaper = self._schedule_managed_handoff_reaper()
             retired_cleanup = self._schedule_retired_runtime_cleanup()
             _LOG.info(
@@ -9187,11 +9346,14 @@ class SupervisorManager:
             self._persist_runtime_state()
             return
         if self._operator_stop_receipt is not None and self._proc is None and self._sidecar_proc is None:
+            await self._storage_owner.stop()
             return
         try:
             await self.stop_node(reason="supervisor.shutdown", operator_stop=False)
         except Exception:
             _LOG.warning("failed to stop supervised node", exc_info=True)
+        finally:
+            await self._storage_owner.stop()
 
     def status(
         self,
@@ -9229,6 +9391,7 @@ class SupervisorManager:
             key: self._operator_stop_receipt.get(key) for key in ("state", "reason", "observed_at")
         })
         payload["runtime_event_publisher"] = self._runtime_event_publisher.snapshot()
+        payload["storage_owner"] = self._storage_owner.status()
         payload["workload_admission"] = {
             "core_update_holds_skill_migration_gate": self._skill_runtime_migration_gate_lease is not None,
             "skill_migration_lease_path": self._skill_runtime_migration_lease_path,
@@ -10438,8 +10601,11 @@ async def _startup() -> None:
     owner.__enter__()
     app.state.supervisor_owner = owner
     try:
+        from adaos.services.applications.registry_snapshot_evidence import registry_snapshot_replacement_pending
         from adaos.services.realtime_profile import validate_realtime_profile
 
+        if registry_snapshot_replacement_pending(_supervisor_state_dir().parent):
+            raise RuntimeOwnershipConflict("application_registry_snapshot_replacement_pending")
         validate_realtime_profile(
             os.getenv("ADAOS_REALTIME_IMPLEMENTATION") or "python",
             base_dir=current_base_dir(), env=os.environ,

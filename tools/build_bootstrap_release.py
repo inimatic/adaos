@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bootstrap_runtime import PROFILES, host_profile, python_path, runtime_lock
+from bootstrap_runtime import PROFILES, host_profile, installed_adaos_version, python_path, runtime_lock
 
 ROOT = Path(__file__).resolve().parent.parent
 OVERLAY = ("tools/build_bootstrap_release.py", "tools/bootstrap-runtime.lock.json",
@@ -149,8 +149,7 @@ def inside(source: Path, output: Path, release: str, profile: str = 'linux-x86_6
     record.update({"filename": bundle.name, "sha256": digest(bundle), "bytes": bundle.stat().st_size})
     record.update(source=manifest['source'], python_version=lock['python']['version'],
                   uv_version=lock['uv']['version'], built_at=datetime.now(timezone.utc).isoformat(),
-                  adaos_version=subprocess.check_output([str(check_python), '-c',
-                      "import importlib.metadata; print(importlib.metadata.version('adaos'))"], text=True).strip())
+                  adaos_version=installed_adaos_version(check_python, cwd=check))
     (output / "release.json").write_text(json.dumps(record, indent=2) + "\n")
     entrypoint = 'bootstrap-distribution.ps1' if windows else 'bootstrap-distribution.sh'
     shutil.copy2(source / 'tools' / entrypoint, output / entrypoint)

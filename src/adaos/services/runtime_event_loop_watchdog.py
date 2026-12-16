@@ -128,6 +128,31 @@ class RuntimeEventLoopWatchdogConfig:
     report_interval_sec: float = 30.0
 
 
+def _owner_ack_window(previous: tuple[float, int] | None, executed_at: float,
+                      cpu_ns: int | None) -> tuple[tuple[float, int] | None, dict[str, Any] | None]:
+    """CPU and elapsed time between actual callbacks on the same owner thread.
+
+    The interval includes the normal heartbeat gap, not just the delayed
+    probe. Non-CPU time includes ordinary idle/IO wait or descheduling; it
+    cannot identify scheduler or blocking-function causality by itself.
+    """
+    if cpu_ns is None:
+        return None, None
+    current = (executed_at, cpu_ns)
+    if previous is None or executed_at <= previous[0] or cpu_ns < previous[1]:
+        return current, None
+    wall_ms = (executed_at - previous[0]) * 1000.0
+    cpu_ms = (cpu_ns - previous[1]) / 1_000_000.0
+    return current, {
+        "basis": "consecutive_owner_acknowledgements",
+        "wall_ms": round(wall_ms, 3),
+        "cpu_ms": round(cpu_ms, 3),
+        # OS thread CPU clocks can have coarser resolution than monotonic
+        # wall time. Preserve observed CPU and avoid a negative remainder.
+        "non_cpu_ms": round(max(0.0, wall_ms - cpu_ms), 3),
+    }
+
+
 class RuntimeEventLoopWatchdog:
     """Observe event-loop responsiveness from a thread outside that loop."""
 
@@ -186,16 +211,23 @@ class RuntimeEventLoopWatchdog:
         )
         last_report_at = 0.0
         active_stall_started: float | None = None
+        last_owner_ack: tuple[float, int] | None = None
         try:
             while not self._stop.wait(self._interval_sec):
                 acknowledged = threading.Event()
                 ack_at: list[float | None] = [None]
+                ack_cpu: list[int | None] = [None]
                 probe_started = time.monotonic()
 
-                def acknowledge(event=acknowledged, timestamp=ack_at) -> None:
+                def acknowledge(event=acknowledged, timestamp=ack_at, cpu=ack_cpu) -> None:
                     # This is the actual callback execution time. The
                     # observing thread may itself be delayed by diagnostics.
                     timestamp[0] = time.monotonic()
+                    if threading.get_ident() == self._loop_thread_id:
+                        try:
+                            cpu[0] = time.thread_time_ns()
+                        except (AttributeError, OSError, RuntimeError):
+                            pass
                     event.set()
 
                 try:
@@ -208,6 +240,7 @@ class RuntimeEventLoopWatchdog:
                     observed_at = time.monotonic()
                     elapsed_ms = (executed_at - probe_started) * 1000.0
                     late_ack = elapsed_ms >= self._threshold_sec * 1000.0
+                    last_owner_ack, owner_window = _owner_ack_window(last_owner_ack, executed_at, ack_cpu[0])
                     if late_ack:
                         record_runtime_event_loop_watchdog_probe(elapsed_ms=elapsed_ms, stalled=True)
                     record_runtime_event_loop_watchdog_probe(
@@ -216,6 +249,7 @@ class RuntimeEventLoopWatchdog:
                         completed_stall=late_ack,
                         observer_delay_ms=(observed_at - executed_at) * 1000.0,
                         diagnostic_work=self._evidence.snapshot(),
+                        owner_thread_window=owner_window,
                     )
                     continue
 
@@ -309,18 +343,21 @@ class RuntimeEventLoopWatchdog:
                     assert executed_at is not None
                     observed_at = time.monotonic()
                     completed_stall_ms = (executed_at - probe_started) * 1000.0
+                    last_owner_ack, owner_window = _owner_ack_window(last_owner_ack, executed_at, ack_cpu[0])
                     record_runtime_event_loop_watchdog_probe(
                         elapsed_ms=completed_stall_ms,
                         stalled=False,
                         completed_stall=True,
                         observer_delay_ms=(observed_at - executed_at) * 1000.0,
                         diagnostic_work=self._evidence.snapshot(),
+                        owner_thread_window=owner_window,
                     )
                     record_runtime_event_loop_watchdog_stall_evidence(
                         phase="completed",
                         elapsed_ms=completed_stall_ms,
                         stack_frames=last_frames,
                         skill_candidates=list(candidate_by_key.values()),
+                        owner_thread_window=owner_window,
                     )
                     try:
                         from adaos.services.skill.subscription_execution import (
@@ -339,7 +376,7 @@ class RuntimeEventLoopWatchdog:
                     final_top = last_frames[-1] if last_frames else {}
                     _LOG.warning(
                         "runtime event loop recovered duration_ms=%.1f initial_frame=%s:%s:%s "
-                        "final_frame=%s:%s:%s skill_candidates=%s",
+                        "final_frame=%s:%s:%s skill_candidates=%s owner_thread_window=%s",
                         completed_stall_ms,
                         initial_top.get("filename") or "missing",
                         initial_top.get("lineno") or 0,
@@ -348,6 +385,7 @@ class RuntimeEventLoopWatchdog:
                         final_top.get("lineno") or 0,
                         final_top.get("function") or "unknown",
                         list(candidate_by_key.values()),
+                        owner_window,
                     )
                     if last_frames and report_incident:
                         self._evidence.submit(
@@ -359,6 +397,7 @@ class RuntimeEventLoopWatchdog:
                                 loop_thread_id=self._loop_thread_id,
                                 watchdog_thread_id=watchdog_thread_id,
                                 process_sample=process_sample,
+                                owner_thread_window=owner_window,
                                 increment_occurrence=False,
                         )
                     active_stall_started = None

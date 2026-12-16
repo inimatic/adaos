@@ -14,7 +14,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from adaos.domain.application import ApplicationOperation, RuntimeSelection, utc_now
+from adaos.domain.application import ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
@@ -25,9 +25,11 @@ from .lifecycle import ApplicationLifecycleService
 from .local_beta_admission import admission_path
 from .publication_attempts import PublicationReviewRequired, observed_recovered_adoption, reviewed_publication
 from .publication_readiness import PublicationPreconditionFailed
+from .registry_navigation import NavigationProjectionUnavailable
 from .runtime import get_application_service
-from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, same_runtime_selections
+from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 from .runtime_transition import ApplicationRuntimeTransition
+from .store import ApplicationStoreError
 from .trial_runtime import NativeTrialRuntime
 
 
@@ -147,7 +149,8 @@ class ApplicationLifecycleOperations:
         """Explicit inventory; expensive storage observation is opt-in and bounded."""
         import os
         app = self.store.get_application(application_id)
-        selected = {s.runtime_root_ref for s in self.store.list_runtime_selections()}
+        selected_editions = self.store.list_selected_runtime_editions()
+        selected = {s.runtime_root_ref for s in selected_editions}
         records = []
         activations = TrialActivationStore(self.state / "artifact_pipeline/trial-activations").list_all()
         for activation in activations:
@@ -185,7 +188,8 @@ class ApplicationLifecycleOperations:
         records.sort(key=lambda item: (not item["selected"], str(item["candidate_id"])))
         start, size = max(0, int(offset)), max(1, min(int(limit), 100))
         page = records[start:start+size]
-        references = self._reference_index([record["candidate_id"] for record in page], activations=activations)
+        references = self._reference_index([record["candidate_id"] for record in page], activations=activations,
+                                           selected_editions=selected_editions)
         for record in page:
             root = trial_workspace_root(self.workspace, record["candidate_id"])
             refs = references[record["candidate_id"]]
@@ -231,19 +235,28 @@ class ApplicationLifecycleOperations:
     def _references(self, application_id: str, candidate_id: str, *, ignore_operation: str | None = None) -> list[str]:
         return self._reference_index([candidate_id], ignore_operation=ignore_operation)[candidate_id]
 
-    def _reference_index(self, candidate_ids, *, activations=None, ignore_operation=None) -> dict[str, list[str]]:
+    def _reference_index(self, candidate_ids, *, activations=None, ignore_operation=None,
+                         selected_editions=None) -> dict[str, list[str]]:
+        return self.reference_index(self.state, self.workspace, self.store, candidate_ids, activations=activations,
+                                    ignore_operation=ignore_operation, selected_editions=selected_editions)
+
+    @staticmethod
+    def reference_index(state, workspace, store, candidate_ids, *, activations=None, ignore_operation=None,
+                        selected_editions=None, as_of=None) -> dict[str, list[str]]:
         """One metadata scan per inventory page; mutations always take a fresh scan."""
         import re
         refs = {candidate_id: [] for candidate_id in candidate_ids}
         targets = {f"trial:{candidate_id}": candidate_id for candidate_id in refs}
         if not refs:
             return refs
-        for selection in self.store.list_runtime_selections():
+        if selected_editions is None:
+            selected_editions = store.list_selected_runtime_editions()
+        for selection in selected_editions:
             candidate_id = targets.get(selection.runtime_root_ref)
             if candidate_id:
-                refs[candidate_id].append(f"selected:{selection.webspace_id}")
+                refs[candidate_id].append(f"selected_edition:{selection.application_id}")
         # Pending transitions can reference an unselected target or rollback source.
-        root = self.state / "applications/runtime_channels"
+        root = state / "applications/runtime_channels"
         for path in root.glob("*.sqlite3"):
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.25)) as db:
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name='transitions'").fetchone():
@@ -255,15 +268,16 @@ class ApplicationLifecycleOperations:
                         for root_ref, candidate_id in targets.items():
                             if root_ref in intent:
                                 refs[candidate_id].append(f"pending_transition:{operation_id}")
-        store = TrialActivationStore(self.state / "artifact_pipeline/trial-activations")
-        activations = store.list_all() if activations is None else activations
+        activation_store = TrialActivationStore(state / "artifact_pipeline/trial-activations")
+        if activations is None:
+            activations = activation_store.list_all()
         by_id = {}
         for other in activations:
             other_id = str((other.get("candidate_ref") or {}).get("candidate_id") or "")
             if not other_id:
                 continue
             by_id[other_id] = other
-            other_root = trial_workspace_root(self.workspace, other_id)
+            other_root = trial_workspace_root(workspace, other_id)
             marker = other.get("lifecycle_deletion")
             if marker:
                 operation_id = str(marker.get("operation_id") or "")
@@ -272,7 +286,7 @@ class ApplicationLifecycleOperations:
                         if candidate_id != other_id:
                             refs[candidate_id].append(f"unresolved_archive:{other_id}")
                     continue
-                other_root = self.state / "artifact_pipeline/trial-deletions" / operation_id / "runtime"
+                other_root = state / "artifact_pipeline/trial-deletions" / operation_id / "runtime"
                 if not other_root.is_dir() or other_root.absolute() != other_root.resolve():
                     for candidate_id in refs:
                         if candidate_id != other_id:
@@ -286,14 +300,17 @@ class ApplicationLifecycleOperations:
                 candidate_id = targets.get(source.get("runtime_root_ref"))
                 if candidate_id and candidate_id != other_id:
                     refs[candidate_id].append(f"retained_data_source:{other_id}")
-        for op in self.store.list_operations():
+        for op in store.list_operations():
             if op.operation_id != ignore_operation and op.status in {"planned", "applying", "unknown", "reconciling"}:
+                expiry = op.plan.get("expires_at")
+                if as_of is not None and op.status == "planned" and expiry and datetime.fromisoformat(expiry) <= as_of:
+                    continue
                 intent = json.dumps(op.plan)
                 for candidate_id in refs:
                     if candidate_id in intent:
                         refs[candidate_id].append(f"operation:{op.operation_id}")
         for candidate_id in refs:
-            activation = by_id.get(candidate_id) or store.load(candidate_id) or {}
+            activation = by_id.get(candidate_id) or activation_store.load(candidate_id) or {}
             if activation.get("retention_holds") or activation.get("legal_hold"):
                 refs[candidate_id].append("explicit_retention_hold")
         return {candidate_id: sorted(set(values)) for candidate_id, values in refs.items()}
@@ -431,6 +448,7 @@ class ApplicationLifecycleOperations:
         receipt_path = admission_path(self.state, target_candidate)
         receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
         retention_evidence = None
+        publication_access = None
         if action == "retain_local_beta":
             if inactive_beta_retention:
                 retention_evidence = self._inactive_beta_retention_evidence(
@@ -450,10 +468,16 @@ class ApplicationLifecycleOperations:
                 raise PermissionError("OnlyPublisherMayChangeLocalBeta")
             self._verify_reviewed_beta(candidate, activation)
             if action == "promote_stable":
-                # The lifecycle view can show the Application-wide Beta from an
-                # unplaced Webspace. Anchor the reviewed publication to that existing placement.
+                release = self._publication_release(application_id, candidate)
+                publication_access = {"profile_digest": release.permission_profile_digest,
+                                      "role_model_digest": release.role_model_digest}
+                # Keep a real existing placement for the legacy placed path.
+                # At zero placements review the logical owner, not the
+                # requested management Webspace or the Trial's origin room.
                 placements = snapshot["runtime"]["webspace_ids"]
-                if placements and webspace_id not in placements:
+                if not placements:
+                    placement_webspace_id = None
+                elif webspace_id not in placements:
                     placement_webspace_id = placements[0]
                 self._verify_publication_placement(application_id, candidate, activation, placement_webspace_id)
         if action == "retain_local_beta" and self.store.get_application(application_id).publisher_ref != subnet_ref:
@@ -494,12 +518,14 @@ class ApplicationLifecycleOperations:
                 **({"requested_webspace_id": webspace_id} if placement_webspace_id != webspace_id else {}),
                 "affected_webspace_ids": snapshot["runtime"]["webspace_ids"],
                 "expected_selections": snapshot["runtime"]["selections"],
+                "expected_channel": snapshot["runtime"]["channel_cut"],
                 "expected_admission_receipt_digest": receipt.get("receipt_digest"),
                 "stable_release_digest": snapshot["installation"].get("stable_release_digest"),
                 "actor_ref": actor_ref, "subnet_ref": subnet_ref, "data_policy": "retain",
                 "required_apply_capability": "applications.publish" if action == "promote_stable" else "applications.recover" if action == "recover_runtime" else "applications.apply",
                 "acknowledge_write_loss": acknowledge_write_loss, "references": references,
                 "trial_binding_digest": canonical_payload_digest(activation.get("runtime_binding") or {}),
+                **({"publication_access": publication_access} if publication_access is not None else {}),
                 **({"retention_mode": "inactive_completed_trial",
                     "retention_evidence": retention_evidence} if retention_evidence else
                    {"retention_mode": "selected_trial"} if action == "retain_local_beta" else {}),
@@ -608,7 +634,8 @@ class ApplicationLifecycleOperations:
                 plan = operation.plan
                 if datetime.fromisoformat(plan["expires_at"]) <= datetime.now(timezone.utc):
                     raise RuntimeChannelConflict("ReviewedPlanExpired")
-                observed = self.observer.snapshot(operation.application_id, webspace_id=plan["webspace_id"])
+                observed = self.observer.snapshot(operation.application_id,
+                    webspace_id=plan.get("requested_webspace_id", plan["webspace_id"]))
                 if observed["revision"] != plan["expected_lifecycle_revision"]:
                     raise RuntimeChannelConflict("LifecycleRevisionChanged")
             result = dict(operation.result)
@@ -650,6 +677,11 @@ class ApplicationLifecycleOperations:
                     except (OSError, ValueError, RuntimeError, sqlite3.Error):
                         retained = {"unconfirmed": True}
                     if retained is None or retained.get("aborted"):
+                        from .recovery_budget import RecoveryCapacityError
+                        if isinstance(exc, RecoveryCapacityError):
+                            return self.service._transition_operation(applying, "failed", result={"ok": False,
+                                "error": {"code": "RecoveryCapacityDeferred", "required_bytes": exc.required_bytes,
+                                          "available_bytes": exc.available_bytes}}).to_dict()
                         return self.service._transition_operation(applying, "failed", result={"ok": False,
                             "error": {"code": "RuntimeSelectionPreconditionFailed", "type": type(exc).__name__}}).to_dict()
                 result = dict(applying.result)
@@ -682,7 +714,10 @@ class ApplicationLifecycleOperations:
                     if not result["execution"]["effects_started"] and not retryable:
                         return self.service._transition_operation(applying, "failed", result=result,
                             recovery_reason="PublicationPreflightRejected").to_dict()
-                self.service._transition_operation(applying, "unknown", result=result, recovery_reason=type(exc).__name__)
+                reason = type(exc).__name__
+                if applying.plan.get("action") == "recover_runtime" and isinstance(exc, NavigationProjectionUnavailable):
+                    reason = exc.reason_code
+                self.service._transition_operation(applying, "unknown", result=result, recovery_reason=reason)
                 raise
             if applying.plan.get("action") == "promote_stable":
                 result = {**applying.result, **result,
@@ -697,31 +732,63 @@ class ApplicationLifecycleOperations:
         if candidate_publication_blocker(candidate, self.state):
             raise PublicationPreconditionFailed("CandidateSourceUnavailable")
 
+    def _publication_release(self, application_id, candidate):
+        try:
+            release = self.store.get_release(application_id, candidate.release_digest)
+        except (OSError, ValueError, ApplicationStoreError) as exc:
+            raise PublicationPreconditionFailed("PublicationVerificationRequired",
+                evidence={"reason_code": "application_release_access_unavailable"}) from exc
+        if release.accepted_candidate_id != candidate.candidate_id:
+            raise PublicationPreconditionFailed("TrialIdentityMismatch")
+        return release
+
     def _preflight_finalization(self, operation):
-        """Verify the exact Beta, Workspace and test evidence before publication effects."""
+        """Verify the exact Beta and test the published package before Stable cutover."""
         from .publication_readiness import verify_candidate_publication_tests
         from .trial_runtime import reviewed_beta_runtime
 
+        expected = tuple(RuntimeSelection.from_mapping(value) for value in operation.plan["expected_selections"])
+        review = operation.plan.get("expected_channel")
+        def require_current_review():
+            actual = self.store.read_application_runtime_channel(operation.application_id)
+            if not actual.matches_review(expected, review):
+                raise RuntimeChannelConflict("SelectedTrialChanged")
+        require_current_review()
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
                 or candidate.release_digest != operation.plan["release_digest"]
                 or canonical_payload_digest(activation.get("runtime_binding") or {}) != operation.plan["trial_binding_digest"]):
             raise RuntimeChannelConflict("ExactCandidateOrBindingChanged")
+        release = self._publication_release(operation.application_id, candidate)
+        if not self.service._access_declarations_match_review(release, operation.plan.get("publication_access") or {}):
+            raise PublicationPreconditionFailed("PublicationVerificationRequired",
+                evidence={"reason_code": "application_permission_review_changed"})
+        from .access import ApplicationAccessError
+        from .access_management import ApplicationAccessManagementService
+
+        try:
+            ApplicationAccessManagementService(self.service).admit_release_stage(
+                operation.application_id, release_digest=release.release_digest, stage="trial", candidate_release=release,
+            )
+        except ApplicationAccessError as exc:
+            raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
         self._verify_reviewed_beta(candidate, activation)
         self._verify_publication_placement(operation.application_id, candidate, activation, operation.plan["webspace_id"])
         self._verify_workspace_admission(candidate)
         with reviewed_beta_runtime(self.owner, candidate.candidate_id, candidate.release_digest):
             verify_candidate_publication_tests(self.owner, candidate)
-        expected = tuple(RuntimeSelection.from_mapping(value) for value in operation.plan["expected_selections"])
-        if not same_runtime_selections(self.store.list_application_runtime_selections(operation.application_id), expected):
-            raise RuntimeChannelConflict("SelectedTrialChanged")
+        require_current_review()
 
     def _verify_workspace_admission(self, candidate):
         from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
         from adaos.services.artifact_pipeline.channels import ReleaseRepository
         from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
-        plan = ReleaseRepository(self.state / "artifact_pipeline/release-cache").get_release(
-            candidate.project_id, candidate.release_digest)
+
+        releases = ReleaseRepository(self.state / "artifact_pipeline/release-cache")
+        try:
+            plan = releases.get_release(candidate.project_id, candidate.release_digest)
+        except FileNotFoundError as exc:
+            raise PublicationPreconditionFailed("CandidateReleasePlanUnavailable") from exc
         manager = WorkspaceActivationManager(workspace_root=self.workspace,
             package_store=ContentAddressedPackageStore(self.state / "artifact_pipeline/packages"),
             state_root=self.state / "artifact_pipeline/activation")
@@ -752,11 +819,15 @@ class ApplicationLifecycleOperations:
             channel = ApplicationRuntimeChannel(self.state, application_id)
             expected = tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"])
             with channel._connection() as db:
-                channel._initialize(db, expected)
+                channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
                 db.execute("BEGIN IMMEDIATE")
                 channel._assert_available(db)
-                actual = channel._decode(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                if not same_runtime_selections(actual, expected):
+                actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                edition = actual.selected_edition
+                if (not actual.matches_review(expected, plan.get("expected_channel"))
+                        or edition is None or edition.source != "local_trial"
+                        or edition.runtime_root_ref != f"trial:{candidate_id}"
+                        or edition.release_digest != candidate.release_digest):
                     raise RuntimeChannelConflict("SelectedTrialChanged")
                 TrialActivationStore(self.state / "artifact_pipeline/trial-activations").update(candidate_id,
                     expires_at=plan["renewed_expires_at"], lifecycle_renewal={
@@ -779,8 +850,8 @@ class ApplicationLifecycleOperations:
                 result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
                     candidate_id=candidate_id, candidate_digest=candidate.package_digest,
                     actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
-            selected = self.store.get_runtime_selection(plan["webspace_id"], application_id)
-            if (not result.get("ok", True) or selected.source != "stable_installation"
+            selected = self.store.read_application_runtime_channel(application_id).selected_edition
+            if (not result.get("ok", True) or selected is None or selected.source != "stable_installation"
                     or selected.runtime_root_ref != "workspace" or selected.release_digest != candidate.release_digest):
                 raise RuntimeChannelConflict("StableAcceptanceNotConfirmed")
             return result
@@ -810,26 +881,22 @@ class ApplicationLifecycleOperations:
             channel = ApplicationRuntimeChannel(self.state, application_id)
             expected = tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"])
             with channel._connection() as db:
-                channel._initialize(db, expected)
+                channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
                 # Admission-only metadata neither changes executable code nor
                 # data. Reserve the channel against other writers while
                 # allowing the same immutable runtime's current readers/jobs.
                 # Destructive transitions still require an exclusive fence.
                 db.execute("BEGIN IMMEDIATE")
                 channel._assert_available(db)
-                actual = channel._decode(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
-                selected_trial = bool(actual) and all(
-                    s.runtime_root_ref == f"trial:{candidate_id}"
-                    and s.release_digest == candidate.release_digest
-                    for s in actual
-                )
-                inactive_stable = inactive and bool(actual) and all(
-                    s.runtime_root_ref == "workspace"
-                    and s.source == "stable_installation"
-                    and s.release_digest == plan.get("stable_release_digest")
-                    for s in actual
-                )
-                if not same_runtime_selections(actual, expected) or not (selected_trial or inactive_stable):
+                actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+                edition = actual.selected_edition
+                selected_trial = bool(edition and edition.source == "local_trial"
+                    and edition.runtime_root_ref == f"trial:{candidate_id}"
+                    and edition.release_digest == candidate.release_digest)
+                inactive_stable = bool(inactive and edition and edition.runtime_root_ref == "workspace"
+                    and edition.source == "stable_installation"
+                    and edition.release_digest == plan.get("stable_release_digest"))
+                if not actual.matches_review(expected, plan.get("expected_channel")) or not (selected_trial or inactive_stable):
                     raise RuntimeChannelConflict("SelectedTrialChanged")
                 receipt = {"schema": "adaos.application.local_beta_admission.v1", "status": "active",
                     "application_id": application_id, "candidate_id": candidate_id,
@@ -905,14 +972,15 @@ class ApplicationLifecycleOperations:
         else:
             restored_source = None
             if plan["action"] == "restore_stable":
-                restored_source = RuntimeSelection(webspace_id=plan["webspace_id"], application_id=operation.application_id,
+                restored_source = SelectedRuntimeEdition(application_id=operation.application_id,
                     source="stable_installation", release_digest=plan["stable_release_digest"],
-                    runtime_root_ref="workspace", revision=1)
+                    runtime_root_ref="workspace", revision=(plan.get("expected_channel") or {}).get("edition_revision", 0) + 1)
             transition = lifecycle.reject_beta(webspace_id=plan["webspace_id"], verify_source=verify,
                 source_guard=lambda: mutation_lock(metadata / ".workspace-writer.lock", timeout_s=30),
                 verify_idle=lambda key: assert_idle_jobs(self.state, operation.application_id, runtime.root),
                 restore_source=plan["action"] != "uninstall_beta",
                 expected_current=tuple(RuntimeSelection.from_mapping(s) for s in plan["expected_selections"]),
+                expected_current_channel=plan.get("expected_channel"),
                 restored_source=restored_source)
         path = admission_path(self.state, candidate_id)
         if path.is_file():
@@ -961,7 +1029,18 @@ class ApplicationLifecycleOperations:
             raise RuntimeChannelConflict("TrialDeletionArchiveHasNoExactIntent")
         else:
             atomic_write_json(intent_path, intent)
-        with mutation_lock(self.state / "artifact_pipeline/trial-activations" / f"{candidate_id}.lifecycle.lock"):
+        channel = ApplicationRuntimeChannel(self.state, operation.application_id)
+        expected = tuple(RuntimeSelection.from_mapping(item) for item in plan.get("expected_selections", ()))
+        with (mutation_lock(self.state / "artifact_pipeline/trial-activations" / f"{candidate_id}.lifecycle.lock"),
+              channel._connection() as db):
+            channel._initialize_reviewed(db, expected, plan.get("expected_channel"))
+            # Reserve the native owner against selecting this Trial after
+            # the reference check and before its exact archive move.
+            db.execute("BEGIN IMMEDIATE")
+            channel._assert_available(db)
+            actual = channel._decode_snapshot(db.execute("SELECT document FROM channel WHERE id=1").fetchone()[0])
+            if not actual.matches_review(expected, plan.get("expected_channel")):
+                raise RuntimeChannelConflict("ReviewedTrialRetentionCutChanged")
             if self._references(operation.application_id, candidate_id, ignore_operation=operation.operation_id):
                 raise RuntimeChannelConflict("TrialBecameReferenced")
             if root.is_dir() and not archive.exists():
@@ -971,6 +1050,7 @@ class ApplicationLifecycleOperations:
             TrialActivationStore(self.state / "artifact_pipeline/trial-activations").update(candidate_id,
                 status="detached", lifecycle_deletion={"operation_id": operation.operation_id,
                     "archive": str(archive), "data_policy": "retain", "deleted_at": utc_now()})
+            db.rollback()
         return {"ok": True, "status": "trial_deleted_recoverably", "data_policy": "retain"}
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from .task_spec import source_clauses
-from .interpretation_boundary import _SCOPED_SELECTOR
+from .interpretation_boundary import _SCOPED_SELECTOR, display_directive_scope
 
 KINDS = ('view_title', 'field_label', 'field_order')
 _QUOTE = r'["«“](?P<value>[^"»”]+)["»”]'
@@ -30,7 +30,6 @@ _PATTERNS = (
 
 def source_targets(statement):
     from .source_relations import _unquoted
-    from .source_operators import record_head_operator
     rows=[]
     for clause in source_clauses(statement):
         outside=_unquoted(clause['text'])
@@ -40,9 +39,7 @@ def source_targets(statement):
                 if (scoped.get('base') and not scoped.get('section') and not scoped.get('resource')
                         and scoped['base'].split()[-1].casefold() in {'table', 'collection', 'list'}):
                     continue  # Preserve the historical unscoped constructor.
-                prefix=clause['text'][clause['text'].rfind('.',0,match.start())+1:match.start()]
-                if (not outside[match.start()] or record_head_operator(prefix,source_start=clause['start'])
-                        or re.search(r'\b(?:example|e\.g\.|if|when|пример|например|если|когда)\b',prefix,re.I)):
+                if display_directive_scope(clause['text'], outside, match.start(), match.end()) is None:
                     continue
                 rows.append({'kind':kind,'subject':match.groupdict().get('subject') or '',
                     'values':[match['value']],'clause_ids':[clause['id']]})

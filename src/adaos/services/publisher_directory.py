@@ -25,6 +25,7 @@ class PublisherDirectory:
     def __init__(self, owner: Any):
         self.owner = getattr(owner, 'authority_context', None) or owner
         self._local_name: str | None = None
+        self._remote_profiles: dict[str, dict[str, Any]] = {}
 
     def refresh_local(self) -> dict:
         self._local_name = None
@@ -54,10 +55,13 @@ class PublisherDirectory:
                 self._local_name = load_subnet_alias(subnet_id=ref.removeprefix('subnet:')) or ref.removeprefix('subnet:')
             presentation['display_name'] = self._local_name
             return presentation
-        try:
-            profile = durable_state_get(_NAMESPACE, ref) or {}
-        except (RuntimeError, OSError, ValueError):
-            profile = {}
+        profile = self._remote_profiles.get(ref)
+        if profile is None:
+            try:
+                profile = durable_state_get(_NAMESPACE, ref) or {}
+            except (RuntimeError, OSError, ValueError):
+                profile = {}
+            self._remote_profiles[ref] = profile
         if profile.get('publisher_ref') == ref and profile.get('display_name'):
             presentation['display_name'] = profile['display_name']
         presentation.setdefault('display_name', ref.removeprefix('subnet:'))

@@ -61,9 +61,10 @@ def test_selected_trial_recovery_binds_candidate_ui_tools_and_identity(monkeypat
     ))
     service = WebspaceBuilderPublicationService()
     calls = []
+    content_candidates = []
 
     def find(scenario, **kwargs):
-        calls.append((scenario, kwargs["revision"]))
+        calls.append((scenario, kwargs["revision"], kwargs.get("candidate_id")))
         return {"candidate_ref": {"release_digest": "sha256:exact"}}, tmp_path
 
     def collect(root):
@@ -71,7 +72,12 @@ def test_selected_trial_recovery_binds_candidate_ui_tools_and_identity(monkeypat
         return [{"name": "candidate_skill"}]
 
     monkeypatch.setattr(service, "trial_workspace_for_preview", find)
-    monkeypatch.setattr(service, "preview_content_override", lambda *args, **kwargs: ({"candidate": True}, "trial"))
+
+    def content(*_args, **kwargs):
+        content_candidates.append(kwargs.get("candidate_id"))
+        return {"candidate": True}, "trial"
+
+    monkeypatch.setattr(service, "preview_content_override", content)
     operations = SimpleNamespace(
         scenario_runtime_type=lambda: SimpleNamespace(
             _collect_skill_decls_from_root=collect, _last_skill_decls_fingerprint="candidate-tools",
@@ -83,10 +89,11 @@ def test_selected_trial_recovery_binds_candidate_ui_tools_and_identity(monkeypat
     assert result["skill_decls_snapshot"] == [{"name": "candidate_skill"}]
     assert result["materialization_identity"]["source_fingerprint"] == "trial:sha256:exact"
     assert result["materialization_identity"]["revision"] == "candidate-1"
-    assert calls == [("example", "candidate-1")]
+    assert calls == [("example", "candidate-1", None)]
     target.update(candidate_id="candidate-1", revision="0.2.0")
     service.selected_preview_inputs("preview", scenario_id="example", operations=operations)
-    assert calls[-1] == ("example", "candidate-1")
+    assert calls[-1] == ("example", "candidate-1", "candidate-1")
+    assert content_candidates == [None, "candidate-1"]
     assert service.selected_preview_inputs("ordinary", scenario_id="example", operations=operations) == {}
     assert service.selected_preview_inputs(
         "preview", scenario_id="other", operations=operations

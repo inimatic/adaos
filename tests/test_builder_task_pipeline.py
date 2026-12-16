@@ -106,6 +106,40 @@ def test_reviewed_first_draft_preserves_the_original_brief_without_individual_pr
     assert plan["requirements"] == [] and plan["original_change_brief"] == packet["change"]["intent"]
 
 
+def test_automatic_design_receives_the_first_reviewed_plan_as_product_context(tmp_path):
+    from adaos.services.builder.activity_design_proposal import PROFILE_AUTO
+
+    request, metadata, proposal = _reviewed_first_draft()
+    metadata.update(builder_task_pipeline=True, builder_activity_design_profile=PROFILE_AUTO)
+    proposal["activity_design"] = {"kind": "ordinary", "proposal": None}
+    provider = Provider(proposal)
+    result = prepare_generation_request(request, metadata=metadata, model="selected", reasoning={},
+                                        provider=provider, journal_dir=tmp_path)
+
+    messages = provider.submissions[0][0]
+    context = json.loads(messages[-1]["content"])["reviewed_prototype_plan"]
+    assert [item["issue_id"] for item in context["requirements"]] == ["pier", "fog"]
+    wire = json.loads(result["user_prompt"])["builder_request"]
+    assert wire["prototype_brief"]["reviewed_prototype_plan"] == context
+    assert result["prototype_brief"]["task_contract"]["activity_design_selection"]["kind"] == "ordinary"
+
+
+@pytest.mark.parametrize("key", ["dynamic_request", "base_request"])
+def test_automatic_design_refuses_a_caller_supplied_reviewed_plan(tmp_path, key):
+    from adaos.services.builder.activity_design_proposal import PROFILE_AUTO
+
+    request, _, proposal = _reviewed_first_draft()
+    request[key]["reviewed_prototype_plan"] = {"requirements": [{"title": "Claimed scope"}]}
+    provider = Provider(proposal)
+    with pytest.raises(TaskInterpretationRejected) as rejected:
+        prepare_generation_request(request, metadata={"builder_task_pipeline": True,
+                                    "builder_activity_design_profile": PROFILE_AUTO}, model="selected",
+                                   reasoning={}, provider=provider, journal_dir=tmp_path)
+
+    assert rejected.value.findings[0]["code"] == "task.activity_design_scope_invalid"
+    assert not provider.submissions
+
+
 @pytest.mark.parametrize("alter", ["criteria", "empty", "project", "change", "author"])
 def test_first_prototype_refuses_changed_or_misaddressed_plan_before_model_use(tmp_path, alter):
     from adaos.services.builder_context import digest
@@ -192,6 +226,40 @@ def test_two_stage_preparation_binds_exact_task_and_replays_without_second_inter
     repeated = invocation(tmp_path, provider)
     assert repeated == request
     assert len(provider.submissions) == 1 and provider.observations == ['same-job']
+
+
+def test_fresh_composition_and_review_capabilities_do_not_require_a_design_reference(tmp_path):
+    intent, _, proposal = prepared()
+    guide = {'name': 'observation.json', 'authority': 'reference_only', 'text': '{"layout":"review column"}'}
+    request = {'output_mode': 'semantic_v2', 'base_request': {},
+               'dynamic_request': {'instruction': intent['statement'], 'scenario_id': 'qualification'}}
+    options = dict(metadata={'builder_task_pipeline': '1', 'prototype_intent': intent,
+                   'builder_ai_resource_ref': 'ai-resource:personal-chatgpt'},
+                   model='selected', reasoning={'effort': 'medium'})
+    native = prepare_generation_request(request, provider=Provider(proposal), journal_dir=tmp_path / 'native', **options)
+    request['dynamic_request']['reference_artifacts'] = [guide]
+    guided = prepare_generation_request(request, provider=Provider(proposal), journal_dir=tmp_path / 'guided', **options)
+    assert native['provider_output_schema'] == guided['provider_output_schema']
+    assert 'exploredWorkspaceLayout' in native['provider_output_schema']['$defs']
+    assert native['dynamic_request']['prototype_brief']['record_review_presentation'] == (
+        guided['dynamic_request']['prototype_brief']['record_review_presentation'])
+    assert native['task_spec'] == guided['task_spec']
+    assert guided['generation_plan']['reference_artifacts_digest']
+    assert 'reference_artifacts_digest' not in native['generation_plan']
+
+
+def test_revision_design_without_an_owned_base_stops_before_inference(tmp_path):
+    from adaos.services.builder.generation_profiles import profile_metadata
+
+    intent, _, proposal = prepared()
+    provider = Provider(proposal)
+    with pytest.raises(TaskInterpretationRejected) as error:
+        prepare_generation_request({'output_mode': 'semantic_v2', 'base_request': {},
+            'dynamic_request': {'instruction': intent['statement'], 'scenario_id': 'qualification'}},
+            metadata=profile_metadata('s2-inline-experience-redesign-v1'),
+            model='selected', reasoning={'effort': 'low'}, provider=provider, journal_dir=tmp_path)
+    assert error.value.findings[0]['code'] == 'task.revision_design_scope_invalid'
+    assert not provider.submissions
 
 
 def test_explicit_fresh_interpretation_does_not_silently_become_cached_s1_with_a_repair_slot(tmp_path,monkeypatch):

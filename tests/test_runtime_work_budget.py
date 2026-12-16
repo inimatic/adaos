@@ -15,7 +15,12 @@ import pytest
 
 from adaos.services import runtime_lifecycle
 from adaos.services.runtime_pressure import GATE
-from adaos.services.runtime_work_budget import observation_path, publish_observation, try_acquire_shared_work
+from adaos.services.runtime_work_budget import (
+    observation_path,
+    observe_runtime_loop_progress,
+    publish_observation,
+    try_acquire_shared_work,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -35,11 +40,11 @@ def publish(state_dir, *, instance="fixture-core", state="normal", limit=1, supe
                                creation_time=psutil.Process().create_time(), supervised=supervised)
 
 
-def supervisor_status(state_dir, instance, *, stopping=False, sidecar=None):
+def supervisor_status(state_dir, instance, *, stopping=False, sidecar=None, runtime_state="ready"):
     path = state_dir / "supervisor/runtime.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"runtime_instance_id": instance, "desired_running": True,
-        "managed_alive": True, "runtime_state": "ready", "stopping": stopping,
+        "managed_alive": True, "runtime_state": runtime_state, "stopping": stopping,
         "sidecar": sidecar}), encoding="utf-8")
 
 
@@ -78,6 +83,75 @@ def test_budget_requires_fresh_current_supervised_authority(tmp_path):
     value["observed_monotonic"] -= 5
     path.write_text(json.dumps(value))
     assert try_acquire_shared_work(tmp_path) is None
+
+
+def test_fresh_loop_progress_is_diagnostic_not_an_admission_grant(tmp_path, monkeypatch):
+    from adaos.services.reliability import record_runtime_event_loop_lag_sample
+    from adaos.services.runtime_pressure import RuntimePressureMonitor
+
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    supervisor_status(tmp_path, "fixture-core", runtime_state="starting")
+    sample = record_runtime_event_loop_lag_sample(lag_ms=300, interval_sec=1, threshold_ms=250)
+    observed, reasons = RuntimePressureMonitor()._observe()
+    assert observed["loop_progress_monotonic"] == sample["last_sample_monotonic"]
+    GATE.start(shared_state_dir=tmp_path)
+    GATE.observe(observed, reasons)
+    GATE.publish_shared_observation()
+    witness = observe_runtime_loop_progress(tmp_path, expected_instance="fixture-core", managed_pid=os.getpid())
+    assert witness is not None
+    assert witness["admission_state"] == "protecting"
+    assert try_acquire_shared_work(tmp_path, require_supervisor=True) is None
+    GATE.close_shared_admission()
+    assert observe_runtime_loop_progress(tmp_path, expected_instance="fixture-core", managed_pid=os.getpid()) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"loop_progress_monotonic": None},
+    {"state": "observation_stale"},
+    {"state": "draining"},
+    {"supervised": False},
+    {"runtime_instance_id": "retired-core"},
+    {"create_time": -1},
+    {"pid": -1},
+    {"loop_progress_monotonic": "invalid"},
+])
+def test_loop_progress_rejects_unqualified_observation(tmp_path, change):
+    supervisor_status(tmp_path, "fixture-core")
+    assert publish_observation(
+        tmp_path, state="protecting", limit=1, runtime_instance_id="fixture-core",
+        creation_time=psutil.Process().create_time(), supervised=True, loop_progress_monotonic=time.monotonic(),
+    )
+    path = observation_path(tmp_path)
+    value = json.loads(path.read_text())
+    value.update(change)
+    path.write_text(json.dumps(value))
+    assert observe_runtime_loop_progress(tmp_path, expected_instance="fixture-core", managed_pid=os.getpid()) is None
+
+
+def test_loop_progress_needs_both_fresh_publication_and_callback_for_managed_process(tmp_path):
+    supervisor_status(tmp_path, "fixture-core")
+    assert publish_observation(
+        tmp_path, state="protecting", limit=1, runtime_instance_id="fixture-core",
+        creation_time=psutil.Process().create_time(), supervised=True, loop_progress_monotonic=time.monotonic(),
+    )
+    def observe(pid=os.getpid()):
+        return observe_runtime_loop_progress(tmp_path, expected_instance="fixture-core", managed_pid=pid)
+    assert observe() is not None
+    parent = psutil.Process().parent()
+    assert parent is not None and observe(parent.pid) is not None
+    assert observe(-1) is None
+    path = observation_path(tmp_path)
+    value = json.loads(path.read_text())
+    for changed in (
+        {"observed_monotonic": value["observed_monotonic"] - 5},
+        {"loop_progress_monotonic": value["loop_progress_monotonic"] - 6},
+        {"loop_progress_monotonic": value["observed_monotonic"] + 1},
+    ):
+        path.write_text(json.dumps({**value, **changed}))
+        assert observe() is None
+    path.write_text(json.dumps(value))
+    supervisor_status(tmp_path, "new-core")
+    assert observe() is None
 
 
 def test_detached_lease_survives_replacement_core_and_preserves_control(tmp_path, monkeypatch):

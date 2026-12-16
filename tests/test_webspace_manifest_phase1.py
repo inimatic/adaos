@@ -183,6 +183,88 @@ def _pair_preview(source):
     return relation.target_webspace_id
 
 
+@pytest.mark.parametrize("operation", ["rename", "pin"])
+def test_workspace_metadata_writes_preserve_newer_selection_and_desktop_fields(monkeypatch, operation):
+    webspace = f"workspace-owner-merge-{operation}"
+    ensure_workspace(webspace)
+    set_workspace_current_scenario_overlay(webspace, "applications")
+    observe = workspace_index_module.ensure_workspace
+    intervened = False
+
+    def observe_then_commit(workspace_id):
+        nonlocal intervened
+        row = observe(workspace_id)
+        if workspace_id == webspace and not intervened:
+            intervened = True
+            set_workspace_current_scenario_overlay(webspace, "media_center")
+            set_workspace_icon_order_overlay(webspace, ["notes"])
+        return row
+
+    monkeypatch.setattr(workspace_index_module, "ensure_workspace", observe_then_commit)
+    if operation == "rename":
+        set_workspace_manifest(webspace, display_name="Retitled")
+    else:
+        set_workspace_pinned_applications_overlay(webspace, ["mail"])
+
+    current = get_workspace(webspace)
+    assert intervened
+    assert current.current_scenario_overlay == "media_center"
+    assert current.icon_order_overlay == ["notes"]
+    if operation == "rename":
+        assert current.display_name == "Retitled"
+    else:
+        assert current.pinned_applications_overlay == ["mail"]
+
+
+def test_workspace_selection_revision_tracks_commits_and_reselection() -> None:
+    webspace = "selector-native-revision"
+    created = ensure_workspace(webspace)
+    selected = set_workspace_current_scenario_overlay(webspace, "applications")
+    assert created.selection_revision and selected.selection_revision != created.selection_revision
+
+    renamed = set_workspace_manifest(webspace, display_name="Retitled")
+    pinned = set_workspace_pinned_applications_overlay(webspace, ["notes"])
+    assert renamed.selection_revision == pinned.selection_revision == selected.selection_revision
+
+    version = workspace_index_module.workspace_catalog_version()
+    reselected = set_workspace_current_scenario_overlay(webspace, "applications")
+    assert reselected.selection_revision != selected.selection_revision
+    assert workspace_index_module.workspace_catalog_version() == version
+
+    first_home = set_workspace_manifest(webspace, home_scenario="editor")
+    second_home = set_workspace_manifest(webspace, home_scenario="web_desktop")
+    assert len({reselected.selection_revision, first_home.selection_revision, second_home.selection_revision}) == 3
+    assert workspace_index_module.observe_workspace_manifest(webspace) == second_home
+    assert workspace_index_module.observe_workspace_manifest(webspace).selection_revision == second_home.selection_revision
+
+
+def test_workspace_selection_revision_fences_a_legacy_native_write_and_replacement() -> None:
+    webspace = "selector-legacy-revision"
+    original = ensure_workspace(webspace)
+    sql = get_ctx().sql
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?",
+                    ('{"current_scenario":"applications"}', webspace))
+        rolled_back = con.execute("SELECT selection_revision FROM y_workspaces WHERE workspace_id=?",
+                                  (webspace,)).fetchone()[0]
+        assert rolled_back != original.selection_revision
+        con.rollback()
+    assert workspace_index_module.observe_workspace_manifest(webspace).selection_revision == original.selection_revision
+
+    with sql.connect() as con:
+        con.execute("UPDATE y_workspaces SET ui_overlay_json=? WHERE workspace_id=?",
+                    ('{"current_scenario":"applications"}', webspace))
+        con.commit()
+    changed = workspace_index_module.observe_workspace_manifest(webspace)
+    assert changed.current_scenario_overlay == "applications"
+    assert changed.selection_revision not in {original.selection_revision, rolled_back}
+
+    workspace_index_module.reset_webspaces([changed])
+    replacement = workspace_index_module.observe_workspace_manifest(webspace)
+    assert replacement.current_scenario_overlay == "applications"
+    assert replacement.selection_revision not in {original.selection_revision, changed.selection_revision}
+
+
 def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
     preview = _pair_preview("prompt-lab")
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
@@ -340,6 +422,103 @@ def test_workspace_current_scenario_overlay_honors_fast_busy_timeout() -> None:
     assert snapshot["last_overlay_fast_write_ms"] < 1_000
 
 
+def test_workspace_selector_observation_separates_writer_and_event_phases(monkeypatch) -> None:
+    webspace_id = "selector-phase-observation"
+    ensure_workspace(webspace_id)
+    workspace_index_module.set_workspace_pinned_applications_overlay(webspace_id, ["preserved"])
+    before_version = workspace_index_module.workspace_catalog_version()
+    messages = []
+    log = lambda message, *args: messages.append(message % args)
+    monkeypatch.setattr(workspace_index_module._log, "info", log)
+    monkeypatch.setattr(workspace_index_module._log, "debug", log)
+    from adaos.services.yjs import projection_convergence as convergence
+
+    request_id = "nav:selector-phase-observation"
+    assert convergence.claim_navigation(webspace_id, request_id, target=convergence.NavigationTarget("editor"))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request_id, "editor")
+    with monkeypatch.context() as prepared:
+        prepared.setattr(workspace_index_module, "_ensure_schema",
+                         lambda *_: pytest.fail("a confirmed selector must not initialize schema"))
+        result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "ready"
+    assert get_workspace_current_scenario_overlay(webspace_id) == "editor"
+    assert get_workspace(webspace_id).pinned_applications_overlay == ["preserved"]
+    assert workspace_index_module.workspace_catalog_version() == before_version + 1
+    observation = next(item for item in messages if "workspace navigation selector observation" in item)
+    assert request_id in observation and "failed=False" in observation
+    for phase in ("navigation_fence", "sqlite_connect", "schema", "writer_admission",
+                  "manifest_row_read", "overlay_merge", "manifest_update", "catalog_version",
+                  "commit", "connection_exit", "event_emit", "receipt_mark"):
+        assert phase in observation
+    assert "preserved" not in observation
+
+    same_request = "nav:selector-phase-observation-same-target"
+    assert convergence.claim_navigation(webspace_id, same_request, target=convergence.NavigationTarget("editor"))
+    same = convergence.confirm_navigation_selection(webspace_id, same_request, "editor")
+    with monkeypatch.context() as prepared:
+        prepared.setattr(workspace_index_module, "_ensure_schema",
+                         lambda *_: pytest.fail("an exact no-op selector must not initialize schema"))
+        assert workspace_index_module.apply_navigation_selector_receipt(same)["state"] == "ready"
+    assert workspace_index_module.workspace_catalog_version() == before_version + 1
+
+
+@pytest.mark.parametrize("missing", ["row", "table"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_confirmed_selector_refuses_unavailable_catalog_cut_without_repair(monkeypatch, missing, changed) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = f"selector-missing-{missing}-{changed}"
+    ensure_workspace(webspace_id)
+    set_workspace_current_scenario_overlay(webspace_id, "editor")
+    before = workspace_index_module.observe_workspace_manifest(webspace_id)
+    sql = get_ctx().sql
+    with sql.connect() as con:
+        con.execute("DELETE FROM workspace_catalog_state" if missing == "row" else "DROP TABLE workspace_catalog_state")
+        con.commit()
+    target = "other_editor" if changed else "editor"
+    request = "nav:" + webspace_id
+    assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget(target))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request, target)
+    monkeypatch.setattr(workspace_index_module, "_ensure_schema",
+                        lambda *_: pytest.fail("a confirmed receipt cannot recover missing catalog state"))
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "failed" and result["reason"] == "selector_storage_error"
+    assert workspace_index_module.observe_workspace_manifest(webspace_id) == before
+    with sql.connect(read_only=True) as con:
+        if missing == "row":
+            assert con.execute("SELECT version FROM workspace_catalog_state").fetchall() == []
+        else:
+            assert not con.execute("SELECT 1 FROM sqlite_master WHERE name='workspace_catalog_state'").fetchone()
+
+
+def test_confirmed_selector_rolls_back_if_catalog_version_changes_inside_owner_transaction(monkeypatch) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace_id = "selector-owner-version-conflict"
+    ensure_workspace(webspace_id)
+    before = workspace_index_module.observe_workspace_manifest(webspace_id)
+    before_version = workspace_index_module.workspace_catalog_version()
+    sql = get_ctx().sql
+    # Test-only anomalous second update inside the same SQLite transaction.
+    # The exact current witness must refuse both writes, not publish a
+    # guessed revision or a successful navigation selector.
+    with sql.connect() as con:
+        con.execute("""CREATE TRIGGER fixture_catalog_version_change
+            AFTER UPDATE OF ui_overlay_json ON y_workspaces
+            BEGIN UPDATE workspace_catalog_state SET version=version+1 WHERE singleton=1; END""")
+        con.commit()
+    request = "nav:selector-owner-version-conflict"
+    assert convergence.claim_navigation(webspace_id, request, target=convergence.NavigationTarget("editor"))
+    receipt = convergence.confirm_navigation_selection(webspace_id, request, "editor")
+    monkeypatch.setattr(workspace_index_module, "_ensure_schema",
+                        lambda *_: pytest.fail("a confirmed receipt cannot initialize schema"))
+    result = workspace_index_module.apply_navigation_selector_receipt(receipt)
+    assert result["state"] == "failed" and result["reason"] == "selector_storage_error"
+    assert workspace_index_module.observe_workspace_manifest(webspace_id) == before
+    with sql.connect(read_only=True) as con:
+        assert con.execute("SELECT version FROM workspace_catalog_state WHERE singleton=1").fetchone()[0] == before_version
+
+
 def test_workspace_schema_is_applied_once_per_database_under_concurrency(tmp_path, monkeypatch) -> None:
     db_path = tmp_path / "workspace-schema.db"
     original_apply = workspace_index_module._apply_workspace_schema
@@ -437,7 +616,8 @@ def test_confirmed_selection_retry_is_bound_to_actual_commit_not_newer_intent(mo
     result = workspace_index_module.apply_navigation_selector_receipt(receipt)
     assert result["state"] == "deferred"
     assert result["pending"] is True
-    assert queued[0][1].selector_receipt == receipt
+    assert queued[0][1].deferred_selection.receipt == receipt
+    assert queued[0][1].deferred_selection.expected_revision == get_workspace(webspace_id).selection_revision
     assert get_workspace(webspace_id).current_scenario_overlay == "web_desktop"
     assert get_workspace(webspace_id).home_scenario == "web_desktop"
     assert convergence.claim_navigation(
@@ -445,7 +625,9 @@ def test_confirmed_selection_retry_is_bound_to_actual_commit_not_newer_intent(mo
     )
     assert convergence.reject_navigation_before_materialization(webspace_id, "nav:rejected")
     monkeypatch.setattr(workspace_index_module, "_set_workspace_current_scenario_overlay", original)
-    workspace_index_module._persist_navigation_selector(receipt)
+    workspace_index_module._persist_navigation_selector(
+        receipt, deferred=queued[0][1].deferred_selection,
+    )
     row = get_workspace(webspace_id)
     assert row.current_scenario_overlay == "editor" and row.home_scenario == "editor"
     assert row.pinned_applications_overlay == ["pin-preserved"]
@@ -464,6 +646,113 @@ def test_confirmed_selection_retry_is_bound_to_actual_commit_not_newer_intent(mo
     workspace_index_module.set_workspace_current_scenario_overlay(webspace_id, "manual-recovery")
     with pytest.raises(convergence.NavigationSuperseded):
         workspace_index_module._persist_navigation_selector(latest)
+
+
+@pytest.mark.parametrize("transition", [
+    "restart", "reselection", "revoked", "placement_changed", "writer_still_locked", "already_applied",
+    "home_changed", "workspace_deleted",
+])
+def test_deferred_selector_recovers_only_the_accepted_native_cut(monkeypatch, transition):
+    from collections import OrderedDict
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services import desktop_applications
+    from adaos.services.applications import runtime_selection
+    from adaos.services.desktop_access import DesktopNavigationAccess, DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces.selection_recovery import read_deferred_selection
+    from adaos.services.yjs import projection_convergence as convergence
+
+    webspace = f"selector-recovery-{transition.replace('_', '-')}"
+    ensure_workspace(webspace)
+    if transition == "home_changed":
+        set_workspace_manifest(webspace, home_scenario="media_center")
+    previous = set_workspace_current_scenario_overlay(webspace, "applications")
+    principal = DesktopPrincipal(SubjectRef("session", "original-session"), "original-session", time.time() + 120)
+    binding = DesktopNavigationAccess(principal, (principal.actor, SubjectRef("user", "original-user")))
+    target = convergence.NavigationTarget("media_center", home_navigation=transition == "home_changed",
+                                          desktop_access=binding)
+    request_id = "nav:selection-accepted"
+    release_digest = "sha256:" + "a" * 64
+    authority_digest = "sha256:" + "b" * 64
+    identity = {"application_id": "media", "application_release_digest": release_digest,
+                "runtime_authority_digest": authority_digest}
+    assert convergence.claim_navigation(webspace, request_id, target=target)
+    receipt = convergence.confirm_navigation_selection(webspace, request_id, "media_center", identity=identity)
+    queued = []
+    monkeypatch.setattr(workspace_index_module, "_enqueue_current_scenario_overlay", lambda _, pending: queued.append(pending))
+    monkeypatch.setenv("ADAOS_SCENARIO_OVERLAY_BUSY_TIMEOUT_MS", "25")
+
+    with sqlite3.connect(get_ctx().paths.state_dir() / "adaos.db", isolation_level=None) as external:
+        external.execute("BEGIN IMMEDIATE")
+        deferred = workspace_index_module.apply_navigation_selector_receipt(receipt)
+        assert deferred["state"] == "deferred"
+        assert workspace_index_module.observe_workspace_manifest(webspace).current_scenario_overlay == "applications"
+        recorded = read_deferred_selection(webspace)
+        assert recorded.receipt == receipt and recorded.expected_revision == previous.selection_revision
+        assert queued[0].deferred_selection == recorded
+        external.rollback()
+
+        # A replacement Core has the durable owner rows and packages, but no
+        # in-memory navigation request or selector retry from its predecessor.
+        monkeypatch.setattr(convergence, "_selector_commits", OrderedDict())
+        monkeypatch.setattr(convergence, "_navigation_requests", OrderedDict())
+        monkeypatch.setattr(convergence, "_navigations", OrderedDict())
+        checked = []
+
+        def recheck(workspace_id, restored_principal, **kwargs):
+            assert workspace_id == webspace and restored_principal == principal and kwargs["bound"] == binding
+            checked.append(kwargs["release_digest"])
+            if transition == "revoked":
+                raise CallerAccessDenied("desktop_access_denied")
+
+        def observe(_ctx, workspace_id, scenario_id, **_kwargs):
+            assert (workspace_id, scenario_id) == (webspace, "media_center")
+            digest = "sha256:" + "c" * 64 if transition == "placement_changed" else authority_digest
+            return SimpleNamespace(authority=SimpleNamespace(application_id="media", release_digest=release_digest),
+                                   digest=digest, admission_fact={"admission": "admitted"})
+
+        monkeypatch.setattr(desktop_applications, "require_desktop_navigation_policy", recheck)
+        monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation", observe)
+
+        if transition == "reselection":
+            reselected = set_workspace_current_scenario_overlay(webspace, "applications")
+            assert reselected.selection_revision != previous.selection_revision
+        elif transition == "home_changed":
+            newer_home = set_workspace_manifest(webspace, home_scenario="web_desktop")
+            assert newer_home.selection_revision != previous.selection_revision
+        elif transition == "workspace_deleted":
+            workspace_index_module.delete_workspace(webspace)
+        elif transition == "already_applied":
+            workspace_index_module._set_workspace_current_scenario_overlay(
+                webspace, "media_center", require_existing=True,
+                expected_selection_revision=recorded.expected_revision, next_selection_revision=recorded.next_revision,
+            )
+        elif transition == "writer_still_locked":
+            external.execute("BEGIN IMMEDIATE")
+            with pytest.raises(workspace_index_module.WorkspaceSelectionRecoveryUnavailable):
+                workspace_index_module.recover_workspace_selection(previous)
+            assert read_deferred_selection(webspace) == recorded
+            external.rollback()
+
+    if transition == "workspace_deleted":
+        with pytest.raises(workspace_index_module.WorkspaceDeletedError):
+            workspace_index_module.recover_workspace_selection(previous)
+        assert workspace_index_module.observe_workspace_manifest(webspace) is None
+        assert not checked
+        return
+
+    result = workspace_index_module.recover_workspace_selection(previous)
+    if transition in {"restart", "writer_still_locked", "already_applied"}:
+        assert result.current_scenario_overlay == "media_center" and result.selection_revision == recorded.next_revision
+        assert workspace_index_module.recover_workspace_selection(result).selection_revision == result.selection_revision
+    else:
+        assert result.current_scenario_overlay == "applications"
+    if transition == "home_changed":
+        assert result.effective_home_scenario == "web_desktop"
+    assert checked == ([] if transition in {"reselection", "already_applied", "home_changed"} else [release_digest])
+    assert read_deferred_selection(webspace) is None
+    assert convergence.navigation_selector_persistence(webspace) is None
+    assert not convergence.navigation_request_known(webspace, request_id)
 
 
 def test_operational_state_ignores_stale_live_current_when_manifest_home_is_explicit(monkeypatch) -> None:

@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from types import SimpleNamespace
 
 from adaos.services.system_model import service
 from adaos.apps.api import node_api
@@ -38,3 +39,24 @@ def test_transition_route_collects_off_the_api_loop_without_full_status(monkeypa
     monkeypatch.setattr(node_api, '_node_status_payload', forbidden)
     result = asyncio.run(node_api.node_status(diagnostics=False, profile='transition'))
     assert result.status_profile == 'transition' and result.ready
+
+
+def test_only_full_node_diagnostics_include_compatibility_counts(monkeypatch):
+    from adaos.services.policy import invocation as invocation_policy
+
+    monkeypatch.setattr(invocation_policy, "_COMPATIBILITY_COUNTS", {})
+    invocation_policy.record_tool_compatibility("application_claims", "dispatch_ready", "read")
+    owner_facts = {"node_id": "node.one", "subnet_id": "sn.one", "role": "hub", "ready": True, "runtime": {}}
+    monkeypatch.setattr(node_api, "_node_status_payload", lambda: dict(owner_facts))
+    monkeypatch.setattr(node_api, "current_node_probe_status_payload", lambda: dict(owner_facts))
+
+    full = asyncio.run(node_api.node_status(diagnostics=True, profile="transport"))
+    transport = asyncio.run(node_api.node_status(diagnostics=False, profile="transport"))
+    separate_participant = SimpleNamespace(state=SimpleNamespace(adaos_desktop_principal=object()))
+    paired = asyncio.run(node_api.node_status(separate_participant, diagnostics=True, profile="transport"))
+
+    assert full.runtime["invocation_compatibility"]["counts"] == [
+        {"route": "application_claims", "stage": "dispatch_ready", "effect": "read", "count": 1},
+    ]
+    assert "invocation_compatibility" not in transport.runtime
+    assert "invocation_compatibility" not in paired.runtime

@@ -1,9 +1,68 @@
-"""Project both Application journals onto the same cross-node identity."""
+"""Pure Application journal projection, shared by Core and the storage owner.
+
+Do not import Application services, runtime bootstrap, transports or execution
+components here. The owner must be able to project a retained page in isolation.
+"""
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from adaos.services.operation_registry import _DIGEST, _STAGES, _identifier
-from .auto_update import automatic_update_blockers
-from .transition_observation import operation_task
+
+
+APPLICATION_DASHBOARD_CHANGED_TOPIC = "core.application.dashboard.changed"
+DASHBOARD_OPERATION_KINDS = frozenset({"install", "update", "remove"})
+
+
+def automatic_update_blockers(plan: Mapping[str, Any]) -> list[str]:
+    """Return reasons that require a human-reviewed update instead."""
+    blockers: list[str] = []
+    conflicts = plan.get("conflicts")
+    if isinstance(conflicts, list) and conflicts:
+        blockers.append("component_conflicts")
+    permission_review = plan.get("permission_review")
+    if not isinstance(permission_review, Mapping):
+        blockers.append("permission_review_unavailable")
+    elif bool(permission_review.get("approval_required")):
+        blockers.append("permission_approval_required")
+    compatibility = plan.get("compatibility")
+    if not isinstance(compatibility, Mapping):
+        blockers.append("compatibility_unavailable")
+    else:
+        migration = compatibility.get("migration")
+        if not isinstance(migration, Mapping):
+            blockers.append("migration_assessment_unavailable")
+        elif bool(migration.get("required")):
+            blockers.append("migration_required")
+    return list(dict.fromkeys(blockers))
+
+
+_TASK_STATUS = {
+    "planned": "input_required", "applying": "running", "reconciling": "running",
+    "succeeded": "completed", "failed": "failed", "cancelled": "cancelled",
+}
+
+
+def operation_task_status(operation: Mapping[str, Any]) -> str:
+    """The task state, independent of UI explanations and service availability."""
+    receipt = (operation.get("result") or {}).get("execution") or {}
+    status = operation.get("status")
+    execution = operation.get("execution_status") or receipt.get("status")
+    if execution == "blocked":
+        task = "failed"
+    elif execution in {"queued", "retrying"}:
+        task = "queued"
+    else:
+        task = _TASK_STATUS.get(status, "unknown")
+    if task == "input_required" or (status == "cancelled" and execution == "cancelled"):
+        return task
+    failure = operation.get("execution_failure") or receipt.get("failure") or {}
+    code = failure.get("code")
+    if code in {"WorkspaceSlotPackageConflict", "SharedSkillConflict"} or (
+            code == "StableDataDiverged" and failure.get("stage") != "preflight"):
+        return "failed"
+    return task
 
 
 def application_metadata(operation, node_id, subnet_id):
@@ -43,7 +102,7 @@ def application_metadata(operation, node_id, subnet_id):
             kind = "accept_stable"
         elif kind not in {"install", "update"}:
             return None
-        status = operation_task(operation)["status"]
+        status = operation_task_status(operation)
         if operation.get("actor_ref") == "service:application-auto-update" and kind in {"install", "update"}:
             kind = "automatic_update"
             if operation["status"] == "planned" and not automatic_update_blockers(plan):
