@@ -377,6 +377,7 @@ def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():
     from jsonschema import Draft202012Validator
     from adaos.services.root_mcp.applications_plane import contracts
     from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+    from test_application_trusted_metadata import _component_disclosure
 
     name = "adaos.sdk.applications.read_federated_application_release"
     tool = next(item for item in export(level="std", query="read_federated_application_release", limit=20)["tools"]
@@ -389,6 +390,15 @@ def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():
     assert profile["page"]["supported"] is False
     for field in ("metadata_root_key_id", "release_digest", "application_id"):
         assert tool["input_schema"]["properties"][field]["pattern"] == mcp.input_schema["properties"][field]["pattern"]
+    summary = _component_disclosure()
+    for output in (tool["output_schema"], mcp.output_schema):
+        result = output["properties"]["result"]["properties"]
+        release = result["observation"]["properties"]["release"]["properties"]
+        schema = release["component_summary"]
+        validator = Draft202012Validator(schema)
+        assert validator.is_valid(summary)
+        assert not validator.is_valid({"items": [dict(summary["items"][0], exposure="project_only")], "count": 1})
+        assert not validator.is_valid({"items": [dict(summary["items"][0], local_path="fixture")], "count": 1})
 
 
 def test_cbs_summary_sdk_exports_the_same_bounded_stages_as_mcp():

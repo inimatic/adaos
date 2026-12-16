@@ -487,6 +487,13 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     }
     assert targets[beta.release_digest]["permission_profile_summary"] == disclosure
     assert "permission_profile_summary" not in targets[stable.release_digest]
+    component = beta_release.project_release.components[0]
+    declared_components = {"items": [{
+        "component_ref": component.key, "package_digest": component.digest,
+        "exposure": "application", "lifecycle": "bound",
+    }], "count": 1}
+    assert targets[beta.release_digest]["component_summary"] == declared_components
+    assert "component_summary" not in targets[stable.release_digest]
     assert all(target["application_id"] == "app_recipes" and target["addressed_report_ids"] == []
                and target["provenance_refs"] == [target["attestation_set_digest"]] for target in targets.values())
     assert (remote.upload_writes, remote.channel_writes) == writes_before and store.list_installations() == installs_before
@@ -499,6 +506,7 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     assert beta_observation["channel_pointers"] == [{"channel": "prerelease",
         "pointer_digest": canonical_payload_digest(native_beta_pointer), "published_at": native_beta_pointer["updated_at"]}]
     assert beta_observation["permission_profile_summary"] == disclosure
+    assert beta_observation["component_summary"] == declared_components
 
     previous_channel = remote.get_channel
     with monkeypatch.context() as mismatch:

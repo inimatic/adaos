@@ -1527,7 +1527,7 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     from adaos.services import runtime_executor
     from adaos.services.root_mcp.applications_plane import contracts
     from test_application_trusted_metadata import (
-        NOW, _authority, _permission_disclosure, _records, _target, _target_with_confirmed_stable,
+        NOW, _authority, _component_disclosure, _permission_disclosure, _records, _target, _target_with_confirmed_stable,
     )
 
     store, projection, _ = catalog
@@ -1540,7 +1540,10 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     now = datetime.now(timezone.utc)
     private = dict(_target(authority), application_id="private_foreign", visibility="private")
     disclosure = _permission_disclosure()
-    public = _target_with_confirmed_stable(authority) | {"permission_profile_summary": disclosure}
+    components = _component_disclosure()
+    public = _target_with_confirmed_stable(authority) | {
+        "permission_profile_summary": disclosure, "component_summary": components,
+    }
     projection.federation.import_catalog(root, authority.publish((public, private), now=now), now=now)
 
     monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
@@ -1581,7 +1584,7 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
         "declared_channels": ["stable"], "status": "active", "channel_pointers": [{
             "channel": "stable", "pointer_digest": canonical_payload_digest(public["channel_pointers"][0]),
             "published_at": NOW.isoformat(),
-        }], "permission_profile_summary": disclosure,
+        }], "permission_profile_summary": disclosure, "component_summary": components,
     }
     cut = result["registry"]["cut"]
     observed = sdk.read_federated_application_release(

@@ -117,6 +117,67 @@ def _permission_disclosure():
     }
 
 
+def _component_disclosure():
+    return {"items": [{
+        "component_ref": "scenario:recipes", "package_digest": PACKAGE_DIGEST,
+        "exposure": "application", "lifecycle": "bound",
+    }], "count": 1}
+
+
+def test_public_component_summary_uses_bounded_explicit_application_members():
+    from dataclasses import replace
+
+    from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS
+    from adaos.services.applications.federated_components import public_component_summary, valid_public_component_summary
+    from test_application_registry_navigation import application, release
+
+    refs = tuple(f"skill:feature-{index:03}" for index in range(MAX_REGISTRY_PAGE_ITEMS + 1))
+    base = release(application(), supporting=(*refs, "skill:private", "skill:advanced"))
+    composition = base.project_release.composition_lock
+    members = tuple(
+        replace(member, exposure="project_only") if member.ref == "skill:private"
+        else replace(member, exposure="advanced") if member.ref == "skill:advanced"
+        else replace(member, lifecycle="shared")
+        for member in composition.members
+    )
+    project = replace(base.project_release, composition_lock=replace(composition, members=members), release_digest=None)
+    summary = public_component_summary(replace(base, project_release=project))
+    assert valid_public_component_summary(summary)
+    assert summary["count"] == len(refs) + 1
+    assert [item["component_ref"] for item in summary["items"]] == [
+        "scenario:editor", *refs[:MAX_REGISTRY_PAGE_ITEMS - 1],
+    ]
+    assert all(item["lifecycle"] == "shared" for item in summary["items"])
+    assert all(set(item) == {"component_ref", "package_digest", "exposure", "lifecycle"} for item in summary["items"])
+    assert public_component_summary(_records()[1]) is None
+
+
+def test_signed_public_components_agree_with_the_release_package_addresses(tmp_path, monkeypatch):
+    from adaos.services.applications import trusted_metadata
+
+    authority = _authority(tmp_path / "publisher", publisher_ref="subnet:publisher")
+    client = _client(tmp_path, authority)
+    summary = _component_disclosure()
+    target = _target_with_confirmed_stable(authority) | {"component_summary": summary}
+    accepted = client.verify_catalog(authority.publish((target,), now=NOW), now=NOW)
+    assert accepted.targets[0]["component_summary"] == summary
+
+    private = dict(_target(authority), visibility="private", component_summary=summary)
+    wrong_package = dict(target, component_summary={"items": [
+        dict(summary["items"][0], package_digest="sha256:" + "f" * 64),
+    ], "count": 1})
+    for rejected in (private, wrong_package):
+        with pytest.raises(TrustedMetadataError, match="public component summary"):
+            authority.publish((rejected,), now=NOW)
+
+    with monkeypatch.context() as signer:
+        signer.setattr(trusted_metadata, "_validate_public_component_summaries", lambda *_: None)
+        bundle = authority.publish((wrong_package,), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="public component summary"):
+        client.verify_catalog(bundle, now=NOW)
+    assert client.accepted_bundle_digest() == accepted.bundle_digest
+
+
 def test_public_permission_summary_is_bounded_and_exposes_only_fixed_fields() -> None:
     from dataclasses import replace
 

@@ -14,6 +14,7 @@ from adaos.domain.artifact_release import canonical_json_bytes, canonical_payloa
 from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_RESOURCE_REF_LENGTH
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
+from .federated_components import valid_public_component_summary
 from .federated_permission_profile import valid_public_permission_profile_summary
 from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
 from .trusted_metadata_delta import CATALOG_DELTA_SCHEMA, CatalogDeltaBaseUnavailable, expand_catalog_delta
@@ -33,7 +34,7 @@ FEDERATED_RELEASE_STATUSES = ("active", "yanked", "revoked", "emergency_disabled
 _RELEASE_SUMMARY_FIELDS = frozenset({
     "application_id", "release_digest", "publisher_ref", "version", "declared_channels", "status",
 })
-_OPTIONAL_RELEASE_SUMMARIES = frozenset({"channel_pointers", "permission_profile_summary"})
+_OPTIONAL_RELEASE_SUMMARIES = frozenset({"channel_pointers", "permission_profile_summary", "component_summary"})
 
 
 def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
@@ -149,6 +150,8 @@ def _public_releases(snapshot: VerifiedApplicationTargets) -> list[dict[str, Any
             } for pointer in pointers]
         if "permission_profile_summary" in target:
             record["permission_profile_summary"] = target["permission_profile_summary"]
+        if "component_summary" in target:
+            record["component_summary"] = target["component_summary"]
         records.append(record)
     return records
 
@@ -393,6 +396,7 @@ class ApplicationFederationProjection:
                 or ("channel_pointers" in record and not _channel_pointer_summary_is_valid(record["channel_pointers"]))
                 or ("permission_profile_summary" in record
                     and not valid_public_permission_profile_summary(record["permission_profile_summary"]))
+                or ("component_summary" in record and not valid_public_component_summary(record["component_summary"]))
                 or canonical_payload_digest(record) != row["payload_digest"]
                 or record["application_id"] != application_id or record["release_digest"] != release_digest
                 or record["publisher_ref"] != row["origin_ref"]):

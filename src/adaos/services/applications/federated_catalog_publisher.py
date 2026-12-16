@@ -16,6 +16,7 @@ from adaos.services.root.client import RootHttpError
 
 from .distribution import ApplicationDistributionError, ApplicationDistributionService
 from .distribution_journal import DistributionOperationJournal
+from .federated_components import public_component_summary
 from .federated_permission_profile import public_permission_profile_summary
 from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataAuthority, TrustedMetadataError
 from .trusted_metadata_delta import build_catalog_delta
@@ -85,6 +86,9 @@ def _release_target(
     permission_summary = public_permission_profile_summary(release)
     if permission_summary is not None:
         target["permission_profile_summary"] = permission_summary
+    component_summary = public_component_summary(release)
+    if component_summary is not None:
+        target["component_summary"] = component_summary
     return target, candidate_id, canonical_payload_digest(operation)
 
 

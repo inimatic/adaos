@@ -12,6 +12,7 @@ from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
     DEFAULT_REGISTRY_PAGE_ITEMS,
 )
+from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.federated_permission_profile import PUBLIC_PRIVACY_LABELS, PUBLIC_PROFILE_GROUPS
 from adaos.services.applications.registry_cbs_dependencies import CBS_IMPACT_KINDS
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
@@ -121,6 +122,17 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
                                         required=list(PUBLIC_PRIVACY_LABELS)),
     }
     release["permission_profile_summary"] = schema_object(properties=public_profile, required=list(public_profile))
+    component = {
+        "component_ref": {"type": "string", "pattern": PUBLIC_COMPONENT_REF_PATTERN},
+        "package_digest": digest,
+        "exposure": {"const": "application"},
+        "lifecycle": {"enum": ["bound", "shared"]},
+    }
+    release["component_summary"] = schema_object(properties={
+        "items": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True,
+                  "items": schema_object(properties=component, required=list(component))},
+        "count": {"type": "integer", "minimum": 0},
+    }, required=["items", "count"])
     observation = {
         "state": {"const": "current"},
         "authority_ref": {"type": "string", "pattern": "^metadata-root:sha256:[0-9a-f]{64}$"},
@@ -135,7 +147,7 @@ def _federated_release_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
         summary=("Read one public release from a metadata root already admitted by this Core. "
                  "Supports current reads and exact reads at a still-current cut. Reports signed availability "
-                 "and declared channels, with verified public channel pointers and a bounded permission disclosure when present. "
+                 "and declared channels, with public channel pointers, component declarations, and permission disclosure when present. "
                  "Installation, selection and access use their own authority."),
         input_schema=schema_object(properties={
             "application_id": application_id, "release_digest": digest, "metadata_root_key_id": digest,

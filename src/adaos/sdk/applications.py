@@ -52,6 +52,7 @@ from adaos.services.applications import (
 )
 from adaos.services.applications.configuration import ApplicationConfigurationStore
 from adaos.services.applications.conditions import enrich_application_conditions
+from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
@@ -189,6 +190,18 @@ class FederatedPermissionProfileSummary(TypedDict):
     privacy_labels: FederatedPublicPrivacyLabels
 
 
+class FederatedApplicationComponent(TypedDict):
+    component_ref: Annotated[str, {"pattern": PUBLIC_COMPONENT_REF_PATTERN}]
+    package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    exposure: Literal["application"]
+    lifecycle: Literal["bound", "shared"]
+
+
+class FederatedApplicationComponentSummary(TypedDict):
+    items: Annotated[list[FederatedApplicationComponent], {"maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True}]
+    count: Annotated[int, {"minimum": 0}]
+
+
 class FederatedApplicationRelease(TypedDict):
     application_id: str
     release_digest: str
@@ -197,6 +210,7 @@ class FederatedApplicationRelease(TypedDict):
     declared_channels: Annotated[list[str], {"maxItems": 16}]
     channel_pointers: NotRequired[Annotated[list[FederatedApplicationChannelPointer], {"minItems": 1, "maxItems": 2}]]
     permission_profile_summary: NotRequired[FederatedPermissionProfileSummary]
+    component_summary: NotRequired[FederatedApplicationComponentSummary]
     status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
 
 
