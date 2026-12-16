@@ -586,6 +586,7 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
                 assert observed.json()["next_cut"] == baseline["observation_cut"]
 
         navigation = reader.projection.navigation
+        initial_card_sequence = navigation.diagnostics()["card_change_sequence"]
         finish = type(navigation).finish_selection
         pending = []
         with monkeypatch.context() as interrupted:
@@ -614,10 +615,12 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
         assert reader.provider.changes(after=sdk_cut, actor=reader.actor, scope=reader.scope, limit=10).status == "resync_required"
         assert_cards_current()
         assert wakes == []
+        assert navigation.diagnostics()["card_change_sequence"] == initial_card_sequence
 
         updated = store.put_release(release(alpha, "alpha_screen", version="2.0.0"))
         store.set_channel("alpha", "stable", updated.release_digest, expected_release_digest=current.release_digest)
         assert wakes == [("installed", "marketplace")]
+        assert navigation.diagnostics()["card_change_sequence"] == initial_card_sequence + 1
         for view, baseline in baselines.items():
             response = changes(baseline["observation_cut"])
             assert response.status_code == 200

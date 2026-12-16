@@ -3224,5 +3224,6 @@ class ApplicationNavigationProjection:
                 "desktop_dev_generation": state["desktop_dev_generation"],
                 "change_epoch_id": state["change_epoch_id"],
                 "change_sequence": state["change_sequence"],
+                "card_change_sequence": state["card_change_sequence"],
                 "process_lookup_counts": counts,
             }
