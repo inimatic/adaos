@@ -372,17 +372,23 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
 
     monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
     monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
-    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident == "catalog-room")
-    paired = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    room, other_room = "catalog-room", "another-catalog-room"
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident in {room, other_room})
+    owner = authority.access.owner
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
     app = FastAPI()
     mount_runtime_routers(app)
-    route = "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
     query = {"view": "installed", "sort": "application", "limit": 1}
     with TestClient(app) as client:
         first = client.get(route, headers=paired, params={**query, "observe_changes": True})
         assert first.status_code == 200 and first.json()["pagination"]["has_more"]
         observation = first.json()["observation_cut"]
         assert observation["collection_ref"] == "applications:installed_catalog_observation"
+        other_route = route.replace(room, other_room)
+        assert client.get(other_route, headers=paired, params=query).status_code == 200
+        other_batch = client.post(other_route + "/changes", headers=paired, json={"after": observation})
+        assert other_batch.status_code == 409 and "changes" not in other_batch.json()
         continuation = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
         original_page = client.get(route, headers=paired, params=continuation)
         assert original_page.status_code == 200
@@ -418,6 +424,9 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         batch = client.post(route + "/changes", headers=paired, json={"after": fresh.json()["observation_cut"]})
         assert batch.status_code == 200
         assert [(change["resource_ref"], change["revision"]) for change in batch.json()["changes"]] == [("application:alpha", 2)]
+        authority.access.revoke_session("session-" + owner.id, actor=owner)
+        denied = client.post(route + "/changes", headers=paired, json={"after": batch.json()["next_cut"]})
+        assert denied.status_code == 403 and "changes" not in denied.json()
 
 
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
