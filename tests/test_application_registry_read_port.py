@@ -281,7 +281,11 @@ def test_browser_dashboard_exports_exact_versions_and_status_without_control_aut
         return {"application": {"application_id": application_id, "display": {"title": "Alpha"},
                                 "publisher": {"display_name": "Publisher"}, "metadata": {"owner": private}},
                 "installed": True, "home": {"pinned": True}, "attention": {"status": "blocked", "message": private},
-                "dashboard": {"busy": True, "runtime": {"selected_version": "2.0.0", "selected_stage": "beta",
+                "dashboard": {"busy": True, "operation_observation": {
+                                  "status": "preparing", "reason": "operation_profile_unprepared",
+                                  "actor_chain": [private], "validation": {"path": private},
+                              },
+                              "runtime": {"selected_version": "2.0.0", "selected_stage": "beta",
                                                           "installed_version": "1.0.0", "credential": private},
                               "operation": {"action": "finalize", "status": "failed", "phase": "publish_verify",
                                             "task": {"status": "failed", "error": private, "progress": {"completed": 2, "total": 4}}},
@@ -299,6 +303,9 @@ def test_browser_dashboard_exports_exact_versions_and_status_without_control_aut
     value = first.json()
     assert calls == [("alpha", "dashboard-room", "dashboard")]
     assert value["administrative_controls"] is False and private not in first.text
+    assert value["ready"] is False and value["dashboard"]["operation_observation"] == {
+        "status": "preparing", "reason": "operation_profile_unprepared",
+    }
     assert value["dashboard"]["runtime"] == {"selected_version": "2.0.0", "selected_stage": "beta", "installed_version": "1.0.0"}
     assert value["dashboard"]["operation"]["task"] == {"status": "failed", "progress": {"completed": 2, "total": 4}}
     assert value["items"] == [{"id": "private_beta", "stage": "beta", "version": "2.0.0", "active": True}]

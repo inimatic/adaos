@@ -35,8 +35,11 @@ def test_disk_cache_refuses_old_shared_release_catalog(tmp_path, monkeypatch) ->
     monkeypatch.setenv("ADAOS_WEBSPACE_MATERIALIZATION_CACHE_DIR", str(tmp_path))
     cache = MaterializedWebspaceDiskCache()
     identity = {"webspace_id": "desktop"}
-    legacy = {"apps": [{"id": "scenario:beta", "application_id": "beta",
-                        "application_release_digest": "sha256:" + "b" * 64}]}
+    legacy = {
+        "applicationLaunchers": "principal",
+        "apps": [{"id": "layout:home:scenario:beta", "application_id": "beta",
+                  "application_release_digest": "sha256:" + "b" * 64}],
+    }
     record = {"identity": identity, "cache_mode": "payload_only", "materialized_payload": {
         "source_mode": "workspace", "catalog": legacy,
     }}

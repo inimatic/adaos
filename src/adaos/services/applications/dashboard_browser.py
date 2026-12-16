@@ -51,6 +51,9 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         }
         if code == INSTALL_ACCESS_REVIEW_REASON:
             progress["task"]["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
+    dashboard_status = fields(dashboard, "busy", "freshness", "diagnostic")
+    if operation_observation:
+        dashboard_status["operation_observation"] = fields(operation_observation, "status", "reason")
     return {
         **readiness,
         "application": {
@@ -62,7 +65,7 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         "home": {"pinned": bool((model.get("home") or {}).get("pinned"))},
         "attention": fields(model.get("attention"), "status"),
         "dashboard": {
-            **fields(dashboard, "busy", "freshness", "diagnostic", "operation_observation"),
+            **dashboard_status,
             "runtime": fields(dashboard.get("runtime"), "installed_version", "installed_release_digest",
                               "selected_version", "selected_release_digest", "selected_stage", "source",
                               "admission", "integrity", "update_available", "auto_update_enabled"),

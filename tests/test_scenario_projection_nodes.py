@@ -22,6 +22,7 @@ from adaos.services.yjs.scenario_projection import active_projection, effective_
 
 
 def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_nodes():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
     from adaos.services.yjs import scenario_projection as projection
 
     release = 'sha256:' + 'b' * 64
@@ -31,8 +32,16 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
         "release": {"validation": "fixture-private-validation-record", "package": "fixture-private-package-internal"},
     }
     restricted = {'id': 'scenario:beta', 'application_id': 'beta', 'application_release_digest': release, **private}
+    layout_alias = {**restricted, 'id': 'layout:home:scenario:beta'}
+    retained_action = {'id': 'legacy-home-pin', 'application_id': 'beta', **private,
+                       'action': {'callHost': 'desktop.scenario.set', 'arguments': {'scenario_id': 'beta'}},
+                       'runtime_selection': {'release_digest': release}}
     ambient = {'id': 'scenario:workspace_home'}
-    legacy = {'apps': [restricted, ambient], 'widgets': []}
+    member = {'id': 'node:member:scenario:remote', 'application_id': 'remote',
+              'application_release_digest': 'sha256:' + 'c' * 64}
+    legacy = {'apps': [restricted, layout_alias, retained_action, ambient, member], 'widgets': [],
+              'applicationLaunchers': 'principal'}
+    catalog = {'apps': [ambient, member], 'widgets': [], 'applicationLaunchers': 'principal'}
     doc = Y.YDoc()
     with doc.begin_transaction() as txn:
         ui = doc.get_map('ui')
@@ -49,6 +58,8 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
 
     before = Y.encode_state_as_update(doc)
     assert release.encode() in before and b"fixture-private-native-manifest" in before
+    found, retained_http_catalog = _read_ydoc_json_path(doc, 'data/catalog/apps', shared_workspace_catalog=True)
+    assert found and retained_http_catalog == catalog['apps']
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
     update = Y.encode_state_as_update(doc)
@@ -56,7 +67,6 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     assert b"fixture-private-" not in update
     replica = Y.YDoc()
     Y.apply_update(replica, update)
-    catalog = {'apps': [ambient], 'widgets': [], 'applicationLaunchers': 'principal'}
     assert json.loads(replica.get_map('data').get('catalog').to_json()) == catalog
     assert replica.get_map('data').get('personal_value') == 'keep'
     assert projection.effective_branch(replica, 'data', 'catalog') == catalog

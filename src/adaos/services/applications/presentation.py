@@ -74,13 +74,15 @@ def scenario_launcher_target(item: Mapping[str, Any]) -> str:
 
 
 def is_local_release_launcher(item: Mapping[str, Any]) -> bool:
-    """Local immutable Application catalog entries use an unscoped scenario id."""
+    """Recognize a local release launcher even under a retained Layout alias."""
     selection = item.get("runtime_selection")
-    return bool(str(item.get("id") or "").startswith("scenario:")
-                and item.get("application_id") and (
-                    item.get("application_release_digest")
-                    or (isinstance(selection, Mapping) and selection.get("release_digest"))
-                ))
+    release = item.get("application_release_digest") or (
+        selection.get("release_digest") if isinstance(selection, Mapping) else None
+    )
+    if not item.get("application_id") or not release:
+        return False
+    identity = str(item.get("id") or "")
+    return not identity.startswith("node:") and bool(scenario_launcher_target(item))
 
 
 def shared_workspace_launcher_catalog(catalog: Mapping[str, Any]) -> dict[str, Any]:
