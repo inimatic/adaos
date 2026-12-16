@@ -87,6 +87,52 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     contract["$defs"]["workspaceText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
 
 
+def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit"):
+    """Offer ordinary layouts and meaningful workspaces in one strict request."""
+    from .semantic_prototype import semantic_prototype_candidate_contract, semantic_prototype_provider_contract
+
+    options = dict(version="v2", brief=brief, locales=locales, requirement_mode=requirement_mode)
+    ordinary = semantic_prototype_provider_contract(**options)
+    layout_options = ordinary["properties"]["layout"].get("anyOf")
+    if layout_options is None:
+        # A reviewed workspace already has a pinned closed layout shape.
+        return ordinary
+
+    contract = semantic_prototype_provider_contract(
+        **options, _workspace_candidate=True, _workspace_candidate_untitled=True,
+    )
+    definitions = contract["$defs"]
+    workspace_layout = definitions["layout"]
+    workspace_layout["properties"]["pattern"] = {"type": "string", "enum": ["workbench", "split"]}
+    definitions["layout"] = ordinary["$defs"]["layout"]
+    definitions["exploredWorkspaceLayout"] = workspace_layout
+    contract["properties"]["layout"] = {"anyOf": [
+        *layout_options, {"$ref": "#/$defs/exploredWorkspaceLayout"},
+    ]}
+    canonical = semantic_prototype_candidate_contract(version="v2")["$defs"]
+    definitions["workspaceId"].update(canonical["workspaceId"])
+    member_ref = definitions["workspaceMember"]["properties"]["ref"]
+    member_ref.update(canonical["workspaceMember"]["properties"]["ref"])
+    member_ref["description"] = ("Use the owning namespace and ID, for example view:review or surface:criteria. "
+                                 "Reference an inline member declared in this group's exact region.")
+
+    composition = definitions["workspaceComposition"]
+    # Each branch keeps the same closed object. The smaller ordinary layout
+    # carries no workspace key when the design needs no extra composition.
+    members = (
+        ("groups", {**composition["properties"]["groups"], "minItems": 1}),
+        ("mode_switcher", {"$ref": "#/$defs/workspaceModeSwitcher"}),
+        ("compact_peers", {"$ref": "#/$defs/workspaceCompactPeers"}),
+    )
+    variants = []
+    for member, schema in members:
+        alternative = copy.deepcopy(composition)
+        alternative["properties"][member] = schema
+        variants.append(alternative)
+    definitions["workspaceComposition"] = {"anyOf": variants}
+    return contract
+
+
 def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Validate exact region/membership references, including each mode.
 

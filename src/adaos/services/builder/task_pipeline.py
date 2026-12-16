@@ -403,6 +403,17 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         from .semantic_input import input_contract_pin
         input_contract_pin(profile)  # Refuse unknown profiles before any interpretation call.
     protocol = metadata.get('builder_generation_run_protocol')
+    revision_mode = metadata.get('builder_revision_design_mode')
+    revision_design = None
+    if revision_mode is not None:
+        from .revision_design import freeze_revision_design
+        try:
+            if protocol != 'v1' or request.get('output_mode') != 'semantic_v2' or not previous_brief:
+                raise ValueError('Revision design requires the owner-bound semantic generation Run and a retained Brief')
+            revision_design = freeze_revision_design(revision_mode, (request.get('dynamic_request') or {}).get('current_semantic'))
+        except ValueError as error:
+            raise TaskInterpretationRejected([{'code': 'task.revision_design_scope_invalid', 'gate': 'G0',
+                'owner': 'source_admission', 'detail': str(error)}]) from error
     if protocol is not None and protocol != 'v1':
         raise TaskInterpretationRejected([{'code':'task.generation_protocol_unsupported','gate':'G5',
             'owner':'context_compilation','detail':'The requested generation Run protocol is not supported'}])
@@ -575,6 +586,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         # The model Brief is digest-bound and also travels through repair and recovery.
         dynamic["prototype_brief"]["reviewed_prototype_plan"] = dynamic.pop("reviewed_prototype_plan")
         result["base_request"].pop("reviewed_prototype_plan", None)
+    if revision_design is not None:
+        dynamic["prototype_brief"]["revision_design_scope"] = revision_design
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,
@@ -598,8 +611,14 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         raise
     from .semantic_prototype import semantic_prototype_provider_contract
     from .task_preservation import fixture_provider_contract
-    output_schema = semantic_prototype_provider_contract(version='v2',locales=tuple(output_locales),brief=brief,
-        requirement_mode='total' if profile is not None else 'explicit')
+    requirement_mode = 'total' if profile is not None else 'explicit'
+    if revision_design and revision_design['mode'] == 'redesign':
+        from .semantic_workspace import workspace_exploration_provider_contract
+        output_schema = workspace_exploration_provider_contract(
+            brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode)
+    else:
+        output_schema = semantic_prototype_provider_contract(
+            version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode)
     output_schema = fixture_provider_contract(output_schema,baseline,write_scope)
     if profile is not None:
         from .semantic_preservation import preservation_provider_contract
@@ -627,7 +646,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         input_composition=composition,
         source_field_bindings=source_bindings,
         execution_origin_required=callable(getattr(run_observer,'bind_generation',None)),
-        execution_run_required=protocol=='v1')
+        execution_run_required=protocol=='v1', revision_design_scope=revision_design)
     result["interpretation_receipt"] = receipt
     if write_scope:
         dynamic['write_scope'] = write_scope

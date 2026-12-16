@@ -228,6 +228,20 @@ def test_two_stage_preparation_binds_exact_task_and_replays_without_second_inter
     assert len(provider.submissions) == 1 and provider.observations == ['same-job']
 
 
+def test_revision_design_without_an_owned_base_stops_before_inference(tmp_path):
+    from adaos.services.builder.generation_profiles import profile_metadata
+
+    intent, _, proposal = prepared()
+    provider = Provider(proposal)
+    with pytest.raises(TaskInterpretationRejected) as error:
+        prepare_generation_request({'output_mode': 'semantic_v2', 'base_request': {},
+            'dynamic_request': {'instruction': intent['statement'], 'scenario_id': 'qualification'}},
+            metadata=profile_metadata('s2-inline-experience-redesign-v1'),
+            model='selected', reasoning={'effort': 'low'}, provider=provider, journal_dir=tmp_path)
+    assert error.value.findings[0]['code'] == 'task.revision_design_scope_invalid'
+    assert not provider.submissions
+
+
 def test_explicit_fresh_interpretation_does_not_silently_become_cached_s1_with_a_repair_slot(tmp_path,monkeypatch):
     intent,_,proposal=prepared()
     provider=Provider(proposal)

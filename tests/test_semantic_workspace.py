@@ -15,7 +15,7 @@ from adaos.services.builder.semantic_prototype import (
     SemanticPrototypeValidationError,
 )
 from adaos.services.builder.workflow import BuilderWorkflowError
-from adaos.services.builder.semantic_workspace import WORKSPACE_DEFINITIONS
+from adaos.services.builder.semantic_workspace import WORKSPACE_DEFINITIONS, workspace_exploration_provider_contract
 from adaos.services.builder_intent import _validated_interface_context
 from adaos.services.ui_component_contracts import project_workspace_component_contract, component_contract_findings
 from adaos.services.ui_widget_inputs import flatten_widgets
@@ -142,6 +142,28 @@ def test_workspace_provider_profile_is_opt_in_and_the_three_wire_shapes_match():
         assert json.loads(json.dumps(schemas[2]["$defs"][name]).replace("#/$defs/interfaceId", "#/$defs/id")) == expected
     for schema in schemas:
         Draft202012Validator.check_schema(schema)
+
+
+def test_exploration_accepts_an_ordinary_layout_or_a_real_workspace():
+    provider = workspace_exploration_provider_contract(brief={}, locales=("en", "ru"))
+    Draft202012Validator.check_schema(provider)
+    validator = Draft202012Validator({"$defs": provider["$defs"], **provider["properties"]["layout"]})
+    layout = workspace_document()["layout"]
+    workspace = layout["workspace"]
+    assert validator.is_valid("flow")
+    assert validator.is_valid(layout)
+    assert validator.is_valid({key: value for key, value in layout.items() if key != "workspace"})
+    assert not validator.is_valid({**layout, "pattern": "flow"})
+    assert not validator.is_valid({**layout, "workspace": {"groups": [], "mode_switcher": None, "compact_peers": None}})
+    for key in ("groups", "mode_switcher", "compact_peers"):
+        composition = {"groups": [], "mode_switcher": None, "compact_peers": None}
+        composition[key] = workspace[key]
+        assert validator.is_valid({**layout, "workspace": composition})
+    layout["workspace"]["groups"][0]["members"][0]["ref"] = "review"
+    assert not validator.is_valid(layout)
+    bad_group_id = workspace_document()["layout"]
+    bad_group_id["workspace"]["groups"][0]["id"] = "launchQueue"
+    assert not validator.is_valid(bad_group_id)
 
 
 def reference(name):
