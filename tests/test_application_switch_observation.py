@@ -428,6 +428,45 @@ async def test_actual_resolver_generation_waits_for_confirmed_owner_publication(
 
 
 @pytest.mark.asyncio
+async def test_core_lifecycle_reuses_committed_open_before_browser_ack(native_launcher, monkeypatch):
+    import uuid
+
+    from adaos.services.applications import materialization
+    from adaos.services.component_updates import ComponentUpdateService
+
+    r = native_launcher
+    request_id = "nav:" + uuid.uuid4().hex
+    doc, publication = await _native_navigation_publication(r, request_id)
+    del doc
+    application_id = r.beta.application_id
+    assert materialization.request_materialization(r.ctx, application_id, webspace_ids=(r.room,))["pending"]
+    await runtime.commit_materialization_publication(
+        r.room, publication, request_id=request_id, scenario_id="family_tasks",
+    )
+    assert convergence.navigation_selector_persistence(r.room, request_id)["state"] == "ready"
+    retained = convergence.retained_projection_contract(r.room, "family_tasks")
+    assert convergence.snapshot(r.room)["state"] != "applied"
+
+    def observe_current_identity(**kwargs):
+        assert kwargs["require_addressed"] is True
+        return retained["identity"]
+
+    def unexpected_rebuild(*_args, **_kwargs):
+        pytest.fail("Lifecycle rebuilt an exact generation already committed by Open")
+
+    monkeypatch.setattr(ComponentUpdateService, "reconcile_local_trials", lambda *a, **k: 0)
+    monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", observe_current_identity)
+    monkeypatch.setattr(runtime, "rebuild_webspace_from_sources", unexpected_rebuild)
+    result = await materialization.reconcile_materializations(r.ctx, application_ids={application_id})
+    assert result == [{"application_id": application_id, "status": "completed"}]
+    path = materialization.request_path(Path(r.ctx.paths.state_dir()), application_id)
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert receipt["observations"] == [{"webspace_id": r.room, "ok": True,
+                                         "retained_generation": retained["generation"]}]
+    assert convergence.snapshot(r.room)["state"] != "applied"
+
+
+@pytest.mark.asyncio
 async def test_confirmed_owner_append_uses_one_interactive_settlement_handoff(native_launcher, monkeypatch):
     import uuid
     import y_py as Y

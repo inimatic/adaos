@@ -381,24 +381,35 @@ async def _already_materialized_generation(room: str, requested_at: str, navigat
         _resolve_projection_refresh_space, _scenario_switch_materialization_identity,
     )
     from adaos.services.yjs.projection_convergence import (
-        retained_projection_contract, runtime_refresh_basis, runtime_refresh_status_write_async, snapshot,
+        navigation_selector_persistence, retained_projection_contract, runtime_refresh_basis,
+        runtime_refresh_status_write_async, snapshot,
     )
 
     scenario = navigation["scenario_id"]
     if not scenario:
         return None
-    applied = snapshot(room)
+    published = snapshot(room)
     retained = retained_projection_contract(room, scenario)
-    if (retained is None or applied.get("state") != "applied"
-            or retained["generation"] != navigation["generation"] or applied.get("generation") != retained["generation"]):
+    if (retained is None or retained["generation"] != navigation["generation"]
+            or published.get("generation") != retained["generation"]):
         return None
+    selector = None
+    if published.get("state") != "applied":
+        # A committed selector and its exact resolver publication can settle
+        # Core's refresh before any browser acknowledges applying the frame.
+        request_id = retained.get("navigation_id")
+        if not request_id or request_id != navigation["navigation_fence"]:
+            return None
+        selector = navigation_selector_persistence(room, request_id)
+        if not selector or selector["state"] != "ready" or selector["scenario_id"] != scenario:
+            return None
     identity = retained["identity"]
     # Lifecycle refreshes reconcile the current room, including a different
     # Application opened after this request. Compare that whole owner's cut.
     if not identity.get("application_id") or not identity.get("runtime_authority_digest"):
         return None
     requested = datetime.fromisoformat(requested_at.replace("Z", "+00:00"))
-    if requested.tzinfo is None or float(applied.get("published_at") or 0) < requested.timestamp():
+    if requested.tzinfo is None or float(published.get("published_at") or 0) < requested.timestamp():
         return None
 
     def observe_inputs():
@@ -415,7 +426,8 @@ async def _already_materialized_generation(room: str, requested_at: str, navigat
         return None
     async with runtime_refresh_status_write_async(room, navigation["navigation_fence"]) as current:
         if (current and runtime_refresh_basis(room) == navigation
-                and retained_projection_contract(room, scenario) == retained):
+                and retained_projection_contract(room, scenario) == retained
+                and (selector is None or navigation_selector_persistence(room, selector["request_id"]) == selector)):
             return retained["generation"]
     return None
 
