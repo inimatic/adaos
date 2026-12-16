@@ -2639,8 +2639,8 @@ class ApplicationNavigationProjection:
                 release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
                 release_record_digests=release_record_digests,
             )
-            finish_phase("source_digest_verification", phase)
-            phase = finish_phase("native_sources", native_sources_started)
+            phase = finish_phase("source_digest_verification", phase)
+            phases_ms["native_sources"] = round((phase - native_sources_started) * 1000, 3)
             with self._write() as con:
                 phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
