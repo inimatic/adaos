@@ -55,6 +55,13 @@ def primary_scenario_entrypoint(entrypoints: Iterable[Mapping[str, Any]]) -> Map
                 scenarios[0] if scenarios else None)
 
 
+def home_pin_entrypoint(entrypoints: tuple[Mapping[str, Any], ...]) -> Mapping[str, Any] | None:
+    """Use the primary scenario or the declared modal launcher."""
+    return primary_scenario_entrypoint(entrypoints) or next((
+        entry for entry in entrypoints if ':' not in str(entry.get('presentation_ref') or '')
+    ), None)
+
+
 def scenario_launcher_target(item: Mapping[str, Any]) -> str:
     """Read the scenario navigation used by desktop catalog contributions."""
     scenario = str(item.get('scenario_id') or item.get('scenarioId') or '').strip()

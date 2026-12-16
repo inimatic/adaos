@@ -8,11 +8,12 @@ for an immutable release.
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from adaos.domain.application import ApplicationRelease
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.domain.artifact_release import ProjectRelease
+from .presentation import home_pin_entrypoint
 
 
 RELEASE_INTERFACE_COMPILER_VERSION = 5
@@ -35,13 +36,24 @@ def declared_release_entrypoints(
     absent declaration, and cannot be broadened to all delivered components.
     """
     lock = getattr(project, "composition_lock", None)
-    if lock is None or not lock.entrypoints:
+    if lock is None:
         return "legacy", (), ("release_entrypoints_not_declared",)
-    members = {item.ref: item for item in lock.members}
+    return _declared_entrypoints(lock.entrypoints, (member.ref for member in lock.members))
+
+
+def _declared_entrypoints(
+    entrypoints: Iterable[Mapping[str, Any]], member_refs: Iterable[str],
+) -> tuple[str, tuple[dict[str, Any], ...], tuple[str, ...]]:
+    if not entrypoints:
+        return "legacy", (), ("release_entrypoints_not_declared",)
+    members = set(member_refs)
     entries: list[dict[str, Any]] = []
     issues: set[str] = set()
     seen: set[str] = set()
-    for item in lock.entrypoints:
+    for item in entrypoints:
+        if not isinstance(item, Mapping):
+            issues.add("invalid_release_entrypoint")
+            continue
         entry_id = str(item.get("id") or item.get("entrypoint_id") or "").strip()
         ref = str(item.get("presentation") or item.get("presentation_ref") or "").strip()
         if not entry_id or not ref:
@@ -74,7 +86,47 @@ def declared_release_entrypoints(
     )
 
 
-def release_summary_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+def _home_presentation(
+    status: str, entrypoints: Iterable[Mapping[str, Any]], scenario_components: Iterable[str],
+) -> dict[str, Any]:
+    entries = tuple(entrypoints)
+    primary = home_pin_entrypoint(entries) if status == "exact" else None
+    aliases: list[str] = []
+    if primary is not None:
+        ref = primary["presentation_ref"]
+        if not ref.startswith("scenario:") or ref in scenario_components:
+            aliases = list(dict.fromkeys([ref, *(entry["presentation_ref"] for entry in entries)]))
+    return {"status": status, "aliases": aliases}
+
+
+def release_home_presentation(project: Mapping[str, Any]) -> dict[str, Any]:
+    """Read compact Home facts from an exact raw ProjectRelease record."""
+    composition = project.get("composition_lock")
+    if not isinstance(composition, Mapping):
+        return _home_presentation("legacy", (), ())
+    entries = composition.get("entrypoints") or ()
+    status, entrypoints, _ = _declared_entrypoints(entries, (
+        member["ref"] for member in composition.get("members") or ()
+        if isinstance(member, Mapping) and isinstance(member.get("ref"), str)
+    ))
+    return _home_presentation(status, entrypoints, (
+        f"scenario:{component.get('artifact_id')}" for component in project.get("components") or ()
+        if isinstance(component, Mapping) and component.get("kind") == "scenario"
+    ))
+
+
+def prepared_release_summary_payload(descriptor: Mapping[str, Any]) -> dict[str, Any]:
+    """Add Home declarations to the existing prepared compact release view."""
+    return {
+        **descriptor["release_summary"],
+        "home_presentation": _home_presentation(
+            descriptor["entrypoint_status"], descriptor["entrypoints"],
+            descriptor["desktop_launcher"]["scenario_components"],
+        ),
+    }
+
+
+def release_summary_payload(raw: Mapping[str, Any], *, include_home: bool = True) -> dict[str, Any]:
     """Existing compact release observation, shared by exact and prepared reads."""
     project = raw.get("project_release")
     project = project if isinstance(project, Mapping) else {}
@@ -99,6 +151,8 @@ def release_summary_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
     for field in ("published_at", "created_at"):
         if raw.get(field) is not None:
             summary[field] = raw[field]
+    if include_home:
+        summary["home_presentation"] = release_home_presentation(project)
     return summary
 
 
@@ -138,7 +192,7 @@ def prepare_release_interface(release: ApplicationRelease) -> dict[str, Any]:
         "project_id": project.project_id,
         "version": project.version,
         "source_record_digest": canonical_payload_digest(source_payload),
-        "release_summary": release_summary_payload(source_payload),
+        "release_summary": release_summary_payload(source_payload, include_home=False),
         # Static desktop presentation is a release declaration, not a
         # per-Webspace manifest discovery or an admission result. Keep a
         # compact fact so a cold shared Desktop need not decode the complete

@@ -160,7 +160,7 @@ class WebDesktopSnapshot:
 class DesktopApplicationPinEdit:
     workspace: workspace_index.WebspaceManifest
     snapshot: WebDesktopSnapshot
-    editable: set[str]
+    application_aliases: dict[str, tuple[str, ...]]
     selected: list[str]
     update_icon_order: bool
 
@@ -1529,12 +1529,17 @@ class WebDesktopService:
 
     def _commit_application_pins(self, edits: list[DesktopApplicationPinEdit]) -> dict[str, bool]:
         """Commit authorized pin edits together, then project each affected room."""
+        from adaos.services.application_launcher_events import publish_application_dashboard_pin_changed
+
         reconciled = {}
+        changed_applications: dict[str, tuple[str, ...]] = {}
 
         def patch(overlay: dict[str, Any], *, edit: DesktopApplicationPinEdit) -> None:
-            snapshot, editable, selected = edit.snapshot, edit.editable, edit.selected
+            snapshot, selected = edit.snapshot, edit.selected
+            editable = {ref for aliases in edit.application_aliases.values() for ref in aliases}
             selected_refs = set(selected)
             desktop = overlay.setdefault("desktop", {})
+            before = set(workspace_index.effective_application_pins(desktop))
             installed = _coerce_dict(desktop.get("installed", snapshot.installed.to_dict()))
             existing_apps = _clone_text_list(installed.get("apps"))
             reconciled[edit.workspace.workspace_id] = bool(selected_refs.difference(existing_apps))
@@ -1545,6 +1550,11 @@ class WebDesktopService:
             retained = [ref for ref in pins if ref not in editable or ref in selected_refs]
             desktop["installed"] = installed
             desktop["pinnedApplications"] = list(dict.fromkeys([*retained, *selected]))
+            after = set(desktop["pinnedApplications"])
+            changed_applications[edit.workspace.workspace_id] = tuple(
+                application_id for application_id, aliases in edit.application_aliases.items()
+                if before.isdisjoint(aliases) != after.isdisjoint(aliases)
+            )
             if edit.update_icon_order:
                 current = _clone_text_list(desktop.get("iconOrder", getattr(snapshot, "icon_order", ())))
                 desktop["iconOrder"] = [*selected, *(ref for ref in current if ref not in editable)]
@@ -1553,7 +1563,10 @@ class WebDesktopService:
             (edit.workspace, partial(patch, edit=edit)) for edit in edits
         ])
         for edit in edits:
-            self._project_current_application_pins(edit.workspace.workspace_id)
+            room = edit.workspace.workspace_id
+            for application_id in changed_applications.get(room, ()):
+                publish_application_dashboard_pin_changed(application_id, room)
+            self._project_current_application_pins(room)
         return reconciled
 
     def _project_current_application_pins(self, webspace: str) -> None:

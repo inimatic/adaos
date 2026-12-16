@@ -142,14 +142,22 @@ def test_pin_notification_is_scoped_to_the_committed_effect(pins, monkeypatch):
     from adaos.services import application_launcher_events as events
 
     notices = []
+    dashboards = []
 
     def observe(workspace_id):
         row = index.observe_workspace_manifest(workspace_id)
         notices.append((workspace_id, row.pinned_applications_overlay))
 
+    def observe_dashboard(application_id, workspace_id):
+        row = index.observe_workspace_manifest(workspace_id)
+        dashboards.append((application_id, workspace_id, row.pinned_applications_overlay))
+
     monkeypatch.setattr(events, 'publish_workspace_application_pins_changed', observe)
+    monkeypatch.setattr(events, 'publish_application_dashboard_pin_changed', observe_dashboard)
     desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)
     assert notices == [('desk', ['scenario:private', 'scenario:allowed'])]
+    assert dashboards == [('allowed', 'desk', ['scenario:private', 'scenario:allowed'])]
+    desktop_applications.set_desktop_application_pins('desk', ['allowed'], pins.user)
     index.set_workspace_icon_order_overlay('desk', ['scenario:allowed'])
     index.set_workspace_pinned_applications_overlay('desk', ['scenario:allowed', 'scenario:private'])
     assert len(notices) == 1
@@ -163,6 +171,9 @@ def test_pin_notification_is_scoped_to_the_committed_effect(pins, monkeypatch):
         ])
     assert index.observe_workspace_manifest('desk') == before
     assert len(notices) == 1
+    assert len(dashboards) == 1
+    desktop_applications.set_desktop_application_pins('desk', [], pins.user)
+    assert dashboards[-1] == ('allowed', 'desk', ['scenario:private'])
 
 
 def test_legacy_pin_refs_cannot_bypass_application_access(pins):

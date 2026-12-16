@@ -453,7 +453,9 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
     alpha_ref = "scenario:alpha_screen"
     workspace_index.set_workspace_installed_overlay(room, {"apps": [alpha_ref]})
     alpha = reader.store.get_application("alpha")
-    reader.store.save_application(replace(alpha, revision=2, display={"title": "A Alpha"}), expected_revision=1)
+    reader.store.save_application(replace(alpha, revision=2, display={"title": "A Alpha"}, entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "scenario:alpha_dev"},
+    )), expected_revision=1)
     beta = reader.store.get_application("beta")
     reader.store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
     reader.store.set_channel("beta", "stable", reader.store.get_installation("beta").installed_release_digest,
@@ -465,6 +467,7 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
     paired = {"X-AdaOS-Desktop-Credential": credential(authority, owner)}
     route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
     other_route = route.replace(room, other_room)
+    dashboard = route.removesuffix("catalog") + "alpha/dashboard"
 
     def open_page(route, view, **options):
         response = client.get(route, headers=paired, params={"view": view, "sort": "application", "limit": 1,
@@ -485,6 +488,9 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
         assert current["items"][0]["application"]["application_id"] == "alpha"
         assert current["items"][0]["home"]["pinned"] is True
         assert current["observation_cut"]["collection_ref"] == collection
+    assert sdk.get_application("alpha", webspace_id=room, view="dashboard")["home"]["application_ref"] == alpha_ref
+    response = client.get(dashboard, headers=paired)
+    assert response.status_code == 200 and response.json()["home"]["pinned"] is True
     other = open_page(other_route, "marketplace")["observation_cut"]
     public = client.get(route + "/snapshot", headers=paired, params={"view": "marketplace"})
     public_cut = public.json()["change_checkpoint"]
@@ -499,6 +505,8 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
         assert retained.json()["changes"] == []
 
     workspace_index.set_workspace_pinned_applications_overlay(room, [])
+    response = client.get(dashboard, headers=paired)
+    assert response.status_code == 200 and response.json()["home"]["pinned"] is False
     for view, current in snapshots.items():
         previous = current["observation_cut"]
         assert changes(other_route, previous).status_code == 409

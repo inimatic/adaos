@@ -19,6 +19,7 @@ from typing import Any, Iterable, Mapping, TYPE_CHECKING
 from adaos.domain.invocation import InvocationPrincipal
 from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
 from adaos.services.application_launcher_events import (
+    APPLICATION_ACCESS_CHANGED_TOPIC,
     APPLICATION_CATALOG_CHANGED_TOPICS,
     APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC,
     WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
@@ -991,13 +992,13 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
             subject_ref = payload.get("subject_ref") if isinstance(payload, Mapping) else None
             with policy.access.read_batch():
                 return any(subject.ref() == subject_ref for subject in policy._subjects(principal))
-        if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
-            webspace_id = payload.get("webspace_id") if isinstance(payload, Mapping) else None
+        webspace_id = payload.get("webspace_id") if isinstance(payload, Mapping) else None
+        if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC or (kind == APPLICATION_DASHBOARD_CHANGED_TOPIC and webspace_id is not None):
             if not isinstance(webspace_id, str) or not webspace_id.strip():
                 return False
             policy.require_application_catalog_attachment(principal, webspace_id)
             return True
-        if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
+        if kind in (APPLICATION_DASHBOARD_CHANGED_TOPIC, APPLICATION_ACCESS_CHANGED_TOPIC) or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
             with policy.access.read_batch():
                 subject, _ = policy.invocation_subject(principal)
             return subject == policy.access.owner
@@ -1013,6 +1014,11 @@ def desktop_event_message(principal: DesktopPrincipal | None, message: dict[str,
     kind = message.get("kind") or message.get("type")
     if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
         return {**message, "payload": {"webspace_id": message["payload"]["webspace_id"]}}
+    if kind in (APPLICATION_DASHBOARD_CHANGED_TOPIC, APPLICATION_ACCESS_CHANGED_TOPIC):
+        payload = message.get("payload")
+        allowed = ("application_id", "webspace_id") if kind == APPLICATION_DASHBOARD_CHANGED_TOPIC else ("application_id",)
+        return {**message, "payload": {key: payload[key] for key in allowed
+                                        if isinstance(payload, Mapping) and isinstance(payload.get(key), str)}}
     if kind == APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
         return {**message, "payload": {}}
     return message

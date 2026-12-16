@@ -11,6 +11,7 @@ from adaos.services.eventbus import emit
 
 APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC = "core.desktop.application_launchers.changed"
 WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC = "core.desktop.application_pins.changed"
+APPLICATION_ACCESS_CHANGED_TOPIC = "core.application.access.changed"
 APPLICATION_CATALOG_CHANGED_TOPICS = {
     "installed": "core.application.catalog.installed.changed",
     "marketplace": "core.application.catalog.marketplace.changed",
@@ -36,6 +37,30 @@ def publish_workspace_application_pins_changed(webspace_id: str) -> None:
                       {"webspace_id": webspace_id}, "workspaces.index")
     except Exception:
         _log.debug("Could not notify Desktop of committed Home pins", exc_info=True)
+
+
+def publish_application_dashboard_pin_changed(application_id: str, webspace_id: str) -> None:
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+
+    try:
+        ctx = get_ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+        Context().run(emit, owner.bus, APPLICATION_DASHBOARD_CHANGED_TOPIC,
+                      {"application_id": application_id, "webspace_id": webspace_id}, "desktop.applications")
+    except Exception:
+        _log.debug("Could not notify the Application Dashboard of a Home pin", exc_info=True)
+
+
+def publish_application_access_changed(state_dir: Path, application_id: str) -> None:
+    try:
+        ctx = get_ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+        if Path(owner.paths.state_dir()).resolve() != state_dir.resolve():
+            return
+        Context().run(emit, owner.bus, APPLICATION_ACCESS_CHANGED_TOPIC,
+                      {"application_id": application_id}, "applications.access")
+    except Exception:
+        _log.debug("Could not notify the Application access reader of a committed grant", exc_info=True)
 
 
 def publish_application_catalog_changed(state_dir: Path, views: Iterable[str]) -> None:

@@ -578,7 +578,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
                                          application_id: str | None = None) -> _DesktopPinObservation:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
-    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.presentation import effective_release_entrypoints, home_pin_entrypoint
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.release_interface import declared_release_entrypoints
     from adaos.services.desktop_access import DesktopAccessService
@@ -669,10 +669,7 @@ def _observe_desktop_application_choices(webspace_id: str, principal, *,
             continue
         status, declared, _ = declared_release_entrypoints(release.project_release)
         entrypoints = effective_release_entrypoints(app.entrypoints, status=status, release_entrypoints=declared)
-        primary = primary_scenario_entrypoint(entrypoints)
-        if primary is None:
-            primary = next((entry for entry in entrypoints
-                            if ':' not in str(entry.get('presentation_ref') or '')), None)
+        primary = home_pin_entrypoint(entrypoints)
         if primary is None:
             continue
         reference = primary['presentation_ref']
@@ -809,7 +806,7 @@ def _set_desktop_application_pins(requested_by_room: Mapping[str, set[str]], pri
         requested = requested_by_room[room]
         edits.append(DesktopApplicationPinEdit(
             workspace=row, snapshot=snapshot,
-            editable={alias for item in observation.choices for alias in item['aliases']},
+            application_aliases={item['application_id']: tuple(item['aliases']) for item in observation.choices},
             selected=[item['application_ref'] for item in observation.choices if item['application_id'] in requested],
             update_icon_order=update_icon_order,
         ))

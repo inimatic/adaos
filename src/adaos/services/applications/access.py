@@ -671,6 +671,11 @@ class ApplicationAccessService:
             }
         )
 
+    def _notify_grant_change(self, application_id: str) -> None:
+        from adaos.services.application_launcher_events import publish_application_access_changed
+
+        publish_application_access_changed(self.store.state_dir, application_id)
+
     def grant_access(
         self,
         application_id: str,
@@ -806,6 +811,7 @@ class ApplicationAccessService:
                     "reviewed_permission_profile_digest": saved.reviewed_permission_profile_digest,
                 }
             )
+        self._notify_grant_change(saved.application_id)
         return saved
 
     def change_access(
@@ -906,6 +912,7 @@ class ApplicationAccessService:
                 "reviewed_permission_profile_digest": saved.reviewed_permission_profile_digest,
             }
         )
+        self._notify_grant_change(saved.application_id)
         return saved
 
     def revoke_access(
@@ -940,6 +947,7 @@ class ApplicationAccessService:
                 "reviewed_permission_profile_digest": saved.reviewed_permission_profile_digest,
             }
         )
+        self._notify_grant_change(saved.application_id)
         return saved
 
     def decide(

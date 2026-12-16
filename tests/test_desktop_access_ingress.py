@@ -485,7 +485,7 @@ def test_bad_desktop_credential_never_falls_back_to_owner_node_token(authority, 
 
 
 def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(authority):
-    from adaos.services.application_launcher_events import APPLICATION_CATALOG_CHANGED_TOPICS
+    from adaos.services.application_launcher_events import APPLICATION_ACCESS_CHANGED_TOPIC, APPLICATION_CATALOG_CHANGED_TOPICS
     from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
     from adaos.services.desktop_access import desktop_event_message
 
@@ -500,6 +500,13 @@ def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(autho
     assert desktop_event_allowed(owner, message)
     assert desktop_event_allowed(paired, message)
     assert not desktop_event_allowed(visitor, message)
+    access_change = {"kind": APPLICATION_ACCESS_CHANGED_TOPIC, "payload": {
+        "application_id": "calendar", "grant_id": "private", "subject_ref": "user:visitor",
+    }}
+    assert desktop_event_message(paired, access_change) == {
+        "kind": APPLICATION_ACCESS_CHANGED_TOPIC, "payload": {"application_id": "calendar"},
+    }
+    assert desktop_event_message(visitor, access_change) is None
     catalog_hints = [{"kind": kind, "payload": {"application_id": "private"}}
                      for kind in APPLICATION_CATALOG_CHANGED_TOPICS.values()]
     for hint in catalog_hints:
@@ -507,6 +514,7 @@ def test_operation_dashboard_change_reaches_only_the_current_desktop_owner(autho
         assert desktop_event_message(visitor, hint) is None
     authority.access.revoke_session(session.id, actor=owner.actor)
     assert not desktop_event_allowed(paired, message)
+    assert desktop_event_message(paired, access_change) is None
     assert all(desktop_event_message(paired, hint) is None for hint in catalog_hints)
 
 
@@ -535,6 +543,7 @@ def test_launcher_change_reaches_the_current_subject_without_access_metadata(aut
 def test_home_pin_wake_discloses_only_the_verified_owner_attachment(authority, monkeypatch):
     from adaos.services.application_launcher_events import WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC
     from adaos.services.desktop_access import desktop_event_message
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
     from adaos.services.workspaces import index
 
     owner = DesktopPrincipal(authority.access.owner)
@@ -550,8 +559,16 @@ def test_home_pin_wake_discloses_only_the_verified_owner_attachment(authority, m
     assert desktop_event_message(paired, {"kind": kind, "payload": {"webspace_id": "c"}}) is None
     assert desktop_event_message(paired, {"kind": kind}) is None
     assert desktop_event_message(visitor, hint) is None
+    dashboard = {"kind": APPLICATION_DASHBOARD_CHANGED_TOPIC, "payload": {
+        "webspace_id": "b", "application_id": "calendar", "actor": "private",
+    }}
+    assert desktop_event_message(paired, dashboard) == {"kind": APPLICATION_DASHBOARD_CHANGED_TOPIC,
+        "payload": {"webspace_id": "b", "application_id": "calendar"}}
+    assert desktop_event_message(paired, {**dashboard, "payload": {**dashboard["payload"], "webspace_id": "c"}}) is None
+    assert desktop_event_message(visitor, dashboard) is None
     authority.access.revoke_session(session.id, actor=owner.actor)
     assert desktop_event_message(paired, hint) is None
+    assert desktop_event_message(paired, dashboard) is None
 
 
 def test_raw_ws_p2p_commands_cannot_wrap_system_events_or_spoof_target(authority):

@@ -46,6 +46,7 @@ from adaos.services.application_registry_projection import (
 from .release_interface import (
     RELEASE_INTERFACE_COMPILER_VERSION,
     prepare_release_interface,
+    prepared_release_summary_payload,
     valid_prepared_interface,
 )
 from .read_observation import observe_read, read_phase
@@ -824,7 +825,7 @@ class ApplicationNavigationProjection:
             if descriptor is None:
                 return None
             outcome = "indexed"
-            return dict(descriptor["release_summary"])
+            return prepared_release_summary_payload(descriptor)
         except (sqlite3.DatabaseError, ValueError, KeyError, NavigationProjectionUnavailable):
             # The compatible exact-id authority read may still be available.
             return None
@@ -1571,7 +1572,7 @@ class ApplicationNavigationProjection:
                             con, app_id, release_digest, current_source=True,
                         )
                         if descriptor is not None:
-                            summaries[(app_id, release_digest)] = dict(descriptor["release_summary"])
+                            summaries[(app_id, release_digest)] = prepared_release_summary_payload(descriptor)
                     except (ValueError, KeyError, NavigationProjectionUnavailable):
                         # The existing model builder can read that exact
                         # authority record; no broad fallback is introduced.

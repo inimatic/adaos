@@ -63,6 +63,7 @@ from adaos.services.applications.registry_read import (
     package_impact_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
+from adaos.services.applications.release_interface import release_home_presentation
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
 )
@@ -576,6 +577,8 @@ def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
         }
         | {
             "project_release": safe_project,
+            "home_presentation": deepcopy(raw.get("home_presentation")) if "home_presentation" in raw
+            else release_home_presentation(project),
             "release_notes": raw.get("release_notes") or None,
             "notes_status": "available" if raw.get("release_notes") else "missing",
             "acceptance_evidence_count": len(raw.get("acceptance_evidence") or ()),
@@ -790,6 +793,10 @@ def _active_release_for_webspace(
 
 
 def _application_home_aliases(model: Mapping[str, Any]) -> tuple[str, ...]:
+    release = model.get("active_release") or {}
+    presentation = release.get("home_presentation") or {}
+    if presentation.get("status") in {"exact", "invalid"}:
+        return tuple(presentation.get("aliases") or ())
     application = (
         dict(model.get("application") or {})
         if isinstance(model.get("application"), Mapping)
