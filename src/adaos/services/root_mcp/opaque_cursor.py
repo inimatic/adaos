@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import dataclass
 import hmac
 import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from adaos.ports.resource_registry import RegistryCursorPosition as OpaqueCursorPosition
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.trusted_metadata import MetadataSigner
 
@@ -102,13 +102,6 @@ def decode_opaque_cursor(
     position, _, _ = _decode_position(token, namespace=namespace, query=query, field_mask=field_mask,
                                       content_digest=content_digest, require_anchor=False)
     return position
-
-
-@dataclass(frozen=True, slots=True)
-class OpaqueCursorPosition:
-    offset: int
-    anchor: str
-    content_digest: str = ""
 
 
 def decode_opaque_cursor_position(

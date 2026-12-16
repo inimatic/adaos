@@ -434,7 +434,7 @@ class ApplicationRegistryReadProvider:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
                                                                  field_mask="summary", content_digest=None)
                     anchor, offset = position.anchor, position.offset
-                    prior_content = getattr(position, "content_digest", "")
+                    prior_content = position.content_digest
                     if not isinstance(anchor, str) or not _ID.fullmatch(anchor):
                         raise ValueError("invalid registry anchor")
                 else:

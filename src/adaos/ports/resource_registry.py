@@ -142,12 +142,21 @@ class RegistryPolicyObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class RegistryCursorPosition:
+    """The offset, anchor and source digest verified by the ingress codec."""
+
+    offset: int
+    anchor: str
+    content_digest: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class RegistryCursorCodec:
     """Opaque cursor operations owned by trusted ingress infrastructure."""
 
     encode: Callable[..., str]
     decode: Callable[..., int]
-    decode_position: Callable[..., Any] | None = None
+    decode_position: Callable[..., RegistryCursorPosition] | None = None
 
     def __post_init__(self) -> None:
         if not callable(self.encode) or not callable(self.decode):
