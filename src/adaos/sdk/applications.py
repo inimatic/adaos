@@ -459,7 +459,7 @@ def _report_identity(
     return identity
 
 
-def _release_read_model(value: Mapping[str, Any], *, include_home: bool = False) -> dict[str, Any]:
+def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
     raw = dict(value)
     project = raw.get("project_release")
     project = dict(project) if isinstance(project, Mapping) else {}
@@ -553,12 +553,6 @@ def _release_read_model(value: Mapping[str, Any], *, include_home: bool = False)
             "private_source": "redacted",
         }
     )
-    home = {}
-    if include_home:
-        presentation = raw.get("home_presentation")
-        if not isinstance(presentation, Mapping):
-            presentation = release_home_presentation(project)
-        home["home_presentation"] = deepcopy(presentation)
     return (
         {
             key: deepcopy(raw[key])
@@ -595,7 +589,6 @@ def _release_read_model(value: Mapping[str, Any], *, include_home: bool = False)
             if raw.get("setup_contract") is not None
             else {}
         )
-        | home
     )
 
 
@@ -636,7 +629,17 @@ def _workspace_project_components(project: Mapping[str, Any]) -> list[dict[str, 
     return components
 
 
-def _application_read_model(value: Mapping[str, Any], *, publishers=None) -> dict[str, Any]:
+def _home_release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
+    model = _release_read_model(value)
+    presentation = value.get("home_presentation")
+    if isinstance(presentation, Mapping):
+        model["home_presentation"] = deepcopy(presentation)
+    elif isinstance(project := value.get("project_release"), Mapping):
+        model["home_presentation"] = release_home_presentation(project)
+    return model
+
+
+def _application_read_model(value: Mapping[str, Any], *, publishers=None, observe_home: bool = False) -> dict[str, Any]:
     model = deepcopy(dict(value))
     application = model.get("application")
     if isinstance(application, dict):
@@ -656,13 +659,15 @@ def _application_read_model(value: Mapping[str, Any], *, publishers=None) -> dic
         "prerelease_release",
     ):
         if isinstance(model.get(field), Mapping):
-            model[field] = _release_read_model(model[field], include_home=field in {
+            include_home = observe_home and field in {
                 "installed_release", "local_beta_release", "active_release",
-            })
+            }
+            model[field] = (_home_release_read_model if include_home else _release_read_model)(model[field])
     local_beta_releases = model.get("local_beta_releases")
     if isinstance(local_beta_releases, list):
+        read_release = _home_release_read_model if observe_home else _release_read_model
         model["local_beta_releases"] = [
-            _release_read_model(item, include_home=True)
+            read_release(item)
             for item in local_beta_releases
             if isinstance(item, Mapping)
         ]
@@ -1864,7 +1869,7 @@ def _application_models(
         publishers = PublisherDirectory(require_ctx('sdk.applications'))
     except SdkRuntimeNotInitialized:
         publishers = None
-    models = [_application_read_model(item, publishers=publishers) for item in values]
+    models = [_application_read_model(item, publishers=publishers, observe_home=True) for item in values]
     if application_id is None:
         models.extend(_workspace_project_read_models(models))
     elif not models:
@@ -1931,7 +1936,7 @@ def _indexed_summary_page(
             publishers = PublisherDirectory(require_ctx("sdk.applications"))
         except SdkRuntimeNotInitialized:
             publishers = None
-        models = [_application_read_model(value, publishers=publishers) for value in values]
+        models = [_application_read_model(value, publishers=publishers, observe_home=True) for value in values]
         if page.workspace_projects:
             local_publisher = None
             if page.local_publisher_definition is not None:
