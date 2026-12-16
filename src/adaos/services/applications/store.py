@@ -1629,11 +1629,11 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("workspace_selection_authority_changed")
         return values
 
-    def detach_runtime_placement(self, expected: RuntimeSelection) -> str:
+    def detach_runtime_placement(self, expected: RuntimeSelection, *, timeout_s: float = 30.0) -> str:
         """Owner CAS for a single placement; retain an application-wide edition."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
 
-        with mutation_lock(self.lock_path, timeout_s=30.0):
+        with mutation_lock(self.lock_path, timeout_s=timeout_s):
             channel = ApplicationRuntimeChannel(self.state_dir, expected.application_id)
             snapshot = self.read_application_runtime_channel(expected.application_id, require_addressed=True)
             values = snapshot.placements

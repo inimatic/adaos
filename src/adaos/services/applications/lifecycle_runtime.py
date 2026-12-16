@@ -243,6 +243,7 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
 async def _reconcile(owner):
     from .finalization_runtime import reconcile_finalizations
     from .promotion_reconciliation import reconcile_completed_workspace_promotions
+    from .runtime_placement import reconcile_pending_workspace_placements
     from adaos.services.project_deployment.activation_observation import reconcile_activation_observation
     from adaos.services.project_deployment.catalog_observation import reconcile_deployment_catalog_observation
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
@@ -287,6 +288,10 @@ async def _reconcile(owner):
                 await reconcile_materializations(owner, dispatch=dispatch)
             except Exception:
                 _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
+            try:
+                await asyncio.to_thread(reconcile_pending_workspace_placements, owner)
+            except Exception:
+                _LOG.warning("Deleted Workspace placement reconciliation failed", exc_info=True)
             next_watchdog = loop.time() + 15
             while (remaining := next_watchdog - loop.time()) > 0:
                 requested = await wakeup.wait(remaining)

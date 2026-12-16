@@ -1,3 +1,4 @@
+import asyncio
 import sqlite3
 from dataclasses import replace
 from types import SimpleNamespace
@@ -198,6 +199,105 @@ def test_deleted_workspace_reconciliation_retains_edition_at_zero_placements(edi
     assert joined.selected_edition == after.selected_edition
     assert joined.placements_revision == after.placements_revision + 1
     assert [item.webspace_id for item in joined.placements] == ["next"]
+
+
+@pytest.mark.asyncio
+async def test_core_recovers_workspace_placement_after_delete_returns(editor_application, monkeypatch):
+    from adaos.services.applications import lifecycle_runtime
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.scenario.webspace_runtime import WebspaceService
+    from adaos.services.workspaces import index
+    from test_application_registry_navigation import release, selection
+
+    owner = get_ctx()
+    store = ApplicationStore(owner.paths.state_dir())
+    store.save_application(editor_application, expected_revision=0)
+    version = release(editor_application)
+    store.put_release(version)
+    kept = selection(version, room="kept")
+    retired = selection(version, room="retired")
+    store.save_runtime_selection(kept, expected_revision=0)
+    store.save_runtime_selection(retired, expected_revision=0)
+    store._navigation_projection().rebuild(store)
+    index.ensure_workspace("kept")
+    index.ensure_workspace("retired")
+    before = store.read_application_runtime_channel(editor_application.application_id)
+
+    async def skip_listing(_self, _workspace_id):
+        pass
+
+    monkeypatch.setattr(WebspaceService, "_sync_listing", skip_listing)
+    observed_rooms = []
+    read_placements = ApplicationStore.list_webspace_runtime_selections
+
+    def observe_placements(store, room, *, require_addressed=False):
+        observed_rooms.append(room)
+        assert require_addressed
+        return read_placements(store, room, require_addressed=True)
+
+    with monkeypatch.context() as interrupted:
+        def unavailable(*_args, **_kwargs):
+            raise NavigationProjectionUnavailable("workspace_selection_projection_pending")
+
+        interrupted.setattr(ApplicationStore, "list_webspace_runtime_selections", unavailable)
+        assert await WebspaceService(owner).delete("retired") is True
+
+    assert index.is_workspace_deleted("retired")
+    assert store.get_runtime_selection("retired", editor_application.application_id) == retired
+    assert [room for _, room in index.pending_workspace_placement_cleanups(limit=4)] == ["retired"]
+    monkeypatch.setattr(ApplicationStore, "list_webspace_runtime_selections", observe_placements)
+
+    repaired = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    reconcile = runtime_placement.reconcile_pending_workspace_placements
+
+    def observe_repair(ctx):
+        reconcile(ctx)
+        loop.call_soon_threadsafe(repaired.set)
+
+    monkeypatch.setattr(runtime_placement, "reconcile_pending_workspace_placements", observe_repair)
+    worker = asyncio.create_task(lifecycle_runtime._reconcile(owner))
+    try:
+        await asyncio.wait_for(repaired.wait(), 8)
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+
+    assert observed_rooms == ["retired", "retired"]
+    assert index.pending_workspace_placement_cleanups(limit=4) == ()
+    assert index.is_workspace_deleted("retired")
+    after = store.read_application_runtime_channel(editor_application.application_id, require_addressed=True)
+    assert after.selected_edition == before.selected_edition
+    assert after.placements == (kept,)
+    assert after.placements_revision == before.placements_revision + 1
+
+
+def test_legacy_workspace_tombstones_join_and_leave_the_pending_cleanup_queue():
+    from adaos.services.workspaces import index
+
+    with get_ctx().sql.connect() as con:
+        con.execute("CREATE TABLE y_workspace_tombstones(workspace_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)")
+        con.executemany("INSERT INTO y_workspace_tombstones VALUES (?,?)", [("first", 1), ("second", 2)])
+    first, second = index.pending_workspace_placement_cleanups(limit=2)
+    assert [first[1], second[1]] == ["first", "second"]
+
+    index.defer_workspace_placement_cleanup(first[0])
+    deferred = index.pending_workspace_placement_cleanups(limit=2)
+    assert deferred[0] == second and deferred[1][1] == "first" and deferred[1][0] > second[0]
+    index.defer_workspace_placement_cleanup(first[0])
+    assert index.pending_workspace_placement_cleanups(limit=2) == deferred
+
+    with get_ctx().sql.connect() as con:
+        con.execute("DELETE FROM y_workspace_tombstones WHERE workspace_id='second'")
+        index._apply_workspace_schema(con)
+    assert index.pending_workspace_placement_cleanups(limit=2) == deferred[1:]
+    with index.workspace_lifecycle_lock("first"):
+        index.complete_workspace_placement_cleanup("first")
+    with get_ctx().sql.connect() as con:
+        index._apply_workspace_schema(con)
+    assert index.is_workspace_deleted("first")
+    assert index.pending_workspace_placement_cleanups(limit=2) == ()
 
 
 def test_redundant_detach_rejects_changed_exact_selection(placement):

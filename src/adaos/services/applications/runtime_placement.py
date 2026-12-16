@@ -1,6 +1,8 @@
 """Attach a desktop to an admitted Application channel on explicit open."""
 
+import logging
 from pathlib import Path
+import sqlite3
 from typing import TYPE_CHECKING
 
 from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation, RuntimeSelection
@@ -15,6 +17,9 @@ from .trial_runtime import TrialRuntimeUnavailable
 if TYPE_CHECKING:
     from .runtime_selection import RuntimeAuthorityObservation
     from adaos.services.desktop_access import DesktopNavigationAccess
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def scenario_runtime_channel(
@@ -211,13 +216,15 @@ def attach_scenario_runtime(
     return True
 
 
-def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool = False) -> dict:
+def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool = False,
+                                           lock_timeout_s: float | None = None) -> dict:
     """Scoped maintenance of a tombstoned Workspace's actual placements.
 
     Deleting a desktop must never accept/revoke an edition or retire the
     Application-wide channel. Removing its last placement retains the
     native edition. An unresolved owner obligation is returned explicitly.
     """
+    from adaos.services.workspaces.index import complete_workspace_placement_cleanup
     from .registry_navigation import NavigationProjectionUnavailable
     from .runtime_selection import invalidate_placement_observation
 
@@ -227,14 +234,15 @@ def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool
     state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
     store = ApplicationStore(state)
     receipts = []
-    with use_ctx(ctx), workspace_lifecycle_lock(target):
+    lock_options = {"timeout_s": lock_timeout_s} if lock_timeout_s is not None else {}
+    with use_ctx(ctx), workspace_lifecycle_lock(target, **lock_options):
         if get_workspace(target) is not None or not is_workspace_deleted(target):
             raise ValueError("Workspace is not a committed deletion tombstone")
         candidates = store.list_webspace_runtime_selections(target, require_addressed=True)
         for expected in candidates:
             try:
                 if apply:
-                    status = store.detach_runtime_placement(expected)
+                    status = store.detach_runtime_placement(expected, **lock_options)
                     if status == "detached":
                         invalidate_placement_observation(state, target, expected.application_id)
                 else:
@@ -247,6 +255,33 @@ def reconcile_deleted_workspace_placements(ctx, webspace_id: str, *, apply: bool
                 status = "reconciliation_required"
             receipts.append({"application_id": expected.application_id, "release_digest": expected.release_digest,
                              "revision": expected.revision, "status": status})
-    complete = all(item["status"] in {"detached", "absent"} for item in receipts)
+        complete = all(item["status"] in {"detached", "absent"} for item in receipts)
+        if apply and complete:
+            if candidates:
+                complete = not store.list_webspace_runtime_selections(target, require_addressed=True)
+            if complete:
+                complete_workspace_placement_cleanup(target)
     return {"schema": "adaos.workspace.placement_cleanup.v1", "ok": True, "webspace_id": target,
             "applied": apply, "complete": complete, "placements": receipts}
+
+
+def reconcile_pending_workspace_placements(owner) -> None:
+    """Settle a bounded batch of deletions through the existing placement owner."""
+    from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
+    from adaos.services.workspaces.index import defer_workspace_placement_cleanup, pending_workspace_placement_cleanups
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    if is_draining():
+        return
+    with use_ctx(owner):
+        for request_id, workspace_id in pending_workspace_placement_cleanups(limit=4):
+            with admit_runtime_work("applications.materialization_settlement", f"workspace-placement:{workspace_id}") as admitted:
+                if not admitted:
+                    return
+                try:
+                    outcome = reconcile_deleted_workspace_placements(owner, workspace_id, apply=True, lock_timeout_s=0.25)
+                    if outcome["complete"]:
+                        continue
+                except (NavigationProjectionUnavailable, RuntimeChannelConflict, OSError, ValueError, sqlite3.Error):
+                    _LOG.debug("Deleted Workspace placement cleanup deferred workspace=%s", workspace_id, exc_info=True)
+                defer_workspace_placement_cleanup(request_id)

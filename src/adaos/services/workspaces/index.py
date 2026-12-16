@@ -37,7 +37,7 @@ _ROW_SELECT = (
 _UNSET = object()
 
 _log = logging.getLogger("adaos.workspaces.index")
-_WORKSPACE_SCHEMA_REVISION = "2026-12-12.1"
+_WORKSPACE_SCHEMA_REVISION = "2026-12-16.1"
 _WORKSPACE_SCHEMA_LOCK = threading.RLock()
 _ENSURED_WORKSPACE_SCHEMA_REVISIONS: set[tuple[str, str]] = set()
 _WARNED_UNRESOLVED_WORKSPACE_IDS: set[str] = set()
@@ -795,6 +795,34 @@ def workspace_persistence_diagnostics_snapshot() -> dict[str, Any]:
         }
 
 
+def _ensure_placement_cleanup_schema(con: sqlite3.Connection) -> None:
+    # The trigger co-commits the work with the tombstone even for a writer
+    # that still uses the original tombstone schema.
+    con.execute("SAVEPOINT workspace_placement_cleanup_schema")
+    try:
+        con.execute("""CREATE TABLE IF NOT EXISTS y_workspace_placement_cleanup(
+            request_id INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL UNIQUE
+        )""")
+        initialized = con.execute("""SELECT 1 FROM sqlite_master
+            WHERE type='trigger' AND name='workspace_enqueue_placement_cleanup'""").fetchone()
+        con.execute("""CREATE TRIGGER IF NOT EXISTS workspace_enqueue_placement_cleanup
+            AFTER INSERT ON y_workspace_tombstones BEGIN
+                INSERT OR IGNORE INTO y_workspace_placement_cleanup(workspace_id) VALUES(NEW.workspace_id);
+            END""")
+        con.execute("""CREATE TRIGGER IF NOT EXISTS workspace_cancel_placement_cleanup
+            AFTER DELETE ON y_workspace_tombstones BEGIN
+                DELETE FROM y_workspace_placement_cleanup WHERE workspace_id=OLD.workspace_id;
+            END""")
+        if initialized is None:
+            con.execute("""INSERT OR IGNORE INTO y_workspace_placement_cleanup(workspace_id)
+                SELECT workspace_id FROM y_workspace_tombstones ORDER BY deleted_at, workspace_id""")
+    except sqlite3.Error:
+        con.execute("ROLLBACK TO workspace_placement_cleanup_schema")
+        raise
+    finally:
+        con.execute("RELEASE workspace_placement_cleanup_schema")
+
+
 def _apply_workspace_schema(con: sqlite3.Connection) -> None:
     con.execute(
         """
@@ -815,6 +843,7 @@ def _apply_workspace_schema(con: sqlite3.Connection) -> None:
         """
     )
     con.execute("CREATE TABLE IF NOT EXISTS y_workspace_tombstones(workspace_id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)")
+    _ensure_placement_cleanup_schema(con)
     con.execute("""CREATE TRIGGER IF NOT EXISTS prevent_deleted_workspace_recreation
         BEFORE INSERT ON y_workspaces
         WHEN EXISTS(SELECT 1 FROM y_workspace_tombstones WHERE workspace_id=NEW.workspace_id)
@@ -1539,9 +1568,9 @@ def set_display_name(workspace_id: str, display_name: Optional[str]) -> Webspace
     return set_workspace_manifest(workspace_id, display_name=display_name)
 
 
-def workspace_lifecycle_lock(workspace_id: str):
+def workspace_lifecycle_lock(workspace_id: str, *, timeout_s: float = 10.0):
     from adaos.services.mutation_lock import mutation_lock
-    return mutation_lock(Path(str(ystore_path_for_webspace(workspace_id)) + '.lifecycle.lock'))
+    return mutation_lock(Path(str(ystore_path_for_webspace(workspace_id)) + '.lifecycle.lock'), timeout_s=timeout_s)
 
 
 def is_workspace_deleted(workspace_id: str) -> bool:
@@ -1559,6 +1588,31 @@ def deleted_workspace_ids() -> set[str]:
             str(row[0])
             for row in con.execute("SELECT workspace_id FROM y_workspace_tombstones").fetchall()
         }
+
+
+def pending_workspace_placement_cleanups(*, limit: int) -> tuple[tuple[int, str], ...]:
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        return tuple(con.execute("""SELECT request_id, workspace_id FROM y_workspace_placement_cleanup
+            ORDER BY request_id LIMIT ?""", (limit,)).fetchall())
+
+
+def complete_workspace_placement_cleanup(workspace_id: str) -> None:
+    """Clear the current obligation while holding its Workspace lifecycle lock."""
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        con.execute("DELETE FROM y_workspace_placement_cleanup WHERE workspace_id=?", (workspace_id,))
+
+
+def defer_workspace_placement_cleanup(request_id: int) -> None:
+    """Give other deleted Workspaces a turn after this exact request was deferred."""
+    with get_ctx().sql.connect() as con:
+        _ensure_schema(con)
+        row = con.execute("SELECT workspace_id FROM y_workspace_placement_cleanup WHERE request_id=?",
+                          (request_id,)).fetchone()
+        if row is not None and con.execute("DELETE FROM y_workspace_placement_cleanup WHERE request_id=?",
+                                          (request_id,)).rowcount:
+            con.execute("INSERT INTO y_workspace_placement_cleanup(workspace_id) VALUES(?)", (row[0],))
 
 
 def delete_workspace(workspace_id: str) -> None:
