@@ -603,8 +603,9 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             "input still belongs in guard. Use a null precondition where the task has no related dependency."
         )
     from .semantic_details import REVIEW_PRESENTATION_GUIDANCE, uses_detail_choices
-    explore_workspaces = bool((revision_design and revision_design["mode"] == "redesign")
-                              or (dynamic.get("reference_artifacts") and not baseline_document))
+    # A fresh task gets the same composition choices with or without a design
+    # reference. Existing editions keep their pinned layout unless redesign is admitted.
+    explore_workspaces = not baseline_document or bool(revision_design and revision_design["mode"] == "redesign")
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
         dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE

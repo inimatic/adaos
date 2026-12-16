@@ -228,6 +228,26 @@ def test_two_stage_preparation_binds_exact_task_and_replays_without_second_inter
     assert len(provider.submissions) == 1 and provider.observations == ['same-job']
 
 
+def test_fresh_composition_and_review_capabilities_do_not_require_a_design_reference(tmp_path):
+    intent, _, proposal = prepared()
+    guide = {'name': 'observation.json', 'authority': 'reference_only', 'text': '{"layout":"review column"}'}
+    request = {'output_mode': 'semantic_v2', 'base_request': {},
+               'dynamic_request': {'instruction': intent['statement'], 'scenario_id': 'qualification'}}
+    options = dict(metadata={'builder_task_pipeline': '1', 'prototype_intent': intent,
+                   'builder_ai_resource_ref': 'ai-resource:personal-chatgpt'},
+                   model='selected', reasoning={'effort': 'medium'})
+    native = prepare_generation_request(request, provider=Provider(proposal), journal_dir=tmp_path / 'native', **options)
+    request['dynamic_request']['reference_artifacts'] = [guide]
+    guided = prepare_generation_request(request, provider=Provider(proposal), journal_dir=tmp_path / 'guided', **options)
+    assert native['provider_output_schema'] == guided['provider_output_schema']
+    assert 'exploredWorkspaceLayout' in native['provider_output_schema']['$defs']
+    assert native['dynamic_request']['prototype_brief']['record_review_presentation'] == (
+        guided['dynamic_request']['prototype_brief']['record_review_presentation'])
+    assert native['task_spec'] == guided['task_spec']
+    assert guided['generation_plan']['reference_artifacts_digest']
+    assert 'reference_artifacts_digest' not in native['generation_plan']
+
+
 def test_revision_design_without_an_owned_base_stops_before_inference(tmp_path):
     from adaos.services.builder.generation_profiles import profile_metadata
 
