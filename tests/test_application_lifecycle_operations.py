@@ -869,17 +869,40 @@ def test_core_clock_observes_expiry_without_opening_any_application(operations):
 
 def test_core_wakes_at_trial_admission_boundaries_between_watchdog_ticks(operations, monkeypatch):
     import asyncio
+    import time
 
     from adaos.services.applications import lifecycle_runtime
     from adaos.services.applications.lifecycle import EXPIRING_SECONDS
     from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application
 
     ops, _, _, _ = operations
+    ops.store.save_application(application("neighbor"), expected_revision=0)
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    snapshot = channel.read_snapshot()
+    assert channel.detach_placement(snapshot.placements[0], expected_channel=snapshot.review_payload()) == "detached"
+    navigation = ops.store._navigation_projection()
+    navigation.rebuild(ops.store)
+    navigation.rebuild_operations(ops.store)
     expiry = datetime(2040, 1, 1, tzinfo=timezone.utc)
     warning = expiry - timedelta(seconds=EXPIRING_SECONDS)
     before_boundary = timedelta(milliseconds=400)
     now = warning - before_boundary
+    monotonic = 0.0
     sleeps = []
+    inventory_passes = []
+    addressed_channels = []
+    original_inventory = ApplicationStore.runtime_channel_catalog_snapshot
+    original_addressed = ApplicationStore.observe_application_runtime_channel
+
+    def inventory(store, **kwargs):
+        inventory_passes.append(now)
+        return original_inventory(store, **kwargs)
+
+    def addressed(store, application_id, **kwargs):
+        addressed_channels.append(application_id)
+        return original_addressed(store, application_id, **kwargs)
 
     class TrialClock(datetime):
         @classmethod
@@ -887,8 +910,9 @@ def test_core_wakes_at_trial_admission_boundaries_between_watchdog_ticks(operati
             return now.astimezone(tz)
 
     async def sleep(seconds):
-        nonlocal now
+        nonlocal now, monotonic
         sleeps.append(seconds)
+        monotonic += seconds
         if len(sleeps) in {1, 3}:
             now += timedelta(seconds=seconds)
         elif len(sleeps) == 2:
@@ -897,17 +921,53 @@ def test_core_wakes_at_trial_admission_boundaries_between_watchdog_ticks(operati
             raise asyncio.CancelledError
 
     monkeypatch.setattr(lifecycle_runtime, "datetime", TrialClock)
+    monkeypatch.setattr(lifecycle_runtime, "time", SimpleNamespace(monotonic=lambda: monotonic,
+                                                                  perf_counter=time.perf_counter))
     monkeypatch.setattr(lifecycle_runtime, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
+    monkeypatch.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", inventory)
+    monkeypatch.setattr(ApplicationStore, "observe_application_runtime_channel", addressed)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(lifecycle_runtime._observe(ops.owner))
 
-    assert sleeps == [0.4, 15, 0.4, 15]
+    assert sleeps == pytest.approx([0.4, 14.6, 0.4, 14.6])
+    assert inventory_passes == [warning - before_boundary, expiry - before_boundary]
+    assert addressed_channels == ["example", "example"]
     events = LifecycleEvents(ops.state).poll(application_id="example")["events"]
     assert [(event["observed_at"], event["observation"]["reason"]) for event in events] == [
         ((warning - before_boundary).isoformat(), "TrialActive"),
         (warning.isoformat(), "TrialExpiring"),
         (expiry.isoformat(), "TrialExpired"),
     ]
+    assert all(event["observation"]["selected_edition"] == snapshot.selected_edition.to_dict()
+               and event["observation"]["webspace_ids"] == [] for event in events)
+    assert len(LifecycleEvents(ops.state).poll(application_id="neighbor")["events"]) == 1
+
+
+def test_trial_deadline_observes_renewed_admission_from_the_owner(operations):
+    from adaos.services.applications.lifecycle import EXPIRING_SECONDS
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.lifecycle_runtime import LifecycleObservation, observe_lifecycle_leases
+
+    ops, _, activations, candidate = operations
+    navigation = ops.store._navigation_projection()
+    navigation.rebuild(ops.store)
+    navigation.rebuild_operations(ops.store)
+    observation = LifecycleObservation()
+    original_expiry = datetime(2040, 1, 1, tzinfo=timezone.utc)
+    warning_period = timedelta(seconds=EXPIRING_SECONDS)
+    before_warning = original_expiry - warning_period - timedelta(milliseconds=400)
+    observe_lifecycle_leases(ops.owner, now=before_warning, observation=observation)
+    assert observation.admission_deadlines == {"example": original_expiry - warning_period}
+
+    renewed_expiry = original_expiry + timedelta(days=7)
+    activations.update(candidate.candidate_id, expires_at=renewed_expiry.isoformat())
+    assert observe_lifecycle_leases(ops.owner, now=original_expiry, observation=observation,
+                                    due_applications=("example",)) == {"applications": 1, "changed": 1}
+    facts = [entry["observation"] for entry in LifecycleEvents(ops.state).poll(application_id="example")["events"]]
+    assert [fact["reason"] for fact in facts] == ["TrialActive", "TrialActive"]
+    assert facts[-1]["expires_at"] == renewed_expiry.isoformat()
+    assert facts[-1]["selected_edition"] == facts[0]["selected_edition"]
+    assert observation.admission_deadlines == {"example": renewed_expiry - warning_period}
 
 
 def test_core_clock_observes_unplaced_edition_without_reopening_channel_for_pending_fence(operations, monkeypatch):

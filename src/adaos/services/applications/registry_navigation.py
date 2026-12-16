@@ -70,7 +70,7 @@ from .registry_owner_operations import (
 from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
-    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionView
+    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionFact, LifecycleDefinitionView
     from .store import ReleaseAccessDeclarations
 
 
@@ -1780,6 +1780,25 @@ class ApplicationNavigationProjection:
                 "SELECT application_id FROM application_navigation_intent WHERE fact='installation'",
             ))
             return installation_facts(con), pending
+
+    @observe_read("application_registry.lifecycle_deadline_scope")
+    def lifecycle_deadline_scope(
+        self, application_ids: tuple[str, ...],
+    ) -> tuple[tuple[LifecycleDefinitionFact, ...], tuple[DesktopInstallationFact, ...], frozenset[str]] | None:
+        """Read the settled owner inputs for the Applications with a due deadline."""
+        from .registry_catalog import installation_facts, lifecycle_definition_facts
+
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            pending = frozenset(row[0] for row in con.execute(
+                "SELECT application_id FROM application_navigation_intent"
+                " WHERE application_id IN (SELECT value FROM json_each(?)) AND fact IN ('definition','installation')",
+                (json.dumps(application_ids),),
+            ))
+            ready = tuple(application_id for application_id in application_ids if application_id not in pending)
+            return (lifecycle_definition_facts(con, application_ids=ready),
+                    installation_facts(con, application_ids=ready), pending)
 
     @observe_read("application_registry.workspace_promotion_candidates")
     def workspace_promotion_candidates(self, publisher_ref: str) -> tuple[str, ...] | None:

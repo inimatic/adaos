@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -19,7 +19,7 @@ from .lifecycle import EXPIRING_SECONDS, observe_effective_runtime_admission, ti
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
-    recover_materialization_requests,
+    recover_materialization_requests, request_path,
 )
 from .store import ApplicationStore
 
@@ -36,13 +36,20 @@ _LEASE_OBSERVATION_INTERVAL_S = 15
 class LifecycleObservation:
     definitions: LifecycleDefinitionView | None = None
     journal: LifecycleEventCut | None = None
-    admission_deadline: datetime | None = None
+    admission_deadlines: dict[str, datetime] = field(default_factory=dict)
 
 
-def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation: LifecycleObservation | None = None) -> dict:
+def observe_lifecycle_leases(
+    owner, *, now: datetime | None = None, observation: LifecycleObservation | None = None,
+    due_applications: tuple[str, ...] | None = None,
+) -> dict:
     """Bounded metadata observation; no SDK jobs, hooks, repair or deep hashing."""
     if observation is not None:
-        observation.admission_deadline = None
+        if due_applications is None:
+            observation.admission_deadlines.clear()
+        else:
+            for application_id in due_applications:
+                observation.admission_deadlines.pop(application_id, None)
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir()).resolve()
     observed = now or datetime.now(timezone.utc)
@@ -67,22 +74,33 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
 
     try:
         navigation = store._navigation_projection()
-        if observation is None:
+        if due_applications is not None:
+            scope = navigation.lifecycle_deadline_scope(due_applications)
+            if scope is None:
+                if require_addressed:
+                    return deferred("definition_profile_unprepared")
+                return observe_lifecycle_leases(owner, now=observed, observation=observation)
+            definitions, installed, pending_installations = scope
+            due_applications = tuple(app_id for app_id in due_applications if app_id not in pending_installations)
+        elif observation is None:
             definitions = navigation.lifecycle_definition_facts()
         else:
             observation.definitions = navigation.lifecycle_definition_view(observation.definitions)
             definitions = observation.definitions.facts if observation.definitions is not None else None
     except NavigationProjectionUnavailable as exc:
-        if require_addressed:
+        if require_addressed or due_applications is not None:
             return deferred(exc.reason_code)
         definitions = None
     if definitions is None and require_addressed:
         return deferred("definition_profile_unprepared")
     try:
         latest_operations = {item['application_id']: item for item in
-                             store.latest_operation_summaries(require_addressed=require_addressed)}
+                             store.latest_operation_summaries(
+                                 application_ids=due_applications,
+                                 require_addressed=require_addressed or due_applications is not None,
+                             )}
     except NavigationProjectionUnavailable as exc:
-        if require_addressed:
+        if require_addressed or due_applications is not None:
             return deferred(exc.reason_code)
         raise
     # Standalone/legacy tooling retains an explicit compatibility read.
@@ -92,32 +110,45 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
         applications[application.application_id] = application
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
-    try:
-        installed_cut = navigation.lifecycle_installation_cut() if definitions is not None else None
-    except NavigationProjectionUnavailable as exc:
-        if require_addressed:
-            return deferred(exc.reason_code)
-        installed_cut = None
-    if installed_cut is None:
-        if require_addressed:
-            return deferred("installation_profile_unprepared")
-        installed, pending_installations = store.list_installations(), frozenset()
-    else:
-        installed, pending_installations = installed_cut
+    if due_applications is None:
+        try:
+            installed_cut = navigation.lifecycle_installation_cut() if definitions is not None else None
+        except NavigationProjectionUnavailable as exc:
+            if require_addressed:
+                return deferred(exc.reason_code)
+            installed_cut = None
+        if installed_cut is None:
+            if require_addressed:
+                return deferred("installation_profile_unprepared")
+            installed, pending_installations = store.list_installations(), frozenset()
+        else:
+            installed, pending_installations = installed_cut
     installations = {item.application_id: item for item in installed}
     pending_applications: set[str] = set()
-    channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
-                                                        pending_application_ids=pending_applications)
+    if due_applications is None:
+        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
+                                                            pending_application_ids=pending_applications)
+        channel_sets = store.list_channel_sets()
+        request_candidates = (state / "applications/materialization_requests").glob("*.json")
+    else:
+        channels = []
+        for application_id in due_applications:
+            channel = store.observe_application_runtime_channel(application_id, require_addressed=True)
+            if channel.snapshot is not None:
+                channels.append(channel.snapshot)
+            if channel.transition_pending:
+                pending_applications.add(application_id)
+        channel_sets = {application_id: store.get_channels(application_id) for application_id in applications}
+        request_candidates = (request_path(state, application_id) for application_id in due_applications)
+    request_paths = {path.name: path for path in request_candidates}
     for snapshot in channels:
         if snapshot.selected_edition is not None or snapshot.application_id in grouped:
             grouped[snapshot.application_id] = snapshot
-    channel_sets = store.list_channel_sets()
-    request_paths = {path.name: path for path in (state / "applications/materialization_requests").glob("*.json")}
     phases["current_owner_collections"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
     observations = {}
     slot_observations = {}
-    next_deadline = None
+    deadlines = {}
     for application_id, snapshot in grouped.items():
         if application_id in pending_installations:
             # Keep the last journal fact until the exact owner write settles.
@@ -167,8 +198,7 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
                 if deadline is not None:
                     if admission["admission"] == "admitted":
                         deadline -= timedelta(seconds=EXPIRING_SECONDS)
-                    if next_deadline is None or deadline < next_deadline:
-                        next_deadline = deadline
+                    deadlines[application_id] = deadline
         except (OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
         fact["transition_pending"] = application_id in pending_applications
@@ -192,13 +222,16 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
     phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
     journal = LifecycleEvents(state)
-    if observation is None:
+    if observation is None or due_applications is not None:
         changed = journal.record_batch(observations.items(), observed_at=observed.isoformat())
+        if observation is not None and changed:
+            observation.journal = None
     else:
         changed, observation.journal = journal.observe_cut(
             observations, observation.journal, observed_at=observed.isoformat(),
         )
-        observation.admission_deadline = next_deadline
+    if observation is not None:
+        observation.admission_deadlines.update(deadlines)
     phases["event_batch"] = round((time.perf_counter() - phase_started) * 1000, 3)
     total_ms = (time.perf_counter() - started) * 1000
     if total_ms >= 250:
@@ -354,11 +387,23 @@ async def _observe(owner):
             await asyncio.to_thread(observe_lifecycle_leases, owner, observation=observation)
         except Exception:
             _LOG.warning("Core lifecycle observation failed", exc_info=True)
-        delay = _LEASE_OBSERVATION_INTERVAL_S
-        if observation.admission_deadline is not None:
-            remaining = (observation.admission_deadline - datetime.now(timezone.utc)).total_seconds()
-            delay = min(delay, max(0.0, remaining))
-        await asyncio.sleep(delay)
+        watchdog = time.monotonic() + _LEASE_OBSERVATION_INTERVAL_S
+        while (remaining := watchdog - time.monotonic()) > 0:
+            deadline = min(observation.admission_deadlines.values(), default=None)
+            delay = (deadline - datetime.now(timezone.utc)).total_seconds() if deadline is not None else remaining
+            if delay >= remaining:
+                await asyncio.sleep(remaining)
+                break
+            await asyncio.sleep(max(0.0, delay))
+            now = datetime.now(timezone.utc)
+            due = tuple(sorted(app_id for app_id, deadline in observation.admission_deadlines.items()
+                               if deadline <= now))
+            if due:
+                try:
+                    await asyncio.to_thread(observe_lifecycle_leases, owner, observation=observation,
+                                            due_applications=due)
+                except Exception:
+                    _LOG.warning("Core lifecycle deadline observation failed", exc_info=True)
 
 
 async def _run(owner, key: str):
