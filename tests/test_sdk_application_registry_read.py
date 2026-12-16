@@ -36,8 +36,12 @@ def registry_sdk(monkeypatch):
         if tool_id == "applications.list":
             collection = "applications:catalog"
             if arguments.get("aggregate_only"):
-                collection = ("applications:installed_aggregate_catalog" if arguments.get("installed_only")
-                              else "applications:aggregate_catalog")
+                if arguments.get("installed_only"):
+                    collection = "applications:installed_aggregate_catalog"
+                elif arguments.get("catalog_only"):
+                    collection = "applications:public_aggregate_catalog"
+                else:
+                    collection = "applications:aggregate_catalog"
             return {
                 "response": {
                     "ok": True,
@@ -206,16 +210,19 @@ def test_sdk_catalog_entry_rejects_out_of_range_id_before_root_call(registry_sdk
     assert calls == []
 
 
-@pytest.mark.parametrize("installed_only", [False, True])
-def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk, installed_only):
+@pytest.mark.parametrize(("installed_only", "catalog_only", "collection"), [
+    (False, False, "applications:aggregate_catalog"),
+    (True, False, "applications:installed_aggregate_catalog"),
+    (False, True, "applications:public_aggregate_catalog"),
+])
+def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk, installed_only, catalog_only, collection):
     calls, capabilities = registry_sdk
 
-    response = applications.read_application_catalog_change_snapshot(limit=25, installed_only=installed_only)
+    response = applications.read_application_catalog_change_snapshot(limit=25, installed_only=installed_only,
+                                                                     catalog_only=catalog_only)
 
     assert response["ok"] is True
-    assert response["result"]["page"]["cut"]["collection_ref"] == (
-        "applications:installed_aggregate_catalog" if installed_only else "applications:aggregate_catalog"
-    )
+    assert response["result"]["page"]["cut"]["collection_ref"] == collection
     assert calls == [
         (
             "applications.list",
@@ -223,7 +230,7 @@ def test_sdk_catalog_change_snapshot_uses_the_owner_change_profile(registry_sdk,
                 "view": "summary",
                 "read": {"mode": "current"},
                 "installed_only": installed_only,
-                "catalog_only": False,
+                "catalog_only": catalog_only,
                 "available_only": False,
                 "include_projects": True,
                 "limit": 25,
@@ -323,6 +330,10 @@ def test_sdk_registry_requires_an_active_skill_identity(monkeypatch, registry_sd
 
 
 def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
+    from jsonschema import Draft202012Validator
+    from adaos.services.root_mcp.applications_plane import contracts
+    from adaos.services.root_mcp.registry_read_schema import registry_read_profile_schema
+
     metadata = export(level="std", query="application catalog registry page", limit=100)
     tools = {
         item["name"]: item
@@ -371,6 +382,13 @@ def test_sdk_registry_read_contract_exports_cut_and_resync_shapes():
         "application_registry_unavailable",
         "registry_resync_required",
     }
+    changes = tools["adaos.sdk.applications.read_application_catalog_changes"]
+    profile = changes["contract"]["runtime_support"]["registry_read_profile"]
+    mcp = next(tool for tool in contracts() if tool.id == "applications.changes")
+    assert profile == mcp.metadata["registry_read_profile"]
+    Draft202012Validator(registry_read_profile_schema()).validate(profile)
+    assert profile["public_catalog_changes"]["snapshot_query"]["catalog_only"] is True
+    assert profile["public_catalog_changes"]["collection_ref"] == "applications:public_aggregate_catalog"
 
 
 def test_federated_release_sdk_describes_the_same_exact_read_as_mcp():

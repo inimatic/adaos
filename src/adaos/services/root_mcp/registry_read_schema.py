@@ -32,6 +32,19 @@ def registry_read_profile_schema() -> dict[str, object]:
     """Optional discovery description; never an entitlement or wire request."""
     collection = {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CUT_REF_LENGTH}
     names = {"type": "array", "items": {"type": "string"}, "uniqueItems": True}
+    def changes_schema(*, filtered: bool):
+        return schema_object(properties={
+            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
+            "filtered": {"const": filtered}, "semantics": {"const": "invalidation"},
+            "snapshot_query": schema_object(properties={
+                "view": {"type": "string"}, "aggregate_only": {"type": "boolean"},
+                "include_projects": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
+                "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+                "installed_only": {"type": "boolean"}, "catalog_only": {"type": "boolean"},
+            }, additional_properties=True),
+            "resume": {"const": "complete_snapshot_cut"},
+        }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"])
+
     properties = {
         "schema": {"const": "adaos.registry.read_profile.v1"},
         "stability": {"const": "provisional"},
@@ -54,20 +67,13 @@ def registry_read_profile_schema() -> dict[str, object]:
             "collection_ref": collection, "supported": {"const": False},
             "reason_code": {"const": "registry_query_unsupported"},
         }, required=["collection_ref", "supported", "reason_code"])]},
-        "changes": {"anyOf": [schema_object(properties={
-            "collection_ref": collection, "maximum_items": {"const": MAX_REGISTRY_CHANGE_BATCH_ITEMS},
-            "filtered": {"const": False}, "semantics": {"const": "invalidation"},
-            "snapshot_query": schema_object(properties={
-                "view": {"type": "string"}, "aggregate_only": {"type": "boolean"},
-                "include_projects": {"type": "boolean"}, "offset": {"type": "integer", "minimum": 0},
-                "cursor": {"type": "string", "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
-            }, additional_properties=True),
-            "resume": {"const": "complete_snapshot_cut"},
-        }, required=["collection_ref", "maximum_items", "filtered", "semantics", "snapshot_query", "resume"]),
+        "changes": {"anyOf": [changes_schema(filtered=False),
             schema_object(properties={
                 "supported": {"const": False},
                 "reason_code": {"const": "registry_changes_unsupported"},
             }, required=["supported", "reason_code"])]},
+        "installed_changes": changes_schema(filtered=True),
+        "public_catalog_changes": changes_schema(filtered=True),
         "cut_covers": names,
         "cut_excludes": names,
         "policy": {"const": "verified_ingress_and_current_scope_recheck"},
@@ -76,7 +82,9 @@ def registry_read_profile_schema() -> dict[str, object]:
         "maximum_observed_addresses": {"type": "integer", "minimum": 1},
     }
     return schema_object(properties=properties, required=[
-        key for key in properties if key not in {"visibility", "maximum_observed_addresses"}
+        key for key in properties if key not in {
+            "visibility", "maximum_observed_addresses", "installed_changes", "public_catalog_changes",
+        }
     ])
 
 

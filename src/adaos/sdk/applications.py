@@ -1933,10 +1933,11 @@ def _indexed_summary_page(
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
-def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False):
+def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False):
     """Private current aggregate change read for the authorized registry port."""
-    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(after=after, limit=limit,
-                                                                                 installed_only=installed_only)
+    return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(
+        after=after, limit=limit, installed_only=installed_only, catalog_only=catalog_only,
+    )
 
 
 def _marketplace_listing(application: Mapping[str, Any]) -> dict[str, Any]:
@@ -2693,10 +2694,13 @@ def read_application_catalog_change_snapshot(
     limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"maxLength": MAX_REGISTRY_CURSOR_LENGTH}] = "",
     installed_only: bool = False,
+    catalog_only: bool = False,
 ) -> ApplicationCatalogPageEnvelope:
     """Start or continue the aggregate snapshot consumed by catalog changes.
 
     ``installed_only`` follows installed Applications and locally selected Betas.
+    ``catalog_only`` follows public Applications with a Stable release.
+    Choose one of these membership filters for a scoped change snapshot.
     Read all pages at the returned cut before applying the incremental change
     feed. An empty cursor starts the snapshot; after a page with ``has_more``,
     continue with its ``next_cursor`` and exact ``page.cut``.
@@ -2709,13 +2713,17 @@ def read_application_catalog_change_snapshot(
         raise ValueError(f"cursor must be an opaque string of at most {MAX_REGISTRY_CURSOR_LENGTH} characters")
     if type(installed_only) is not bool:
         raise ValueError("installed_only must be a boolean")
+    if type(catalog_only) is not bool:
+        raise ValueError("catalog_only must be a boolean")
+    if installed_only and catalog_only:
+        raise ValueError("choose one catalog change membership filter")
     return _call_application_registry_tool(
         "applications.list",
         arguments={
             "view": "summary",
             "read": _registry_read_payload(read),
             "installed_only": installed_only,
-            "catalog_only": False,
+            "catalog_only": catalog_only,
             "available_only": False,
             "include_projects": True,
             "limit": limit,
@@ -2749,7 +2757,7 @@ def read_application_catalog_changes(
 ) -> ApplicationCatalogChangesEnvelope:
     """Read bounded catalog invalidations after a complete snapshot cut.
 
-    An installed-catalog batch can advance ``next_cut`` while returning no
+    A filtered catalog batch can advance ``next_cut`` while returning no
     changes. Continue with the returned cut and follow ``has_more``.
     """
     if type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:

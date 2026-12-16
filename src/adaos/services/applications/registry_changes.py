@@ -1,4 +1,4 @@
-"""Committed local Application and installed-catalog invalidations in APREG."""
+"""Committed invalidations for Application catalog membership in APREG."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -9,6 +9,9 @@ from adaos.services.application_registry_projection import APPLICATION_STORE_SOU
 
 
 CHANGE_RETENTION = 10_000
+PUBLIC_CATALOG_MEMBERSHIP = "(a.kind='application' AND a.visibility='public' AND COALESCE(a.stable_release_digest,'')!='')"
+_INSTALLED_MEMBERSHIP_TABLE = "application_catalog_installed_membership"
+_PUBLIC_MEMBERSHIP_TABLE = "application_catalog_public_membership"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,10 +36,11 @@ class CatalogHeaderWitness:
     digest: str
     revision: int
     installed: bool
+    in_public_catalog: bool
 
 
-def _ensure_installed_membership_schema(con: sqlite3.Connection) -> None:
-    con.execute("""CREATE TABLE IF NOT EXISTS application_catalog_installed_membership(
+def _ensure_membership_schema(con: sqlite3.Connection, table: str) -> None:
+    con.execute(f"""CREATE TABLE IF NOT EXISTS {table}(
         epoch_id TEXT NOT NULL, sequence INTEGER NOT NULL,
         before_member INTEGER NOT NULL CHECK(before_member IN (0,1)),
         after_member INTEGER NOT NULL CHECK(after_member IN (0,1)),
@@ -59,23 +63,25 @@ def ensure_change_schema(con: sqlite3.Connection) -> None:
                revision INTEGER NOT NULL
            )"""
     )
-    _ensure_installed_membership_schema(con)
+    for table in (_INSTALLED_MEMBERSHIP_TABLE, _PUBLIC_MEMBERSHIP_TABLE):
+        _ensure_membership_schema(con, table)
 
 
 def reset_change_epoch(con: sqlite3.Connection) -> None:
     # An explicit authority re-read is not a replay of every missed change.
     # Old checkpoints must demand a new snapshot, even inside one runtime.
     con.execute("DELETE FROM application_catalog_change")
-    _ensure_installed_membership_schema(con)
-    con.execute("DELETE FROM application_catalog_installed_membership")
+    for table in (_INSTALLED_MEMBERSHIP_TABLE, _PUBLIC_MEMBERSHIP_TABLE):
+        _ensure_membership_schema(con, table)
+        con.execute(f"DELETE FROM {table}")
     con.execute("UPDATE application_navigation_state SET change_epoch_id=?,change_sequence=0 WHERE singleton=1",
                 ("apreg.changes." + uuid.uuid4().hex,))
 
 
 def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> CatalogHeaderWitness | None:
     row = con.execute(
-        """SELECT payload_digest,definition_revision,(installed=1 OR local_beta=1) AS installed FROM application_index
-           WHERE source_kind=? AND application_id=? AND validation_status='valid'""",
+        f"""SELECT a.payload_digest,a.definition_revision,(a.installed=1 OR a.local_beta=1),{PUBLIC_CATALOG_MEMBERSHIP}
+            FROM application_index a WHERE a.source_kind=? AND a.application_id=? AND a.validation_status='valid'""",
         (APPLICATION_STORE_SOURCE_KIND, application_id),
     ).fetchone()
     if row is None:
@@ -83,7 +89,7 @@ def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> Cata
     if type(row[1]) is not int or row[1] < 1:
         # An unprepared migration row has no qualified resource revision.
         return None
-    return CatalogHeaderWitness(str(row[0]), row[1], bool(row[2]))
+    return CatalogHeaderWitness(str(row[0]), row[1], bool(row[2]), bool(row[3]))
 
 
 def append_catalog_change(
@@ -99,24 +105,27 @@ def append_catalog_change(
     revision = after.revision if after is not None else before.revision
     con.execute("INSERT INTO application_catalog_change VALUES(?,?,?,?)",
                 (sequence, application_id, "upsert" if after is not None else "remove", revision))
-    statement = "INSERT INTO application_catalog_installed_membership VALUES(?,?,?,?)"
-    membership = (state[1], sequence, bool(before and before.installed), bool(after and after.installed))
-    try:
-        con.execute(statement, membership)
-    except sqlite3.OperationalError as exc:
-        if "no such table: application_catalog_installed_membership" not in str(exc):
-            raise
-        # Older prepared projections can add this companion relation on the next owner write.
-        _ensure_installed_membership_schema(con)
-        con.execute(statement, membership)
+    for table, before_member, after_member in (
+        (_INSTALLED_MEMBERSHIP_TABLE, before and before.installed, after and after.installed),
+        (_PUBLIC_MEMBERSHIP_TABLE, before and before.in_public_catalog, after and after.in_public_catalog),
+    ):
+        statement = f"INSERT INTO {table} VALUES(?,?,?,?)"
+        membership = (state[1], sequence, bool(before_member), bool(after_member))
+        try:
+            con.execute(statement, membership)
+        except sqlite3.OperationalError as exc:
+            if f"no such table: {table}" not in str(exc):
+                raise
+            _ensure_membership_schema(con, table)
+            con.execute(statement, membership)
+        con.execute(f"DELETE FROM {table} WHERE (epoch_id,sequence)<=(?,?) OR epoch_id>?",
+                    (state[1], sequence - CHANGE_RETENTION, state[1]))
     con.execute("UPDATE application_navigation_state SET change_sequence=? WHERE singleton=1", (sequence,))
     con.execute("DELETE FROM application_catalog_change WHERE sequence<=?", (sequence - CHANGE_RETENTION,))
-    con.execute("DELETE FROM application_catalog_installed_membership WHERE (epoch_id,sequence)<=(?,?) OR epoch_id>?",
-                (state[1], sequence - CHANGE_RETENTION, state[1]))
 
 
 def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: int, limit: int,
-                         installed_only: bool = False) -> CatalogChangeSlice:
+                         installed_only: bool = False, catalog_only: bool = False) -> CatalogChangeSlice:
     epoch = str(state["change_epoch_id"] or "")
     current = int(state["change_sequence"])
     def resync() -> CatalogChangeSlice:
@@ -125,16 +134,21 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
         return resync()
     if after == current:
         return CatalogChangeSlice(epoch, current)
+    membership_table = None
     if installed_only:
+        membership_table = _INSTALLED_MEMBERSHIP_TABLE
+    elif catalog_only:
+        membership_table = _PUBLIC_MEMBERSHIP_TABLE
+    if membership_table is not None:
         try:
             rows = con.execute(
-                """SELECT c.sequence,c.application_id,c.kind,c.revision,m.before_member,m.after_member
-                   FROM application_catalog_change c LEFT JOIN application_catalog_installed_membership m
+                f"""SELECT c.sequence,c.application_id,c.kind,c.revision,m.before_member,m.after_member
+                   FROM application_catalog_change c LEFT JOIN {membership_table} m
                      ON m.epoch_id=? AND m.sequence=c.sequence
                    WHERE c.sequence>? ORDER BY c.sequence LIMIT ?""", (epoch, after, limit + 1),
             ).fetchall()
         except sqlite3.OperationalError as exc:
-            if "no such table: application_catalog_installed_membership" not in str(exc):
+            if f"no such table: {membership_table}" not in str(exc):
                 raise
             return resync()
     else:
@@ -149,7 +163,7 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
     if len(rows) <= limit and rows[-1][0] != current:
         return resync()
     observed = rows[:limit]
-    if installed_only:
+    if membership_table is not None:
         if any(row[4] is None or row[5] is None for row in observed):
             return resync()
         changes = tuple(CatalogChange(int(row[0]), row[1], "upsert" if row[5] else "remove", int(row[3]))

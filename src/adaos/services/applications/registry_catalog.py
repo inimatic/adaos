@@ -22,6 +22,7 @@ from adaos.services.application_registry_projection import (
     execute_projection_schema,
 )
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
+from .registry_changes import PUBLIC_CATALOG_MEMBERSHIP
 from .runtime_channel import RuntimeChannelSnapshot
 
 
@@ -466,7 +467,7 @@ def catalog_candidates(
     if available_only:
         where.append("(a.installed=1 OR a.local_beta=1 OR (a.visibility='public' AND COALESCE(a.stable_release_digest,'')!=''))")
     if catalog_only:
-        where.extend(("a.kind='application'", "a.visibility='public'", "COALESCE(a.stable_release_digest,'')!=''"))
+        where.append(PUBLIC_CATALOG_MEMBERSHIP)
     if query:
         where.append(_substring_clause("a"))
         args.extend([query] * 4)

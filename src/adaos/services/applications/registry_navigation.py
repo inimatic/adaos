@@ -1626,7 +1626,7 @@ class ApplicationNavigationProjection:
                 return "preparing"
             return "compatibility"
 
-    def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False):
+    def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False):
         """One bounded committed aggregate-catalog change slice."""
         from .registry_changes import read_catalog_changes
 
@@ -1640,7 +1640,7 @@ class ApplicationNavigationProjection:
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
             return read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
-                installed_only=installed_only,
+                installed_only=installed_only, catalog_only=catalog_only,
             )
 
     @staticmethod

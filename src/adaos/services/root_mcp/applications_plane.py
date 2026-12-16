@@ -2024,8 +2024,8 @@ def contracts() -> list[RootMcpToolContract]:
         RootMcpToolContract(
             id="applications.changes", title="Observe committed Application changes",
             surface=RootMcpSurface.OPERATIONS, stability="experimental",
-            summary=("Read ordered invalidations for the aggregate or installed catalog identified by the cut from applications.list. "
-                     "An installed batch can return zero changes and advance its checkpoint. Continue with next_cut and has_more. "
+            summary=("Read ordered invalidations for the aggregate, installed, or public catalog identified by the cut from applications.list. "
+                     "A filtered batch can return zero changes and advance its checkpoint. Continue with next_cut and has_more. "
                      "Re-read upserts with applications.show (view=summary). On resync, start a snapshot for the same catalog."),
             input_schema=schema_object(properties={
                 "after": _registry_cut_schema(),
