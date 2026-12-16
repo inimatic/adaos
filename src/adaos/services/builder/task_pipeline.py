@@ -588,6 +588,17 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         result["base_request"].pop("reviewed_prototype_plan", None)
     if revision_design is not None:
         dynamic["prototype_brief"]["revision_design_scope"] = revision_design
+    related_record_preconditions = bool(revision_design) or any(
+        row.get('related_record_precondition') for row in (baseline_document or {}).get('commands', ())
+    )
+    if related_record_preconditions:
+        dynamic["prototype_brief"]["related_record_preconditions"] = (
+            "When an existing-record command depends on a related record, use related_record_precondition "
+            "with a declared outbound many_to_one or one_to_one relationship, its target field and the exact "
+            "allowed stored value. For example, a submission can depend on its issue being approved. "
+            "Relationship captions are optional and use short scalar fields, without long text. A required "
+            "input still belongs in guard. Use a null precondition where the task has no related dependency."
+        )
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,
@@ -615,10 +626,12 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     if revision_design and revision_design['mode'] == 'redesign':
         from .semantic_workspace import workspace_exploration_provider_contract
         output_schema = workspace_exploration_provider_contract(
-            brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode)
+            brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode,
+            related_record_preconditions=related_record_preconditions)
     else:
         output_schema = semantic_prototype_provider_contract(
-            version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode)
+            version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode,
+            related_record_preconditions=related_record_preconditions)
     output_schema = fixture_provider_contract(output_schema,baseline,write_scope)
     if profile is not None:
         from .semantic_preservation import preservation_provider_contract

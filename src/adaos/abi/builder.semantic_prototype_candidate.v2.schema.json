@@ -2227,6 +2227,16 @@
         "require_nonempty": { "type": "array", "maxItems": 12, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
       }
     },
+    "relatedRecordPrecondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relationship_ref", "target_field_ref", "equals"],
+      "properties": {
+        "relationship_ref": { "$ref": "#/$defs/id" },
+        "target_field_ref": { "$ref": "#/$defs/id" },
+        "equals": { "type": ["string", "number", "boolean"] }
+      }
+    },
     "command": {
       "type": "object",
       "additionalProperties": false,
@@ -2243,6 +2253,9 @@
         "input_field_refs": { "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "fixed_values": { "type": "array", "maxItems": 12, "items": { "$ref": "#/$defs/fieldEntry" } },
         "exposure": { "$ref": "#/$defs/commandExposure" },
+        "related_record_precondition": {
+          "anyOf": [{ "$ref": "#/$defs/relatedRecordPrecondition" }, { "type": "null" }]
+        },
         "guard": {
           "anyOf": [{ "$ref": "#/$defs/guard" }, { "type": "null" }]
         }
@@ -2259,6 +2272,9 @@
         "transition_ref": { "type": "string", "minLength": 1 },
         "presentation_label": {"anyOf": [{"$ref": "#/$defs/localizedText"}, {"type": "null"}],
           "description": "Optional display translation; the exact source locale command label must remain unchanged. No effect, field or authority is provided here."},
+        "related_record_precondition": {
+          "anyOf": [{ "$ref": "#/$defs/relatedRecordPrecondition" }, { "type": "null" }]
+        },
         "exposure": { "$ref": "#/$defs/commandExposure" },
         "fulfills": { "$ref": "#/$defs/fulfills" }
       },

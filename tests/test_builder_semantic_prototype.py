@@ -3072,6 +3072,71 @@ def test_semantic_v2_compiles_independent_resources_and_relationships() -> None:
     }
 
 
+def test_related_record_precondition_keeps_the_graph_and_guards_the_compiled_action(tmp_path):
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph, semantic_graph_to_document
+    from adaos.services.resources.prototype import (
+        COMMAND_AVAILABILITY_FIELD, COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceConflict, PrototypeResourceService,
+    )
+    from adaos.services.resources.workbench import ResourceWorkbenchService
+
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    command = next(row for row in candidate["commands"] if row["id"] == "complete")
+    command["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": "Alex"}
+    result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    document = result["semantic_document"]
+    projected = semantic_document_to_graph(document, brief=brief)
+    assert semantic_graph_to_document(projected, brief=brief) == document
+    assert any(edge["relation"] == "command.related_record" for edge in projected["edges"])
+
+    owner = PrototypeResourceService(state_dir=tmp_path)
+    for spec in developer_prototypes.derive_resource_specs(result["webui"], result["prototype_resources"]):
+        owner.materialize({"schema": "adaos.builder.prototype_resource.v1", "project_ref": "project:test",
+                           "change_id": "case", "revision": "002", "webui_digest": "sha256:" + "a" * 64, **spec})
+    resource = "prototype.project.test.work_items"
+    initial = owner.snapshot(resource)
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, prototype_service=owner)
+    plain = workbench.query({"resource_type": resource})["items"]
+    assert all(COMMAND_AVAILABILITY_FIELD not in row for row in plain)
+    offered = workbench.query({"resource_type": resource, "include": [COMMAND_AVAILABILITY_INCLUDE]})["items"]
+    assert {row["id"]: row[COMMAND_AVAILABILITY_FIELD]["complete"] for row in offered} == {
+        "work-1": True, "work-2": False,
+    }
+    application = result["webui"]["ui"]["application"]
+    widgets = [*application["desktop"]["pageSchema"]["widgets"], *(
+        widget for modal in application.get("modals", {}).values() for widget in modal["schema"]["widgets"]
+    )]
+    editor = next(widget for widget in widgets if any(
+        button["id"] == "complete" for button in widget.get("inputs", {}).get("buttons", ())
+    ) and widget["type"] == "ui.form")
+    assert editor["dataSource"]["query"]["include"] == [COMMAND_AVAILABILITY_INCLUDE]
+    assert set(editor["dataSource"]["invalidationTags"]) == {
+        f"resource:{resource}", "resource:prototype.project.test.people",
+    }
+    assert COMMAND_AVAILABILITY_FIELD in next(
+        button["enabledIf"] for button in editor["inputs"]["buttons"] if button["id"] == "complete"
+    )
+    with pytest.raises(PrototypeResourceConflict, match="eligible related record"):
+        owner.operate(resource, "update", record_id="work-2", command_id="complete",
+                      payload={"patch": {"status": "complete"}})
+    assert owner.snapshot(resource) == initial
+    accepted = owner.operate(resource, "update", record_id="work-1", command_id="complete",
+                             payload={"patch": {"status": "complete", "comment": "Checked", "evidence": "fixture://final.jpg"}})
+    assert accepted["record"]["status"] == "complete"
+
+
+def test_related_record_precondition_rejects_rebinding_and_wrong_target_type():
+    brief, source = _multi_resource_fixture()
+    command = next(row for row in source["commands"] if row["id"] == "complete")
+    command["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": True}
+    with pytest.raises(SemanticPrototypeValidationError, match="exact value"):
+        compile_semantic_prototype(source, brief=brief, project_ref="project:test")
+    command["related_record_precondition"]["equals"] = "Alex"
+    command["input_field_refs"].append("work_owner_id")
+    with pytest.raises(SemanticPrototypeValidationError, match="cannot also change"):
+        compile_semantic_prototype(source, brief=brief, project_ref="project:test")
+
+
 @pytest.mark.parametrize("role", ["details", "editor"])
 def test_selected_record_views_use_the_resource_query_filter_contract(role) -> None:
     brief, semantic = _multi_resource_fixture()

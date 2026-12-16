@@ -20,7 +20,9 @@ from adaos.services.log_redaction import redact_log_value
 from adaos.services.runtime_paths import current_authority_state_dir, current_state_dir
 from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
-from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
+from adaos.services.resources.prototype import (
+    COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceConflict, PrototypeResourceService,
+)
 from adaos.services.resources.read_authority import ResourceReadAuthority, invocation_resource_authority
 from adaos.services.resources.schema import packaged_schema, resource_validation_detail
 from adaos.services.resources.storage import ResourceStorage
@@ -113,10 +115,14 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
     result = _clone(definition)
     query = result.get("query")
     if isinstance(query, dict):
-        # No provider in this service dispatches pagination or query includes.
         query["cursor"] = False
-        query["include"] = []
         provider = _text(_mapping(result.get("authority")).get("provider"))
+        prototype_policy = _mapping(_mapping(result.get("metadata")).get("prototype_policy"))
+        query["include"] = (
+            [COMMAND_AVAILABILITY_INCLUDE]
+            if provider == "prototype" and prototype_policy.get("related_record_preconditions")
+            else []
+        )
         # Only these adapters forward explicit sort requests today.
         if provider not in {"local_crud", "prototype"}:
             query["sort"] = []
@@ -922,7 +928,8 @@ class ResourceWorkbenchService:
             unsupported_fields.append("cursor")
         if request.get("relation_filters"):
             unsupported_fields.append("relation_filters")
-        if request.get("include"):
+        includes = set(request.get("include") or ())
+        if includes - set(_mapping(definition.get("query")).get("include") or ()):
             unsupported_fields.append("include")
         if request.get("relevance_context"):
             unsupported_fields.append("relevance_context")
@@ -1003,6 +1010,7 @@ class ResourceWorkbenchService:
                     sort=request.get("sort"),
                     limit=request.get("limit"),
                     search_fields=request.get("search_fields"),
+                    **({"include_command_availability": True} if COMMAND_AVAILABILITY_INCLUDE in includes else {}),
                     **({"local_observation": local_observation} if local_observation is not None else {}),
                 )
             )
@@ -1371,6 +1379,7 @@ class ResourceWorkbenchService:
         limit: Any,
         search_fields: Sequence[str] | None = None,
         local_observation: LocalResourceReadObservation | None = None,
+        include_command_availability: bool = False,
     ) -> list[dict[str, Any]]:
         max_items = int(limit) if isinstance(limit, int) else None
         if resource_type.startswith("skill."):
@@ -1391,6 +1400,7 @@ class ResourceWorkbenchService:
                 sort=sort,
                 limit=max_items,
                 search_fields=search_fields,
+                **({"include_command_availability": True} if include_command_availability else {}),
             )
         if search_fields is not None:
             raise ValueError("This resource provider does not support an explicit search field scope")

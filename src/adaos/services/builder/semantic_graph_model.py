@@ -526,6 +526,7 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             for _key, identity, path, ordinal in _field_reference_values(query):
                 add_known_dependency(query_ref, "query.field", _field_ref(resource_id, identity), path, ordinal)
 
+    relation_targets = {row["id"]: row["to_resource_ref"] for row in source["relationships"]}
     for command in source["commands"]:
         source_ref = f"command:{command['id']}"
         view_id = str(command["view_ref"])
@@ -536,7 +537,15 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
                                  "$.exposure.collection_view_ref")
         resource_id = view_resource.get(view_id)
         if resource_id:
-            for _key, identity, path, ordinal in _field_reference_values(command):
+            related = command.get("related_record_precondition")
+            if related:
+                relationship = related["relationship_ref"]
+                add_known_dependency(source_ref, "command.related_record", f"relationship:{relationship}",
+                                     "$.related_record_precondition.relationship_ref")
+                add_known_dependency(source_ref, "command.field", _field_ref(relation_targets[relationship], related["target_field_ref"]),
+                                     "$.related_record_precondition.target_field_ref")
+            command_fields = {key: value for key, value in command.items() if key != "related_record_precondition"}
+            for _key, identity, path, ordinal in _field_reference_values(command_fields):
                 add_known_dependency(source_ref, "command.field", _field_ref(resource_id, identity), path, ordinal)
             for ordinal, field_id in enumerate((command.get("fixed_values") or {}).keys()):
                 add_known_dependency(

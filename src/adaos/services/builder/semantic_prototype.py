@@ -24,6 +24,10 @@ from .semantic_presentations import (
     apply_table_presentation, compile_presentations, legacy_view, presentation_findings, view_extras,
 )
 from .semantic_query_scope import compile_query_scopes, legacy_state, scope_findings, scoped_predicates
+from .semantic_related_preconditions import (
+    compile_related_preconditions, project_related_command_availability, related_precondition_findings,
+    related_precondition_provider_profile, retained_related_precondition_findings,
+)
 from .semantic_selection import compile_selection_filters, selection_findings
 
 
@@ -890,7 +894,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -922,6 +926,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         from .semantic_activity import activity_provider_profile
         from .semantic_surfaces import surface_provider_profile
         from .semantic_record_copy import record_copy_profile
+        related_precondition_provider_profile(contract, enabled=related_record_preconditions, strict=_strict_objects)
         record_copy = _record_copy_candidate or record_copy_profile(brief)
         if not record_copy:
             # Older exact candidate wires keep their original fields and
@@ -2216,8 +2221,8 @@ def _guard_expression(guard: Mapping[str, Any], fields: Mapping[str, Any]) -> st
     return f"{inverse} || ({condition} && {requirement})"
 
 
-def _prototype_command_policies(commands: Sequence[Mapping[str, Any]], resource: Mapping[str, Any]) -> dict[str, Any]:
-    if not any(command.get("guard") for command in commands):
+def _prototype_command_policies(commands: Sequence[Mapping[str, Any]], resource: Mapping[str, Any], *, required=False) -> dict[str, Any]:
+    if not required and not any(command.get("guard") for command in commands):
         return {}
     required = {field["id"] for field in resource["fields"] if field["required"]}
     return {str(command["id"]): {**{key: copy.deepcopy(command[key]) for key in
@@ -3204,6 +3209,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 _workspace_candidate_untitled=isinstance(candidate_layout, Mapping) and
                     has_untitled_workspace_groups(candidate_layout.get("workspace")),
                 _activity_candidate=candidate_layout.get("activity") if isinstance(candidate_layout, Mapping) else None,
+                related_record_preconditions=any("related_record_precondition" in row
+                                                 for row in candidate.get("commands") or []),
                 _record_copy_candidate=any(isinstance(view, Mapping) and "record_title" in view for view in candidate.get("views") or []),
                 _surface_candidate_refs={str(surface.get("capability_ref")) for surface in candidate.get("capability_surfaces") or [] if isinstance(surface, Mapping)})
         ).validate(candidate)
@@ -3279,7 +3286,11 @@ def _canonicalize_semantic_prototype_candidate_v2(
             "resource": legacy_resource,
             "views": [_provider_legacy_view(item) for item in resource_views],
             "commands": [
-                {key: copy.deepcopy(item_value) for key, item_value in item.items() if key not in {"exposure", "fulfills"}}
+                {
+                    key: copy.deepcopy(item_value)
+                    for key, item_value in item.items()
+                    if key not in {"exposure", "fulfills", "related_record_precondition"}
+                }
                 for item in resource_commands
             ],
             "representative_states": [
@@ -3427,9 +3438,11 @@ def _canonicalize_semantic_prototype_candidate_v2(
             command_ids[str(raw_command.get("id") or "")] = str(
                 normalized_command["id"]
             )
-            normalized_commands.append(
-                {**dict(normalized_command), "exposure": copy.deepcopy(raw_command["exposure"])}
-            )
+            normalized_command = {**normalized_command, "exposure": copy.deepcopy(raw_command["exposure"])}
+            related = raw_command.get("related_record_precondition")
+            if related is not None:
+                normalized_command["related_record_precondition"] = copy.deepcopy(related)
+            normalized_commands.append(normalized_command)
 
         for raw_state, normalized_state in zip(
             resource_states, normalized["representative_states"], strict=True
@@ -3527,9 +3540,11 @@ def _canonicalize_semantic_prototype_candidate_v2(
         ],
     )
     normalized_relationships: list[dict[str, Any]] = []
+    raw_relationship_targets = {}
     for relationship in candidate.get("relationships") or []:
         normalized_relationship = copy.deepcopy(dict(relationship))
         normalized_relationship["id"] = relationship_ids[str(relationship["id"])]
+        raw_relationship_targets[relationship["id"]] = relationship["to_resource_ref"]
         if "label_field_refs" in relationship:
             normalized_relationship["label_field_refs"] = [
                 field_refs_by_resource.get(relationship["to_resource_ref"], {}).get(str(ref), _canonical_candidate_identifier(ref, namespace="field"))
@@ -3662,6 +3677,16 @@ def _canonicalize_semantic_prototype_candidate_v2(
     from .semantic_activity import normalize_activity_members, activity_refs
     normalize_workspace_members(candidate.get("layout"), view_ids, surface_ids)
     normalize_activity_members(candidate.get("layout"), view_ids, surface_ids)
+    for command in normalized_commands:
+        related = command.get("related_record_precondition")
+        if related is None:
+            continue
+        relationship_ref = related["relationship_ref"]
+        field_ref = related["target_field_ref"]
+        target_fields = field_refs_by_resource.get(raw_relationship_targets.get(relationship_ref), {})
+        related["relationship_ref"] = relationship_ids.get(relationship_ref, relationship_ref)
+        related["target_field_ref"] = target_fields.get(field_ref, field_ref)
+
     semantic_namespaces = {
         "resource": resource_ids,
         "relationship": relationship_ids,
@@ -3964,7 +3989,8 @@ def _lower_semantic_prototype_candidate_v2(
                 "resource": copy.deepcopy(resource),
                 "views": [_provider_legacy_view(item) for item in views],
                 "commands": [
-                    {key: copy.deepcopy(item_value) for key, item_value in item.items() if key != "exposure"}
+                    {key: copy.deepcopy(item_value) for key, item_value in item.items()
+                     if key not in {"exposure", "related_record_precondition"}}
                     for item in commands
                 ],
                 "representative_states": [
@@ -3986,7 +4012,9 @@ def _lower_semantic_prototype_candidate_v2(
             })
         for original, command in zip(commands, lowered["commands"], strict=True):
             lowered_commands.append(
-                {**dict(command), "exposure": copy.deepcopy(original["exposure"])}
+                {**dict(command), "exposure": copy.deepcopy(original["exposure"]),
+                 **({"related_record_precondition": copy.deepcopy(original["related_record_precondition"])}
+                    if original.get("related_record_precondition") is not None else {})}
             )
         for original, state in zip(states, lowered["representative_states"], strict=True):
             lowered_states.append(
@@ -4138,6 +4166,7 @@ def _semantic_v2_model_findings(
     findings.extend(activity_layout_findings(document["layout"], layout_owners, list(document.get("commands") or [])))
     from .semantic_surfaces import surface_fixture_findings
     findings.extend(surface_fixture_findings(document))
+    findings.extend(related_precondition_findings(document, valid_value=_field_value_is_valid))
     resources = {
         str(item.get("id") or ""): dict(item)
         for item in document.get("resources") or []
@@ -4483,6 +4512,10 @@ def _validate_semantic_prototype_v2(
         suffix = f" at {path}" if path else ""
         _fail(f"{exc.message}{suffix}")
 
+    related_findings = related_precondition_findings(document, valid_value=_field_value_is_valid)
+    if related_findings:
+        raise SemanticPrototypeValidationError(related_findings)
+
     interface_context = (
         brief.get("interface_context")
         if isinstance(brief, Mapping)
@@ -4770,7 +4803,7 @@ def _validate_semantic_prototype_v2(
                 {
                     key: copy.deepcopy(value)
                     for key, value in item.items()
-                    if key != "exposure"
+                    if key not in {"exposure", "related_record_precondition"}
                 }
                 for item in commands.values()
                 if str(item["view_ref"]) in view_ids
@@ -5372,6 +5405,7 @@ def _compile_semantic_prototype_v2(
             for item in document["representative_states"]
             if str(item["view_ref"]) in view_ids
         ]
+        resource_commands = [item for item in document["commands"] if str(item["view_ref"]) in view_ids]
         slice_document = {
             "schema": SEMANTIC_PROTOTYPE_SCHEMA,
             "document_id": document["document_id"],
@@ -5385,10 +5419,9 @@ def _compile_semantic_prototype_v2(
                 {
                     key: copy.deepcopy(value)
                     for key, value in item.items()
-                    if key != "exposure"
+                    if key not in {"exposure", "related_record_precondition"}
                 }
-                for item in document["commands"]
-                if str(item["view_ref"]) in view_ids
+                for item in resource_commands
             ],
             "representative_states": [
                 legacy_state(item, views)
@@ -5408,9 +5441,15 @@ def _compile_semantic_prototype_v2(
         )
         runtime_type = _runtime_resource_type(resource_id, project_ref, runtime_scope_ref)
         policy = {"read_only_when": copy.deepcopy(resource["read_only_when"])} if resource.get("read_only_when") else {}
-        command_policies = _prototype_command_policies(slice_document["commands"], resource)
+        related_preconditions = compile_related_preconditions(
+            resource_commands, document["relationships"],
+            resource_type=lambda identity: _runtime_resource_type(identity, project_ref, runtime_scope_ref),
+        )
+        command_policies = _prototype_command_policies(slice_document["commands"], resource, required=bool(related_preconditions))
         if command_policies:
             policy["commands"] = command_policies
+        if related_preconditions:
+            policy["related_record_preconditions"] = related_preconditions
         relationships = [
             {
                 "field_ref": item["from_field_ref"],
@@ -5609,6 +5648,7 @@ def _compile_semantic_prototype_v2(
             apply_table_presentation(widgets_by_id[view_id], presentation)
     from .semantic_action_previews import compile_action_previews
     compile_action_previews(document, webui, source_map, dictionaries, localize=_localized)
+    project_related_command_availability(webui, resource_policies)
     from .semantic_surfaces import compile_capability_surfaces
     surface_checks = compile_capability_surfaces(
         document, webui, source_map, dictionaries, localize=_localized
@@ -5883,6 +5923,7 @@ def compile_semantic_prototype_candidate(
         model_findings.extend(binding_findings(semantic_document, brief))
         from .task_acceptance import task_candidate_findings
         model_findings.extend(task_candidate_findings(semantic_document, brief, previous=previous))
+        model_findings.extend(retained_related_precondition_findings(previous, semantic_document))
         from .semantic_reaffirmation import candidate_findings as reaffirmation_findings
         model_findings.extend(reaffirmation_findings(semantic_document, brief, previous))
         preservation_scope = None

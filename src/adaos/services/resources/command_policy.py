@@ -13,6 +13,8 @@ from jsonschema import Draft202012Validator, ValidationError
 def validate_command_policy(policy: Mapping[str, Any], record_schema: Mapping[str, Any]) -> None:
     if not isinstance(policy, Mapping) or not isinstance(policy.get('commands', {}), Mapping):
         raise ValueError('resource command policy must be an owned mapping')
+    if policy.get('related_record_preconditions'):
+        raise ValueError('Prototype related-record preconditions need a verified production owner implementation')
     definitions = json.loads((Path(__file__).resolve().parents[2]/'abi/webui.semantic.v1.schema.json').read_text(encoding='utf-8'))['$defs']
     validator = Draft202012Validator({'type': 'object', 'additionalProperties': False,
         'required': ['kind', 'input_field_refs', 'fixed_values', 'required_field_refs'], 'properties': {

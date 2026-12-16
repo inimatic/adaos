@@ -245,6 +245,8 @@ def lower_constructions(value, brief, schema):
             'label': label, 'confirmation': None,
             'input_field_refs': [], 'fixed_values': [{'field_ref': command['field_ref'], 'value': source['to_value']}],
             'guard': None, 'exposure': exposure}
+        if command.get('related_record_precondition') is not None:
+            expanded['related_record_precondition'] = copy.deepcopy(command['related_record_precondition'])
         candidate['commands'][index] = expanded
         constructed.add(index)
         bind(source['requirement_id'], 'command', command['id'], path + '.transition_ref')
