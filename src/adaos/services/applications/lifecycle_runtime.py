@@ -87,13 +87,25 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
         applications[application.application_id] = application
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
+    try:
+        installed_cut = navigation.lifecycle_installation_cut() if definitions is not None else None
+    except NavigationProjectionUnavailable as exc:
+        if require_addressed:
+            return deferred(exc.reason_code)
+        installed_cut = None
+    if installed_cut is None:
+        if require_addressed:
+            return deferred("installation_profile_unprepared")
+        installed, pending_installations = store.list_installations(), frozenset()
+    else:
+        installed, pending_installations = installed_cut
+    installations = {item.application_id: item for item in installed}
     pending_applications: set[str] = set()
     channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
                                                         pending_application_ids=pending_applications)
     for snapshot in channels:
         if snapshot.selected_edition is not None or snapshot.application_id in grouped:
             grouped[snapshot.application_id] = snapshot
-    installations = {item.application_id: item for item in store.list_installations()}
     channel_sets = store.list_channel_sets()
     request_paths = {path.name: path for path in (state / "applications/materialization_requests").glob("*.json")}
     phases["current_owner_collections"] = round((time.perf_counter() - phase_started) * 1000, 3)
@@ -101,6 +113,9 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
     observations = {}
     slot_observations = {}
     for application_id, snapshot in grouped.items():
+        if application_id in pending_installations:
+            # Keep the last journal fact until the exact owner write settles.
+            continue
         selection = snapshot.selected_edition if snapshot else None
         selections = snapshot.placements if snapshot else ()
         baseline = installations.get(application_id)
@@ -174,8 +189,8 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
     total_ms = (time.perf_counter() - started) * 1000
     if total_ms >= 250:
         _LOG.info("Application lifecycle observation applications=%d changed=%d prepared_definitions=%s total_ms=%.3f phases_ms=%s",
-                  len(grouped), changed, definitions is not None, total_ms, phases)
-    return {"applications": len(grouped), "changed": changed}
+                  len(observations), changed, definitions is not None, total_ms, phases)
+    return {"applications": len(observations), "changed": changed}
 
 
 def prepare_navigation_projection(owner, *, cancelled=lambda: False) -> dict:

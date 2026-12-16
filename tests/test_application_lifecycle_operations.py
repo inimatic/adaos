@@ -1083,6 +1083,7 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
         pytest.fail("prepared lifecycle observer walked per-Application authority files")
     definition_inventory = ApplicationStore.list_applications
     monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
+    monkeypatch.setattr(ApplicationStore, "list_installations", forbidden)
     monkeypatch.setattr(ApplicationStore, "get_installation", forbidden)
     monkeypatch.setattr(ApplicationStore, "get_channels", forbidden)
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", forbidden)
@@ -1125,6 +1126,47 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert [(row["application_id"], row["observation"]["materialization"]) for row in completed] == [
         (observed_request, "completed"),
     ]
+
+
+def test_lifecycle_observer_keeps_an_interrupted_installation_local_to_its_application(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.lifecycle_runtime import LifecycleObservation, observe_lifecycle_leases
+    from adaos.services.applications.materialization import request_path
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from test_application_registry_navigation import application, installation, release
+
+    store = ApplicationStore(tmp_path)
+    target = store.save_application(application("target"), expected_revision=0)
+    neighbor = store.save_application(application("neighbor"), expected_revision=0)
+    native_release = store.put_release(release(target))
+    installed = store.save_installation(installation(native_release), expected_revision=0)
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path, workspace_dir=lambda: tmp_path / "workspace"),
+                            application_registry_profile_required=True)
+    observation = LifecycleObservation()
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 2, "changed": 2}
+    journal = LifecycleEvents(tmp_path)
+    initial = journal.poll()
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(type(navigation), "finish_installation", lambda *_: False)
+        store.save_installation(replace(installed, status="removed", revision=2), expected_revision=1)
+    assert store.get_installation(target.application_id).status == "removed"
+    atomic_write_json(request_path(tmp_path, neighbor.application_id), {"status": "completed", "request_digest": "neighbor"})
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 1, "changed": 1}
+    events = journal.poll(cursor=initial["observation_cursor"])
+    assert [event["application_id"] for event in events["events"]] == [neighbor.application_id]
+
+    assert navigation.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 2, "changed": 1}
+    settled = journal.poll(cursor=events["observation_cursor"])["events"]
+    assert [(event["application_id"], event["observation"]["admission"]) for event in settled] == [
+        (target.application_id, "not_selected"),
+    ]
+    assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 0
 
 
 def test_periodic_lifecycle_observer_applies_the_committed_catalog_changes(tmp_path, monkeypatch):

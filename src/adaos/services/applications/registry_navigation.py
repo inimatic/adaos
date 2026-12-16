@@ -68,7 +68,7 @@ from .registry_owner_operations import (
 from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
-    from .registry_catalog import LifecycleDefinitionView
+    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionView
     from .store import ReleaseAccessDeclarations
 
 
@@ -1726,6 +1726,19 @@ class ApplicationNavigationProjection:
                     facts = tuple(sorted((*retained, *updated), key=lambda fact: fact.application_id))
                     return LifecycleDefinitionView(epoch, sequence, facts)
             return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
+
+    @observe_read("application_registry.lifecycle_installations")
+    def lifecycle_installation_cut(self) -> tuple[tuple[DesktopInstallationFact, ...], frozenset[str]] | None:
+        """Read compact installation state and its in-flight owner addresses together."""
+        from .registry_catalog import installation_facts
+
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            pending = frozenset(row[0] for row in con.execute(
+                "SELECT application_id FROM application_navigation_intent WHERE fact='installation'",
+            ))
+            return installation_facts(con), pending
 
     @observe_read("application_registry.workspace_promotion_candidates")
     def workspace_promotion_candidates(self, publisher_ref: str) -> tuple[str, ...] | None:

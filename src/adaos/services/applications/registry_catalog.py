@@ -741,19 +741,24 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
     return result
 
 
+def installation_facts(con: sqlite3.Connection, *, application_id: str | None = None) -> tuple[DesktopInstallationFact, ...]:
+    scope = " WHERE application_id=?" if application_id is not None else ""
+    params = (application_id,) if application_id is not None else ()
+    return tuple(DesktopInstallationFact(*row) for row in con.execute(
+        f"SELECT application_id,release_digest,revision,status FROM application_installation_index{scope} ORDER BY application_id",
+        params,
+    ))
+
+
 def desktop_launcher_basis(
     con: sqlite3.Connection, *, space: str, webspace_id: str, cut: str,
     application_id: str | None = None,
 ) -> DesktopLauncherBasis:
     """Discover installed/selected launcher identities without catalog payloads."""
     params = (application_id,) if application_id is not None else ()
-    installation_scope = " WHERE application_id=?" if params else ""
     edition_scope = " WHERE s.application_id=?" if params else ""
     pending_scope = " AND application_id=?" if params else ""
-    installations = tuple(DesktopInstallationFact(
-        row["application_id"], row["release_digest"], row["revision"], row["status"],
-    ) for row in con.execute(
-        f"SELECT * FROM application_installation_index{installation_scope} ORDER BY application_id", params))
+    installations = installation_facts(con, application_id=application_id)
     # Trial admission is Application-wide. Only an actual addressed placement
     # is decoded as RuntimeSelection; no representative room is needed.
     editions = tuple(selected_edition_from_row(row) for row in con.execute(f"""
