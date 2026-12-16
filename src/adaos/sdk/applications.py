@@ -459,7 +459,7 @@ def _report_identity(
     return identity
 
 
-def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
+def _release_read_model(value: Mapping[str, Any], *, include_home: bool = False) -> dict[str, Any]:
     raw = dict(value)
     project = raw.get("project_release")
     project = dict(project) if isinstance(project, Mapping) else {}
@@ -553,6 +553,12 @@ def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
             "private_source": "redacted",
         }
     )
+    home = {}
+    if include_home:
+        presentation = raw.get("home_presentation")
+        if not isinstance(presentation, Mapping):
+            presentation = release_home_presentation(project)
+        home["home_presentation"] = deepcopy(presentation)
     return (
         {
             key: deepcopy(raw[key])
@@ -577,8 +583,6 @@ def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
         }
         | {
             "project_release": safe_project,
-            "home_presentation": deepcopy(raw.get("home_presentation")) if "home_presentation" in raw
-            else release_home_presentation(project),
             "release_notes": raw.get("release_notes") or None,
             "notes_status": "available" if raw.get("release_notes") else "missing",
             "acceptance_evidence_count": len(raw.get("acceptance_evidence") or ()),
@@ -591,6 +595,7 @@ def _release_read_model(value: Mapping[str, Any]) -> dict[str, Any]:
             if raw.get("setup_contract") is not None
             else {}
         )
+        | home
     )
 
 
@@ -651,11 +656,13 @@ def _application_read_model(value: Mapping[str, Any], *, publishers=None) -> dic
         "prerelease_release",
     ):
         if isinstance(model.get(field), Mapping):
-            model[field] = _release_read_model(model[field])
+            model[field] = _release_read_model(model[field], include_home=field in {
+                "installed_release", "local_beta_release", "active_release",
+            })
     local_beta_releases = model.get("local_beta_releases")
     if isinstance(local_beta_releases, list):
         model["local_beta_releases"] = [
-            _release_read_model(item)
+            _release_read_model(item, include_home=True)
             for item in local_beta_releases
             if isinstance(item, Mapping)
         ]
