@@ -1727,6 +1727,31 @@ class ApplicationNavigationProjection:
                     return LifecycleDefinitionView(epoch, sequence, facts)
             return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
 
+    @observe_read("application_registry.workspace_promotion_candidates")
+    def workspace_promotion_candidates(self, publisher_ref: str) -> tuple[str, ...] | None:
+        """Find installed Workspace editions whose completed promotions may need settlement."""
+        try:
+            with self._read() as con:
+                if self._current_state(con) is None:
+                    return None
+                return tuple(row[0] for row in con.execute("""
+                    SELECT a.application_id FROM application_index a
+                    JOIN application_installation_index i ON i.application_id=a.application_id
+                    JOIN application_selected_release_index s
+                      ON s.application_id=i.application_id AND s.release_digest=i.release_digest
+                    JOIN application_selected_edition_index e ON e.application_id=s.application_id
+                    WHERE a.source_kind=? AND a.publisher_ref=? AND a.validation_status='valid'
+                      AND i.status='active' AND a.stable_release_digest IS NOT i.release_digest
+                      AND (a.prerelease_release_digest IS NULL OR a.prerelease_release_digest=i.release_digest)
+                      AND json_extract(e.payload_json,'$.source')='stable_installation'
+                      AND json_extract(e.payload_json,'$.runtime_root_ref')='workspace'
+                      AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
+                                      WHERE n.application_id=a.application_id AND n.fact IN (?,?,?,?))
+                    ORDER BY a.application_id
+                    """, (APPLICATION_STORE_SOURCE_KIND, publisher_ref, *_CATALOG_FACTS)))
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("workspace_promotion_projection_read_failed") from exc
+
     def shared_render_cut(self) -> str | None:
         """Current shared-desktop content/policy fence, not a navigation grant.
 
