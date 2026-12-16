@@ -6,7 +6,7 @@ import json
 import logging
 from pathlib import Path
 import stat as stat_module
-from typing import Any, Callable, Dict, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, Tuple
 
 import yaml
 
@@ -146,13 +146,12 @@ def _repo_workspace_scenario_root(scenario_id: str) -> Path | None:
         return None
 
 
-def _candidate_roots(scenario_id: str, space: str) -> tuple[Path, ...]:
+def _candidate_roots(scenario_id: str, space: str) -> Iterator[Path]:
     primary = _scenario_root_for_space(scenario_id, space)
+    yield primary
     fallback = _repo_workspace_scenario_root(scenario_id)
-    roots = [primary]
     if fallback is not None and fallback != primary:
-        roots.append(fallback)
-    return tuple(roots)
+        yield fallback
 
 
 def scenario_root(scenario_id: str) -> Path:
@@ -189,8 +188,9 @@ def read_manifest(
     missing candidates that could subsequently take precedence.
     """
     key = (str(scenario_id), str(space))
-    candidates = tuple(root / "scenario.yaml" for root in _candidate_roots(scenario_id, space))
+    candidates: Iterable[Path] = (root / "scenario.yaml" for root in _candidate_roots(scenario_id, space))
     if observe_candidate is not None:
+        candidates = tuple(candidates)
         for path in candidates:
             observe_candidate(path)
     for path in candidates:

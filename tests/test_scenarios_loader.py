@@ -80,6 +80,37 @@ def test_manifest_observes_missing_primary_and_fallback_before_read(monkeypatch,
     assert events == [('observe', primary / 'scenario.yaml'), ('observe', manifest), ('read', manifest)]
 
 
+def test_scenario_reads_resolve_repository_fallback_only_when_needed(monkeypatch, tmp_path):
+    primary = tmp_path / "workspace" / "scenarios" / "fixture"
+    repo = tmp_path / "repo"
+    fallback = repo / ".adaos" / "workspace" / "scenarios" / "fixture"
+    primary.mkdir(parents=True)
+    fallback.mkdir(parents=True)
+    (primary / "scenario.yaml").write_text("id: fixture\nname: Installed\n", encoding="utf-8")
+    (fallback / "scenario.yaml").write_text("id: fixture\nname: Repository\n", encoding="utf-8")
+    fallback_reads = []
+
+    def repo_root():
+        fallback_reads.append(repo)
+        return repo
+
+    paths = SimpleNamespace(scenarios_dir=lambda: primary.parent, repo_root=repo_root)
+    monkeypatch.setattr(scenarios_loader, "get_ctx", lambda: SimpleNamespace(paths=paths))
+    assert scenarios_loader.scenario_exists("fixture")
+    assert scenarios_loader.read_content("fixture")["name"] == "Installed"
+    assert scenarios_loader.read_manifest("fixture")["name"] == "Installed"
+    installed = scenarios_loader.scenario_source_fingerprint("fixture")
+    assert installed and not fallback_reads
+
+    candidates = []
+    assert scenarios_loader.read_manifest("fixture", observe_candidate=candidates.append)["name"] == "Installed"
+    assert candidates == [primary / "scenario.yaml", fallback / "scenario.yaml"]
+    (primary / "scenario.yaml").unlink()
+    repository = scenarios_loader.scenario_source_fingerprint("fixture")
+    assert repository and repository != installed
+    assert scenarios_loader.read_content("fixture")["name"] == "Repository"
+
+
 def test_resolve_ui_manifest_materializes_application_and_data_defaults(
     tmp_path,
 ) -> None:
