@@ -6,11 +6,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
+from pathlib import Path
 import re
 from typing import Iterator
 
 
 MAX_TOOL_ATTACHMENT_BYTES = 64 * 1024 * 1024
+MAX_STREAMED_TOOL_ATTACHMENT_BYTES = 3_000_000_000
 _FIELD_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
@@ -35,28 +37,45 @@ def attachment_field_id(value: str) -> str:
 
 
 @dataclass(slots=True)
+class StagedToolUpload:
+    """File and digest produced by Core's bounded HTTP reader."""
+
+    path: Path
+    size_bytes: int
+    digest: str
+
+
+@dataclass(slots=True)
 class VerifiedToolUpload:
     filename: str
     field_id: str
     media_type: str
-    content: bytes
+    content: bytes | StagedToolUpload
     consumed: bool = False
 
     def __post_init__(self) -> None:
         self.filename = attachment_filename(self.filename)
         self.field_id = attachment_field_id(self.field_id)
         self.media_type = str(self.media_type or "application/octet-stream").strip().lower()
-        self.content = bytes(self.content)
-        if not self.content or len(self.content) > MAX_TOOL_ATTACHMENT_BYTES:
+        if isinstance(self.content, StagedToolUpload):
+            if (not 0 < self.content.size_bytes <= MAX_STREAMED_TOOL_ATTACHMENT_BYTES
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", self.content.digest)
+                    or self.content.path.stat().st_size != self.content.size_bytes):
+                raise ValueError("invalid staged attachment")
+        elif not 0 < len(self.content) <= MAX_TOOL_ATTACHMENT_BYTES:
             raise ValueError("attachment must contain between 1 byte and 64 MiB")
+        else:
+            self.content = bytes(self.content)
 
     @property
     def digest(self) -> str:
+        if isinstance(self.content, StagedToolUpload):
+            return self.content.digest
         return "sha256:" + hashlib.sha256(self.content).hexdigest()
 
     @property
     def size_bytes(self) -> int:
-        return len(self.content)
+        return self.content.size_bytes if isinstance(self.content, StagedToolUpload) else len(self.content)
 
     def metadata(self) -> dict[str, object]:
         return {
@@ -95,6 +114,8 @@ def consume_verified_tool_upload() -> VerifiedToolUpload:
 
 __all__ = [
     "MAX_TOOL_ATTACHMENT_BYTES",
+    "MAX_STREAMED_TOOL_ATTACHMENT_BYTES",
+    "StagedToolUpload",
     "VerifiedToolUpload",
     "attachment_field_id",
     "attachment_filename",

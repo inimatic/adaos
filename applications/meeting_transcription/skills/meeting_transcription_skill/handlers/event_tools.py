@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from base64 import b64encode
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 from pathlib import Path
 import re
 
@@ -14,12 +13,12 @@ from .audio import FORMATS, preview_bytes
 from .engine import CpuEngine
 from .export import timestamp
 from .main import STATE_LABELS, _start, _store, _task
-from .meetings import Alignment, Meetings, ROLES, parse_clock, track_alignment
+from .meetings import Alignment, MeetingNotFound, Meetings, ROLES, parse_clock, track_alignment
 from .models import PROFILE, PROFILES
 from .review_scope import resolve_discussion
 
 
-UPLOAD_LIMIT = 64 * 1024 * 1024
+UPLOAD_LIMIT = 3_000_000_000
 MOSCOW = timezone(timedelta(hours=3))
 TRACK_PREVIEW_MS = 15_000
 
@@ -38,7 +37,10 @@ def events(event_id: str = "", section_id: str = "", track_id: str = "") -> dict
               "alignment": None}
     if not event_id:
         return result
-    data = meetings.layout(event_id)
+    try:
+        data = meetings.layout(event_id)
+    except MeetingNotFound:
+        return result
     event = data["event"]
     sync_note = (data["alignment"] or {}).get("note", "")
     result.update(event=event, events=[{**event, "sync_status": sync_note}],
@@ -79,6 +81,19 @@ def create_event(title: str) -> dict:
     return {"ok": True, "event": Meetings(_store()).create(title)}
 
 
+@tool(summary="Переименовать мероприятие.", side_effects="local_write")
+def rename_event(event_id: str, revision: int, title: str) -> dict:
+    access.require("workspace.write")
+    return {"ok": True, "event": Meetings(_store()).rename(event_id, revision, title)}
+
+
+@tool(summary="Удалить мероприятие, его секции и привязки записей.", side_effects="local_write")
+def delete_event(event_id: str, revision: int) -> dict:
+    access.require("workspace.write")
+    Meetings(_store()).delete(event_id, revision)
+    return {"ok": True, "event_id": event_id}
+
+
 @tool(summary="Привязать запись к мероприятию и назначить локацию микрофона.", side_effects="local_write")
 def bind_recording(event_id: str, revision: int, recording_id: str, location: str, role: str = "main") -> dict:
     access.require("workspace.write")
@@ -93,12 +108,12 @@ def upload_media(filename: str, field_id: str, media_type: str, size_bytes: int,
     if (field_id != "attachment" or not 1 <= size_bytes <= UPLOAD_LIMIT
             or Path(filename).suffix.lower() not in FORMATS
             or not (media_type.lower().startswith(("audio/", "video/")) or media_type == "application/octet-stream")):
-        raise ValueError("Выберите аудио или видео до 64 МБ")
+        raise ValueError("Выберите аудио или видео до 3 ГБ")
     receipt = blob.put_upload("recordings")
     if receipt["digest"] != digest or receipt["size_bytes"] != size_bytes:
         raise ValueError("Содержимое загрузки не соответствует файлу")
-    source = blob.read_bytes(receipt["digest"], "recordings", max_bytes=UPLOAD_LIMIT)
-    _store().import_media(receipt["filename"], BytesIO(source))
+    source = blob.store("recordings").materialize_path(receipt)
+    _store().register_uploaded(receipt["filename"], source, digest.removeprefix("sha256:"), size_bytes)
     return receipt
 
 

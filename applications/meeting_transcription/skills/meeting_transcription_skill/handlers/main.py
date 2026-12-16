@@ -16,6 +16,7 @@ from .audio import preview_bytes
 from .alignment_jobs import work_alignments
 from .engine import CpuEngine
 from .export import document, timestamp
+from .live_queue import observe_queue, stop_observing
 from .models import DIAR, PROFILE, PROFILES
 from .review_scope import resolve_discussion
 from .segments import CONTEXT_MS, REVIEW_LABELS
@@ -68,7 +69,7 @@ def _stop(root: Path, *, wait: float = 0) -> bool:
         _drained.add(root)
         entry = _workers.get(root)
         if entry is None:
-            return True
+            return stop_observing(root, wait)
         thread, stop = entry
         stop.set()
     thread.join(timeout=wait)
@@ -77,7 +78,7 @@ def _stop(root: Path, *, wait: float = 0) -> bool:
     with _worker_lock:
         if _workers.get(root) == entry:
             _workers.pop(root)
-    return True
+    return stop_observing(root, wait)
 
 
 @subscribe("sys.ready")
@@ -130,31 +131,51 @@ def _task(job: dict) -> dict:
     }
 
 
-@tool(summary="Показать локальные записи, задания и состояние выбранной стенограммы.", side_effects="none")
-def snapshot(job_id: str = "") -> dict:
-    access.require("workspace.read")
-    store = _store()
-    jobs = [
+def _job_rows(store: Store) -> list[dict]:
+    return [
         {
             "id": row["id"], "title": row["title"], "status": STATE_LABELS[row["state"]],
             "interval": f"{timestamp(row['start_ms'], fractions=False)} – {timestamp(row['end_ms'], fractions=False)}",
             "channel": {"mix": "Смесь", "left": "Левый", "right": "Правый"}[row["channel"]],
             "state": row["state"], "revision": row["revision"],
             "model": PROFILES.get(row["profile"], (row["profile"],))[0],
+            "task": _task(row),
         }
         for row in store.jobs()
     ]
+
+
+@tool(summary="Показать локальные записи, задания и состояние выбранной стенограммы.", side_effects="none")
+def snapshot(job_id: str = "") -> dict:
+    access.require("workspace.read")
+    store = _store()
+    job = store.job(job_id) if job_id else None
+    return {"ok": True, **_choices(store), "jobs": _job_rows(store), "task": _task(job) if job else None}
+
+
+def _choices(store: Store) -> dict:
     recordings = [
         {"value": row["id"], "label": f"{row['title']} · {timestamp(row['duration_ms'], fractions=False)}"}
         for row in store.recordings()
     ]
-    job = store.job(job_id) if job_id else None
     models = store.root / "models"
     profiles = []
     for profile, (title, weights) in PROFILES.items():
         available = (models / weights).is_file() and (models / DIAR).is_file()
         profiles.append({"value": profile, "label": title if available else f"{title} · нужны веса", "available": available})
-    return {"ok": True, "recordings": recordings, "jobs": jobs, "task": _task(job) if job else None, "profiles": profiles}
+    return {"recordings": recordings, "profiles": profiles}
+
+
+@tool(summary="Список локальных записей и профилей для выбора в форме.", side_effects="none")
+def processing_options() -> dict:
+    access.require("workspace.read")
+    store = _store()
+    with _worker_lock:
+        if store.root not in _drained:
+            observe_queue(store, _job_rows)
+    if access.caller() is not None:
+        _start(store)
+    return {"ok": True, **_choices(store)}
 
 
 @tool(summary="Поставить выбранную запись или фрагмент в локальную очередь.", side_effects="local_write")

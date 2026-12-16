@@ -73,10 +73,17 @@ def test_track_preview(tmp_path, monkeypatch):
     mic = sha256(content).hexdigest()
     metadata = dict(filename=video.name, field_id="attachment", media_type="video/mp4",
                     size_bytes=len(content), digest="sha256:" + mic)
-    put = Mock(return_value=metadata)
-    read = Mock(return_value=content)
+    owned = store.root / "files" / "recordings" / "objects" / mic[:2] / (mic + ".mp4")
+
+    def persist(_name):
+        owned.parent.mkdir(parents=True, exist_ok=True)
+        owned.write_bytes(content)
+        return metadata
+
+    put = Mock(side_effect=persist)
+    read = Mock(return_value=owned)
     monkeypatch.setattr(event_tools.blob, "put_upload", put)
-    monkeypatch.setattr(event_tools.blob, "read_bytes", read)
+    monkeypatch.setattr(event_tools.blob, "store", Mock(return_value=Mock(materialize_path=read)))
     with monkeypatch.context() as denial:
         denial.setattr(event_tools.access, "require", Mock(side_effect=PermissionError))
         with pytest.raises(PermissionError):
@@ -85,8 +92,8 @@ def test_track_preview(tmp_path, monkeypatch):
         event_tools.upload_media(**{**metadata, "media_type": "text/plain"})
     put.assert_not_called()
     event_tools.upload_media(**metadata)
+    read.assert_called_once_with(metadata)
     put.assert_called_once_with("recordings")
-    read.assert_called_once_with(metadata["digest"], "recordings", max_bytes=event_tools.UPLOAD_LIMIT)
     assert permissions == ["workspace.write", "workspace.write"]
     permissions.clear()
     assert event_tools.read_media(metadata["digest"]) == {"ok": True, "ref": metadata["digest"]}

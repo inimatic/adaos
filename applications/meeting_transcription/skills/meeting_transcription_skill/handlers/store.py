@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import time
 import uuid
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 from .audio import CHANNELS, FORMATS, probe
 from .meetings import EVENT_SCHEMA
@@ -62,6 +62,7 @@ class Store:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.database = self.root / "transcription.sqlite3"
+        self.on_commit: Callable[[], None] | None = None
         with closing(sqlite3.connect(self.database, timeout=15, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA + EVENT_SCHEMA)
@@ -74,12 +75,15 @@ class Store:
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
+            changed = db.total_changes > 0
             db.commit()
         except BaseException:
             db.rollback()
             raise
         finally:
             db.close()
+        if changed and self.on_commit is not None:
+            self.on_commit()
 
     def import_recording(self, source: Path) -> dict:
         if not source.is_file():
@@ -116,14 +120,26 @@ class Store:
                         retained = hashlib.file_digest(stream, "sha256").hexdigest() == recording_id
                 if not retained:
                     partial.replace(target)
-                db.execute(
-                    "INSERT OR IGNORE INTO recordings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (recording_id, source.stem, filename, info.duration_ms, info.channels,
-                     info.sample_rate, content_size, time.time()),
-                )
-                return dict(db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone())
+                return self._register_media(db, recording_id, source.stem, filename, info, content_size)
         finally:
             partial.unlink(missing_ok=True)
+
+    def register_uploaded(self, filename: str, path: Path, recording_id: str, size_bytes: int) -> dict:
+        source = Path(filename)
+        stored_name = recording_id + source.suffix.lower()
+        if path != self._content_path(stored_name) or path.stat().st_size != size_bytes:
+            raise ValueError("Локальная копия загрузки не соответствует записи")
+        info = probe(path)
+        with self.connect(write=True) as db:
+            return self._register_media(db, recording_id, source.stem, stored_name, info, size_bytes)
+
+    @staticmethod
+    def _register_media(db, recording_id, title, filename, info, size_bytes) -> dict:
+        db.execute(
+            "INSERT OR IGNORE INTO recordings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (recording_id, title, filename, info.duration_ms, info.channels, info.sample_rate, size_bytes, time.time()),
+        )
+        return dict(db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone())
 
     def recording(self, recording_id: str) -> dict:
         with self.connect() as db:

@@ -482,6 +482,49 @@ def test_binary_attachment_body_rejects_oversized_header_and_chunked_stream(monk
         assert error.value.status_code == 413
 
 
+def test_large_attachment_is_staged_only_for_an_admitted_development_tool(tmp_path, monkeypatch) -> None:
+    from hashlib import sha256
+    from adaos.services.storage import upload_context
+
+    content = b"local recording"
+    request = _BinaryRequest(content)
+    request.headers["content-length"] = str(len(content))
+    request.state.adaos_owner_node_credential = True
+    stage = tmp_path / "attachment_ingress"
+
+    async def manager(_ctx):
+        return object()
+
+    monkeypatch.setattr(upload_context, "MAX_TOOL_ATTACHMENT_BYTES", 8)
+    monkeypatch.setattr(tool_bridge_module, "_skill_manager_for_context", manager)
+    monkeypatch.setattr(tool_bridge_module, "_development_attachment_stage", lambda *_args: stage)
+    monkeypatch.setattr(tool_bridge_module, "_webspace_uses_dev_runtime", lambda payload: payload["webspace_id"] == "desktop-dev")
+    monkeypatch.setattr(tool_bridge_module.shutil, "disk_usage", lambda _stage: SimpleNamespace(free=10 * 1024**3))
+
+    async def receive(webspace):
+        async with tool_bridge_module._admit_tool_attachment(
+            request, _fake_ctx(), "meeting_skill", "upload_media", webspace, "recording.mp4", "attachment",
+        ) as admitted:
+            assert isinstance(admitted.content, upload_context.StagedToolUpload)
+            assert admitted.content.path.read_bytes() == content
+            assert admitted.digest == f"sha256:{sha256(content).hexdigest()}"
+            return admitted.content.path
+
+    with pytest.raises(HTTPException) as unavailable:
+        asyncio.run(receive("desktop"))
+    assert unavailable.value.status_code == 413
+    path = asyncio.run(receive("desktop-dev"))
+    assert not path.exists()
+
+    request = _BinaryRequest(content)
+    request.headers["content-length"] = str(len(content) + 1)
+    request.state.adaos_owner_node_credential = True
+    with pytest.raises(HTTPException) as incomplete:
+        asyncio.run(receive("desktop-dev"))
+    assert incomplete.value.status_code == 400
+    assert list(stage.iterdir()) == []
+
+
 def test_binary_attachment_upload_rejects_a_forged_tool_receipt(monkeypatch) -> None:
     async def execute(*_args, **_kwargs):
         return {"ok": True, "result": {"owner_ref": "skill:other", "size_bytes": 1}}

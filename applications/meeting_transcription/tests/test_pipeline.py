@@ -32,6 +32,21 @@ def make_wav(path, duration=48):
             stream.writeframes(samples.tobytes())
 
 
+def test_processing_workbench_observes_queue_without_polling():
+    scenario = Path(__file__).parents[1] / "scenarios" / "meeting_transcription" / "webui.json"
+    page = json.loads(scenario.read_text(encoding="utf-8"))["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = {widget["id"]: widget for widget in page["widgets"]}
+    assert not page.get("autoActions")
+    queue_source = widgets["meeting-jobs"]["dataSource"]
+    assert queue_source == widgets["meeting-progress"]["dataSource"]
+    assert queue_source["kind"] == "y" and queue_source["scope"] == "node"
+    form = widgets["meeting-new"]["inputs"]["fields"]
+    for field in ("recording_id", "profile"):
+        source = next(item["optionsDataSource"] for item in form if item["id"] == field)
+        assert source["name"] == "meeting_transcription_skill.processing_options"
+        assert source["startPolicy"] == "materialization_ready"
+
+
 def test_audio_uses_original_time_and_keeps_stereo_for_review(tmp_path):
     from handlers.audio import preview_bytes, read_pcm
 

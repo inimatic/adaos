@@ -14,7 +14,7 @@ from .store import Store
 def _process(store: Store, meetings: Meetings, job: dict, stop: threading.Event) -> None:
     event_id = job["event_id"]
     layout = meetings.layout(event_id)
-    if job["event_revision"] != layout["event"]["revision"]:
+    if layout["alignment"]["event_revision"] != layout["event"]["revision"]:
         raise ValueError("Шкала изменилась. Запустите совмещение снова.")
     reference = next(track for track in layout["tracks"] if track["role"] == "reference")
     ref_path = store.recording_path(store.recording(reference["recording_id"]))
@@ -37,7 +37,8 @@ def _process(store: Store, meetings: Meetings, job: dict, stop: threading.Event)
             mappings[key] = (
                 match.alignment, f"По звуку · {match.anchors} совпадений до {timestamp(match.verified_ms, fractions=False)}",
             )
-        meetings.alignment_progress(event_id, count, f"Проверено записей · {count} из {len(tracks)}")
+        if not meetings.alignment_progress(event_id, count, f"Проверено записей · {count} из {len(tracks)}"):
+            return
     if stop.is_set():
         raise InterruptedError
     note = f"Совмещено · {len(mappings)} из {len(tracks)}"

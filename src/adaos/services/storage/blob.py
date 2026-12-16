@@ -14,6 +14,7 @@ from adaos.domain.blob_storage import BlobStorageBinding, BlobStorageRequirement
 from adaos.domain.ownership import validate_owner_ref
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes
 from adaos.services.skill.data_paths import resolve_skill_data_root
+from adaos.services.storage.upload_context import StagedToolUpload
 
 
 def _binding_id(
@@ -102,22 +103,43 @@ class LocalBlobStorageProvider:
         data: bytes,
         media_type: str,
     ) -> dict[str, Any]:
+        return self._put_object(
+            binding, owner_ref, name, "sha256:" + hashlib.sha256(data).hexdigest(), len(data), media_type,
+            lambda target: atomic_write_bytes(target, data),
+        )
+
+    def put_staged_upload(
+        self, binding: BlobStorageBinding, *, owner_ref: str, name: str, upload: StagedToolUpload, media_type: str,
+    ) -> dict[str, Any]:
+        with self._lock:
+            data_root = self._targets[binding.binding_id].parents[1]
+        staging_root = data_root / "attachment_ingress"
+        if upload.path.parent != staging_root or upload.path.resolve() != upload.path:
+            raise ValueError("staged upload belongs to another skill data root")
+
+        def finish(target: Path) -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # The ingress stages on the volume of the admitted skill data.
+            upload.path.replace(target)
+
+        return self._put_object(binding, owner_ref, name, upload.digest, upload.size_bytes, media_type, finish)
+
+    def _put_object(self, binding, owner_ref, name, digest, size_bytes, media_type, finish):
         if binding.owner_ref != validate_owner_ref(owner_ref):
             raise ValueError("blob binding belongs to another owner")
         suffix = Path(str(name or "")).suffix.lower()
         if not suffix or len(suffix) > 16 or not suffix[1:].isalnum():
             suffix = ".bin"
-        digest = "sha256:" + hashlib.sha256(data).hexdigest()
         key = f"objects/{digest.removeprefix('sha256:')[:2]}/{digest.removeprefix('sha256:')}{suffix}"
         with self._lock:
             root = self._targets[binding.binding_id]
         target = (root / key).resolve()
         target.relative_to(root)
         if target.is_file():
-            if target.read_bytes() != data:
+            if target.stat().st_size != size_bytes or _file_digest(target) != digest:
                 raise ValueError("content-addressed blob path contains different bytes")
         else:
-            atomic_write_bytes(target, data)
+            finish(target)
         return {
             "schema": "adaos.storage.blob.object.v1",
             "binding_id": binding.binding_id,
@@ -126,7 +148,7 @@ class LocalBlobStorageProvider:
             "ref": f"adaos-blob:{binding.binding_id}:{digest}",
             "key": key,
             "digest": digest,
-            "size_bytes": len(data),
+            "size_bytes": size_bytes,
             "media_type": str(media_type or "application/octet-stream"),
         }
 
@@ -147,7 +169,7 @@ class LocalBlobStorageProvider:
         target.relative_to(root)
         if not target.is_file():
             raise FileNotFoundError("blob object is unavailable")
-        digest = "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+        digest = _file_digest(target)
         if digest != str(blob.get("digest") or ""):
             raise ValueError("blob object digest verification failed")
         return target
@@ -174,9 +196,14 @@ class LocalBlobStorageProvider:
             raise FileNotFoundError("blob object is unavailable")
         target = matches[0].resolve()
         target.relative_to(root)
-        if hashlib.sha256(target.read_bytes()).hexdigest() != hex_digest:
+        if _file_digest(target) != normalized:
             raise ValueError("blob object digest verification failed")
         return target
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 class ProvisionedBlobStorageProvider:
@@ -275,6 +302,12 @@ class BlobStorageBroker:
             raise NotImplementedError(f"blob provider {binding.provider_id!r} has no byte-write adapter")
         return operation(binding, owner_ref=owner_ref, name=name, data=data, media_type=media_type)
 
+    def put_staged_upload(self, binding, *, owner_ref, name, upload: StagedToolUpload, media_type):
+        provider = self._by_id.get(binding.provider_id)
+        if not isinstance(provider, LocalBlobStorageProvider):
+            raise ValueError("streamed attachments require a filesystem blob binding")
+        return provider.put_staged_upload(binding, owner_ref=owner_ref, name=name, upload=upload, media_type=media_type)
+
     def materialize_path(
         self,
         binding: BlobStorageBinding,
@@ -311,6 +344,9 @@ class BlobStore:
 
     def put_bytes(self, name: str, data: bytes, *, media_type: str = "application/octet-stream") -> dict[str, Any]:
         return self._service.put_bytes(self.binding, name=name, data=data, media_type=media_type)
+
+    def _put_staged_upload(self, name: str, upload: StagedToolUpload, *, media_type: str) -> dict[str, Any]:
+        return self._service.put_staged_upload(self.binding, name=name, upload=upload, media_type=media_type)
 
     def put_json(self, name: str, value: Mapping[str, Any]) -> dict[str, Any]:
         payload = json.dumps(dict(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -366,6 +402,13 @@ class BlobStorageService:
             name=name,
             data=bytes(data),
             media_type=media_type,
+        )
+        result["logical_name"] = binding.locator.rsplit("/", 1)[-1]
+        return result
+
+    def put_staged_upload(self, binding, *, name, upload: StagedToolUpload, media_type):
+        result = self._broker.put_staged_upload(
+            binding, owner_ref=self._owner(binding), name=name, upload=upload, media_type=media_type,
         )
         result["logical_name"] = binding.locator.rsplit("/", 1)[-1]
         return result

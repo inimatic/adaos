@@ -1,6 +1,7 @@
 # src\adaos\api\tool_bridge.py
 import asyncio
 import copy
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -11,6 +12,7 @@ import os
 import threading
 import time
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 from typing import Any, Dict, Literal, Mapping
 from urllib.parse import quote, urlparse
@@ -58,6 +60,7 @@ from adaos.services.skill.tool_contract import (
     declared_tool_permissions as _declared_tool_permissions,
     declared_tool_side_effects as _declared_tool_side_effects,
     side_effects_are_read_only as _declared_side_effects_are_read_only,
+    tool_spec_from_manifest,
 )
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.services.registry.subnet_directory import get_directory
@@ -67,6 +70,7 @@ from adaos.services.yjs.webspace import default_webspace_id
 
 router = APIRouter()
 _log = logging.getLogger("adaos.api.tool_bridge")
+_large_attachment_ingress = threading.Lock()
 _HUB_LOCAL_TOOL_PREFIXES: tuple[str, ...] = (
     "browsers_skill:",
     "infra_access_skill:",
@@ -3177,6 +3181,96 @@ async def _read_tool_attachment_body(request: Request) -> bytes:
     return bytes(content)
 
 
+def _development_attachment_stage(ctx, manager, skill: str, tool: str, size: int) -> Path | None:
+    from adaos.services.skill.data_paths import resolve_skill_data_root
+
+    try:
+        status = manager.dev_runtime_status(skill)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    manifest_path = Path(str(status.get("resolved_manifest") or ""))
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    spec = tool_spec_from_manifest(manifest, tool)
+    size_field = (spec.get("schema") or {}).get("input", {}).get("properties", {}).get("size_bytes", {})
+    maximum = size_field.get("maximum")
+    if type(maximum) is not int or size > maximum or "storage.blob" not in (spec.get("permissions") or []):
+        return None
+    source = Path(str(manifest.get("source") or "")).resolve()
+    if not source.is_dir():
+        return None
+    data = resolve_skill_data_root(getattr(manager, "ctx", ctx), SimpleNamespace(name=skill, path=source)).resolve()
+    stage = data / "attachment_ingress"
+    return stage if stage.resolve() == stage else None
+
+
+@asynccontextmanager
+async def _admit_tool_attachment(request, ctx, skill, tool, webspace, filename, field_id):
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.storage.upload_context import (
+        MAX_STREAMED_TOOL_ATTACHMENT_BYTES, MAX_TOOL_ATTACHMENT_BYTES, StagedToolUpload,
+        VerifiedToolUpload, attachment_field_id, attachment_filename,
+    )
+
+    try:
+        filename = attachment_filename(filename)
+        field_id = attachment_field_id(field_id)
+        length = int(request.headers.get("content-length") or "0")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    media_type = str(request.headers.get("content-type") or "application/octet-stream")
+    if length <= MAX_TOOL_ATTACHMENT_BYTES:
+        try:
+            upload = VerifiedToolUpload(filename, field_id, media_type, await _read_tool_attachment_body(request))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        yield upload
+        return
+    if length > MAX_STREAMED_TOOL_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=413, detail="attachment exceeds 3 GB")
+
+    state = request.state
+    if not getattr(state, "adaos_owner_node_credential", False):
+        principal = getattr(state, "adaos_desktop_principal", None)
+        if principal is None:
+            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+        policy = DesktopAccessService()
+        subject, _ = await asyncio.to_thread(policy.invocation_subject, principal)
+        if subject != policy.access.owner:
+            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+    if not webspace or not await asyncio.to_thread(_webspace_uses_dev_runtime, {"webspace_id": webspace}):
+        raise HTTPException(status_code=413, detail="attachment exceeds 64 MiB")
+    manager = await _skill_manager_for_context(ctx)
+    stage = await asyncio.to_thread(_development_attachment_stage, ctx, manager, skill, tool, length)
+    if stage is None:
+        raise HTTPException(status_code=413, detail="attachment exceeds the development tool's declared limit")
+    if not _large_attachment_ingress.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="another large attachment is being received", headers={"Retry-After": "3"})
+    partial = stage / f"{uuid4().hex}.part"
+    try:
+        stage.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(stage).free < length + 8 * 1024**3:
+            raise HTTPException(status_code=507, detail="insufficient node storage for attachment")
+        digest = hashlib.sha256()
+        received = 0
+        async with await anyio.open_file(partial, "xb") as stream:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > length:
+                    raise HTTPException(status_code=413, detail="attachment exceeds content length")
+                digest.update(chunk)
+                await stream.write(chunk)
+        if received != length:
+            raise HTTPException(status_code=400, detail="attachment does not match content length")
+        yield VerifiedToolUpload(filename, field_id, media_type, StagedToolUpload(partial, received, f"sha256:{digest.hexdigest()}"))
+    finally:
+        try:
+            partial.unlink(missing_ok=True)
+        finally:
+            _large_attachment_ingress.release()
+
+
 def _attachment_invocation_webspace(request: Request, query_webspace: str) -> str:
     if request.headers.get(CONTEXT_HEADER) is None:
         return query_webspace
@@ -3208,7 +3302,7 @@ async def upload_tool_attachment(
     from adaos.services.policy.application import clear_application
     from adaos.services.policy.caller import verified_caller
     from adaos.services.policy.invocation import verified_invocation
-    from adaos.services.storage.upload_context import VerifiedToolUpload, verified_tool_upload
+    from adaos.services.storage.upload_context import verified_tool_upload
 
     webspace_id = _attachment_invocation_webspace(request, webspace_id)
     skill = str(skill_name or "").strip()
@@ -3216,38 +3310,28 @@ async def upload_tool_attachment(
     read = str(read_tool or "").strip()
     if not skill or not upload or not read or any(":" in item for item in (skill, upload, read)):
         raise HTTPException(status_code=400, detail="invalid attachment tool identity")
-    try:
-        admitted = VerifiedToolUpload(
-            filename=filename,
-            field_id=field_id,
-            media_type=str(request.headers.get("content-type") or "application/octet-stream"),
-            content=await _read_tool_attachment_body(request),
+    async with _admit_tool_attachment(request, ctx, skill, upload, webspace_id, filename, field_id) as admitted:
+        arguments = {**admitted.metadata(), "webspace_id": webspace_id}
+        body = ToolCall(
+            tool=f"{skill}:{upload}",
+            arguments=arguments,
+            context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
+            intent="mutation",
+            dev=dev,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        state = getattr(request, "state", None)
+        actor = getattr(state, "adaos_verified_caller", None)
+        scope = getattr(state, "adaos_verified_caller_scope", None)
+        with verified_caller(actor, scope), verified_invocation(
+            request_id=body.request_id,
+            idempotency_key=_tool_call_idempotency_key(body, request) or None,
+            webspace_id=_resolve_tool_webspace_id(arguments, context=body.context),
+        ), verified_tool_upload(admitted):
+            try:
+                envelope = await _call_tool_with_identity(body, request, response, ctx)
+            finally:
+                clear_application()
 
-    arguments = {**admitted.metadata(), "webspace_id": webspace_id}
-    body = ToolCall(
-        tool=f"{skill}:{upload}",
-        arguments=arguments,
-        context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
-        intent="mutation",
-        dev=dev,
-    )
-    state = getattr(request, "state", None)
-    actor = getattr(state, "adaos_verified_caller", None)
-    scope = getattr(state, "adaos_verified_caller_scope", None)
-    with verified_caller(actor, scope), verified_invocation(
-        request_id=body.request_id,
-        idempotency_key=_tool_call_idempotency_key(body, request) or None,
-        webspace_id=_resolve_tool_webspace_id(
-            body.arguments or {}, context=body.context
-        ),
-    ), verified_tool_upload(admitted):
-        try:
-            envelope = await _call_tool_with_identity(body, request, response, ctx)
-        finally:
-            clear_application()
     receipt = _tool_attachment_result(envelope)
     if (
         receipt.get("digest") != admitted.digest

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "meeting
 
 from handlers.alignment import suggest
 from handlers.export import document
-from handlers.meetings import Alignment, Meetings, parse_clock
+from handlers.meetings import Alignment, MeetingNotFound, Meetings, parse_clock
 from handlers.models import PROFILE, WHISPER_PROFILE
 from handlers.review_scope import resolve_discussion
 from handlers.segments import Voice, Word, build_replies
@@ -72,6 +72,35 @@ def test_parallel_sections_share_clock_and_keep_source_jobs(tmp_path):
     output = document(data, "md")
     assert "Мероприятие · Сцена" in output and "00:00:01.400–00:00:05.000" in output
     assert "Начало разговора." not in output and "разговора." in output
+
+
+def test_rename_and_delete_event_keep_recording_and_transcript(tmp_path):
+    store = Store(tmp_path / "data")
+    meetings = Meetings(store)
+    first = _record(store, tmp_path, "Сцена", 3)
+    other = _record(store, tmp_path, "Стол", 5)
+    event = meetings.create("Исходное название")["id"]
+    meetings.bind(event, 1, first, "Сцена", "main")
+    meetings.bind(event, 2, other, "Стол", "main")
+    section = meetings.save_section(event, 3, "", "Обсуждение", "1", "5", "Сцена, Стол")
+    job = _finish(store, first)
+    meetings.queue_alignment(event, 4)
+    running = meetings.claim_alignment()
+
+    renamed = meetings.rename(event, 4, "  Стратегическая    сессия  ")
+    assert renamed["title"] == "Стратегическая сессия"
+    assert meetings.layout(event)["sections"][0]["id"] == section
+    with pytest.raises(Conflict):
+        meetings.delete(event, 4)
+    meetings.delete(event, renamed["revision"])
+
+    assert not meetings.alignment_progress(event, 1, "Проверено")
+    meetings.settle_alignment(running, "succeeded", "Готово", {other: (Alignment(-500), "Совмещено")})
+    assert not meetings.list() and meetings.claim_alignment() is None
+    with pytest.raises(MeetingNotFound):
+        meetings.layout(event)
+    assert store.recording(first)["id"] == first
+    assert store.transcript(job)["replies"]
 
 
 def test_text_versions_restore_names_and_draft_without_losing_either(tmp_path):

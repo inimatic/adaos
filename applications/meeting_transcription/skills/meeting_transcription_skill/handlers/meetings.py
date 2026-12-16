@@ -39,6 +39,10 @@ ROLES = {"reference": "Опорная", "main": "Основная", "backup": "�
 MAX_EVENT_MS = 31 * 86400 * 1000
 
 
+class MeetingNotFound(ValueError):
+    pass
+
+
 def parse_clock(text: str) -> int:
     value = text.strip().replace(",", ".").replace("−", "-")
     if not re.fullmatch(r"-?\d{1,8}(?::\d{1,2}){0,2}(?:\.\d{1,3})?", value):
@@ -94,7 +98,7 @@ class Meetings:
     def _event(db, event_id: str) -> dict:
         row = db.execute("SELECT * FROM meeting_events WHERE id=?", (event_id,)).fetchone()
         if row is None:
-            raise ValueError("Мероприятие не найдено")
+            raise MeetingNotFound("Мероприятие не найдено")
         return dict(row)
 
     @staticmethod
@@ -117,6 +121,25 @@ class Meetings:
             event_id = uuid.uuid4().hex
             db.execute("INSERT INTO meeting_events (id, title, created) VALUES (?, ?, ?)", (event_id, title, time.time()))
             return self._event(db, event_id)
+
+    def rename(self, event_id: str, revision: int, title: str) -> dict:
+        title = _label(title, "название мероприятия")
+        with self.store.connect(write=True) as db:
+            self._change(db, event_id, revision)
+            db.execute("UPDATE meeting_events SET title=? WHERE id=?", (title, event_id))
+            db.execute(
+                "UPDATE meeting_alignment_jobs SET event_revision=? WHERE event_id=? AND event_revision=?",
+                (revision + 1, event_id, revision),
+            )
+            return self._event(db, event_id)
+
+    def delete(self, event_id: str, revision: int) -> None:
+        with self.store.connect(write=True) as db:
+            self._change(db, event_id, revision)
+            db.execute("DELETE FROM meeting_alignment_jobs WHERE event_id=?", (event_id,))
+            db.execute("DELETE FROM meeting_sections WHERE event_id=?", (event_id,))
+            db.execute("DELETE FROM meeting_tracks WHERE event_id=?", (event_id,))
+            db.execute("DELETE FROM meeting_events WHERE id=?", (event_id,))
 
     def layout(self, event_id: str) -> dict:
         with self.store.connect() as db:
@@ -214,19 +237,25 @@ class Meetings:
             )
             return dict(job)
 
-    def alignment_progress(self, event_id: str, done: int, note: str) -> None:
+    def alignment_progress(self, event_id: str, done: int, note: str) -> bool:
         with self.store.connect(write=True) as db:
-            db.execute(
+            updated = db.execute(
                 """UPDATE meeting_alignment_jobs SET done=?, note=?, updated=?
                    WHERE event_id=? AND state='running'""", (done, note, time.time(), event_id),
             )
+            return updated.rowcount == 1
 
     def settle_alignment(self, job: dict, state: str, note: str,
                          mappings: dict[str, tuple[Alignment, str]] | None = None) -> None:
         event_id = job["event_id"]
         with self.store.connect(write=True) as db:
+            running = db.execute(
+                "SELECT event_revision FROM meeting_alignment_jobs WHERE event_id=? AND state='running'", (event_id,),
+            ).fetchone()
+            if running is None:
+                return
             if mappings:
-                self._apply_alignment(db, event_id, job["event_revision"], mappings)
+                self._apply_alignment(db, event_id, running["event_revision"], mappings)
             db.execute(
                 """UPDATE meeting_alignment_jobs SET state=?, note=?,
                    done=CASE WHEN ?='succeeded' THEN total ELSE done END, updated=?

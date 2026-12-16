@@ -24,7 +24,7 @@ data_lifecycle:
   schema: adaos.skill.data_lifecycle.v1
   execution: native_tools
   coordination_files: [worker.lock, alignment-worker.lock]
-  reconstructible_directories: [models, recording_stage]
+  reconstructible_directories: [models, recording_stage, attachment_ingress]
   databases:
     - path: transcription.sqlite3
       migrations:
@@ -99,6 +99,12 @@ data_lifecycle:
                     state TEXT NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, total INTEGER NOT NULL,
                     updated REAL NOT NULL
                 )
+data_projections:
+  - scope: subnet
+    slot: meeting_transcription.processing
+    targets:
+      - backend: yjs
+        path: data/meeting_transcription/processing
 data_routes:
   - surface: widget:meeting-timeline
     route: tool
@@ -115,7 +121,20 @@ data_routes:
       max_request_hz: 4
       preserve_last_value: false
       invalidation_tags: [meeting.timeline]
-  - surface: widget:meeting-jobs
+  - &meeting_queue_projection
+    surface: widget:meeting-jobs
+    route: yjs
+    owner: meeting_transcription_skill
+    projection_slot: meeting_transcription.processing
+    path: data/meeting_transcription/processing
+    first_paint: Очередь из сохранённого состояния мероприятия.
+    recovery: Синхронизация актуального состояния очереди после подключения.
+    update_source: Сохранение изменений очереди в SQLite.
+    guard_visibility: Последнее известное состояние и признак потери связи.
+    budget: {max_payload_bytes: 1048576, max_publish_hz: 4, coalesce_ms: 250}
+  - <<: *meeting_queue_projection
+    surface: widget:meeting-progress
+  - surface: meeting-processing-snapshot
     route: tool
     tool: snapshot
     first_paint: Название очереди и состояние подключения.
@@ -129,6 +148,23 @@ data_routes:
       max_request_hz: 4
       preserve_last_value: true
       invalidation_tags: [meeting.jobs]
+  - &meeting_profiles_route
+    surface: widget:meeting-editor-profile
+    route: tool
+    tool: processing_options
+    first_paint: Перечень профилей распознавания.
+    recovery: Повторное чтение доступных моделей.
+    guard_visibility: Подсказка о наличии весов и состояние загрузки списка.
+    budget: {max_payload_bytes: 1048576}
+    read_policy:
+      mode: cache_first
+      triggers: *meeting_read
+      cache_ttl_ms: 0
+      max_request_hz: 4
+      preserve_last_value: true
+      invalidation_tags: [meeting.models]
+  - <<: *meeting_profiles_route
+    surface: widget:meeting-compare-profile
   - surface: widget:meeting-editor-context
     route: tool/details
     tool: discussion
@@ -215,6 +251,13 @@ tools:
         job_id: {type: string, maxLength: 32}
       additionalProperties: false
     output_schema: {type: object, required: [ok, recordings, jobs, task]}
+  - name: processing_options
+    entry: handlers.main:processing_options
+    description: Записи и профили CPU, доступные в форме обработки.
+    side_effects: none
+    permissions: [workspace.read]
+    input_schema: {type: object, additionalProperties: false}
+    output_schema: {type: object, required: [ok, recordings, profiles]}
   - name: enqueue
     entry: handlers.main:enqueue
     description: Поставить запись или заданный интервал в очередь CPU.
@@ -401,6 +444,33 @@ tools:
       properties:
         title: &title {type: string, minLength: 1, maxLength: 120}
     output_schema: *result
+  - name: rename_event
+    entry: handlers.event_tools:rename_event
+    description: Переименовать мероприятие по текущей ревизии.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision, title]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+        title: *title
+    output_schema: *result
+  - name: delete_event
+    entry: handlers.event_tools:delete_event
+    description: Удалить мероприятие, его секции и привязки записей.
+    side_effects: local_write
+    permissions: [workspace.write]
+    input_schema:
+      type: object
+      required: [event_id, revision]
+      additionalProperties: false
+      properties:
+        event_id: *job
+        revision: *revision
+    output_schema: *result
   - name: bind_recording
     entry: handlers.event_tools:bind_recording
     description: Назначить роль и локацию локальной записи.
@@ -431,7 +501,7 @@ tools:
         filename: {type: string}
         field_id: {type: string}
         media_type: {type: string}
-        size_bytes: {type: integer, minimum: 1, maximum: 67108864}
+        size_bytes: {type: integer, minimum: 1, maximum: 3000000000}
         digest: {type: string, pattern: '^sha256:[0-9a-f]{64}$'}
         webspace_id: {type: string}
     output_schema:
