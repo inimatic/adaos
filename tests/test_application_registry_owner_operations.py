@@ -1,3 +1,4 @@
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -84,6 +85,39 @@ def test_exact_native_profiles_without_source_inventory_or_private_copies(prepar
     assert nav.diagnostics()["generation"] == before["generation"]
 
 
+def test_development_index_groups_prepared_history_after_schema_upgrade(prepared, monkeypatch):
+    from adaos.sdk import applications
+    from adaos.services.applications import development
+
+    coordinator, _, _, nav, _, _ = prepared
+    monkeypatch.setattr(development, "utc_now", lambda: "2040-01-01T00:00:00Z")
+    _publish(coordinator, "target", "blank-source", source="\u2003", queue=True)
+    coordinator.execute("delete", "retired", actor_ref="user:owner", subnet_ref="subnet:home",
+                        capability="applications.develop", expected_revision=1, idempotency_key="delete",
+                        intent={}, callback=lambda: {"ok": True})
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
+    monkeypatch.setattr(applications, "_state_dir", lambda: coordinator.state_dir)
+    monkeypatch.setattr(applications, "require_ctx", lambda _: SimpleNamespace(application_registry_profile_required=True))
+    expected = applications._local_development_index()
+    assert set(expected) == {"target"}
+    assert expected["target"] == {"exists": True, "status": "planned", "latest_action": "publish_to_registry",
+                                  "updated_at": "2040-01-01T00:00:00Z", "operation_count": 3,
+                                  "source_webspace_id": "dev"}
+    before = nav.diagnostics()["owner_operations"]
+    with nav._write() as con:
+        con.execute(f"DROP INDEX {owners.AUTHORING_UPDATED_INDEX}")
+    assert nav.authoring_development_states("subnet:home") is None
+    assert applications._local_development_index() == expected
+    with closing(nav.registry._connect()):
+        pass
+    assert nav.diagnostics()["owner_operations"] == before
+    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "summaries",
+                        lambda *_, **__: pytest.fail("development index read individual operation summaries"))
+    assert applications._local_development_index() == expected
+    assert applications._local_development_index("target") == expected
+    assert applications._local_development_index("unrelated") == {}
+
+
 def test_successful_write_updates_native_only_cut_and_queue(prepared):
     coordinator, distribution, _, nav, _, queued = prepared
     before = nav.diagnostics()
@@ -103,6 +137,7 @@ def test_successful_write_updates_native_only_cut_and_queue(prepared):
 
 def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypatch):
     coordinator, distribution, store, nav, operation, queued = prepared
+    from adaos.sdk import applications
     from adaos.services.applications import registry_navigation as navigation
     changed = dict(queued, status="failed", revision=queued["revision"] + 1, updated_at="2040-01-01T00:00:00Z")
     with monkeypatch.context() as patch:
@@ -115,6 +150,13 @@ def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypat
     assert coordinator.queued_publications() == []
     assert coordinator.list("target", statuses=("failed",)) == [changed]
     assert coordinator.recent_history("target", limit=1) == ([changed], 2)
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
+    monkeypatch.setattr(applications, "_state_dir", lambda: coordinator.state_dir)
+    monkeypatch.setattr(applications, "require_ctx", lambda _: SimpleNamespace(application_registry_profile_required=True))
+    assert nav.authoring_development_states("subnet:home", "target") is None
+    pending_development = applications._local_development_index("target")
+    assert pending_development["target"]["status"] == "failed"
+    assert pending_development["target"]["operation_count"] == 2
     assert {item["operation_id"] for item in distribution.summaries("target")} == {"candidate-1", "new-pending"}
     recent, count = distribution.recent_history("target", limit=1)
     assert [item["operation_id"] for item in recent] == ["new-pending"] and count == 2
@@ -136,6 +178,7 @@ def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypat
     # own, never the Application lock used by its progress event writer.
     assert paths[0] == coordinator.lock_path
     assert nav.diagnostics()["pending_intents"] == 0
+    assert nav.authoring_development_states("subnet:home", "target") == pending_development
 
 
 def test_absence_and_changed_membership_are_not_invented(prepared, monkeypatch):

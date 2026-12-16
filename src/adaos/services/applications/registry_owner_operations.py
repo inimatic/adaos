@@ -18,6 +18,7 @@ from .registry_operations import OperationRecordCandidates, PendingOperationRefe
 
 
 OWNER_OPERATION_FAMILIES = ("authoring", "distribution")
+AUTHORING_UPDATED_INDEX = "application_authoring_by_application_update"
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +156,9 @@ def ensure_owner_operations_schema(con: sqlite3.Connection) -> None:
         ON application_owner_operation_index(family,subnet_ref,action,status,application_id)""")
     con.execute("""CREATE INDEX IF NOT EXISTS application_owner_operation_by_action
         ON application_owner_operation_index(family,action,status,application_id)""")
+    con.execute(f"""CREATE INDEX IF NOT EXISTS {AUTHORING_UPDATED_INDEX} ON application_owner_operation_index(
+        subnet_ref,application_id,json_extract(payload_json,'$.updated_at') DESC,operation_id DESC
+    ) WHERE family='authoring'""")
 
 
 def reset_owner_operation_epoch(con: sqlite3.Connection) -> None:
@@ -183,6 +187,49 @@ def apply_owner_operation(con: sqlite3.Connection, family: str, summary: Mapping
         (family, summary["operation_id"], summary["application_id"], summary["action"], summary["status"],
          summary["created_at"], summary.get("subnet_ref"), int(bool(summary.get("queued_for_core"))),
          json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
+
+
+def authoring_development_states(
+    con: sqlite3.Connection, subnet_ref: str, application_id: str | None,
+) -> dict[str, dict[str, Any]] | None:
+    """Count committed operations and read the newest display and source facts."""
+    scope = " AND application_id=:application" if application_id is not None else ""
+    params = {"subnet": subnet_ref, "application": application_id}
+    if con.execute(
+        "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'authoring:%'" + scope + " LIMIT 1",
+        params,
+    ).fetchone():
+        # A pending record may already be committed by the owner. The
+        # existing summaries reader can verify that exact native address.
+        return None
+    con.create_function("normalize_workspace_ref", 1, lambda value: (value or "").strip() or None,
+                        deterministic=True)
+    rows = con.execute(f"""
+        WITH counts AS (
+            SELECT application_id,COUNT(*) AS operation_count
+            FROM application_owner_operation_index
+            WHERE family='authoring' AND subnet_ref=:subnet{scope}
+            GROUP BY application_id
+        )
+        SELECT c.application_id,o.status,o.action,json_extract(o.payload_json,'$.updated_at') AS updated_at,
+               c.operation_count,
+               (SELECT normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id'))
+                FROM application_owner_operation_index s WHERE s.family='authoring' AND s.subnet_ref=:subnet
+                 AND s.application_id=c.application_id
+                 AND normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id')) IS NOT NULL
+                ORDER BY json_extract(s.payload_json,'$.updated_at') DESC,s.operation_id DESC LIMIT 1) AS source_webspace_id
+        FROM counts c JOIN application_owner_operation_index o ON o.family='authoring' AND o.operation_id=(
+            SELECT h.operation_id FROM application_owner_operation_index h
+            WHERE h.family='authoring' AND h.subnet_ref=:subnet AND h.application_id=c.application_id
+            ORDER BY json_extract(h.payload_json,'$.updated_at') DESC,h.operation_id DESC LIMIT 1
+        )
+        WHERE o.action!='delete' OR o.status!='succeeded'
+    """, params)
+    return {row["application_id"]: {
+        "exists": True, "status": row["status"], "latest_action": row["action"],
+        "updated_at": row["updated_at"], "operation_count": row["operation_count"],
+        "source_webspace_id": row["source_webspace_id"],
+    } for row in rows}
 
 
 def owner_operation_candidates(

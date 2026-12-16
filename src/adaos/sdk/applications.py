@@ -1719,7 +1719,11 @@ def _local_development_index(application_id: str | None = None) -> dict[str, dic
         owner = getattr(ctx, "authority_context", None) or ctx
     except SdkRuntimeNotInitialized:
         owner = None
-    operations = ApplicationDevelopmentCoordinator(_state_dir(),
+    state = _state_dir()
+    current = ApplicationRegistryProjection(state).navigation.authoring_development_states(local_subnet, application_id)
+    if current is not None:
+        return current
+    operations = ApplicationDevelopmentCoordinator(state,
         require_addressed=bool(getattr(owner, "application_registry_profile_required", False))).summaries(
             application_id, subnet_ref=local_subnet)
     grouped: dict[str, list[dict[str, Any]]] = {}

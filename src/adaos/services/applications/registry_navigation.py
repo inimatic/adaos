@@ -53,10 +53,12 @@ from .registry_grants import (
     AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references, grant_references_by_application,
 )
 from .registry_owner_operations import (
+    AUTHORING_UPDATED_INDEX,
     OWNER_OPERATION_FAMILIES,
     OwnerOperationQuery,
     advance_owner_operation,
     apply_owner_operation,
+    authoring_development_states,
     ensure_owner_operations_schema,
     owner_for_family,
     owner_operation_candidates,
@@ -346,7 +348,11 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
 
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
     try:
-        row = con.execute("SELECT profile_version FROM application_navigation_state WHERE singleton=1").fetchone()
+        row = con.execute(
+            """SELECT profile_version FROM application_navigation_state WHERE singleton=1
+               AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)""",
+            (AUTHORING_UPDATED_INDEX,),
+        ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):
             return False
@@ -1274,6 +1280,15 @@ class ApplicationNavigationProjection:
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), family + "_operation", outcome)] += 1
+
+    @observe_read("application_registry.authoring_development_states")
+    def authoring_development_states(
+        self, subnet_ref: str, application_id: str | None = None,
+    ) -> dict[str, dict[str, Any]] | None:
+        with self._read() as con:
+            if con is None or not navigation_schema_current(con) or not owner_operation_ready(con, "authoring"):
+                return None
+            return authoring_development_states(con, subnet_ref, application_id)
 
     def begin_access_grant(self, value: ApplicationAccessGrant) -> NavigationIntent:
         return self._begin(
