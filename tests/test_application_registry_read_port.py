@@ -144,6 +144,15 @@ def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader
     summary = client.get(target + "/alpha/cbs", headers=paired)
     assert summary.status_code == 200 and summary.json() == sdk._get_application_cbs_summary("alpha")
     assert client.get(target + "/alpha/cbs", headers=visitor).status_code == 403
+    installed = client.get(target + "/catalog", headers=paired)
+    assert installed.status_code == 200
+    outside = reader.store.get_application("beta")
+    reader.projection.navigation.begin_definition(outside.application_id, replace(outside, revision=2))
+    installed_while_pending = client.get(target + "/catalog", headers=paired)
+    assert installed_while_pending.status_code == 200 and installed_while_pending.json() == installed.json()
+    marketplace_while_pending = client.get(target + "/catalog", headers=paired, params={"view": "marketplace"})
+    assert marketplace_while_pending.status_code == 503
+    assert marketplace_while_pending.json()["detail"]["reason_code"] == "catalog_projection_pending"
     revoke = True
     rejected = client.get(target + "/catalog", headers=paired)
     assert rejected.status_code == 403 and "items" not in rejected.json() and secret not in rejected.text
@@ -1009,6 +1018,44 @@ def test_installed_change_gap_after_old_writer_requires_resync_only_for_that_pro
     assert [(row.resource_ref, row.revision) for row in restored.changes] == [("application:alpha", 3)]
 
 
+def test_installed_catalog_fences_pending_membership_and_edits_to_its_members(reader, monkeypatch):
+    r = reader
+    installed = aggregate_page(r, limit=1, installed_only=True)
+    complete = aggregate_page(r)
+    assert installed.status == "ready" and installed.next_cursor
+
+    navigation = r.projection.navigation
+    outside = r.store.get_application("beta")
+    with monkeypatch.context() as pending_write:
+        pending_write.setattr(type(navigation), "finish_definition", lambda *_args, **_kwargs: False)
+        r.store.save_application(replace(outside, revision=2), expected_revision=1)
+    assert r.store.get_application(outside.application_id).revision == 2
+    assert aggregate_page(r).status == "unavailable"
+    assert r.provider.changes(after=complete.cut, actor=r.actor, scope=r.scope, limit=4).status == "unavailable"
+    continued = aggregate_page(r, limit=1, installed_only=True, cursor=installed.next_cursor,
+                               read=RegistryReadConstraint("exact", installed.cut))
+    assert continued.status == "ready" and continued.cut == installed.cut
+    assert [record.resource_ref for record in continued.records] == ["application:trial_app"]
+
+    def changes():
+        return r.provider.changes(after=installed.cut, actor=r.actor, scope=r.scope, limit=4)
+
+    while_pending = changes()
+    assert while_pending.status == "ready" and not while_pending.changes and while_pending.next_cut == installed.cut
+    navigation.begin_channels("trial_app")
+    assert aggregate_page(r, installed_only=True).status == "unavailable"
+    assert changes().status == "unavailable"
+    assert navigation.recover_pending(r.store, older_than_seconds=0)["recovered"] == 2
+
+    outside_installation = r.store.get_installation(outside.application_id)
+    navigation.begin_installation(replace(outside_installation, status="active", revision=2))
+    assert aggregate_page(r, installed_only=True).status == "unavailable"
+    assert changes().status == "unavailable"
+    assert navigation.recover_pending(r.store, older_than_seconds=0)["recovered"] == 1
+    recovered = changes()
+    assert recovered.status == "ready" and not recovered.changes and recovered.next_cut != installed.cut
+
+
 def test_change_obligation_before_effect_does_not_emit_a_false_event(reader):
     r = reader
     first = aggregate_page(r)
@@ -1341,7 +1388,7 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
     from adaos.apps.api import server as api_server
     from adaos.services import runtime_executor
 
-    store, _, _ = catalog
+    store, projection, _ = catalog
     _mcp_fixture(catalog, monkeypatch)
     monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
     monkeypatch.setattr(
@@ -1406,6 +1453,9 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         item["application"]["application_id"]
         for item in snapshot["result"]["applications"]
     ]
+    if installed_only:
+        outside = store.get_application("beta")
+        projection.navigation.begin_definition(outside.application_id, replace(outside, revision=2))
     while snapshot["result"]["page"]["has_more"]:
         next_cursor = snapshot["result"]["page"]["next_cursor"]
         assert next_cursor

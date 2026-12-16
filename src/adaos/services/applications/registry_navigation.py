@@ -1456,6 +1456,24 @@ class ApplicationNavigationProjection:
         ).fetchone() is not None
 
     @staticmethod
+    def _installed_catalog_projection_pending(con: sqlite3.Connection) -> bool:
+        """Fence possible membership changes and edits to current installed-catalog rows."""
+        return con.execute("""
+            SELECT 1 FROM application_navigation_intent n
+            WHERE n.fact IN ('installation','selection')
+               OR (n.fact IN ('definition','channels') AND (
+                   EXISTS(SELECT 1 FROM application_index a
+                          WHERE a.source_kind=? AND a.application_id=n.application_id
+                            AND (a.installed=1 OR a.local_beta=1))
+                   OR EXISTS(SELECT 1 FROM application_installation_index i
+                             WHERE i.application_id=n.application_id AND i.status!='removed')
+                   OR EXISTS(SELECT 1 FROM application_selected_edition_index e
+                             WHERE e.application_id=n.application_id
+                               AND json_extract(e.payload_json,'$.source')='local_trial')))
+            LIMIT 1
+            """, (APPLICATION_STORE_SOURCE_KIND,)).fetchone() is not None
+
+    @staticmethod
     def _development_catalog_projection_pending(con: sqlite3.Connection, candidate_ids: tuple[str, ...], *,
                                                 installed_only: bool) -> bool:
         addresses = _json(candidate_ids)
@@ -1506,14 +1524,19 @@ class ApplicationNavigationProjection:
                     return None
                 exact_id = request.get("exact_application_id")
                 candidate_ids = request.get("candidate_ids")
-                pending = (
-                    self._catalog_projection_pending(con, exact_id) if candidate_ids is None
-                    else self._development_catalog_projection_pending(con, candidate_ids,
-                                                                      installed_only=request["installed_only"])
-                )
+                include_compatibility = request.get("include_workspace_compatibility", True)
+                if candidate_ids is not None:
+                    pending = self._development_catalog_projection_pending(con, candidate_ids,
+                                                                           installed_only=request["installed_only"])
+                elif exact_id is None and request.get("exact_project_id") is None and request.get("installed_only"):
+                    # In the Installed view, only an installed Application or
+                    # local Beta claims a compatibility Project alias.
+                    pending = self._installed_catalog_projection_pending(con)
+                else:
+                    pending = self._catalog_projection_pending(con, exact_id)
                 if pending:
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
-                address = exact_id if not request.get("include_workspace_compatibility", True) else None
+                address = exact_id if not include_compatibility else None
                 generation, epoch_id = self._catalog_read_cut(con, state, address)
                 result = catalog_candidates(con, generation=generation, **request)
                 # Read all exact display summaries used by this page on this
@@ -1595,7 +1618,9 @@ class ApplicationNavigationProjection:
             state = self._current_state(con)
             if state is None:
                 return None
-            if self._catalog_projection_pending(con):
+            pending = (self._installed_catalog_projection_pending(con) if installed_only
+                       else self._catalog_projection_pending(con))
+            if pending:
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
             return read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
