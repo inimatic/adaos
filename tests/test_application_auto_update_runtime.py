@@ -298,10 +298,38 @@ def test_cancelled_background_registry_download_releases_native_work(tmp_path, m
             listener.join()
 
 
-def test_registry_updates_queue_only_affected_applications(monkeypatch):
+def test_registry_updates_queue_only_affected_applications(tmp_path, monkeypatch):
+    from test_application_registry_navigation import application, release, selection
+
+    from adaos.services.applications.materialization import request_materialization, request_path
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.workspaces import index
+
     bus = _Bus()
-    ctx = SimpleNamespace(bus=bus)
-    queued = []
+    ctx = SimpleNamespace(bus=bus, paths=SimpleNamespace(state_dir=lambda: tmp_path),
+                          application_registry_profile_required=True)
+    store = ApplicationStore(tmp_path)
+    for application_id in ("management", "notes", "mail"):
+        definition = store.save_application(application(application_id, application_id), expected_revision=0)
+        current_release = release(definition, application_id)
+        store.put_release(current_release)
+        store.save_runtime_selection(selection(current_release, trial=False), expected_revision=0)
+    request_materialization(ctx, "mail")
+    unrelated = request_path(tmp_path, "mail")
+    before = unrelated.read_bytes()
+    addresses = []
+    original_read = ApplicationStore.read_application_runtime_channel
+
+    def observe_channel(self, application_id, *, require_addressed=False):
+        addresses.append((application_id, require_addressed))
+        return original_read(self, application_id, require_addressed=require_addressed)
+
+    def unexpected_catalog(*args, **kwargs):
+        raise AssertionError("the addressed update read the entire channel catalog")
+
+    monkeypatch.setattr(index, "deleted_workspace_ids", set)
+    monkeypatch.setattr(ApplicationStore, "read_application_runtime_channel", observe_channel)
+    monkeypatch.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", unexpected_catalog)
     monkeypatch.setattr(runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(runtime, "sync_workspace_sparse_to_registry", lambda *_args, **_kwargs: {
         "ok": True, "application_auto_update": {"status": "completed", "outcomes": [
@@ -310,12 +338,14 @@ def test_registry_updates_queue_only_affected_applications(monkeypatch):
             {"application_id": "mail", "status": "failed"},
         ]},
     })
-    monkeypatch.setattr(runtime, "recover_materialization_requests",
-                        lambda _ctx, *, application_ids: queued.append(application_ids) or {"status": "queued"})
     monkeypatch.setattr(runtime, "_publish_contribution_notification", lambda _: None)
     assert asyncio.run(runtime._sync_once("applications.registry.updated", None)) is True
-    assert queued == [{"management", "notes"}]
-    assert bus.events[0].payload["result"]["materialization_reconcile"]["status"] == "queued"
+    assert addresses == [("management", True), ("notes", True)]
+    reconciled = bus.events[0].payload["result"]["materialization_reconcile"]
+    assert reconciled["status"] == "queued"
+    assert [item["application_id"] for item in reconciled["requests"]] == ["management", "notes"]
+    assert all(request_path(tmp_path, application_id).is_file() for application_id in ("management", "notes"))
+    assert unrelated.read_bytes() == before
 
 
 def test_addressed_update_thanks_the_local_reporter(monkeypatch) -> None:

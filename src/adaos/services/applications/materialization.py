@@ -197,10 +197,9 @@ def _record_materialization_request(state: Path, application_id: str, selections
 def recover_materialization_requests(owner: Any, *, application_ids: set[str] | None = None) -> dict:
     """Recover missing/changed stable selection receipts through one queue.
 
-    This is metadata settlement, not an eager sweep of Yjs rooms. A completed
-    identical request stays complete; first attachment still validates the
-    live projection. Any affected room is rebuilt by the bounded scheduler
-    from its current navigation, not from a historical registry event.
+    Serving updates supply their affected Applications. Startup discovers
+    missing requests from the channel catalog. A completed identical request
+    stays complete. The bounded scheduler rebuilds rooms from current navigation.
     """
     owner = getattr(owner, "authority_context", None) or owner
     if application_ids is not None and not application_ids:
@@ -209,7 +208,12 @@ def recover_materialization_requests(owner: Any, *, application_ids: set[str] | 
 
     retired = deleted_workspace_ids()
     state = Path(owner.paths.state_dir())
-    channels, _ = ApplicationStore(state).runtime_channel_catalog_snapshot(include_pending=False)
+    store = ApplicationStore(state)
+    if application_ids is not None and getattr(owner, "application_registry_profile_required", False):
+        channels = tuple(store.read_application_runtime_channel(app_id, require_addressed=True)
+                         for app_id in sorted(application_ids))
+    else:
+        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
     selected = {}
     for snapshot in channels:
         app_id = snapshot.application_id
