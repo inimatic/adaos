@@ -956,6 +956,10 @@ class SupervisorUpdateExecution:
                         "manifest": manifest,
                     }
                 )
+            if stop_result.get("ok") is not True:
+                # The previous Core still owns its runtime resources. Keep
+                # the durable selection until an actual process exit.
+                raise RuntimeError("runtime_exit_pending")
             operations.activate_slot(target_slot)
             candidate_launch_state = candidate_prewarm_state
             candidate_launch_message = candidate_prewarm_message
