@@ -22,8 +22,7 @@ if TYPE_CHECKING:
 
 
 _LOG = logging.getLogger("adaos.project_deployment.activation_observation")
-_VERSION = 3
-_REMOVED_STATUSES = frozenset({"removed", "inactive"})
+_VERSION = 4
 
 
 class ActivationObservationUnavailable(OwnerRelationObservationUnavailable):
@@ -37,6 +36,12 @@ class ActivationObservations:
     unavailable: frozenset[str] = field(default_factory=frozenset)
     profile: str = "addressed"
     cut: OwnerRelationReadCut | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationTarget:
+    generation: int = 0
+    superseded: tuple[ComponentActivation, ...] = ()
 
 
 class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivation]):
@@ -67,46 +72,68 @@ class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivati
         return ActivationObservations(observed.records, observed.partial, observed.unavailable, observed.profile, observed.cut)
 
     def _initialize_reference_schema(self, con: sqlite3.Connection) -> None:
-        con.execute("""CREATE TABLE IF NOT EXISTS activation_removal_ref(
+        con.execute("""CREATE TABLE IF NOT EXISTS activation_target_ref(
             deployment_id TEXT NOT NULL, activation_id TEXT NOT NULL,
-            component_ref TEXT NOT NULL, package_digest TEXT NOT NULL,
+            node_id TEXT NOT NULL, component_ref TEXT NOT NULL, package_digest TEXT NOT NULL,
+            generation TEXT NOT NULL, status TEXT NOT NULL,
             PRIMARY KEY(deployment_id, activation_id)
         )""")
-        con.execute("""CREATE INDEX IF NOT EXISTS activation_removal_package
-            ON activation_removal_ref(component_ref, package_digest, deployment_id, activation_id)""")
+        con.execute("""CREATE INDEX IF NOT EXISTS activation_target_removal_deployment
+            ON activation_target_ref(deployment_id) WHERE status NOT IN ('removed','inactive')""")
+        con.execute("""CREATE INDEX IF NOT EXISTS activation_target_removal_package
+            ON activation_target_ref(component_ref, package_digest, deployment_id)
+            WHERE status NOT IN ('removed','inactive')""")
+        con.execute("""CREATE INDEX IF NOT EXISTS activation_target_generation
+            ON activation_target_ref(node_id, component_ref, length(generation) DESC, generation DESC)""")
+        con.execute("""CREATE INDEX IF NOT EXISTS activation_target_active
+            ON activation_target_ref(node_id, component_ref, package_digest) WHERE status='active'""")
 
     def _supports_reference_version(self, version: int) -> bool:
-        # Version 2 has the same primary deployment references and cut.
-        return version == 2 or super()._supports_reference_version(version)
+        # Older profiles have the same primary deployment references and cut.
+        return version in (2, 3) or super()._supports_reference_version(version)
 
     def _reference_row(self, record: ComponentActivation) -> tuple:
-        return (*super()._reference_row(record), record.component_ref, record.package_digest,
-                record.status not in _REMOVED_STATUSES)
+        return (*super()._reference_row(record), record.node_id, record.component_ref,
+                record.package_digest, str(record.generation), record.status)
 
     def _write_reference_rows(self, con: sqlite3.Connection, rows: Sequence[tuple], *, rebuild: bool = False) -> None:
         super()._write_reference_rows(con, rows, rebuild=rebuild)
         if rebuild:
-            con.execute("DELETE FROM activation_removal_ref")
-        else:
-            if self._state(con)["version"] != self.layout.version:
-                return
-            con.executemany(
-                "DELETE FROM activation_removal_ref WHERE deployment_id=? AND activation_id=?",
-                (row[:2] for row in rows if not row[4]),
-            )
+            con.execute("DELETE FROM activation_target_ref")
+            con.execute("DROP TABLE IF EXISTS activation_removal_ref")
+        elif self._state(con)["version"] != self.layout.version:
+            return
         con.executemany(
-            "INSERT OR IGNORE INTO activation_removal_ref VALUES(?,?,?,?)",
-            (row[:4] for row in rows if row[4]),
+            """INSERT INTO activation_target_ref VALUES(?,?,?,?,?,?,?)
+               ON CONFLICT(deployment_id, activation_id) DO UPDATE SET status=excluded.status
+               WHERE activation_target_ref.status<>excluded.status""",
+            rows,
         )
 
-    def _removal_cut(self, con: sqlite3.Connection) -> tuple[str, int] | None:
+    def _target_cut(self, con: sqlite3.Connection) -> tuple[str, int] | None:
         state = self._state(con)
         if state["version"] != self.layout.version or state["ready"] == 0:
             return None
-        # A pending activation in any deployment can add an exact package match.
+        # A pending activation in any deployment can change the target cut.
         if state["pending_token"] or self._scope_quality(state, ()) != "ready":
             raise self._error("pending")
         return state["epoch_id"], state["generation"]
+
+    def _read_target_records(self, refs: Sequence[sqlite3.Row], cut: tuple[str, int]) -> dict[str, ComponentActivation]:
+        records = {}
+        try:
+            for ref in refs:
+                identity = ref["activation_id"]
+                if identity not in records:
+                    records[identity] = self.get_record(identity)
+                if self._reference_row(records[identity]) != tuple(ref):
+                    raise ValueError("activation target reference changed")
+        except self.source_errors as exc:
+            raise self._error("changed") from exc
+        with self._read() as con:
+            if con is None or self._target_cut(con) != cut:
+                raise self._error("changed")
+        return records
 
     def read_removal_candidates(
         self, deployment_id: str, *, retained_components: Collection[str],
@@ -114,32 +141,48 @@ class ActivationObservationIndex(OwnerRelationObservationIndex[ComponentActivati
     ) -> tuple[ComponentActivation, ...] | None:
         """Resolve one reviewed deployment and its exact cross-deployment package matches."""
         with self._read() as con:
-            if con is None or (cut := self._removal_cut(con)) is None:
+            if con is None or (cut := self._target_cut(con)) is None:
                 return None
             refs = con.execute(
-                """SELECT deployment_id, activation_id, component_ref, package_digest
-                   FROM activation_removal_ref WHERE deployment_id=?
+                """SELECT * FROM activation_target_ref WHERE deployment_id=?
+                     AND status NOT IN ('removed','inactive')
                      AND component_ref NOT IN (SELECT value FROM json_each(?)) LIMIT ?""",
                 (deployment_id, json.dumps(sorted(retained_components)), limit),
             ).fetchall()
             refs.extend(con.execute(
-                """SELECT candidate.deployment_id, candidate.activation_id, candidate.component_ref, candidate.package_digest
-                   FROM json_each(?) AS package CROSS JOIN activation_removal_ref AS candidate
+                """SELECT candidate.* FROM json_each(?) AS package CROSS JOIN activation_target_ref AS candidate
                    WHERE candidate.component_ref=package.key AND candidate.package_digest=package.value
-                     AND candidate.deployment_id<>? LIMIT ?""",
+                     AND candidate.deployment_id<>? AND candidate.status NOT IN ('removed','inactive') LIMIT ?""",
                 (json.dumps(dict(removable_packages)), deployment_id, limit - len(refs)),
             ))
-        try:
-            records = tuple(self.get_record(ref["activation_id"]) for ref in refs)
-            for record, ref in zip(records, refs):
-                if self._reference_row(record) != (*ref, True):
-                    raise ValueError("activation removal reference changed")
-        except self.source_errors as exc:
-            raise self._error("changed") from exc
+        return tuple(self._read_target_records(refs, cut).values())
+
+    def read_activation_target(
+        self, node_id: str, component_ref: str, *, replacement_package: str | None,
+    ) -> ActivationTarget | None:
         with self._read() as con:
-            if con is None or self._removal_cut(con) != cut:
-                raise self._error("changed")
-        return records
+            if con is None or (cut := self._target_cut(con)) is None:
+                return None
+            # Native generation numbers are Python integers. Order their decimal
+            # encodings without narrowing them to SQLite's signed 64-bit range.
+            latest = con.execute(
+                """SELECT * FROM activation_target_ref WHERE node_id=? AND component_ref=?
+                   ORDER BY length(generation) DESC, generation DESC LIMIT 1""",
+                (node_id, component_ref),
+            ).fetchone()
+            superseded = []
+            if replacement_package is not None:
+                superseded = con.execute(
+                    """SELECT * FROM activation_target_ref WHERE node_id=? AND component_ref=?
+                         AND status='active' AND package_digest<>? ORDER BY activation_id""",
+                    (node_id, component_ref, replacement_package),
+                ).fetchall()
+        refs = (*superseded, latest) if latest is not None else superseded
+        records = self._read_target_records(refs, cut)
+        return ActivationTarget(
+            generation=records[latest["activation_id"]].generation if latest is not None else 0,
+            superseded=tuple(records[ref["activation_id"]] for ref in superseded),
+        )
 
 
 def reconcile_activation_observation(owner, *, cancelled=lambda: False) -> dict:

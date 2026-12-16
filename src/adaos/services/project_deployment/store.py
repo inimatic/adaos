@@ -21,7 +21,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 from adaos.services.runtime_paths import current_state_dir
 
 if TYPE_CHECKING:
-    from .activation_observation import ActivationObservations
+    from .activation_observation import ActivationObservations, ActivationTarget
 
 
 class ProjectDeploymentStoreError(RuntimeError):
@@ -437,6 +437,30 @@ class ProjectDeploymentStore:
             )
         except ActivationObservationUnavailable:
             return None
+
+    def observe_activation_target(
+        self, node_id: str, component_ref: str, *, replacement_package: str | None = None,
+    ) -> ActivationTarget:
+        """Observe the current exact node/component generation and package predecessors."""
+        from .activation_observation import ActivationObservationIndex, ActivationObservationUnavailable, ActivationTarget
+
+        try:
+            observed = ActivationObservationIndex(self).read_activation_target(
+                node_id, component_ref, replacement_package=replacement_package,
+            )
+            if observed is not None:
+                return observed
+        except ActivationObservationUnavailable:
+            pass
+        generation = 0
+        superseded = []
+        for activation in self.iter_authoritative_activations():
+            if activation.node_id != node_id or activation.component_ref != component_ref:
+                continue
+            generation = max(generation, activation.generation)
+            if replacement_package is not None and activation.status == "active" and activation.package_digest != replacement_package:
+                superseded.append(activation)
+        return ActivationTarget(generation, tuple(sorted(superseded, key=lambda activation: activation.activation_id)))
 
     def _observe_authoritative_activation_pages(
         self, requested: tuple[str, ...], limit: int, *, after_ref: str | None = None,

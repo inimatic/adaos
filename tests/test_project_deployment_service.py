@@ -43,6 +43,7 @@ from adaos.services.project_deployment.execution import (
     _safe_payload,
     next_component_activation_generation,
 )
+from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 
 
 _NOW = "2026-08-19T18:00:00+00:00"
@@ -95,8 +96,9 @@ def _digest(character: str) -> str:
     return "sha256:" + character * 64
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 def test_component_activation_generation_is_global_to_node_component(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path, monkeypatch, prepared,
 ) -> None:
     store = ProjectDeploymentStore(state_dir=tmp_path)
     store.put_activation(
@@ -127,22 +129,31 @@ def test_component_activation_generation_is_global_to_node_component(
             updated_at=_NOW,
         )
     )
+    if prepared:
+        assert ActivationObservationIndex(store).rebuild()["status"] == "ready"
 
-    passes = []
+    passes, exact = [], []
     authoritative = store.iter_authoritative_activations
+    native_record = store.get_activation
 
     def observe():
         passes.append(True)
         yield from authoritative()
 
+    def get_exact(identity):
+        exact.append(identity)
+        return native_record(identity)
+
     monkeypatch.setattr(store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(store, "get_activation", get_exact)
     monkeypatch.setattr(store, "list_activations", lambda **_kwargs: pytest.fail("generation read a presentation page"))
     assert next_component_activation_generation(
         store,
         node_id="node-a",
         component_ref="skill:media_library_agent",
     ) == 93
-    assert passes == [True]
+    assert passes == ([] if prepared else [True])
+    assert exact == (["activation.previous-deployment"] if prepared else [])
 
 
 def _release(
@@ -752,8 +763,9 @@ def test_executor_does_not_retry_or_rollback_uncertain_state(tmp_path: Path) -> 
     assert "rollback" not in [item["phase"] for item in adapter.calls]
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 def test_executor_commit_retires_superseded_shared_package_observations(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, prepared,
 ) -> None:
     release_plan = _release((("skill", "media_center_coordinator", "b"),))
     desired = ProjectDeployment(
@@ -800,6 +812,17 @@ def test_executor_commit_retires_superseded_shared_package_observations(
     )
     store.put_activation(stale)
     store.put_activation(exact)
+    store.put_activation(replace(stale, activation_id="activation.other-target", node_id="node-b", generation=77))
+    if prepared:
+        assert ActivationObservationIndex(store).rebuild()["status"] == "ready"
+    passes = []
+    inventory_read = store.iter_authoritative_activations
+
+    def read_inventory():
+        passes.append(True)
+        yield from inventory_read()
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", read_inventory)
     plan = ProjectDeploymentPlanner().plan(
         desired,
         release_plan=release_plan,
@@ -822,6 +845,10 @@ def test_executor_commit_retires_superseded_shared_package_observations(
     assert operation.state == "succeeded"
     assert store.get_activation(stale.activation_id).status == "inactive"
     assert store.get_activation(exact.activation_id).status == "active"
+    assert store.get_activation("activation.other-target").status == "active"
+    assert operation.node_results[0].components[0].activation_ref
+    assert store.get_activation(operation.node_results[0].components[0].activation_ref).generation == 2
+    assert passes == ([] if prepared else [True])
 
 
 def test_planner_does_not_remove_already_inactive_activation() -> None:

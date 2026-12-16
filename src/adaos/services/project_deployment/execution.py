@@ -82,11 +82,7 @@ def next_component_activation_generation(
     epoch, so allocate after the greatest observation regardless of deployment.
     """
 
-    generations = (
-        activation.generation for activation in store.iter_authoritative_activations()
-        if activation.node_id == node_id and activation.component_ref == component_ref
-    )
-    return max(generations, default=0) + 1
+    return store.observe_activation_target(node_id, component_ref).generation + 1
 
 
 class ComponentDeploymentAdapter(Protocol):
@@ -739,21 +735,13 @@ class ProjectDeploymentExecutor:
         # identities on the same node.  A successfully verified commit is the
         # observation boundary that retires older deployment-local ownership
         # records while preserving other references to this exact package.
-        older = sorted(
-            (observed for observed in self.store.iter_authoritative_activations()
-             if observed.status == "active" and observed.node_id == change.node_id
-             and observed.component_ref == change.component_ref and observed.package_digest != package.digest),
-            key=lambda observed: observed.activation_id,
+        target = self.store.observe_activation_target(
+            change.node_id, change.component_ref, replacement_package=package.digest,
         )
-        for observed in older:
+        for observed in target.superseded:
             self.store.put_activation(replace(observed, status="inactive", updated_at=now))
         receipts = {item.phase: dict(item.receipt) for item in phases if item.receipt}
         health = dict(receipts.get("health") or {})
-        generation = next_component_activation_generation(
-            self.store,
-            node_id=change.node_id,
-            component_ref=change.component_ref,
-        )
         activation = ComponentActivation(
             activation_id=component_activation_id(desired, change, package),
             deployment_id=desired.deployment_id,
@@ -761,7 +749,7 @@ class ProjectDeploymentExecutor:
             node_id=change.node_id,
             release_digest=desired.release_digest,
             package_digest=package.digest,
-            generation=generation,
+            generation=target.generation + 1,
             status="active",
             health=health,
             evidence={

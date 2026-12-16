@@ -132,6 +132,32 @@ def test_removal_observation_withholds_a_changed_cross_deployment_package_cut(ob
     assert shared in store.observe_removal_activations(first.deployment_id, **scope)
 
 
+def test_activation_target_uses_retired_generation_and_live_predecessors_only(observed, monkeypatch):
+    store, _, first, second = observed
+    newest_generation = 2 ** 80
+    retired = replace(activation("retired", "older", generation=newest_generation), status="inactive")
+    older = replace(activation("older", "older", generation=9), package_digest=RELEASE)
+    store.put_activation(retired)
+    store.put_activation(older)
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    native_record = store.get_activation
+    reads = []
+
+    def get_exact(identity):
+        reads.append(identity)
+        return native_record(identity)
+
+    monkeypatch.setattr(store, "get_activation", get_exact)
+    target = store.observe_activation_target(first.node_id, first.component_ref, replacement_package=PACKAGE)
+    assert target.generation == newest_generation
+    assert target.superseded == (older,)
+    assert sorted(reads) == ["older", "retired"]
+    assert store.observe_activation_target(second.node_id, second.component_ref).generation == second.generation
+    assert reads[-1] == second.activation_id
+    assert store.observe_activation_target(first.node_id, "skill:absent").generation == 0
+    assert len(reads) == 3
+
+
 def test_deployment_projection_and_planning_use_only_addressed_activation_records(observed, monkeypatch):
     store, _, first, second = observed
     for application in ("sample", "empty"):
@@ -328,7 +354,7 @@ def test_failed_projection_commit_preserves_authoritative_effect_and_pending_rep
     third = activation("third")
     # Fail the package reference after the primary insert and native file commit.
     with index._write() as connection:
-        connection.execute("""CREATE TRIGGER fixture_fail BEFORE INSERT ON activation_removal_ref
+        connection.execute("""CREATE TRIGGER fixture_fail BEFORE INSERT ON activation_target_ref
             BEGIN SELECT RAISE(ABORT,'fixture'); END""")
     assert store.put_activation(third) == third
     assert store.get_activation(third.activation_id) == third
@@ -433,7 +459,8 @@ def test_unprepared_compatibility_batch_scans_once_and_remains_explicit(tmp_path
     assert not ActivationObservationIndex(store).path.exists()
 
 
-def test_existing_v2_remains_addressed_until_removal_profile_is_prepared(tmp_path, monkeypatch):
+@pytest.mark.parametrize("previous_version", [2, 3])
+def test_previous_profile_remains_addressed_until_target_references_are_prepared(tmp_path, monkeypatch, previous_version):
     import sqlite3
 
     store = ProjectDeploymentStore(state_dir=tmp_path)
@@ -456,9 +483,17 @@ def test_existing_v2_remains_addressed_until_removal_profile_is_prepared(tmp_pat
             );
             CREATE TABLE deployment_cut(deployment_id TEXT PRIMARY KEY, generation INTEGER NOT NULL);
         """)
-        connection.execute("INSERT INTO observation_state VALUES(1,2,1,9,?,?,NULL,NULL,'retained-epoch')", stamp)
+        connection.execute("INSERT INTO observation_state VALUES(1,?,1,9,?,?,NULL,NULL,'retained-epoch')", (previous_version, *stamp))
         connection.execute("INSERT INTO activation_ref VALUES(?,?)", (first.deployment_id, first.activation_id))
         connection.execute("INSERT INTO deployment_cut VALUES(?,3)", (first.deployment_id,))
+        if previous_version == 3:
+            connection.execute("""CREATE TABLE activation_removal_ref(
+                deployment_id TEXT NOT NULL, activation_id TEXT NOT NULL,
+                component_ref TEXT NOT NULL, package_digest TEXT NOT NULL,
+                PRIMARY KEY(deployment_id, activation_id)
+            )""")
+            connection.execute("INSERT INTO activation_removal_ref VALUES(?,?,?,?)",
+                               (first.deployment_id, first.activation_id, first.component_ref, first.package_digest))
     with monkeypatch.context() as patch:
         patch.setattr(store, "iter_authoritative_activations", fail_scan)
         assert index.work_state() == "unprepared"
@@ -468,7 +503,7 @@ def test_existing_v2_remains_addressed_until_removal_profile_is_prepared(tmp_pat
         changed = store.put_activation(replace(first, status="inactive"))
         assert store.observe_activations((first.deployment_id,), require_addressed=True).records[first.deployment_id] == (changed,)
     with sqlite3.connect(index.path) as connection:
-        assert connection.execute("SELECT version,epoch_id FROM observation_state").fetchone() == (2, "retained-epoch")
+        assert connection.execute("SELECT version,epoch_id FROM observation_state").fetchone() == (previous_version, "retained-epoch")
 
     read_native = store.iter_authoritative_activations
 
@@ -480,6 +515,8 @@ def test_existing_v2_remains_addressed_until_removal_profile_is_prepared(tmp_pat
     monkeypatch.setattr(store, "iter_authoritative_activations", observe_during_prepare)
     assert index.rebuild()["status"] == "ready"
     assert store.observe_removal_activations(first.deployment_id, retained_components=(), removable_packages={}, limit=2) == ()
+    with sqlite3.connect(index.path) as connection:
+        assert connection.execute("SELECT 1 FROM sqlite_master WHERE name='activation_removal_ref'").fetchone() is None
 
 
 def test_existing_reconciliation_rail_prepares_once_and_obeys_owner_write_admission(tmp_path, monkeypatch):
