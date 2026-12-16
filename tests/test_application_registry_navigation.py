@@ -371,7 +371,7 @@ def test_bounded_menu_component_candidates_share_the_exact_cut(registry, monkeyp
     r.store.save_installation(installation(value), expected_revision=0)
     unpublished = application("unpublished", "pending_screen")
     r.nav.begin_definition(unpublished.application_id, unpublished)
-    cut = r.nav.materialization_cut(space="workspace")
+    cut = r.nav.materialization_cut(space="workspace", webspace_id="desktop")
     refs = ("scenario:editor", "scenario:other_screen", "scenario:absent", "scenario:pending_screen")
     expected = tuple(r.nav.component_candidates(ref, webspace_id="desktop", include_runtime_entrypoints=True)
                      for ref in refs[:3])

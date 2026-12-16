@@ -873,9 +873,8 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
     if workspace_is_dev is not False:
         return None
     navigation = ApplicationRegistryProjection(Path(ctx.paths.state_dir())).navigation
-    # One concurrent placement can advance the catalog cut twice, when
-    # recording its intent and when publishing it. Allow a fresh read after
-    # each change, with the same exact owner and admission checks.
+    # A placement in this room can advance discovery at intent and commit.
+    # Each retry repeats the exact owner and admission checks.
     for _ in range(3):
         observations: list[Any] = []
         authority_observations: list[RuntimeAuthorityObservation] = []
@@ -900,7 +899,7 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
                     state = Path(ctx.paths.state_dir())
                     result = replace(result, admission_fact=result.admission(state, ApplicationStore(state)))
         with read_phase("component_cut_recheck"):
-            if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
+            if navigation.component_cut_current(cut.generation, epoch_id=cut.epoch_id, webspace_id=webspace_id):
                 break
     else:
         raise TrialRuntimeUnavailable("Application component projection changed")
@@ -956,7 +955,9 @@ def recheck_bound_placed_scenario_release(
         admitted = trial_launcher_blocker(observed.admission(state, store)) is None
     generation, epoch_id = component_cut
     with read_phase("component_cut_recheck"):
-        if not ApplicationRegistryProjection(state).navigation.catalog_cut_current(generation, epoch_id=epoch_id):
+        if not ApplicationRegistryProjection(state).navigation.component_cut_current(
+            generation, epoch_id=epoch_id, webspace_id=webspace_id,
+        ):
             return None
     return admitted and observed.digest == runtime_authority_digest
 
@@ -990,7 +991,9 @@ def verify_bound_trial_scenario_source(
         raise TrialRuntimeUnavailable("Trial placement changed before scenario source verification")
     generation, epoch_id = observed.component_cut
     with read_phase("component_cut_recheck"):
-        if not ApplicationRegistryProjection(state).navigation.catalog_cut_current(generation, epoch_id=epoch_id):
+        if not ApplicationRegistryProjection(state).navigation.component_cut_current(
+            generation, epoch_id=epoch_id, webspace_id=webspace_id,
+        ):
             return False
 
     # Current activation, lifetime, lock, data transition and package bytes

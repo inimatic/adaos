@@ -136,7 +136,7 @@ def lifecycle_definition_facts(
 
 def ensure_catalog_schema(con: sqlite3.Connection) -> None:
     state_columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
-    for name in ("desktop_generation", "desktop_dev_generation"):
+    for name in ("desktop_generation", "desktop_dev_generation", "placement_generation"):
         if name not in state_columns:
             con.execute(f"ALTER TABLE application_navigation_state ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
     columns = {row[1] for row in con.execute("PRAGMA table_info(application_index)")}
@@ -152,6 +152,10 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
             con.execute(f"ALTER TABLE application_index ADD COLUMN {name} {declaration}")
     execute_projection_schema(con,
         """
+        CREATE TABLE IF NOT EXISTS application_workspace_placement_generation(
+            webspace_id TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL
+        );
         CREATE INDEX IF NOT EXISTS application_index_legacy_identity
             ON application_index(source_kind, legacy_project_id, application_id);
         CREATE INDEX IF NOT EXISTS application_index_managed_owner
@@ -851,6 +855,19 @@ def advance_desktop_cut(con: sqlite3.Connection, *, development: bool = False) -
     con.execute(f"UPDATE application_navigation_state SET {column}={column}+1 WHERE singleton=1")
 
 
+def advance_workspace_placement_cut(con: sqlite3.Connection, webspace_id: str) -> None:
+    con.execute("""UPDATE application_navigation_state
+                   SET generation=generation+1,placement_generation=placement_generation+1 WHERE singleton=1""")
+    con.execute("""INSERT INTO application_workspace_placement_generation VALUES(?,1)
+                   ON CONFLICT(webspace_id) DO UPDATE SET generation=generation+1""", (webspace_id,))
+
+
+def workspace_placement_generation(con: sqlite3.Connection, webspace_id: str) -> int:
+    row = con.execute("SELECT generation FROM application_workspace_placement_generation WHERE webspace_id=?",
+                      (webspace_id,)).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 def project_launcher_witness(con: sqlite3.Connection, source_kind: str) -> tuple:
     """Only for the explicit project projection rebuild, never a launcher read."""
     visibility = " AND visibility!='hidden'" if source_kind == WORKSPACE_PROJECT_SOURCE_KIND else ""
@@ -861,10 +878,12 @@ def project_launcher_witness(con: sqlite3.Connection, source_kind: str) -> tuple
     ))
 
 
-def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int) -> str:
+def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int,
+                        workspace_placement_cut: tuple[str, int] | None = None) -> str:
     """Owner-maintained launcher checkpoint; no repeated active-inventory scan."""
     return canonical_payload_digest({
         "profile": profile_version, "epoch": state["epoch_id"],
         "generation": state["desktop_generation"],
         "development_generation": state["desktop_dev_generation"] if space == "dev" else None,
+        "placements": workspace_placement_cut if workspace_placement_cut is not None else state["placement_generation"],
     })

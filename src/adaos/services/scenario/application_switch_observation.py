@@ -138,7 +138,7 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
         if trial_launcher_blocker(observed.admission(state_dir, store)):
             return status("unavailable", "launcher_admission_unavailable")
         navigation = ApplicationRegistryProjection(state_dir).navigation
-        if len(cuts) != 1 or not navigation.catalog_cut_current(cuts[0][0], epoch_id=cuts[0][1]):
+        if len(cuts) != 1 or not navigation.component_cut_current(cuts[0][0], epoch_id=cuts[0][1], webspace_id=webspace_id):
             return status("changing", "launcher_cut_changed")
     except (NavigationProjectionUnavailable, RuntimeChannelConflict, TrialRuntimeUnavailable,
             ApplicationStoreError, OSError, ValueError):

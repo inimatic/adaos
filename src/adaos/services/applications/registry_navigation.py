@@ -101,6 +101,7 @@ class NavigationIntent:
     application_id: str
     fact: str
     token: str
+    placement_webspace_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,7 +492,12 @@ class ApplicationNavigationProjection:
         return row
 
     @staticmethod
-    def _advance(con: sqlite3.Connection, fact: str) -> None:
+    def _advance(con: sqlite3.Connection, fact: str, *, placement_webspace_id: str | None = None) -> None:
+        if placement_webspace_id is not None:
+            from .registry_catalog import advance_workspace_placement_cut
+
+            advance_workspace_placement_cut(con, placement_webspace_id)
+            return
         # Operation status ticks change an operation observation cut, not
         # the membership/ordering of the Application catalog.
         family = owner_operation_family(fact)
@@ -623,7 +629,7 @@ class ApplicationNavigationProjection:
             (application_id, fact, intent.token, utc_now()))
         con.executemany("INSERT INTO application_navigation_dirty_ref VALUES(?,?,?,?)",
                         [(application_id, fact, view, ref) for view, ref in sorted(set(scopes))])
-        self._advance(con, fact)
+        self._advance(con, fact, placement_webspace_id=intent.placement_webspace_id)
 
     @staticmethod
     def _owns_intent(con: sqlite3.Connection, intent: NavigationIntent) -> bool:
@@ -644,10 +650,11 @@ class ApplicationNavigationProjection:
 
                 launcher_fact = (not intent.fact.startswith(("operation:", "grant:"))
                                  and owner_operation_family(intent.fact) is None)
-                launcher_before = application_launcher_witness(con, intent.application_id) if launcher_fact else None
+                shared_launcher_fact = launcher_fact and intent.placement_webspace_id is None
+                launcher_before = application_launcher_witness(con, intent.application_id) if shared_launcher_fact else None
                 catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
                 apply(con)
-                if launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
+                if shared_launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
                     advance_desktop_cut(con)
                 if launcher_fact:
                     catalog_views = append_catalog_change(con, intent.application_id, catalog_before,
@@ -663,7 +670,7 @@ class ApplicationNavigationProjection:
                     )
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
-                self._advance(con, intent.fact)
+                self._advance(con, intent.fact, placement_webspace_id=intent.placement_webspace_id)
         except Exception:
             # The caller has already durably committed its domain effect.
             # Never report it as a failed mutation or clear its dirty intent
@@ -1070,7 +1077,7 @@ class ApplicationNavigationProjection:
         edition = prior.selected_edition
         if edition is None or prior.legacy:
             return None
-        intent = NavigationIntent(prior.application_id, "selection", uuid.uuid4().hex)
+        intent = NavigationIntent(prior.application_id, "selection", uuid.uuid4().hex, placement_webspace_id=webspace_id)
         with self._write() as con:
             state = self._state(con)
             if state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION or con.execute(
@@ -1181,6 +1188,8 @@ class ApplicationNavigationProjection:
                          placement_webspace_id: str | None = None) -> None:
         if snapshot.application_id != intent.application_id:
             raise NavigationProjectionUnavailable("selection_authority_identity_mismatch")
+        if intent.placement_webspace_id != placement_webspace_id:
+            raise NavigationProjectionUnavailable("selection_placement_scope_mismatch")
         if placement_webspace_id is not None:
             self._finish(intent, lambda con: self._apply_placement_change(con, snapshot, placement_webspace_id))
             return
@@ -1605,6 +1614,25 @@ class ApplicationNavigationProjection:
             current_generation, current_epoch = self._catalog_read_cut(con, state, exact_application_id)
             return current_generation == generation and (epoch_id is None or current_epoch == epoch_id)
 
+    @staticmethod
+    def _component_generation(state: sqlite3.Row, workspace_placements: int | None) -> int:
+        # Scoped discovery depends on shared Application facts and this room's
+        # placement history. The aggregate cut includes every placement.
+        generation = int(state["generation"])
+        if workspace_placements is not None:
+            generation += workspace_placements - int(state["placement_generation"])
+        return generation
+
+    def component_cut_current(self, generation: int, *, epoch_id: str | None, webspace_id: str) -> bool:
+        from .registry_catalog import workspace_placement_generation
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None or (epoch_id is not None and state["epoch_id"] != epoch_id):
+                return False
+            placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
+            return self._component_generation(state, placements) == generation
+
     def current_generation(self) -> int | None:
         with self._read() as con:
             state = self._current_state(con)
@@ -1662,12 +1690,15 @@ class ApplicationNavigationProjection:
     @staticmethod
     def _launcher_cut(con: sqlite3.Connection, state: sqlite3.Row, *, space: str,
                       application_id: str | None = None, webspace_id: str = "") -> str:
-        from .registry_catalog import application_launcher_witness, desktop_catalog_cut, desktop_projection_pending
+        from .registry_catalog import (application_launcher_witness, desktop_catalog_cut, desktop_projection_pending,
+                                       workspace_placement_generation)
 
         if desktop_projection_pending(con, application_id, webspace_id=webspace_id):
             raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
         if application_id is None:
-            return desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+            placements = (webspace_id, workspace_placement_generation(con, webspace_id)) if webspace_id else None
+            return desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION,
+                                       workspace_placement_cut=placements)
         return canonical_payload_digest({
             "profile": NAVIGATION_PROFILE_VERSION,
             "epoch": state["epoch_id"],
@@ -1691,15 +1722,27 @@ class ApplicationNavigationProjection:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "desktop_cut", outcome)] += 1
 
+    def _materialization_cut_in_read(self, con: sqlite3.Connection, state: sqlite3.Row, *, space: str,
+                                     webspace_id: str, include_shared: bool = False) -> MaterializationReadCut:
+        from .registry_catalog import desktop_catalog_cut, workspace_placement_generation
+
+        scope_generation = workspace_placement_generation(con, webspace_id) if webspace_id else None
+        placements = (webspace_id, scope_generation) if scope_generation is not None else None
+        desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION,
+                                      workspace_placement_cut=placements)
+        shared = None
+        if include_shared and space == "workspace":
+            try:
+                shared_desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
+                shared = self._shared_render_cut_in_read(con, state, shared_desktop)
+            except (sqlite3.DatabaseError, ValueError):
+                pass  # Shared retention is only an optimization.
+        return MaterializationReadCut(self._component_generation(state, scope_generation), state["epoch_id"], desktop, shared)
+
     def materialization_cut(self, *, space: str, include_shared: bool = False,
                             webspace_id: str = "") -> MaterializationReadCut | None:
-        """Read the membership, launcher and optional retention cut together.
-
-        A caller can reuse the launcher cut within this bounded observation
-        and recheck it once before publication. A pending access obligation
-        merely disqualifies shared retention, not ordinary exact Open.
-        """
-        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+        """Read this Workspace's discovery, launcher and optional retention cut together."""
+        from .registry_catalog import desktop_projection_pending
 
         with self._read() as con:
             state = self._current_state(con)
@@ -1707,15 +1750,8 @@ class ApplicationNavigationProjection:
                 return None
             if desktop_projection_pending(con, webspace_id=webspace_id):
                 raise NavigationProjectionUnavailable("desktop_catalog_projection_pending")
-            desktop = desktop_catalog_cut(state, space=space, profile_version=NAVIGATION_PROFILE_VERSION)
-            shared = None
-            if include_shared and space == "workspace":
-                try:
-                    shared = self._shared_render_cut_in_read(con, state, desktop)
-                except (sqlite3.DatabaseError, ValueError):
-                    # Optional shared retention is never an Open prerequisite.
-                    shared = None
-            return MaterializationReadCut(int(state["generation"]), state["epoch_id"], desktop, shared)
+            return self._materialization_cut_in_read(con, state, space=space, webspace_id=webspace_id,
+                                                     include_shared=include_shared)
 
     def materialization_cut_current(self, cut: MaterializationReadCut, *, space: str, webspace_id: str = "") -> bool:
         current = self.materialization_cut(space=space, webspace_id=webspace_id)
@@ -2232,6 +2268,8 @@ class ApplicationNavigationProjection:
         The returned records are candidates, not execution leases or policy
         results. A real consumer rechecks one matching authority before use.
         """
+        from .registry_catalog import workspace_placement_generation
+
         outcome = "unavailable"
         try:
             with self._read() as con:
@@ -2239,10 +2277,12 @@ class ApplicationNavigationProjection:
                 if state is None:
                     outcome = "unprepared_fallback"
                     return None
+                placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
                 result = self._component_candidates_in_cut(
                     con, state, component_ref, webspace_id=webspace_id,
                     installed_compatibility=installed_compatibility, trial_only=trial_only,
                     include_runtime_entrypoints=include_runtime_entrypoints, include_placements=include_placements,
+                    generation=self._component_generation(state, placements),
                 )
                 outcome = "indexed"
                 return result
@@ -2262,7 +2302,7 @@ class ApplicationNavigationProjection:
         exact Open. An unreadable candidate is not an empty result or a
         permission. A changed shared cut invalidates the entire observation.
         """
-        from .registry_catalog import desktop_catalog_cut, desktop_projection_pending
+        from .registry_catalog import desktop_projection_pending
 
         refs = tuple(component_refs)
         if (not webspace_id or not refs or len(refs) > 16
@@ -2275,8 +2315,7 @@ class ApplicationNavigationProjection:
                 state = self._current_state(con)
                 if state is None or desktop_projection_pending(con, webspace_id=webspace_id):
                     raise NavigationProjectionUnavailable("component_projection_changed")
-                current = MaterializationReadCut(int(state["generation"]), state["epoch_id"],
-                    desktop_catalog_cut(state, space="workspace", profile_version=NAVIGATION_PROFILE_VERSION))
+                current = self._materialization_cut_in_read(con, state, space="workspace", webspace_id=webspace_id)
                 if not expected_cut.same_identity(current):
                     raise NavigationProjectionUnavailable("component_projection_changed")
                 records = []
@@ -2286,6 +2325,7 @@ class ApplicationNavigationProjection:
                         records.append(self._component_candidates_in_cut(
                             con, state, ref, webspace_id=webspace_id, installed_compatibility=True,
                             trial_only=False, include_runtime_entrypoints=True, include_placements=True,
+                            generation=current.generation,
                         ))
                     except (NavigationProjectionUnavailable, ValueError, KeyError, TypeError, AttributeError):
                         unavailable.append(ref)
@@ -2300,7 +2340,7 @@ class ApplicationNavigationProjection:
     def _component_candidates_in_cut(
         self, con: sqlite3.Connection, state: sqlite3.Row, component_ref: str, *,
         webspace_id: str, installed_compatibility: bool, trial_only: bool,
-        include_runtime_entrypoints: bool, include_placements: bool,
+        include_runtime_entrypoints: bool, include_placements: bool, generation: int,
     ) -> ComponentCandidates:
         """The single addressed discovery implementation, including dirty fences."""
         if con.execute(
@@ -2405,7 +2445,7 @@ class ApplicationNavigationProjection:
             # both relevant relations in the same transaction.
             runtime_ids = () if editions else self._runtime_entrypoint_ids(con, component_ref)
         return ComponentCandidates(
-            selections, installations, int(state["generation"]), state["epoch_id"],
+            selections, installations, generation, state["epoch_id"],
             runtime_ids, tuple(editions), component_ref, webspace_id,
             installed_compatibility, trial_only, include_placements,
         )

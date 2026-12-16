@@ -142,13 +142,16 @@ def test_placement_publication_keeps_another_webspace_resolvable(tmp_path, monke
     assert nav.desktop_inventory(webspace_id=right.webspace_id).selections == ()
 
 
-def test_scenario_open_reobserves_authority_after_neighbor_placement_commit(tmp_path, monkeypatch):
+def test_scenario_open_keeps_its_cut_during_neighbor_placement_commit(tmp_path, monkeypatch):
     from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
 
     store, nav, ctx, _, value = fixture_state(tmp_path)
     left = store.save_runtime_selection(selection(value, trial=False), expected_revision=0)
     right = selection(value, room="another-webspace", trial=False)
-    original = ApplicationNavigationProjection.catalog_cut_current
+    original = ApplicationNavigationProjection.component_cut_current
+    left_cut = nav.materialization_cut(space="workspace", webspace_id=left.webspace_id)
+    right_cut = nav.materialization_cut(space="workspace", webspace_id=right.webspace_id)
+    aggregate = nav.current_generation()
     observed_generations = []
 
     def advance_on_first_recheck(projection, generation, **scope):
@@ -157,13 +160,17 @@ def test_scenario_open_reobserves_authority_after_neighbor_placement_commit(tmp_
             store.save_runtime_selection(right, expected_revision=0)
         return original(projection, generation, **scope)
 
-    monkeypatch.setattr(ApplicationNavigationProjection, "catalog_cut_current", advance_on_first_recheck)
+    monkeypatch.setattr(ApplicationNavigationProjection, "component_cut_current", advance_on_first_recheck)
     result = runtime_selection.addressed_scenario_release_observation(
         ctx, left.webspace_id, "editor", workspace_is_dev=False,
     )
     assert result.authority == left
-    assert len(observed_generations) == 2
-    assert observed_generations[0] < observed_generations[1] == nav.current_generation()
+    assert observed_generations == [left_cut.generation]
+    assert nav.materialization_cut_current(left_cut, space="workspace", webspace_id=left.webspace_id)
+    assert not nav.materialization_cut_current(right_cut, space="workspace", webspace_id=right.webspace_id)
+    assert nav.desktop_inventory(webspace_id=left.webspace_id).selections == (left,)
+    assert nav.desktop_inventory(webspace_id=right.webspace_id).selections == (right,)
+    assert nav.current_generation() > aggregate
 
 
 def test_warm_exact_materialization_reuses_combined_registry_cut(tmp_path, monkeypatch):
@@ -1459,8 +1466,8 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert identity["application_release_digest"] == stable.release_digest
     assert authority["open_authority"] == intended
     assert selected_reads == ["editor"]
-    assert nav.catalog_cut_current(basis.registry_generation)
-    assert nav.materialization_cut_current(basis.registry_cut, space="workspace")
+    assert nav.component_cut_current(basis.registry_generation, epoch_id=basis.registry_cut.epoch_id, webspace_id=room)
+    assert nav.materialization_cut_current(basis.registry_cut, space="workspace", webspace_id=room)
     request = "nav:old-stable"
     assert convergence.claim_navigation(room, request, target=convergence.NavigationTarget("editor"))
     convergence.publish(room, {"generation": "old", "scenario_id": "editor", "payload_hash": "old-hash", "complete": True,
@@ -1534,7 +1541,7 @@ def test_post_attach_observation_survives_neighbor_intent_and_publication(tmp_pa
     committed = []
     rechecks = []
     navigation_type = type(nav)
-    current = navigation_type.catalog_cut_current
+    current = navigation_type.component_cut_current
     finish = navigation_type.finish_selection
 
     def recheck(navigation, *args, **kwargs):
@@ -1543,15 +1550,18 @@ def test_post_attach_observation_survives_neighbor_intent_and_publication(tmp_pa
                 paused.setattr(navigation_type, "finish_selection",
                                lambda self, *facts, **options: committed.append((self, facts, options)))
                 store.save_runtime_selection(selection(value, room="neighbor", trial=False), expected_revision=0)
-        elif len(rechecks) == 1:
-            owner, facts, options = committed[0]
-            finish(owner, *facts, **options)
         result = current(navigation, *args, **kwargs)
         rechecks.append(result)
         return result
 
-    monkeypatch.setattr(navigation_type, "catalog_cut_current", recheck)
+    monkeypatch.setattr(navigation_type, "component_cut_current", recheck)
     post = observe()
     assert before.matches_attachment(post, receipt)
-    assert rechecks == [False, False, True]
-    assert {item.webspace_id for item in post.channel.snapshot.placements} == {"first", "desktop", "neighbor"}
+    assert rechecks == [True]
+    owner, facts, options = committed[0]
+    finish(owner, *facts, **options)
+    generation, epoch = post.component_cut
+    assert current(nav, generation, epoch_id=epoch, webspace_id="desktop")
+    assert {item.webspace_id for item in store.read_application_runtime_channel(attached.application_id).placements} == {
+        "first", "desktop", "neighbor",
+    }
