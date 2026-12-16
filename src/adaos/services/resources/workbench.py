@@ -17,7 +17,7 @@ from adaos.services.development_tickets import DevelopmentTicketService
 from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.id_gen import new_id
 from adaos.services.log_redaction import redact_log_value
-from adaos.services.runtime_paths import current_state_dir
+from adaos.services.runtime_paths import current_authority_state_dir, current_state_dir
 from adaos.services.resources.local import LocalCrudResourceService, LocalResourceConflict, LocalResourceReadObservation
 from adaos.services.resources.operation_receipts import OperationIntent, OperationIntentConflict, operation_intent
 from adaos.services.resources.prototype import PrototypeResourceConflict, PrototypeResourceService
@@ -2143,8 +2143,9 @@ class ResourceWorkbenchService:
     def _append_trace(self, trace: Mapping[str, Any]) -> dict[str, Any]:
         payload = _trace_observation(trace)
         _validate("resource.trace.v1", payload)
-        store = ResourceStorage(self.root)
-        store.append("traces", payload, legacy_path=self.trace_path)
+        root = self.root
+        reuse_writer = self.state_dir is None and root.parent == current_authority_state_dir()
+        ResourceStorage(root).append("traces", payload, legacy_path=self.trace_path, reuse_writer=reuse_writer)
         return payload
 
     def _read_event_state(self) -> dict[str, Any]:

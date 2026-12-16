@@ -2,13 +2,38 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator, Mapping
 
 from adaos.services.mutation_lock import mutation_lock
+
+
+_TRACE_WRITER_LOCK = threading.Lock()
+_TRACE_WRITER: tuple[Path, tuple[int, int], sqlite3.Connection] | None = None
+_TRACE_WRITER_GENERATION = 0
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_dev, stat.st_ino) if stat.st_ino else None
+
+
+def close_cached_resource_trace_writer() -> None:
+    """Retire the idle journal connection and fence its current borrowers."""
+    global _TRACE_WRITER, _TRACE_WRITER_GENERATION
+    with _TRACE_WRITER_LOCK:
+        _TRACE_WRITER_GENERATION += 1
+        cached, _TRACE_WRITER = _TRACE_WRITER, None
+    if cached is not None:
+        with suppress(sqlite3.Error):
+            cached[2].close()
 
 
 def _encode(value: Mapping[str, Any]) -> str:
@@ -42,23 +67,72 @@ class ResourceStorage:
                     connection.execute("CREATE INDEX IF NOT EXISTS resource_journal_stream ON resource_journal(stream, sequence)")
                     connection.execute("CREATE TABLE IF NOT EXISTS resource_imports (name TEXT PRIMARY KEY)")
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _open(self, *, shareable: bool = False) -> sqlite3.Connection:
         self.root.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=30.0)) as connection:
-            connection.execute("PRAGMA busy_timeout=30000")
+
+        def connect() -> sqlite3.Connection:
+            connection = sqlite3.connect(self.path, timeout=30.0, check_same_thread=not shareable)
+            try:
+                connection.execute("PRAGMA busy_timeout=30000")
+            except BaseException:
+                connection.close()
+                raise
+            return connection
+
+        connection = connect()
+        try:
             initialized = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='resource_imports'"
             ).fetchone()
-            if initialized:
-                yield connection
-                return
+        except BaseException:
+            connection.close()
+            raise
+        if initialized:
+            return connection
         # Do not keep the pre-WAL read connection open while another process
         # performs the exclusive journal-mode transition.
+        connection.close()
         self._initialize()
-        with closing(sqlite3.connect(self.path, timeout=30.0)) as connection:
-            connection.execute("PRAGMA busy_timeout=30000")
+        return connect()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._open()) as connection:
             yield connection
+
+    @contextmanager
+    def _trace_writer(self) -> Iterator[sqlite3.Connection]:
+        """Keep the prepared WAL handle warm across independent durable appends."""
+        global _TRACE_WRITER
+        path = self.path.absolute()
+        with _TRACE_WRITER_LOCK:
+            generation = _TRACE_WRITER_GENERATION
+            cached, _TRACE_WRITER = _TRACE_WRITER, None
+        identity = _file_identity(path)
+        if cached is not None and cached[:2] != (path, identity):
+            cached[2].close()
+            cached = None
+        if identity is None:
+            with self._connect() as connection:
+                yield connection
+            return
+
+        connection = cached[2] if cached is not None else self._open(shareable=True)
+        try:
+            yield connection
+            if connection.in_transaction or _file_identity(path) != identity:
+                return
+            evicted = None
+            with _TRACE_WRITER_LOCK:
+                if generation == _TRACE_WRITER_GENERATION:
+                    evicted, _TRACE_WRITER = _TRACE_WRITER, (path, identity, connection)
+                    connection = None
+            if evicted is not None:
+                with suppress(sqlite3.Error):
+                    evicted[2].close()
+        finally:
+            if connection is not None:
+                connection.close()
 
     def import_json(self, path: Path, *, stream: str | None = None) -> None:
         with self._connect() as connection:
@@ -118,8 +192,10 @@ class ResourceStorage:
         with self._connect() as connection:
             return {key: json.loads(body) for key, body in connection.execute(sql, params)}
 
-    def append(self, stream: str, payload: Mapping[str, Any], *, legacy_path: Path | None = None) -> None:
-        with self._connect() as connection:
+    def append(self, stream: str, payload: Mapping[str, Any], *, legacy_path: Path | None = None,
+               reuse_writer: bool = False) -> None:
+        connect = self._trace_writer if stream == "traces" and reuse_writer else self._connect
+        with connect() as connection:
             if legacy_path is not None:
                 self._import_json(connection, legacy_path, stream=stream)
             with connection:

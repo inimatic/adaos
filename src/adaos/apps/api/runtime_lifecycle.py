@@ -10,6 +10,7 @@ import anyio
 from fastapi import FastAPI
 
 from adaos.apps.api.router_registry import mount_runtime_routers
+from adaos.services.resources.storage import close_cached_resource_trace_writer
 
 
 RuntimeContextFactory = Callable[[FastAPI], AbstractAsyncContextManager[Any]]
@@ -78,5 +79,8 @@ class RuntimeApplicationLifecycle:
         finally:
             ctx = getattr(self.app.state, "ctx", None)
             close = getattr(getattr(ctx, "sql", None), "close_cached_readers", None)
-            if callable(close):
-                await anyio.to_thread.run_sync(close)
+            try:
+                if callable(close):
+                    await anyio.to_thread.run_sync(close)
+            finally:
+                await anyio.to_thread.run_sync(close_cached_resource_trace_writer)

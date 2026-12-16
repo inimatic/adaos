@@ -166,6 +166,89 @@ def test_trace_append_preserves_existing_journal_retention_and_utf8(tmp_path: Pa
     assert ResourceWorkbenchService(state_dir=tmp_path).traces(limit=1)[0] == appended
 
 
+def test_resource_trace_writer_reuses_one_connection_across_workers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import sqlite3
+
+    from adaos.services.resources.storage import ResourceStorage, close_cached_resource_trace_writer
+
+    store = ResourceStorage(tmp_path / "resources")
+    store.append("traces", {"trace_id": "initial"})
+    opens = []
+    open_normally = ResourceStorage._open
+
+    def observe_open(self, *, shareable=False):
+        connection = open_normally(self, shareable=shareable)
+        if self.path == store.path and shareable:
+            opens.append(connection)
+        return connection
+
+    monkeypatch.setattr(ResourceStorage, "_open", observe_open)
+    try:
+        store.append("traces", {"trace_id": "current"}, reuse_writer=True)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(ResourceStorage(store.root).append, "traces", {"trace_id": "next"},
+                        reuse_writer=True).result(timeout=10)
+        assert len(opens) == 1
+        assert store.journal("traces") == [{"trace_id": value} for value in ("initial", "current", "next")]
+        close_cached_resource_trace_writer()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            opens[0].execute("SELECT 1")
+        store.append("traces", {"trace_id": "reopened"}, reuse_writer=True)
+        assert len(opens) == 2 and store.journal("traces")[-1] == {"trace_id": "reopened"}
+    finally:
+        close_cached_resource_trace_writer()
+
+
+def test_resource_trace_writer_retires_failed_and_inflight_connections(tmp_path):
+    import sqlite3
+
+    from adaos.services.resources.storage import ResourceStorage, close_cached_resource_trace_writer
+
+    store = ResourceStorage(tmp_path / "resources")
+    store.append("traces", {"trace_id": "original"})
+    try:
+        with pytest.raises(RuntimeError, match="rollback fixture"), store._trace_writer() as failed, failed:
+            failed.execute("INSERT INTO resource_journal (stream, body) VALUES (?, ?)",
+                           ("traces", json.dumps({"trace_id": "aborted"})))
+            raise RuntimeError("rollback fixture")
+        assert store.journal("traces") == [{"trace_id": "original"}]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            failed.execute("SELECT 1")
+        with store._trace_writer() as inflight:
+            close_cached_resource_trace_writer()
+            assert inflight.execute("SELECT 1").fetchone() == (1,)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            inflight.execute("SELECT 1")
+        store.append("traces", {"trace_id": "recovered"}, reuse_writer=True)
+        assert store.journal("traces") == [{"trace_id": "original"}, {"trace_id": "recovered"}]
+    finally:
+        close_cached_resource_trace_writer()
+
+
+def test_resource_trace_reuses_writer_only_for_native_core_state(tmp_path, monkeypatch):
+    from adaos.services.resources import workbench
+    from adaos.services.resources.storage import ResourceStorage
+
+    authority = tmp_path / "core"
+    active = authority
+    seen = []
+    append_normally = ResourceStorage.append
+
+    def observe_append(self, stream, payload, *, legacy_path=None, reuse_writer=False):
+        seen.append((self.root.parent, reuse_writer))
+        return append_normally(self, stream, payload, legacy_path=legacy_path)
+
+    monkeypatch.setattr(workbench, "current_state_dir", lambda: active)
+    monkeypatch.setattr(workbench, "current_authority_state_dir", lambda: authority)
+    monkeypatch.setattr(ResourceStorage, "append", observe_append)
+    assert ResourceWorkbenchService().query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    active = tmp_path / "isolated-trial"
+    assert ResourceWorkbenchService().query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    assert ResourceWorkbenchService(state_dir=authority).query({"resource_type": "demo.metric", "limit": 1})["ok"]
+    assert seen == [(authority, True), (active, False), (authority, False)]
+
+
 def test_zero_limit_trace_and_event_reads_do_not_touch_owner_state(tmp_path, monkeypatch):
     from adaos.services.resources.storage import ResourceStorage
     def forbidden(*_args, **_kwargs):
