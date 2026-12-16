@@ -867,6 +867,49 @@ def test_core_clock_observes_expiry_without_opening_any_application(operations):
     assert resumed["events"][0]["observation"]["reason"] == "TrialExpired"
 
 
+def test_core_wakes_at_trial_admission_boundaries_between_watchdog_ticks(operations, monkeypatch):
+    import asyncio
+
+    from adaos.services.applications import lifecycle_runtime
+    from adaos.services.applications.lifecycle import EXPIRING_SECONDS
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+
+    ops, _, _, _ = operations
+    expiry = datetime(2040, 1, 1, tzinfo=timezone.utc)
+    warning = expiry - timedelta(seconds=EXPIRING_SECONDS)
+    before_boundary = timedelta(milliseconds=400)
+    now = warning - before_boundary
+    sleeps = []
+
+    class TrialClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now.astimezone(tz)
+
+    async def sleep(seconds):
+        nonlocal now
+        sleeps.append(seconds)
+        if len(sleeps) in {1, 3}:
+            now += timedelta(seconds=seconds)
+        elif len(sleeps) == 2:
+            now = expiry - before_boundary
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(lifecycle_runtime, "datetime", TrialClock)
+    monkeypatch.setattr(lifecycle_runtime, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(lifecycle_runtime._observe(ops.owner))
+
+    assert sleeps == [0.4, 15, 0.4, 15]
+    events = LifecycleEvents(ops.state).poll(application_id="example")["events"]
+    assert [(event["observed_at"], event["observation"]["reason"]) for event in events] == [
+        ((warning - before_boundary).isoformat(), "TrialActive"),
+        (warning.isoformat(), "TrialExpiring"),
+        (expiry.isoformat(), "TrialExpired"),
+    ]
+
+
 def test_core_clock_observes_unplaced_edition_without_reopening_channel_for_pending_fence(operations, monkeypatch):
     ops, _, _, _ = operations
     from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases

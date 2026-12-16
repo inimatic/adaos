@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import time
@@ -15,7 +15,7 @@ from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.mutation_lock import MutationLockTimeout
-from .lifecycle import observe_effective_runtime_admission, workspace_release_kind
+from .lifecycle import EXPIRING_SECONDS, observe_effective_runtime_admission, timestamp, workspace_release_kind
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
@@ -29,16 +29,20 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _TASKS: dict[str, asyncio.Task] = {}
+_LEASE_OBSERVATION_INTERVAL_S = 15
 
 
 @dataclass(slots=True)
 class LifecycleObservation:
     definitions: LifecycleDefinitionView | None = None
     journal: LifecycleEventCut | None = None
+    admission_deadline: datetime | None = None
 
 
 def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation: LifecycleObservation | None = None) -> dict:
     """Bounded metadata observation; no SDK jobs, hooks, repair or deep hashing."""
+    if observation is not None:
+        observation.admission_deadline = None
     owner = getattr(owner, "authority_context", None) or owner
     state = Path(owner.paths.state_dir()).resolve()
     observed = now or datetime.now(timezone.utc)
@@ -113,6 +117,7 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
     phase_started = time.perf_counter()
     observations = {}
     slot_observations = {}
+    next_deadline = None
     for application_id, snapshot in grouped.items():
         if application_id in pending_installations:
             # Keep the last journal fact until the exact owner write settles.
@@ -157,6 +162,13 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
             # Remaining seconds is display-only, not a new event per tick.
             admission.pop("remaining_seconds", None)
             fact.update(admission)
+            if observation is not None and admission["admission"] in {"admitted", "expiring"}:
+                deadline = timestamp(admission["expires_at"])
+                if deadline is not None:
+                    if admission["admission"] == "admitted":
+                        deadline -= timedelta(seconds=EXPIRING_SECONDS)
+                    if next_deadline is None or deadline < next_deadline:
+                        next_deadline = deadline
         except (OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
         fact["transition_pending"] = application_id in pending_applications
@@ -186,6 +198,7 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
         changed, observation.journal = journal.observe_cut(
             observations, observation.journal, observed_at=observed.isoformat(),
         )
+        observation.admission_deadline = next_deadline
     phases["event_batch"] = round((time.perf_counter() - phase_started) * 1000, 3)
     total_ms = (time.perf_counter() - started) * 1000
     if total_ms >= 250:
@@ -341,7 +354,11 @@ async def _observe(owner):
             await asyncio.to_thread(observe_lifecycle_leases, owner, observation=observation)
         except Exception:
             _LOG.warning("Core lifecycle observation failed", exc_info=True)
-        await asyncio.sleep(15)
+        delay = _LEASE_OBSERVATION_INTERVAL_S
+        if observation.admission_deadline is not None:
+            remaining = (observation.admission_deadline - datetime.now(timezone.utc)).total_seconds()
+            delay = min(delay, max(0.0, remaining))
+        await asyncio.sleep(delay)
 
 
 async def _run(owner, key: str):

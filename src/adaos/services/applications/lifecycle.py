@@ -168,7 +168,7 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
     activation = TrialActivationStore(Path(state) / "artifact_pipeline/trial-activations").load(candidate_id) or {}
     identity = activation.get("candidate_ref") or {}
     expiry = timestamp(activation.get("expires_at"))
-    remaining = int((expiry - observed).total_seconds()) if expiry else None
+    seconds_until_expiry = (expiry - observed).total_seconds() if expiry else None
     try:
         installed = (read_local_beta_admission(state, candidate_id, selected.release_digest, activation)
                      if selected.source == "local_trial" else None)
@@ -183,14 +183,14 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
         admission, reason = "unavailable", "TrialAdmissionUnavailable"
     elif installed:
         reason = "InstalledLocalBeta"
-    elif remaining is not None and remaining <= 0:
+    elif seconds_until_expiry is not None and seconds_until_expiry <= 0:
         admission, reason = "expired", "TrialExpired"
-    elif remaining is not None and remaining <= EXPIRING_SECONDS:
+    elif seconds_until_expiry is not None and seconds_until_expiry <= EXPIRING_SECONDS:
         admission, reason = "expiring", "TrialExpiring"
     return {"admission": admission, "reason": reason,
             "expires_at": activation.get("expires_at") if not installed else None,
             "trial_expires_at": activation.get("expires_at"),
-            "remaining_seconds": max(0, remaining) if remaining is not None and not installed else None,
+            "remaining_seconds": max(0, int(seconds_until_expiry)) if seconds_until_expiry is not None and not installed else None,
             "admission_kind": "installed_local_beta" if installed else "temporary_trial"}
 
 
