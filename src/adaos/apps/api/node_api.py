@@ -610,7 +610,10 @@ def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool
     if shared_workspace_catalog and segments[:2] == ["data", "catalog"]:
         from adaos.services.applications.presentation import shared_workspace_launcher_catalog
 
-        current = shared_workspace_launcher_catalog(_coerce_dict(current))
+        catalog = _clone_json_like(current)
+        if not isinstance(catalog, Mapping):
+            return False, None
+        current = shared_workspace_launcher_catalog(catalog)
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):

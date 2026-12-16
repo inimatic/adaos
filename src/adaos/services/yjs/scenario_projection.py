@@ -52,6 +52,8 @@ def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
         catalog = shared_workspace_launcher_catalog(direct)
         if catalog != direct:
             set_map_value_if_changed(data, txn, "catalog", catalog)
+    elif direct is not None:
+        data.pop(txn, "catalog")
     ui = doc.get_map("ui")
     projections = ui.get(PROJECTIONS_KEY)
     if not isinstance(projections, Y.YMap):
@@ -61,12 +63,20 @@ def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
     for scenario_id, node in projections.items():
         if not isinstance(node, Y.YMap):
             continue
-        retained = decode_projection_branch(node.get("data.catalog"))
-        if not isinstance(retained, Mapping):
+        stored = node.get("data.catalog")
+        if stored is None:
             continue
-        catalog = shared_workspace_launcher_catalog(retained)
-        if catalog == retained or not write_projection_branch(node, txn, "data.catalog", catalog):
-            continue
+        retained = decode_projection_branch(stored)
+        if isinstance(retained, Y.YMap):
+            retained = json.loads(retained.to_json())
+        if isinstance(retained, Mapping):
+            catalog = shared_workspace_launcher_catalog(retained)
+            if catalog == retained or not write_projection_branch(node, txn, "data.catalog", catalog):
+                continue
+        else:
+            # A catalog that cannot be read within the projection decoder's
+            # limits cannot be qualified for the shared first sync.
+            node.pop(txn, "data.catalog")
         if scenario_id == active_scenario:
             notify_projection_write(doc, txn, node)
         else:

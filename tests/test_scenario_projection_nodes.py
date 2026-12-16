@@ -82,6 +82,49 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     assert Y.encode_state_as_update(doc) == update
 
 
+def test_workspace_first_sync_omits_unreadable_catalogs_without_losing_valid_branches():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.yjs import scenario_projection as projection
+
+    doc = Y.YDoc()
+    direct_value = "invalid-legacy-catalog"
+    unreadable_value = "gzip:unreadable-retained-catalog"
+    valid_catalog = {"apps": [{"id": "scenario:workspace_home"}], "widgets": [], "applicationLaunchers": "principal"}
+    retained_desktop = {"title": "Keep the retained layout"}
+    with doc.begin_transaction() as txn:
+        ui = doc.get_map("ui")
+        ui.set(txn, "current_scenario", "web_desktop")
+        nodes, current = projection.open_projection(ui, txn, "web_desktop", "owner-cut")
+        current.set(txn, "data.catalog", unreadable_value)
+        current.set(txn, "data.desktop", retained_desktop)
+        projection.commit_projection(doc, txn, "web_desktop", nodes, current, "exact-home-hash")
+        nodes.set(txn, "older", Y.YMap({"data.catalog": Y.YMap(valid_catalog)}))
+        doc.get_map("data").set(txn, "catalog", direct_value)
+
+    before = Y.encode_state_as_update(doc)
+    assert all(value.encode() in before for value in (direct_value, unreadable_value))
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+
+    update = Y.encode_state_as_update(doc)
+    assert all(value.encode() not in update for value in (direct_value, unreadable_value))
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    assert "catalog" not in replica.get_map("data").keys()
+    assert projection.effective_branch(replica, "data", "catalog") is None
+    assert projection.effective_branch(replica, "data", "desktop") == retained_desktop
+    ui = replica.get_map("ui")
+    assert ui.get("active_projection")["payload_hash"] == "exact-home-hash"
+    assert ui.get("active_projection")["edit"]
+    retained = ui.get("application_projections").get("older").get("data.catalog")
+    assert json.loads(retained.to_json()) == valid_catalog
+
+    flat = Y.YDoc()
+    with flat.begin_transaction() as txn:
+        flat.get_map("data").set(txn, "catalog", direct_value)
+    assert _read_ydoc_json_path(flat, "data/catalog", shared_workspace_catalog=True) == (False, None)
+
+
 def test_exact_resident_compressed_branch_is_not_recompressed_or_rewritten(monkeypatch):
     from adaos.services.yjs import scenario_projection as projection
 
