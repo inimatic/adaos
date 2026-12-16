@@ -1017,19 +1017,28 @@ class ApplicationDeploymentExecutor:
             for component_ref, policy in removal_policy.items()
             if bool(policy.get("remove_package"))
         }
-        # Inspect is a presentation page over the file owner. Each page opens
-        # the entire inventory and unrelated operation history. Collect the
-        # local and exact shared-package candidates together before effects.
+        max_removals = 10_000
+        retained_components = {
+            component_ref for component_ref, policy in removal_policy.items()
+            if not policy.get("remove_package", True)
+        }
+        inventory = self.runtime.store.observe_removal_activations(
+            previous.deployment_id, retained_components=retained_components,
+            removable_packages=globally_removable, limit=max_removals + 1,
+        )
+        if inventory is None:
+            # Keep the native compatibility path during migration or recovery.
+            inventory = self.runtime.store.iter_authoritative_activations()
         owned, shared = [], []
-        for activation in self.runtime.store.iter_authoritative_activations():
+        for activation in inventory:
             if activation.status in {"removed", "inactive"}:
                 continue
             if activation.deployment_id == previous.deployment_id:
-                if removal_policy.get(activation.component_ref, {}).get("remove_package", True):
+                if activation.component_ref not in retained_components:
                     owned.append(activation)
             elif globally_removable.get(activation.component_ref) == activation.package_digest:
                 shared.append(activation)
-            if len(owned) + len(shared) > 10_000:
+            if len(owned) + len(shared) > max_removals:
                 raise ApplicationDeploymentExecutorError(
                     "Application activation inventory cannot be enumerated safely"
                 )

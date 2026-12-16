@@ -88,6 +88,50 @@ def test_prepared_observation_reads_only_requested_refs_and_distinguishes_partia
     assert index.work_state() == "ready"
 
 
+def test_removal_observation_uses_exact_live_packages_and_updates_membership(observed, monkeypatch):
+    store, _, first, second = observed
+    shared = replace(activation("matching", "another"), component_ref="skill:reviewed")
+    store.put_activation(shared)
+    store.put_activation(replace(shared, activation_id="inactive", status="inactive"))
+    store.put_activation(replace(shared, activation_id="different-package", package_digest=RELEASE))
+    store.put_activation(replace(shared, activation_id="different-component", component_ref="skill:other"))
+    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
+    read = store.get_activation
+    reads = []
+
+    def observe(identity):
+        reads.append(identity)
+        return read(identity)
+
+    monkeypatch.setattr(store, "get_activation", observe)
+    scope = {"retained_components": ("skill:sample",), "removable_packages": {shared.component_ref: PACKAGE}, "limit": 4}
+    assert store.observe_removal_activations(first.deployment_id, **scope) == (shared,)
+    assert reads == ["matching"]
+    store.put_activation(replace(shared, status="removed"))
+    assert store.observe_removal_activations(first.deployment_id, **scope) == ()
+    assert reads == ["matching"]
+    owned = store.observe_removal_activations(first.deployment_id, retained_components=(), removable_packages={}, limit=2)
+    assert tuple(sorted(owned, key=lambda record: record.activation_id)) == (first, second)
+
+
+def test_removal_observation_withholds_a_changed_cross_deployment_package_cut(observed, monkeypatch):
+    store, _, first, _ = observed
+    shared = replace(activation("matching", "another"), component_ref="skill:reviewed")
+    original = store.get_activation
+
+    def read_and_add_match(identity):
+        result = original(identity)
+        if identity == first.activation_id:
+            store.put_activation(shared)
+        return result
+
+    scope = {"retained_components": (), "removable_packages": {shared.component_ref: PACKAGE}, "limit": 4}
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_activation", read_and_add_match)
+        assert store.observe_removal_activations(first.deployment_id, **scope) is None
+    assert shared in store.observe_removal_activations(first.deployment_id, **scope)
+
+
 def test_deployment_projection_and_planning_use_only_addressed_activation_records(observed, monkeypatch):
     store, _, first, second = observed
     for application in ("sample", "empty"):
@@ -282,9 +326,10 @@ def test_failed_pre_effect_obligation_is_not_mistaken_for_current(observed, monk
 def test_failed_projection_commit_preserves_authoritative_effect_and_pending_repair(observed, monkeypatch):
     store, index, first, second = observed
     third = activation("third")
-    # Force the derived INSERT to fail after the real source file commits.
+    # Fail the package reference after the primary insert and native file commit.
     with index._write() as connection:
-        connection.execute("CREATE TRIGGER fixture_fail BEFORE INSERT ON activation_ref BEGIN SELECT RAISE(ABORT,'fixture'); END")
+        connection.execute("""CREATE TRIGGER fixture_fail BEFORE INSERT ON activation_removal_ref
+            BEGIN SELECT RAISE(ABORT,'fixture'); END""")
     assert store.put_activation(third) == third
     assert store.get_activation(third.activation_id) == third
     assert index.work_state() == "repair"
@@ -293,6 +338,7 @@ def test_failed_projection_commit_preserves_authoritative_effect_and_pending_rep
         with pytest.raises(ActivationObservationUnavailable):
             store.observe_activations((third.deployment_id,))
     with index._write() as connection:
+        assert not connection.execute("SELECT 1 FROM activation_ref WHERE activation_id=?", (third.activation_id,)).fetchone()
         connection.execute("DROP TRIGGER fixture_fail")
     index.rebuild()
     assert store.observe_activations((third.deployment_id,)).records[third.deployment_id] == (first, second, third)
@@ -387,7 +433,7 @@ def test_unprepared_compatibility_batch_scans_once_and_remains_explicit(tmp_path
     assert not ActivationObservationIndex(store).path.exists()
 
 
-def test_existing_v2_relation_layout_is_read_without_migration_or_rebuild(tmp_path, monkeypatch):
+def test_existing_v2_remains_addressed_until_removal_profile_is_prepared(tmp_path, monkeypatch):
     import sqlite3
 
     store = ProjectDeploymentStore(state_dir=tmp_path)
@@ -413,14 +459,27 @@ def test_existing_v2_relation_layout_is_read_without_migration_or_rebuild(tmp_pa
         connection.execute("INSERT INTO observation_state VALUES(1,2,1,9,?,?,NULL,NULL,'retained-epoch')", stamp)
         connection.execute("INSERT INTO activation_ref VALUES(?,?)", (first.deployment_id, first.activation_id))
         connection.execute("INSERT INTO deployment_cut VALUES(?,3)", (first.deployment_id,))
-    monkeypatch.setattr(store, "iter_authoritative_activations", fail_scan)
-    assert index.work_state() == "ready"
-    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (first,)
-    assert index.diagnostics()["generation"] == 9
-    changed = store.put_activation(replace(first, status="inactive"))
-    assert store.observe_activations((first.deployment_id,)).records[first.deployment_id] == (changed,)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "iter_authoritative_activations", fail_scan)
+        assert index.work_state() == "unprepared"
+        assert store.observe_activations((first.deployment_id,), require_addressed=True).records[first.deployment_id] == (first,)
+        assert store.observe_removal_activations(first.deployment_id, retained_components=(), removable_packages={}, limit=2) is None
+        assert index.diagnostics()["generation"] == 9
+        changed = store.put_activation(replace(first, status="inactive"))
+        assert store.observe_activations((first.deployment_id,), require_addressed=True).records[first.deployment_id] == (changed,)
     with sqlite3.connect(index.path) as connection:
         assert connection.execute("SELECT version,epoch_id FROM observation_state").fetchone() == (2, "retained-epoch")
+
+    read_native = store.iter_authoritative_activations
+
+    def observe_during_prepare():
+        observed = store.observe_activations((first.deployment_id,), require_addressed=True)
+        assert observed.records[first.deployment_id] == (changed,)
+        yield from read_native()
+
+    monkeypatch.setattr(store, "iter_authoritative_activations", observe_during_prepare)
+    assert index.rebuild()["status"] == "ready"
+    assert store.observe_removal_activations(first.deployment_id, retained_components=(), removable_packages={}, limit=2) == ()
 
 
 def test_existing_reconciliation_rail_prepares_once_and_obeys_owner_write_admission(tmp_path, monkeypatch):

@@ -7,7 +7,7 @@ import os
 import stat
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Collection, Iterator, Mapping, Sequence, TypeVar, TYPE_CHECKING
 
 from adaos.domain.project_deployment import (
     ComponentActivation,
@@ -423,6 +423,20 @@ class ProjectDeploymentStore:
         # or per page of activation history. Pending/dirty prepared profiles
         # report unavailable instead of taking this path.
         return self._observe_authoritative_activation_pages(requested, limit, after_ref=after_ref)
+
+    def observe_removal_activations(
+        self, deployment_id: str, *, retained_components: Collection[str],
+        removable_packages: Mapping[str, str], limit: int,
+    ) -> tuple[ComponentActivation, ...] | None:
+        from .activation_observation import ActivationObservationIndex, ActivationObservationUnavailable
+
+        try:
+            return ActivationObservationIndex(self).read_removal_candidates(
+                deployment_id, retained_components=retained_components,
+                removable_packages=removable_packages, limit=limit,
+            )
+        except ActivationObservationUnavailable:
+            return None
 
     def _observe_authoritative_activation_pages(
         self, requested: tuple[str, ...], limit: int, *, after_ref: str | None = None,

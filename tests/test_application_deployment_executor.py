@@ -24,6 +24,7 @@ from adaos.services.project_deployment import (
     ProjectDeploymentRuntime,
     ProjectDeploymentStore,
 )
+from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 
 
 SOURCE = ArtifactSourceRef(
@@ -784,7 +785,8 @@ def test_snapshot_store_rejects_symlinked_data(tmp_path: Path) -> None:
         raise AssertionError("snapshot accepted a symbolic link")
 
 
-def test_remove_observes_owned_and_exact_shared_activations_once(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("prepared", [False, True])
+def test_remove_observes_owned_and_exact_shared_activations(tmp_path: Path, monkeypatch, prepared) -> None:
     release = _release("1.0.0", "a")
     runtime = RemovalObservationRuntime(
         store=ProjectDeploymentStore(state_dir=tmp_path),
@@ -821,15 +823,23 @@ def test_remove_observes_owned_and_exact_shared_activations_once(tmp_path: Path,
             package_digest=digest, generation=1, status="active",
             created_at="2026-09-05T12:00:00+00:00", updated_at="2026-09-05T12:00:00+00:00",
         ))
+    if prepared:
+        assert ActivationObservationIndex(runtime.store).rebuild()["status"] == "ready"
 
-    passes = []
+    passes, reads = [], []
     read = runtime.store.iter_authoritative_activations
+    get = runtime.store.get_activation
 
     def observe():
         passes.append(True)
         yield from read()
 
+    def get_exact(identity):
+        reads.append(identity)
+        return get(identity)
+
     monkeypatch.setattr(runtime.store, "iter_authoritative_activations", observe)
+    monkeypatch.setattr(runtime.store, "get_activation", get_exact)
     monkeypatch.setattr(runtime, "inspect", lambda *_args, **_kwargs: pytest.fail("removal requested an inspect page"))
     plan = _plan("remove", release)
     plan["removal"] = {"components": [{
@@ -837,10 +847,12 @@ def test_remove_observes_owned_and_exact_shared_activations_once(tmp_path: Path,
     }]}
     removed = executor(plan)
 
-    assert removed["status"] == "removed" and passes == [True]
+    assert removed["status"] == "removed"
+    assert passes == ([] if prepared else [True])
     outcomes = [operation["activation_id"] for operation in removed["deployment_operations"]]
     assert len(outcomes) == 76 and outcomes[-1] == "retired-matching"
     assert "retired-different" not in outcomes
+    assert sorted(reads) == (sorted(outcomes) if prepared else [])
 
 
 def _local_guarded_executor(tmp_path):

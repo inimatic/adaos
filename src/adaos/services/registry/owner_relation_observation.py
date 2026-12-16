@@ -106,6 +106,22 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
     def _inventory_error(self, suffix: str):
         return self.error_type(self.layout.record + "_inventory_" + suffix)
 
+    def _supports_reference_version(self, version: int) -> bool:
+        return version == self.layout.version
+
+    def _initialize_reference_schema(self, con: sqlite3.Connection) -> None:
+        """Prepare additional owner references, when the adapter defines them."""
+
+    def _reference_row(self, record: RecordT) -> tuple:
+        return self.scope_of(record), self.identity_of(record)
+
+    def _write_reference_rows(self, con: sqlite3.Connection, rows: Sequence[tuple], *, rebuild: bool = False) -> None:
+        table = self.layout.ref_table
+        if rebuild:
+            con.execute(f"DELETE FROM {table}")
+        insert = "INSERT" if rebuild else "INSERT OR IGNORE"
+        con.executemany(f"{insert} INTO {table} VALUES(?,?)", ((row[0], row[1]) for row in rows))
+
     @contextmanager
     def _write(self, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:
         names = self.layout
@@ -132,6 +148,7 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
                 for column in (names.pending_scope, "epoch_id"):
                     if column not in columns:
                         con.execute(f"ALTER TABLE observation_state ADD COLUMN {column} TEXT")
+                self._initialize_reference_schema(con)
                 con.execute("""INSERT OR IGNORE INTO observation_state(singleton,version,ready,generation)
                     VALUES(1,?,0,0)""", (names.version,))
                 con.commit()
@@ -212,7 +229,7 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
         try:
             with self._write() as con:
                 state = self._state(con)
-                if state["version"] != names.version or state["ready"] != 1:
+                if not self._supports_reference_version(state["version"]) or state["ready"] != 1:
                     return None
                 if not state["epoch_id"] or state["pending_token"] or not self._matches_source(state):
                     # A legacy/external writer's unexplained source change
@@ -239,7 +256,8 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
         try:
             with self._write() as con:
                 state = self._state(con)
-                scope, identity = self.scope_of(record), self.identity_of(record)
+                ref = self._reference_row(record)
+                scope, identity = ref[:2]
                 moving = previous_scope is not None and previous_scope != scope
                 marker = self._move_marker(previous_scope, scope) if moving else scope
                 if (state["pending_token"] != token or state["ready"] != 1
@@ -257,8 +275,7 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
                                           (previous_scope, identity))
                     if removed.rowcount != 1:
                         raise self._error("previous_scope_reference_missing")
-                con.execute(f"INSERT OR IGNORE INTO {names.ref_table} VALUES(?,?)",
-                            (scope, identity))
+                self._write_reference_rows(con, (ref,))
                 con.execute(f"""UPDATE observation_state SET mtime_ns=?,ctime_ns=?,pending_token=NULL,{names.pending_scope}=NULL,
                     generation=generation+1 WHERE singleton=1""", stamp)
         except Exception:
@@ -279,20 +296,23 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
                 except OwnerRelationObservationUnavailable:
                     pass  # resumable incomplete initial schema, never deletion
             with self._write(initialize=True) as con:
-                con.execute("UPDATE observation_state SET ready=-1,generation=generation+1 WHERE singleton=1")
+                state = self._state(con)
+                # An adapter may still serve compatible primary references while preparing a new index.
+                if (state["version"] == names.version or state["pending_token"]
+                        or self._scope_quality(state, ()) != "ready"):
+                    con.execute("UPDATE observation_state SET ready=-1,generation=generation+1 WHERE singleton=1")
             stamp = self.inventory_revision()
             refs = []
             for record in self.iter_authoritative():
                 if cancelled():
                     raise self._error("cancelled")
-                refs.append((self.scope_of(record), self.identity_of(record)))
+                refs.append(self._reference_row(record))
             if stamp is None or stamp != self.inventory_revision():
                 raise self._inventory_error("changed_during_rebuild")
             with self._write() as con:
                 if cancelled() or stamp != self.inventory_revision():
                     raise self._inventory_error("changed_during_rebuild")
-                con.execute(f"DELETE FROM {names.ref_table}")
-                con.executemany(f"INSERT INTO {names.ref_table} VALUES(?,?)", refs)
+                self._write_reference_rows(con, refs, rebuild=True)
                 con.execute(f"DELETE FROM {names.cut_table}")
                 con.executemany(f"INSERT INTO {names.cut_table} VALUES(?,1)",
                                 ((identity,) for identity in sorted({ref[0] for ref in refs})))
@@ -311,7 +331,7 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
 
     def _scope_quality(self, state: sqlite3.Row, requested: Sequence[str]) -> str:
         names = self.layout
-        if state["version"] != names.version or state["ready"] != 1 or not state["epoch_id"]:
+        if not self._supports_reference_version(state["version"]) or state["ready"] != 1 or not state["epoch_id"]:
             return "unavailable"
         if state["pending_token"]:
             marker = state[names.pending_scope]
@@ -349,7 +369,7 @@ class OwnerRelationObservationIndex(Generic[RecordT]):
             if con is None:
                 return None
             state = self._state(con)
-            if state["version"] != names.version or state["ready"] == 0:
+            if not self._supports_reference_version(state["version"]) or state["ready"] == 0:
                 return None
             quality = self._scope_quality(state, requested)
             if quality == "unavailable":
