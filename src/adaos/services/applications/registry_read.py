@@ -321,6 +321,32 @@ class ApplicationRegistryReadProvider:
                                          field_mask="aggregate-membership", content_digest=epoch)
         return RegistryCut(self.authority_ref, str(binding["profile"]), token)
 
+    def _filtered_continuation_cut(
+        self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
+        binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef,
+    ) -> RegistryCut | RegistryPage[dict[str, Any]]:
+        if not prior_token or prior_token == current.token:
+            return current
+        try:
+            previous = RegistryCut(current.authority_ref, current.collection_ref, prior_token)
+            start = self.cursor_codec.decode(prior_token, namespace=_CHANGE_NAMESPACE, query=binding,
+                                             field_mask="aggregate-membership", content_digest=epoch)
+        except (ValueError, TypeError):
+            return self._failure("resync_required", "registry_cut_changed")
+        except (OSError, RuntimeError):
+            return self._failure("unavailable", "registry_cursor_unavailable")
+        distance = sequence - start
+        if not 1 <= distance <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+            return self._failure("resync_required", "registry_cut_changed")
+        # Prove continuity over the intervening owner commits. An empty scoped
+        # slice certifies the same snapshot at the new global sequence.
+        batch = self.changes(after=previous, actor=actor, scope=scope, limit=distance)
+        if batch.status != "ready":
+            return self._failure(batch.status, batch.reason_code)
+        if batch.changes or batch.next_cut != current:
+            return self._failure("resync_required", "registry_cut_changed")
+        return previous
+
     def _current_cut(
         self, *, generation: int, epoch: str, binding: Mapping[str, Any],
     ) -> RegistryCut:
@@ -386,6 +412,7 @@ class ApplicationRegistryReadProvider:
                    "visibility": policy.visibility_ref, "authority": self.authority_ref}
         namespace = "application.registry.aggregate.current.v1" if aggregate_only else "application.registry.current.v1"
         anchor = None
+        prior_content = ""
         if cursor:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
@@ -394,6 +421,7 @@ class ApplicationRegistryReadProvider:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
                                                                  field_mask="summary", content_digest=None)
                     anchor, offset = position.anchor, position.offset
+                    prior_content = getattr(position, "content_digest", "")
                     if not isinstance(anchor, str) or not _ID.fullmatch(anchor):
                         raise ValueError("invalid registry anchor")
                 else:
@@ -441,6 +469,14 @@ class ApplicationRegistryReadProvider:
                         return self._failure("resync_required", "registry_cut_changed")
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
+            if cursor and read.mode == "current" and collection in _FILTERED_AGGREGATE_COLLECTIONS:
+                continuation = self._filtered_continuation_cut(
+                    prior_content, cut, sequence=page.change_sequence, epoch=page.change_epoch_id,
+                    binding=change_binding, actor=actor, scope=scope,
+                )
+                if isinstance(continuation, RegistryPage):
+                    return continuation
+                cut = continuation
         else:
             try:
                 cut = self._current_cut(

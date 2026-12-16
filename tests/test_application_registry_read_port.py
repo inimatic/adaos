@@ -221,6 +221,8 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
 
     private = reader.store.get_application("managed")
     reader.store.save_application(replace(private, revision=2), expected_revision=1)
+    continued = client.get(url + "/snapshot", headers=owner_headers, params={**options, "cursor": cursor})
+    assert continued.status_code == 200 and continued.json() == second_page
     alpha = reader.store.get_application("alpha")
     reader.store.save_application(replace(alpha, visibility="private", revision=2), expected_revision=1)
     args = {"after": checkpoint, "limit": 1}
@@ -1025,6 +1027,35 @@ def test_aggregate_snapshot_uses_signed_keyset_and_never_deep_offset(reader, mon
     assert found == ["application:alpha", "application:beta", "application:managed", "application:trial_app"]
     assert calls == [(0, None), (0, "alpha"), (0, "beta"), (0, "managed")]
     assert aggregate_page(r, offset=1).status == "invalid"
+
+
+@pytest.mark.parametrize(("profile", "expected"), [
+    ("installed_only", "application:trial_app"),
+    ("catalog_only", "application:beta"),
+])
+def test_filtered_snapshot_continues_across_commits_outside_its_membership(reader, profile, expected):
+    if profile == "catalog_only":
+        beta = reader.store.get_application("beta")
+        stable = reader.store.get_installation("beta").installed_release_digest
+        reader.store.set_channel("beta", "stable", stable, expected_release_digest=None)
+        reader.store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+
+    filters = {profile: True}
+    first = aggregate_page(reader, limit=1, **filters)
+    assert first.status == "ready" and first.next_cursor
+
+    private = reader.store.get_application("managed")
+    reader.store.save_application(replace(private, revision=2), expected_revision=1)
+    continued = aggregate_page(reader, limit=1, cursor=first.next_cursor, **filters)
+    assert continued.status == "ready" and continued.cut == first.cut
+    assert [item.resource_ref for item in continued.records] == [expected]
+    empty = reader.provider.changes(after=continued.cut, actor=reader.actor, scope=reader.scope, limit=1)
+    assert empty.status == "ready" and not empty.changes and empty.next_cut != continued.cut
+
+    alpha = reader.store.get_application("alpha")
+    reader.store.save_application(replace(alpha, revision=2, display={"title": "Alpha updated"}), expected_revision=1)
+    changed = aggregate_page(reader, limit=1, cursor=first.next_cursor, **filters)
+    assert changed.status == "resync_required" and not changed.records
 
 
 def test_committed_aggregate_changes_are_ordered_bounded_and_resume_from_exact_cut(reader):
