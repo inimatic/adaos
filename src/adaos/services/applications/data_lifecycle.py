@@ -725,7 +725,8 @@ def require_native_tools(manifest: Mapping[str, Any]) -> None:
     )
     if not native_lifecycle:
         raise ValueError(
-            "Background data cutover requires data_lifecycle.execution=native_tools with a databases list. "
+            "Background data cutover requires a verified owner drain. "
+            "Set data_lifecycle.execution=native_tools with a databases list. "
             "Declare the drain and rehydrate tools and reference them in lifecycle."
         )
 

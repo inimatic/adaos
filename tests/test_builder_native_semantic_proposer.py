@@ -135,8 +135,8 @@ def test_personal_selection_uses_only_bounded_sdk_path_and_never_automation(nati
     assert result['status'] == 'semantic_proposal_applied' and len(calls) == 1, result
     assert calls[0]['expected_binding'] == (selected_binding or 'personal-binding')
     assert 'max_tokens' not in calls[0] and 'cost_usd' not in result['execution_metrics']
-    blocked = explicit_prototype_execution(module, personal=True, text='Run Automation', _meta={'builder_ai_resource_ref': RESOURCE_REF,
-        'builder_semantic_edit_mode': 'automation'})
+    blocked = explicit_prototype_execution(module, personal=True, text='Run Automation', webspace_id='builder-host',
+        _meta={'builder_ai_resource_ref': RESOURCE_REF, 'builder_semantic_edit_mode': 'automation'})
     assert blocked['status'] == 'personal_chatgpt_requires_foreground_prototype' and len(calls) == 1
 
 
