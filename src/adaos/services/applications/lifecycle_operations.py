@@ -438,6 +438,7 @@ class ApplicationLifecycleOperations:
         receipt_path = admission_path(self.state, target_candidate)
         receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
         retention_evidence = None
+        publication_access = None
         if action == "retain_local_beta":
             if inactive_beta_retention:
                 retention_evidence = self._inactive_beta_retention_evidence(
@@ -448,7 +449,6 @@ class ApplicationLifecycleOperations:
             elif not snapshot["actions"][action]["eligible"]:
                 raise RuntimeChannelConflict("ExactHealthyAcceptedTrialRequired")
         if action in {"renew_beta", "promote_stable"}:
-        publication_access = None
             if not snapshot["actions"][action]["eligible"]:
                 reason = snapshot["actions"][action]["reason"]
                 if reason == "TrialPackageUnavailable":
@@ -458,6 +458,9 @@ class ApplicationLifecycleOperations:
                 raise PermissionError("OnlyPublisherMayChangeLocalBeta")
             self._verify_reviewed_beta(candidate, activation)
             if action == "promote_stable":
+                release = self._publication_release(application_id, candidate)
+                publication_access = {"profile_digest": release.permission_profile_digest,
+                                      "role_model_digest": release.role_model_digest}
                 # Keep a real existing placement for the legacy placed path.
                 # At zero placements review the logical owner, not the
                 # requested management Webspace or the Trial's origin room.
@@ -468,9 +471,6 @@ class ApplicationLifecycleOperations:
                     placement_webspace_id = placements[0]
                 self._verify_publication_placement(application_id, candidate, activation, placement_webspace_id)
         if action == "retain_local_beta" and self.store.get_application(application_id).publisher_ref != subnet_ref:
-                release = self._publication_release(application_id, candidate)
-                publication_access = {"profile_digest": release.permission_profile_digest,
-                                      "role_model_digest": release.role_model_digest}
             raise PermissionError("OnlyPublisherMayInstallLocalBeta")
         if action == "uninstall_beta":
             if snapshot["installation"]["workspace_baseline_present"]:
@@ -515,6 +515,7 @@ class ApplicationLifecycleOperations:
                 "required_apply_capability": "applications.publish" if action == "promote_stable" else "applications.recover" if action == "recover_runtime" else "applications.apply",
                 "acknowledge_write_loss": acknowledge_write_loss, "references": references,
                 "trial_binding_digest": canonical_payload_digest(activation.get("runtime_binding") or {}),
+                **({"publication_access": publication_access} if publication_access is not None else {}),
                 **({"retention_mode": "inactive_completed_trial",
                     "retention_evidence": retention_evidence} if retention_evidence else
                    {"retention_mode": "selected_trial"} if action == "retain_local_beta" else {}),
@@ -525,7 +526,6 @@ class ApplicationLifecycleOperations:
                     "renewed_expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
                     "activation_digest": canonical_payload_digest(activation)} if action == "renew_beta" else {})}
         if action == "recover_runtime" and cancel_finalize:
-                **({"publication_access": publication_access} if publication_access is not None else {}),
             plan["recovery_mode"] = "cancel_finalize_before_effects"
             plan["summary"] = f"Cancel unfinished Finalize: {application_id}; retain the selected Beta and unchanged Stable"
         if action == "promote_stable":
@@ -717,6 +717,16 @@ class ApplicationLifecycleOperations:
         if candidate_publication_blocker(candidate, self.state):
             raise PublicationPreconditionFailed("CandidateSourceUnavailable")
 
+    def _publication_release(self, application_id, candidate):
+        try:
+            release = self.store.get_release(application_id, candidate.release_digest)
+        except (OSError, ValueError, ApplicationStoreError) as exc:
+            raise PublicationPreconditionFailed("PublicationVerificationRequired",
+                evidence={"reason_code": "application_release_access_unavailable"}) from exc
+        if release.accepted_candidate_id != candidate.candidate_id:
+            raise PublicationPreconditionFailed("TrialIdentityMismatch")
+        return release
+
     def _preflight_finalization(self, operation):
         """Verify the exact Beta, Workspace and test evidence before publication effects."""
         from .publication_readiness import verify_candidate_publication_tests
@@ -732,18 +742,21 @@ class ApplicationLifecycleOperations:
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
                 or candidate.release_digest != operation.plan["release_digest"]
-    def _publication_release(self, application_id, candidate):
-        try:
-            release = self.store.get_release(application_id, candidate.release_digest)
-        except (OSError, ValueError, ApplicationStoreError) as exc:
-            raise PublicationPreconditionFailed("PublicationVerificationRequired",
-                evidence={"reason_code": "application_release_access_unavailable"}) from exc
-        if release.accepted_candidate_id != candidate.candidate_id:
-            raise PublicationPreconditionFailed("TrialIdentityMismatch")
-        return release
-
                 or canonical_payload_digest(activation.get("runtime_binding") or {}) != operation.plan["trial_binding_digest"]):
             raise RuntimeChannelConflict("ExactCandidateOrBindingChanged")
+        release = self._publication_release(operation.application_id, candidate)
+        if not self.service._access_declarations_match_review(release, operation.plan.get("publication_access") or {}):
+            raise PublicationPreconditionFailed("PublicationVerificationRequired",
+                evidence={"reason_code": "application_permission_review_changed"})
+        from .access import ApplicationAccessError
+        from .access_management import ApplicationAccessManagementService
+
+        try:
+            ApplicationAccessManagementService(self.service).admit_release_stage(
+                operation.application_id, release_digest=release.release_digest, stage="trial", candidate_release=release,
+            )
+        except ApplicationAccessError as exc:
+            raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
         self._verify_reviewed_beta(candidate, activation)
         self._verify_publication_placement(operation.application_id, candidate, activation, operation.plan["webspace_id"])
         self._verify_workspace_admission(candidate)
@@ -759,19 +772,6 @@ class ApplicationLifecycleOperations:
         releases = ReleaseRepository(self.state / "artifact_pipeline/release-cache")
         try:
             plan = releases.get_release(candidate.project_id, candidate.release_digest)
-        release = self._publication_release(operation.application_id, candidate)
-        if not self.service._access_declarations_match_review(release, operation.plan.get("publication_access") or {}):
-            raise PublicationPreconditionFailed("PublicationVerificationRequired",
-                evidence={"reason_code": "application_permission_review_changed"})
-        from .access import ApplicationAccessError
-        from .access_management import ApplicationAccessManagementService
-
-        try:
-            ApplicationAccessManagementService(self.service).admit_release_stage(
-                operation.application_id, release_digest=release.release_digest, stage="trial", candidate_release=release,
-            )
-        except ApplicationAccessError as exc:
-            raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
         except FileNotFoundError as exc:
             raise PublicationPreconditionFailed("CandidateReleasePlanUnavailable") from exc
         manager = WorkspaceActivationManager(workspace_root=self.workspace,
