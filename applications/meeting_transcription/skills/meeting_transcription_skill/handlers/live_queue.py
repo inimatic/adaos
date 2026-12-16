@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Callable
@@ -31,16 +33,27 @@ class QueuePublisher:
         self.thread.start()
 
     def _publish(self) -> None:
+        # A detached writer cannot signal this process's threading.Event.
+        # Compare data_version on one idle connection, without a read transaction.
+        with closing(sqlite3.connect(self.store.database, isolation_level=None)) as observer:
+            self._observe(observer)
+
+    def _observe(self, observer) -> None:
         failures = set()
         read_failed = False
+        version = None
         while not self.stopped.is_set():
-            self.changed.wait()
+            signalled = self.changed.wait(timeout=1)
             self.changed.clear()
             if self.stopped.is_set():
                 break
             with _lock:
                 addresses = tuple(self.addresses)
             try:
+                current = observer.execute("PRAGMA data_version").fetchone()[0]
+                if not signalled and version == current and not read_failed and not failures:
+                    continue
+                version = current
                 items = self.snapshot(self.store)
                 with use_current_skill(_SKILL):
                     runtime = get_projection_runtime(_SKILL)
@@ -52,7 +65,7 @@ class QueuePublisher:
                             _log.warning("Could not publish meeting queue to %s: %s", address, observation.error)
                             failures.add(address)
                 read_failed = False
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 if not read_failed:
                     _log.exception("Could not observe meeting queue")
                     read_failed = True

@@ -49,10 +49,12 @@ def _process(store: Store, engine: CpuEngine, job_id: str, stop: threading.Event
     store.finish(job_id, len(windows))
 
 
-def work(store: Store, engine: CpuEngine, stop: threading.Event, *, job_id: str | None = None) -> None:
+def work(store: Store, engine: CpuEngine, stop: threading.Event, *, job_id: str | None = None, token: str | None = None) -> None:
     lock = FileLock(store.root / "worker.lock")
     try:
-        with lock.acquire(timeout=0):
+        with lock.acquire(timeout=-1 if token else 0):
+            if token and not current(store, job_id, token):
+                return
             while not stop.is_set() and (claimed := store.claim(job_id)):
                 try:
                     _process(store, engine, claimed, stop)
@@ -65,3 +67,29 @@ def work(store: Store, engine: CpuEngine, stop: threading.Event, *, job_id: str 
                     return
     except Timeout:
         return
+
+
+def current(store, job_id, token):
+    with store.connect() as db:
+        return bool(db.execute(
+            """SELECT 1 FROM cpu_attempts WHERE job_id=? AND token=?
+               AND NOT EXISTS (SELECT 1 FROM cpu_fence)""", (job_id, token)
+        ).fetchone())
+
+
+def detached(job_id, token):
+    from adaos.sdk.skill_env import skill_data_root_path
+
+    # Core prepared the owner database before admission. No caller context here.
+    store = Store(skill_data_root_path(), initialized=True)
+
+    class Fence:
+        def is_set(self):
+            return not current(store, job_id, token)
+
+    work(store, CpuEngine(store.root / "models"), Fence(), job_id=job_id, token=token)
+
+
+if __name__ == "__main__":
+    import sys
+    detached(*sys.argv[1:])

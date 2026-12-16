@@ -1,5 +1,5 @@
 name: meeting_transcription_skill
-version: 0.2.0
+version: 0.2.1
 description: Очередь CPU-распознавания, диаризация и редактирование стенограммы.
 entry: handlers/main.py
 default_tool: snapshot
@@ -11,19 +11,34 @@ runtime:
     mode: eager
     startup_allowed: true
     background_refresh: true
+    assessment:
+      schema: adaos.skill.activation_assessment.v1
+      assessor: builder.compiler
+      classification: startup_event_subscriber
+      handler_digest: sha256:6f86674d7549d4348a8de7cc33368b84cfa2bb154158463d59298cbea9ab1738
+      observed_subscriptions:
+        - subnet.stopping
+        - sys.ready
+      declared_subscriptions:
+        - subnet.stopping
+        - sys.ready
+      dynamic_subscription_count: 0
+      tool_count: 14
+      reasons:
+        - startup_subscription_requires_early_handler_registration
+        - declared_activation_policy_retained
 dependencies: []
-capabilities: [workspace.read, workspace.write, storage.relational, storage.blob]
+capabilities: [workspace.read, workspace.write, storage.relational, storage.blob, execution.jobs]
 events:
-  subscribe: [sys.ready, subnet.stopping]
+  subscribe: [subnet.stopping, sys.ready]
   publish: []
 lifecycle:
   drain: drain
-  dispose: drain
   rehydrate: rehydrate
 data_lifecycle:
   schema: adaos.skill.data_lifecycle.v1
   execution: native_tools
-  coordination_files: [worker.lock, alignment-worker.lock]
+  coordination_files: [dispatch.lock, worker.lock, alignment-worker.lock]
   reconstructible_directories: [models, recording_stage, attachment_ingress]
   databases:
     - path: transcription.sqlite3
@@ -94,11 +109,19 @@ data_lifecycle:
                     UNIQUE (event_id, title, start_ms, end_ms, locations)
                 )
             - |-
-                CREATE TABLE IF NOT EXISTS meeting_alignment_jobs (
-                    event_id TEXT PRIMARY KEY REFERENCES meeting_events(id), event_revision INTEGER NOT NULL,
-                    state TEXT NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, total INTEGER NOT NULL,
-                    updated REAL NOT NULL
-                )
+              CREATE TABLE IF NOT EXISTS meeting_alignment_jobs (
+                  event_id TEXT PRIMARY KEY REFERENCES meeting_events(id), event_revision INTEGER NOT NULL,
+                  state TEXT NOT NULL, note TEXT NOT NULL, done INTEGER NOT NULL, total INTEGER NOT NULL,
+                  updated REAL NOT NULL
+              )
+        - version: 2
+          name: Устойчивые вызовы и попытки CPU
+          idempotent: true
+          statements:
+            - "CREATE TABLE IF NOT EXISTS cpu_requests (\n    request_key TEXT PRIMARY KEY, snapshot TEXT NOT NULL\n)"
+            - "CREATE TABLE IF NOT EXISTS cpu_attempts (\n    job_id TEXT PRIMARY KEY REFERENCES jobs(id), generation TEXT
+              NOT NULL,\n    ordinal INTEGER NOT NULL DEFAULT 0, token TEXT, attempt_id TEXT\n)"
+            - CREATE TABLE IF NOT EXISTS cpu_fence (id INTEGER PRIMARY KEY)
 data_projections:
   - scope: subnet
     slot: meeting_transcription.processing
@@ -274,6 +297,10 @@ tools:
         channel: {enum: [mix, left, right]}
         profile: &profile {enum: [gigaam-v4-nemotron3-q8-cpu-v1, whisper-large-v3-nemotron3-cpu-v1]}
     output_schema: {type: object, required: [ok, job_id]}
+    durable_replay: true
+    continuation_max_ttl_seconds: 86400
+    application_access:
+      permission: workspace.write
   - name: cancel
     entry: handlers.main:cancel
     description: Остановить выбранную обработку по её ревизии.
@@ -300,6 +327,10 @@ tools:
         job_id: &job {type: string, pattern: '^[0-9a-f]{32}$'}
         revision: *revision
     output_schema: *result
+    durable_replay: true
+    continuation_max_ttl_seconds: 86400
+    application_access:
+      permission: workspace.write
   - name: transcript
     entry: handlers.main:transcript
     description: Постраничное чтение реплик с фильтром проверки и списком говорящих.
@@ -419,6 +450,8 @@ tools:
     permissions: [workspace.write]
     input_schema: *lifecycle_input
     output_schema: {type: object, required: [ok, rehydrated]}
+    application_access:
+      permission: workspace.write
   - name: events
     entry: handlers.event_tools:events
     description: Прочитать мероприятия, шкалу, секции и локации.
@@ -598,6 +631,10 @@ tools:
         event_id: *job
         profile: *profile
     output_schema: *result
+    durable_replay: true
+    continuation_max_ttl_seconds: 86400
+    application_access:
+      permission: workspace.write
   - name: discussion
     entry: handlers.event_tools:discussion
     description: Источник, границы, модель и готовность обсуждения.
@@ -693,3 +730,4 @@ tools:
         revision: *revision
         version: *revision
     output_schema: *result
+updated_at: '2026-12-16T07:34:47+00:00'

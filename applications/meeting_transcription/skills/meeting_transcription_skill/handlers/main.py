@@ -14,14 +14,14 @@ from adaos.sdk.skill_env import skill_data_root_path
 
 from .audio import preview_bytes
 from .alignment_jobs import work_alignments
-from .engine import CpuEngine
 from .export import document, timestamp
 from .live_queue import observe_queue, stop_observing
 from .models import DIAR, PROFILE, PROFILES
 from .review_scope import resolve_discussion
 from .segments import CONTEXT_MS, REVIEW_LABELS
 from .store import Store
-from .worker import work
+from . import durable
+from adaos.sdk.data.lifecycle import ensure_database
 
 
 PAGE_SIZE = 50
@@ -38,7 +38,8 @@ _drained: set[Path] = set()
 
 @lru_cache(maxsize=8)
 def _data(root: Path) -> Store:
-    return Store(root)
+    ensure_database("transcription.sqlite3")
+    return Store(root, initialized=True)
 
 
 def _store() -> Store:
@@ -46,10 +47,8 @@ def _store() -> Store:
 
 
 def _monitor(store: Store, stop: threading.Event) -> None:
-    engine = CpuEngine(store.root / "models")
     while not stop.is_set():
         work_alignments(store, stop)
-        work(store, engine, stop)
         stop.wait(1)
 
 
@@ -59,7 +58,7 @@ def _start(store: Store) -> None:
         if store.root in _drained or (entry is not None and entry[0].is_alive()):
             return
         stop = threading.Event()
-        thread = threading.Thread(target=_monitor, args=(store, stop), daemon=True, name="meeting-transcription")
+        thread = threading.Thread(target=_monitor, args=(store, stop), daemon=True, name="meeting-alignment")
         _workers[store.root] = (thread, stop)
         thread.start()
 
@@ -94,7 +93,8 @@ def on_stopping(event):
 @tool(summary="Остановить вычислитель перед сменой runtime.", side_effects="local_write")
 def drain(**kwargs) -> dict:
     access.require("workspace.write")
-    stopped = _stop(skill_data_root_path().resolve(), wait=30)
+    store = _store()
+    stopped = durable.drain(store) and _stop(store.root, wait=30)
     return {"ok": stopped, "drained": stopped}
 
 
@@ -102,6 +102,7 @@ def drain(**kwargs) -> dict:
 def rehydrate(**kwargs) -> dict:
     access.require("workspace.write")
     store = _store()
+    durable.rehydrate(store)
     with _worker_lock:
         _drained.discard(store.root)
     _start(store)
@@ -183,10 +184,13 @@ def enqueue(recording_id: str, start_s: float = 0, end_s: float | None = None, c
             profile: str = PROFILE) -> dict:
     access.require("workspace.write")
     store = _store()
-    CpuEngine(store.root / "models", profile=profile).check()
-    job_id = store.enqueue(recording_id, round(start_s * 1000), None if end_s is None else round(end_s * 1000), channel, profile)
-    _start(store)
-    return {"ok": True, "job_id": job_id}
+
+    def capture():
+        job_id = store.enqueue(recording_id, round(start_s * 1000), None if end_s is None else round(end_s * 1000), channel, profile)
+        return [job_id]
+
+    jobs = durable.dispatch(store, "enqueue", capture)
+    return {"ok": True, "job_id": jobs[0]}
 
 
 @tool(summary="Запросить остановку текущего задания.", side_effects="local_write")
@@ -200,9 +204,12 @@ def cancel(run_id: str, revision: int) -> dict:
 def resume(job_id: str, revision: int) -> dict:
     access.require("workspace.write")
     store = _store()
-    CpuEngine(store.root / "models", profile=store.job(job_id)["profile"]).check()
-    store.requeue(job_id, revision)
-    _start(store)
+
+    def capture():
+        store.requeue(job_id, revision)
+        return [job_id]
+
+    durable.dispatch(store, "resume", capture)
     return {"ok": True}
 
 

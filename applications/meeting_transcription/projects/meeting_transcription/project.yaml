@@ -1,7 +1,7 @@
 schema: adaos.project.v1
 kind: project
 id: meeting_transcription
-version: 0.2.0
+version: 0.2.1
 profiles: []
 components:
   owned:
@@ -46,6 +46,9 @@ permission_profile:
       approval_policy: grant_on_install
     - id: workspace.write
       purpose: Запускать обработку на CPU и сохранять пользовательские правки.
+      approval_policy: grant_on_install
+    - id: execution.jobs
+      purpose: Выполнять распознавание в отдельном процессе CPU и восстанавливать попытки.
       approval_policy: grant_on_install
     - id: storage.relational
       purpose: Хранить очередь, контрольные точки и исправленные реплики.

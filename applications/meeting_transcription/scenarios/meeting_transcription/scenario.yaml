@@ -1,6 +1,6 @@
 id: meeting_transcription
 name: meeting_transcription
-version: 0.2.0
+version: 0.2.1
 title: Расшифровка встреч
 description: Общая шкала записей мероприятия и проверка стенограмм его секций.
 type: desktop
@@ -17,3 +17,4 @@ runtime_data_policy:
 trigger: manual
 vars: {}
 steps: []
+updated_at: '2026-12-16T07:35:02+00:00'

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from threading import local
 import hashlib
 import json
 from pathlib import Path
@@ -58,17 +59,33 @@ class Conflict(ValueError):
 
 
 class Store:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, initialized=False):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.database = self.root / "transcription.sqlite3"
         self.on_commit: Callable[[], None] | None = None
+        self._transaction = local()
+        if initialized:
+            return
         with closing(sqlite3.connect(self.database, timeout=15, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA + EVENT_SCHEMA)
 
     @contextmanager
+    def admission(self):
+        # Nested layout reads and job inserts share one immediate transaction.
+        with self.connect(write=True) as db:
+            self._transaction.db = db
+            try:
+                yield db
+            finally:
+                del self._transaction.db
+
+    @contextmanager
     def connect(self, *, write: bool = False):
+        if hasattr(self._transaction, "db"):
+            yield self._transaction.db
+            return
         db = sqlite3.connect(self.database, timeout=15, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:

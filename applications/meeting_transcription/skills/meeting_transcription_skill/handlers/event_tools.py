@@ -9,8 +9,8 @@ from adaos.sdk import access
 from adaos.sdk.core.decorators import tool
 from adaos.sdk.data import blob
 
+from . import durable
 from .audio import FORMATS, preview_bytes
-from .engine import CpuEngine
 from .export import timestamp
 from .main import STATE_LABELS, _start, _store, _task
 from .meetings import Alignment, MeetingNotFound, Meetings, ROLES, parse_clock, track_alignment
@@ -167,12 +167,15 @@ def save_section(event_id: str, revision: int, title: str, first: str, last: str
 def process_event(event_id: str, profile: str = PROFILE) -> dict:
     access.require("workspace.write")
     store = _store()
-    tracks = Meetings(store).layout(event_id)["tracks"]
-    if not tracks:
-        raise ValueError("Добавьте аудиофайлы мероприятия")
-    CpuEngine(store.root / "models", profile=profile).check()
-    jobs = [store.enqueue(track["recording_id"], 0, None, "mix", profile) for track in tracks]
-    _start(store)
+
+    def capture():
+        tracks = Meetings(store).layout(event_id)["tracks"]
+        if not tracks:
+            raise ValueError("Добавьте аудиофайлы мероприятия")
+        jobs = [store.enqueue(track["recording_id"], 0, None, "mix", profile) for track in tracks]
+        return jobs
+
+    jobs = durable.dispatch(store, "process_event", capture)
     return {"ok": True, "jobs": jobs, "note": f"Обработок на CPU · {len(jobs)}"}
 
 
