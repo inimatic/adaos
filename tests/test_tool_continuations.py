@@ -253,7 +253,8 @@ def test_scoped_continuation_observation_replays_committed_states_across_nodes(f
     history = hub.history("member", operation)
     assert [row["stage"] for row in history] == ["planned", "waiting", "applying", "applying", "completed"]
     assert history[-1]["execution"] == {"attempt_id": "attempt.fixture", "provider_id": "local-process",
-                                         "status": "running", "rss_bytes": 4096, "cpu_seconds": 1.25}
+                                         "skill_ref": "skill:sample", "status": "running", "rss_bytes": 4096,
+                                         "cpu_seconds": 1.25}
     assert len({row["started_at"] for row in history}) == 1
     assert not hub.snapshot(webspace_id="another")["items"]
     assert all(row["kind"] == "continuation" and row["webspace_id"] == "desktop" for row in history)

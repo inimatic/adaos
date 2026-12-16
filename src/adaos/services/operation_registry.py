@@ -61,8 +61,9 @@ def validate_metadata(row):
 
         execution = row["execution"]
         if (row["kind"] != "continuation" or not isinstance(execution, dict)
-                or execution.keys() - {"attempt_id", "provider_id", "status", "rss_bytes", "cpu_seconds"}
+                or execution.keys() - {"attempt_id", "provider_id", "skill_ref", "status", "rss_bytes", "cpu_seconds"}
                 or not _identifier(execution.get("attempt_id")) or not _identifier(execution.get("provider_id"))
+                or "skill_ref" in execution and (not _identifier(execution["skill_ref"]) or not execution["skill_ref"].startswith("skill:"))
                 or not isinstance(execution.get("status"), str) or execution["status"] not in EXECUTION_STATUSES):
             raise ValueError("Invalid continuation execution observation")
         if "rss_bytes" in execution and not _count(execution["rss_bytes"]):

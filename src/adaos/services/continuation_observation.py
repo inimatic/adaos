@@ -65,9 +65,10 @@ def bind_observation(db, continuation_id, ctx, invocation):
 
 
 def record_execution(db: sqlite3.Connection, continuation_id: str, attempt: ExecutionAttempt) -> None:
-    if not _identifier(attempt.attempt_id) or not _identifier(attempt.provider_id):
+    if not all(_identifier(value) for value in (attempt.attempt_id, attempt.provider_id, attempt.owner_ref)):
         return
-    detail = {"attempt_id": attempt.attempt_id, "provider_id": attempt.provider_id, "status": attempt.status}
+    detail = {"attempt_id": attempt.attempt_id, "provider_id": attempt.provider_id,
+              "skill_ref": attempt.owner_ref, "status": attempt.status}
     if attempt.resource_observations:
         sample = attempt.resource_observations[-1]
         rss, cpu = sample.get("rss_bytes"), sample.get("cpu_seconds")
