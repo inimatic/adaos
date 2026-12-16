@@ -146,7 +146,7 @@ def setup_requests(tmp_path, monkeypatch, *, completed=False, total=2):
         def list_application_runtime_selections(self, application_id):
             return tuple(item for item in selections if item.application_id == application_id)
 
-        def read_application_runtime_channel(self, application_id):
+        def read_application_runtime_channel(self, application_id, **_kwargs):
             return RuntimeChannelSnapshot.from_legacy(application_id,
                                                        self.list_application_runtime_selections(application_id))
 
@@ -162,6 +162,106 @@ def setup_requests(tmp_path, monkeypatch, *, completed=False, total=2):
             atomic_write_json(path, {**request, "status": "completed"})
     calls.clear()
     return owner, calls
+
+
+@pytest.mark.asyncio
+async def test_committed_materialization_wakes_only_its_addressed_application(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.scenario import webspace_runtime
+
+    owner, catalog_reads = setup_requests(tmp_path, monkeypatch, total=3)
+    watcher = materialization.MaterializationWakeup(tmp_path)
+    watcher.register()
+    try:
+        for _ in range(2):
+            receipt = await asyncio.to_thread(
+                materialization.request_materialization, owner, "retired-app", webspace_ids=("affected",),
+            )
+            assert receipt["pending"]
+        pending = await watcher.wait(0.5)
+        assert pending == {"retired-app"}
+        request = materialization.request_path(tmp_path, "retired-app")
+        assert json.loads(request.read_text())["status"] == "pending"
+        assert await watcher.wait(0.01) is None
+    finally:
+        watcher.close()
+
+    rebuilt = []
+
+    async def rebuild(room, **_kwargs):
+        rebuilt.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: 0)
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    neighbor = materialization.request_path(tmp_path, "app0")
+    before = neighbor.read_bytes()
+    dispatch = materialization.MaterializationDispatch(priority_streak=3)
+    assert await materialization.reconcile_materializations(owner, application_ids=pending, dispatch=dispatch) == []
+    assert json.loads(request.read_text())["status"] == "pending"
+    dispatch.priority_streak = 0
+    result = await materialization.reconcile_materializations(owner, application_ids=pending, dispatch=dispatch)
+    assert result == [{"application_id": "retired-app", "status": "completed"}]
+    assert rebuilt == ["affected"] and catalog_reads == []
+    assert neighbor.read_bytes() == before
+    assert json.loads(request.read_text())["observations"] == [{"webspace_id": "affected", "ok": True}]
+    assert dispatch.priority_streak == 1
+
+
+@pytest.mark.asyncio
+async def test_core_lifecycle_reconciles_addressed_request_before_next_watchdog(tmp_path, monkeypatch):
+    from adaos.services import component_updates
+    from adaos.services.applications import finalization_runtime, lifecycle_runtime, promotion_reconciliation
+    from adaos.services.distributed_runtime import relation_observation
+    from adaos.services.project_deployment import activation_observation, catalog_observation, operation_observation
+    from adaos.services.scenario import webspace_runtime
+
+    owner, catalog_reads = setup_requests(tmp_path, monkeypatch, total=1, completed=True)
+    for module, name in (
+        (lifecycle_runtime, "reconcile_navigation_projection"),
+        (lifecycle_runtime, "recover_materialization_requests"),
+        (activation_observation, "reconcile_activation_observation"),
+        (catalog_observation, "reconcile_deployment_catalog_observation"),
+        (operation_observation, "reconcile_operation_observation"),
+        (relation_observation, "reconcile_distributed_observations"),
+        (promotion_reconciliation, "reconcile_completed_workspace_promotions"),
+        (finalization_runtime, "reconcile_finalizations"),
+    ):
+        monkeypatch.setattr(module, name, lambda *_args, **_kwargs: None)
+
+    started, completed = asyncio.Event(), asyncio.Event()
+    rebuilt = []
+
+    async def observe_reconcile(*args, **kwargs):
+        result = await materialization.reconcile_materializations(*args, **kwargs)
+        if kwargs.get("application_ids") == {"retired-app"} and result:
+            completed.set()
+        if kwargs.get("application_ids") is None:
+            started.set()
+        return result
+
+    async def rebuild(room, **_kwargs):
+        rebuilt.append(room)
+        return {"ok": True}
+
+    monkeypatch.setattr(lifecycle_runtime, "reconcile_materializations", observe_reconcile)
+    monkeypatch.setattr(component_updates.ComponentUpdateService, "reconcile_local_trials", lambda *_, **__: 0)
+    monkeypatch.setattr(webspace_runtime, "rebuild_webspace_from_sources", rebuild)
+    worker = asyncio.create_task(lifecycle_runtime._reconcile(owner))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        receipt = await asyncio.to_thread(
+            materialization.request_materialization, owner, "retired-app", webspace_ids=("former-placement",),
+        )
+        assert receipt["pending"]
+        await asyncio.wait_for(completed.wait(), timeout=5)
+        request = materialization.request_path(tmp_path, "retired-app")
+        assert json.loads(request.read_text())["status"] == "completed"
+        assert rebuilt == ["former-placement"] and len(catalog_reads) == 1
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
 
 
 def test_rejected_navigation_allows_addressed_refresh_of_the_previous_view(tmp_path, monkeypatch):

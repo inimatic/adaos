@@ -16,7 +16,10 @@ from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
 from .lifecycle import observe_effective_runtime_admission
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
-from .materialization import materialization_request_name, reconcile_materializations, recover_materialization_requests
+from .materialization import (
+    MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
+    recover_materialization_requests,
+)
 from .store import ApplicationStore
 
 if TYPE_CHECKING:
@@ -247,6 +250,10 @@ async def _reconcile(owner):
 
     recovered_requests = False
     navigation_stop = Event()
+    loop = asyncio.get_running_loop()
+    wakeup = MaterializationWakeup(Path(owner.paths.state_dir()))
+    dispatch = MaterializationDispatch()
+    wakeup.register()
     try:
         while True:
             try:
@@ -277,11 +284,21 @@ async def _reconcile(owner):
                 if not recovered_requests:
                     await asyncio.to_thread(recover_materialization_requests, owner)
                     recovered_requests = True
-                await reconcile_materializations(owner)
+                await reconcile_materializations(owner, dispatch=dispatch)
             except Exception:
                 _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
-            await asyncio.sleep(15)
+            next_watchdog = loop.time() + 15
+            while (remaining := next_watchdog - loop.time()) > 0:
+                requested = await wakeup.wait(remaining)
+                if requested is None:
+                    break
+                if requested:
+                    try:
+                        await reconcile_materializations(owner, application_ids=requested, dispatch=dispatch)
+                    except Exception:
+                        _LOG.warning("Addressed Application materialization deferred", exc_info=True)
     finally:
+        wakeup.close()
         navigation_stop.set()
 
 

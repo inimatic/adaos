@@ -8,12 +8,62 @@ from uuid import uuid4
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from adaos.domain.application import utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .store import ApplicationStore
+
+
+_WAKEUPS: dict[Path, MaterializationWakeup] = {}
+_MAX_ADDRESS_BATCH = 32
+
+
+class MaterializationWakeup:
+    """Coalesce in-process hints for already durable materialization requests."""
+
+    def __init__(self, state: Path) -> None:
+        self.state = Path(state).absolute()
+        self._loop = asyncio.get_running_loop()
+        self._event = asyncio.Event()
+        self._lock = Lock()
+        self._pending: set[str] = set()
+
+    def register(self) -> None:
+        _WAKEUPS[self.state] = self
+
+    def close(self) -> None:
+        if _WAKEUPS.get(self.state) is self:
+            _WAKEUPS.pop(self.state, None)
+
+    def notify(self, application_id: str) -> None:
+        with self._lock:
+            if len(self._pending) >= _MAX_ADDRESS_BATCH:
+                return  # The periodic pass owns work outside this hint batch.
+            if not self._pending:
+                try:
+                    self._loop.call_soon_threadsafe(self._event.set)
+                except RuntimeError:  # The runtime can retire after the durable write.
+                    return
+            self._pending.add(application_id)
+
+    async def wait(self, timeout: float) -> set[str] | None:
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=timeout)
+        except TimeoutError:
+            return None
+        with self._lock:
+            pending, self._pending = self._pending, set()
+            self._event.clear()
+        return pending
+
+
+@dataclass(slots=True)
+class MaterializationDispatch:
+    sequence: int = 0
+    priority_streak: int = 0
 
 
 def live_projection_ready(application_id: str, release_digest: str, webspace_id: str, *, since: str | None) -> bool:
@@ -49,8 +99,11 @@ def request_materialization(owner: Any, application_id: str, *, webspace_ids=())
     authority = getattr(owner, "authority_context", None) or owner
     state = Path(authority.paths.state_dir())
     snapshot = ApplicationStore(state).read_application_runtime_channel(application_id)
-    return _record_materialization_request(state, application_id, snapshot.placements, webspace_ids,
-                                           selected_edition=snapshot.selected_edition)
+    receipt = _record_materialization_request(state, application_id, snapshot.placements, webspace_ids,
+                                              selected_edition=snapshot.selected_edition)
+    if receipt.get("pending") and (wakeup := _WAKEUPS.get(state.absolute())) is not None:
+        wakeup.notify(application_id)
+    return receipt
 
 
 def _materialization_identity(application_id: str, selections, rooms, priority, *, selected_edition=None) -> str:
@@ -187,24 +240,47 @@ class _ProjectionRequest:
     last_dispatch: int
 
 
-def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime, *, allow_ambient: bool = True):
+def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now: datetime, *, allow_ambient: bool = True,
+                                  application_ids: set[str] | None = None, dispatch: MaterializationDispatch | None = None):
     """One metadata snapshot per tick; no filesystem work on the Yjs owner."""
-    paths = sorted((state / "applications/materialization_requests").glob("*.json"))
+    from .registry_navigation import NavigationProjectionUnavailable
+    from .runtime_channel import RuntimeChannelConflict
+
+    scoped = application_ids is not None
+    if scoped:
+        paths = sorted(request_path(state, identity) for identity in application_ids)
+    else:
+        paths = sorted((state / "applications/materialization_requests").glob("*.json"))
     if not paths:
         return []
-    channels, _ = ApplicationStore(state).runtime_channel_catalog_snapshot(include_pending=False)
-    grouped = {snapshot.application_id: snapshot for snapshot in channels}
+    store = ApplicationStore(state)
+    grouped = {}
+    if not scoped:
+        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+        grouped = {snapshot.application_id: snapshot for snapshot in channels}
     due = []
     now_ts = now.timestamp()
-    sequence = 0
-    priority_streak = 0
+    dispatch = dispatch if dispatch is not None else MaterializationDispatch()
+    sequence, priority_streak = dispatch.sequence, dispatch.priority_streak
     revised = 0
     for path in paths:
-        request = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            request = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
         if int(request.get("last_dispatch") or 0) > sequence:
             sequence = request["last_dispatch"]
             priority_streak = int(request.get("priority_streak") or 0)
-        snapshot = grouped.get(request["application_id"])
+        application_id = request["application_id"]
+        if scoped:
+            if request.get("status") == "completed" or request_path(state, application_id) != path:
+                continue
+            try:
+                snapshot = store.read_application_runtime_channel(application_id, require_addressed=True)
+            except (NavigationProjectionUnavailable, RuntimeChannelConflict):
+                continue
+        else:
+            snapshot = grouped.get(application_id)
         selections = snapshot.placements if snapshot else ()
         edition = snapshot.selected_edition if snapshot else None
         rooms = sorted(set(request["webspace_ids"]) | {s.webspace_id for s in selections})
@@ -236,7 +312,7 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
             retry = observation.get("next_retry_at")
             ready_at = datetime.fromisoformat(retry).timestamp() if retry else requested
             if (not observation["ok"] and (not retry or ready_at <= now_ts)
-                    and (allow_ambient or room in priority)):
+                    and (room in priority or (allow_ambient and not scoped))):
                 due.append((entry, room, ready_at))
         if all(item["ok"] for item in observations.values()):
             due.append((entry, None, requested))
@@ -258,26 +334,28 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         return entry.last_served_at, entry.last_dispatch, ready_at, entry.path, room or ""
 
     for _ in range(room_limit):
-        if not due:
+        if not due or (scoped and priority_streak >= 3):
             break
-        sequence += 1
         priority_rooms = [item for item in due if item[1] in item[0].priority]
         if priority_rooms and priority_streak < 3:
             # A new addressed selection gets a slot before retrying previously
             # attempted rooms. Give other addressed applications a turn too.
             chosen = min(priority_rooms, key=priority_order)
-            priority_streak += 1
+            addressed = True
         else:
             chosen = min(due, key=fair_order)
-            priority_streak = 0
+            addressed = scoped
         entry, room, _ready_at = chosen
         if entry.path not in chosen_apps and len(chosen_apps) >= limit:
             break
+        sequence += 1
+        priority_streak = priority_streak + 1 if addressed else 0
         due.remove(chosen)
         work.append((entry, room, sequence, priority_streak))
         chosen_apps.add(entry.path)
         entry.last_served_at = now_ts
         entry.last_dispatch = sequence
+    dispatch.sequence, dispatch.priority_streak = sequence, priority_streak
     return work
 
 
@@ -343,7 +421,8 @@ async def _already_materialized_generation(room: str, requested_at: str, navigat
 
 
 async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: int = 4,
-                                    now: datetime | None = None) -> list[dict]:
+                                    now: datetime | None = None, application_ids: set[str] | None = None,
+                                    dispatch: MaterializationDispatch | None = None) -> list[dict]:
     """Refresh current selected authority; never replay migrations or publications."""
     from adaos.services.component_updates import ComponentUpdateService
     from adaos.services.runtime_lifecycle import admit_runtime_work_async, runtime_lifecycle_snapshot
@@ -363,7 +442,8 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
         admission["state"] == "normal" and active_deferrable < admission["deferrable_active_limit"]
     )
     work = await asyncio.to_thread(_prepare_materialization_work, state, max(1, min(limit, 32)),
-                                   max(1, min(room_limit, 32)), observed, allow_ambient=allow_ambient)
+                                   max(1, min(room_limit, 32)), observed, allow_ambient=allow_ambient,
+                                   application_ids=application_ids, dispatch=dispatch)
     obsolete = set()
     for entry, room, sequence, streak in work:
         if entry.path in obsolete:
@@ -387,7 +467,7 @@ async def reconcile_materializations(owner: Any, *, limit: int = 8, room_limit: 
                     navigation = runtime_refresh_basis(room)
                     if navigation["ready"]:
                         notices = await asyncio.to_thread(lambda: ComponentUpdateService(state_dir=state).reconcile_local_trials(
-                            room, application_id=application_id))
+                            room, application_id=application_id, require_addressed=application_ids is not None))
                         if runtime_refresh_basis(room) != navigation:
                             observation = {"webspace_id": room, "ok": False, "reason": "refresh_basis_changed"}
                         else:
