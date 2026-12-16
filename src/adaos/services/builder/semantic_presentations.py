@@ -12,7 +12,7 @@ from .workflow import BuilderWorkflowError
 
 EXTENDED_PRESENTATIONS = frozenset({"board", "tree", "chart", "accordion"})
 OPTION_PRESENTATIONS = EXTENDED_PRESENTATIONS | {"list"}
-VIEW_EXTRAS = frozenset({"surface", "media", "presentation_options", "compact_presentation", "field_display", "section", "scope_filters", "selection", "initial_selection_id", "selection_filter", "activation_source_view_ref", "preview_actions", "record_title"})
+VIEW_EXTRAS = frozenset({"surface", "media", "presentation_options", "compact_presentation", "field_display", "section", "scope_filters", "selection", "initial_selection_id", "selection_filter", "activation_source_view_ref", "preview_actions", "record_title", "detail_presentation", "initially_open"})
 
 
 def apply_table_presentation(widget: dict, presentation: str, *, state_key: str | None = None) -> None:

@@ -154,7 +154,7 @@ def _isolate_linked_projection_selection(document, webui, selections, actions_by
         if not view.get('selection_filter') or not old or len(shared[old]) < 2:
             continue
         new = private_key(old, ref)
-        initial[new] = view.get('initial_selection_id') or ''
+        initial[new] = initial.get(old, '') if view.get('initial_selection_id') else ''
         widget = widgets[ref]
         widget['inputs']['selectedStateKey'] = new
         actions = [action for action in widget.get('actions', []) if action.get('on') == 'select'
@@ -239,6 +239,11 @@ def compile_selection_filters(document, webui, source_map):
             f'$state.{detail_activation_state_key} === "{source_ref}"'
         )
         page.setdefault('initialState', {}).setdefault(detail_activation_state_key, '')
+        if view.get('initially_open'):
+            page['initialState'][detail_activation_state_key] = source_ref
+            source_map.setdefault(f"view:{view['id']}", []).append(
+                f"ui.application.desktop.pageSchema.initialState.{detail_activation_state_key}"
+            )
         source_map.setdefault(f"view:{view['id']}", []).extend([
             f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.activationSourceWidgetId",
             f"ui.application.desktop.pageSchema.widgets.@{view['id']}.visibleIf",

@@ -535,6 +535,10 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
         if collection_ref:
             add_known_dependency(source_ref, "command.collection", f"view:{collection_ref}",
                                  "$.exposure.collection_view_ref")
+        details_ref = (command.get("exposure") or {}).get("details_view_ref")
+        if details_ref:
+            add_known_dependency(source_ref, "command.details", f"view:{details_ref}",
+                                 "$.exposure.details_view_ref")
         resource_id = view_resource.get(view_id)
         if resource_id:
             related = command.get("related_record_precondition")

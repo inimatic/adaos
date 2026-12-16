@@ -194,7 +194,13 @@ def lower_constructions(value, brief, schema):
         if command['field_ref'] not in {field.get('id') for field in resource.get('fields', [])}:
             reject('transition_field_unknown', path, 'field_ref must name a field of the editor resource')
         exposure = copy.deepcopy(command['exposure'])
-        if view['role'] == 'collection':
+        if exposure['placement'] == 'details_action':
+            detail = views.get(exposure.get('details_view_ref'), {})
+            if ((view['role'] == 'details' and detail.get('id') != view['id'])
+                    or (view['role'] == 'collection' and detail.get('activation_source_view_ref') != view['id'])):
+                reject('transition_context_conflict', path,
+                       'A details decision must remain in the declared source transition context')
+        elif view['role'] == 'collection':
             explicit = exposure.get('collection_view_ref')
             if explicit is not None and explicit != view['id']:
                 reject('transition_context_conflict', path,

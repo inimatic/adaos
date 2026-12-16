@@ -20,7 +20,9 @@ def record_copy_profile(brief):
 def validate_record_copy_candidate(candidate, brief):
     if record_copy_profile(brief):
         return
-    if (any(isinstance(row, Mapping) and "record_title" in row for row in candidate.get("views") or [])
+    if (any(isinstance(row, Mapping) and row.get("record_title") is not None
+            and (row.get("role") != "details" or row.get("detail_presentation") not in {"reading", "status"})
+            for row in candidate.get("views") or [])
             or any(isinstance(row, Mapping) and "presentation_label" in row for row in candidate.get("commands") or [])):
         from .semantic_prototype import SemanticPrototypeValidationError
         raise SemanticPrototypeValidationError([{"code":"semantic.record_copy_profile_not_admitted","path":"$.views",

@@ -3125,6 +3125,70 @@ def test_related_record_precondition_keeps_the_graph_and_guards_the_compiled_act
     assert accepted["record"]["status"] == "complete"
 
 
+def test_reading_view_owns_one_primary_decision_on_its_exact_record(tmp_path):
+    from adaos.services.builder.semantic_graph_model import semantic_document_to_graph
+    from adaos.services.resources.prototype import COMMAND_AVAILABILITY_FIELD, COMMAND_AVAILABILITY_INCLUDE, PrototypeResourceService
+    from adaos.services.resources.workbench import ResourceWorkbenchService
+    from adaos.services.ui_component_contracts import component_contract_findings
+
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    listing, details, editor, _ = candidate["views"]
+    listing["scope_filters"] = [{"field_ref": "status", "value": "open"}]
+    listing["initial_selection_id"] = "work-1"
+    details.update(detail_presentation="reading", activation_source_view_ref=listing["id"], initially_open=True)
+    details["record_title"] = {"translations": {"en": "Review {title}", "ru": "Проверьте {title}"},
+                               "parameters": [{"name": "title", "field_ref": "title"}]}
+    editor["surface"] = "side_sheet"
+    save, complete = candidate["commands"]
+    save["exposure"] = {"placement": "editor_primary", "presentation": "button"}
+    complete["exposure"] = {"placement": "details_action", "presentation": "button",
+                            "details_view_ref": details["id"], "primary": True}
+    complete["related_record_precondition"] = {"relationship_ref": "work_owner", "target_field_ref": "person_name", "equals": "Alex"}
+    result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    assert not component_contract_findings(result["webui"])
+    graph = semantic_document_to_graph(result["semantic_document"], brief=brief)
+    assert any(edge["relation"] == "command.details" for edge in graph["edges"])
+    application = result["webui"]["ui"]["application"]
+    page = application["desktop"]["pageSchema"]
+    views = {widget["id"]: widget for widget in page["widgets"]}
+    detail = views[details["id"]]
+    form = application["modals"]["editor-work-editor"]["schema"]["widgets"][0]
+    detail_selection = detail["inputs"]["selectedStateKey"]
+    form_selection = form["inputs"]["selectedStateKey"]
+    assert detail["inputs"]["presentation"] == "reading" and detail["inputs"]["selectionMatch"] == "exact"
+    assert detail["title_i18n"]["dataParams"]["title"]["path"] == "title"
+    assert page["initialState"]["__adaos_active_detail_source"] == listing["id"]
+    assert page["initialState"][detail_selection] == "work-1"
+    assert detail_selection != form_selection
+    assert detail["dataSource"]["query"]["filters"] == {"id": f"$state.{detail_selection}", "status": "open"}
+    assert detail["dataSource"]["query"]["include"] == [COMMAND_AVAILABILITY_INCLUDE]
+    assert "resource:prototype.project.test.people" in detail["dataSource"]["invalidationTags"]
+    opener = next(action for action in detail["actions"] if action.get("id") == "complete")
+    assert opener["variant"] == "primary" and opener["params"] == {form_selection: "$event.record.id"}
+    assert opener["recordAvailabilityKey"] == f"{COMMAND_AVAILABILITY_FIELD}.complete"
+    assert not any(action["on"] == "click:complete" for action in views[listing["id"]]["actions"])
+    assert next(action for action in form["actions"] if action["id"] == "complete")["params"]["record_id"] == f"$state.{form_selection}"
+
+    owner = PrototypeResourceService(state_dir=tmp_path)
+    for spec in developer_prototypes.derive_resource_specs(result["webui"], result["prototype_resources"]):
+        owner.materialize({"schema": "adaos.builder.prototype_resource.v1", "project_ref": "project:test",
+                           "change_id": "case", "revision": "002", "webui_digest": "sha256:" + "a" * 64, **spec})
+    workbench = ResourceWorkbenchService(state_dir=tmp_path, prototype_service=owner)
+    query = {"resource_type": "prototype.project.test.work_items", "include": [COMMAND_AVAILABILITY_INCLUDE]}
+    for record_id, expected in (("work-1", True), ("work-2", False)):
+        rows = workbench.query({**query, "filters": {"id": record_id}})["items"]
+        assert len(rows) == 1 and rows[0][COMMAND_AVAILABILITY_FIELD]["complete"] is expected
+    assert not workbench.query({**query, "filters": {"id": "work-2", "status": "open"}})["items"]
+
+    save["exposure"] = copy.deepcopy(complete["exposure"])
+    with pytest.raises(SemanticPrototypeValidationError, match="one primary decision"):
+        compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+    listing["initial_selection_id"] = None
+    with pytest.raises(SemanticPrototypeValidationError, match="explicit initial record"):
+        compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="project:test")
+
+
 def test_related_record_precondition_rejects_rebinding_and_wrong_target_type():
     brief, source = _multi_resource_fixture()
     command = next(row for row in source["commands"] if row["id"] == "complete")

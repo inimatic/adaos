@@ -648,6 +648,7 @@ class PrototypeResourceService:
     def _project_command_availability(self, state, records):
         policy = state["definition"].get("metadata", {}).get("prototype_policy") or {}
         preconditions = policy.get("related_record_preconditions") or {}
+        commands = policy.get("commands") or {}
         targets = {kind: self._state(kind) for kind in {
             guard["target_resource_type"] for guard in preconditions.values()
         }}
@@ -658,8 +659,9 @@ class PrototypeResourceService:
         for record in records:
             editable = not (read_only and self._condition_matches(record, read_only))
             availability = {
-                command: editable and self._related_key(_read_path(record, guard["source_field_ref"])) in keys[command]
-                for command, guard in preconditions.items()
+                command: editable and (command not in preconditions or
+                           self._related_key(_read_path(record, preconditions[command]["source_field_ref"])) in keys[command])
+                for command, descriptor in commands.items() if descriptor["kind"] != "create"
             }
             projected.append({**record, COMMAND_AVAILABILITY_FIELD: availability})
         return projected

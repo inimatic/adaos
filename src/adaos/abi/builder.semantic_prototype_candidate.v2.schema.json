@@ -2123,6 +2123,14 @@
         },
         "title": { "$ref": "#/$defs/localizedText" },
         "record_title": {"anyOf": [{"$ref": "#/$defs/recordTitleMessage"}, {"type": "null"}]},
+        "detail_presentation": {
+          "type": ["string", "null"], "enum": ["status", "reading", null],
+          "description": "Optional Details presentation. status shows a small group of current facts. reading gives the material and evidence a readable vertical flow."
+        },
+        "initially_open": {
+          "type": ["boolean", "null"],
+          "description": "Open one details view on its source collection's explicitly selected initial record. Leave null on other views."
+        },
         "field_refs": { "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "presentation_options": { "anyOf": [{ "$ref": "#/$defs/presentationOptions" }, { "type": "null" }] },
         "section": { "anyOf": [{ "$ref": "#/$defs/viewSection" }, { "type": "null" }] },
@@ -2284,9 +2292,11 @@
       "type": "object", "additionalProperties": false,
       "required": ["placement", "presentation"],
       "properties": {
-        "placement": { "enum": ["collection_header", "row_action", "editor_primary", "editor_danger"] },
+        "placement": { "enum": ["collection_header", "row_action", "details_action", "editor_primary", "editor_danger"] },
         "presentation": { "enum": ["button", "icon"] },
-        "collection_view_ref": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }], "description": "Exact same-resource collection owning an external opener. Null/omitted is unambiguous only with one collection. A source_transition_context targeting a collection supplies this identity deterministically." }
+        "collection_view_ref": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }], "description": "Exact same-resource collection owning an external opener. Null/omitted is unambiguous only with one collection. A source_transition_context targeting a collection supplies this identity deterministically." },
+        "details_view_ref": { "$ref": "#/$defs/id", "description": "Exact details surface showing the same record as the command editor." },
+        "primary": { "type": "boolean", "description": "The main decision on this details surface. At most one command should be primary." }
       },
       "description": "User-visible placement of a command. Create normally belongs in collection_header, record editing in row_action, and destructive commands sharing an editor with update belong in editor_danger."
     },

@@ -92,12 +92,12 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     contract["$defs"]["workspaceText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
 
 
-def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit", related_record_preconditions=False):
+def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit", related_record_preconditions=False, review_details=False):
     """Offer ordinary layouts and meaningful workspaces in one strict request."""
     from .semantic_prototype import semantic_prototype_candidate_contract, semantic_prototype_provider_contract
 
     options = dict(version="v2", brief=brief, locales=locales, requirement_mode=requirement_mode,
-                   related_record_preconditions=related_record_preconditions)
+                   related_record_preconditions=related_record_preconditions, review_details=review_details)
     ordinary = semantic_prototype_provider_contract(**options)
     layout_options = ordinary["properties"]["layout"].get("anyOf")
     if layout_options is None:

@@ -87,12 +87,23 @@ def project_related_command_availability(
         for resource_type, policy in resource_policies.items()
         if policy.get("related_record_preconditions")
     }
-    if not guarded_resources:
-        return
     application = webui["ui"]["application"]
     schemas = [application["desktop"]["pageSchema"], *(modal["schema"] for modal in application.get("modals", {}).values())]
     for schema in schemas:
         for widget in schema.get("widgets", ()):
+            if widget["type"] == "item.details":
+                record_actions = [action for action in widget.get("actions", ()) if action.get("recordAvailabilityKey")]
+                if record_actions:
+                    source = widget["dataSource"]
+                    resource_type = source["resourceType"]
+                    tags = set(source.get("invalidationTags", ())) | {f"resource:{resource_type}"}
+                    related = guarded_resources.get(resource_type, {})
+                    tags.update(f"resource:{related[action['id']]['target_resource_type']}"
+                                for action in record_actions if action["id"] in related)
+                    source["invalidationTags"] = sorted(tags)
+                    query = source["query"]
+                    query["include"] = list(dict.fromkeys([*query.get("include", ()), COMMAND_AVAILABILITY_INCLUDE]))
+                continue
             if widget["type"] not in {"ui.form", "ui.table", "ui.list"}:
                 continue
             data_source = widget.get("dataSource") or {}

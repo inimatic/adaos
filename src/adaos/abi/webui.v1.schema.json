@@ -3088,7 +3088,9 @@
         }
       },
       "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
-        {"not": {"required": ["statusStrip", "fieldStack"]}}]
+        {"not": {"required": ["statusStrip", "fieldStack"]}},
+        {"if": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}},
+         "then": {"not": {"anyOf": [{"required": ["statusStrip"]}, {"required": ["fieldStack"]}]}}}]
     },
 
     "toggleInputs": {
@@ -4063,6 +4065,10 @@
           "description": "Allow this action to run when the target or client transport is offline. Remote actions are blocked by default; local UI actions are unaffected."
         },
         "feedback": { "$ref": "#/$defs/actionFeedback" },
+        "recordAvailabilityKey": {
+          "$ref": "#/$defs/fieldPath",
+          "description": "On an exact item.details projection, show this action only when the observed record has true at this path. This affordance does not grant resource operation authority."
+        },
         "enabledIf": {
           "type": "string",
           "minLength": 1,

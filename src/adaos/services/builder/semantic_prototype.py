@@ -894,7 +894,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -928,11 +928,12 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         from .semantic_record_copy import record_copy_profile
         related_precondition_provider_profile(contract, enabled=related_record_preconditions, strict=_strict_objects)
         record_copy = _record_copy_candidate or record_copy_profile(brief)
-        if not record_copy:
+        if not (record_copy or review_details):
             # Older exact candidate wires keep their original fields and
             # definition closure; selected-record copy is explicitly opt-in.
             contract["$defs"]["view"]["properties"].pop("record_title")
             contract["$defs"].pop("recordTitleMessage")
+        if not record_copy:
             contract["$defs"]["sourceTransitionCommand"]["properties"].pop("presentation_label")
         elif _strict_objects:
             contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
@@ -988,6 +989,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         contract["$defs"]["command"]["required"].append("exposure")
         if _strict_objects:
             contract["$defs"]["commandExposure"]["required"].append("collection_view_ref")
+        from .semantic_details import detail_choice_provider_profile
+        detail_choice_provider_profile(contract, enabled=review_details, strict=_strict_objects)
         if _view_variants:
             # Record projections cannot use collection presentations or query links.
             # Keep retained authoring/patch shapes compatible; constrain fresh output.
@@ -999,6 +1002,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
             collection["properties"].pop("record_title", None)
+            collection["properties"].pop("detail_presentation", None)
+            collection["properties"].pop("initially_open", None)
             collection["properties"]["presentation"] = copy.deepcopy(
                 collection["properties"]["presentation"]["anyOf"][0]
             )
@@ -1010,16 +1015,22 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             details = copy.deepcopy(record)
             details["properties"]["role"] = {"type": "string", "enum": ["details"]}
             details["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
-            if record_copy and _strict_objects:
+            if (record_copy or review_details) and _strict_objects:
                 details["required"].append("record_title")
+            if review_details and _strict_objects:
+                details["required"].extend(["detail_presentation", "initially_open"])
             editor = copy.deepcopy(record)
             editor["properties"]["role"] = {"type": "string", "enum": ["editor"]}
             editor["properties"]["activation_source_view_ref"] = {"type": "null"}
             editor["properties"].pop("record_title", None)
+            editor["properties"].pop("detail_presentation", None)
+            editor["properties"].pop("initially_open", None)
             editor['properties']['media'] = {'type': 'null'}
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
                 *collection_variants(collection, contract['$defs']), details, editor]}
+        elif review_details and _strict_objects:
+            contract["$defs"]["view"]["required"].extend(["detail_presentation", "initially_open"])
         if brief is not None:
             from .prototype_context import prototype_model_requirement_inventory
             inventory = prototype_model_requirement_inventory(brief)
@@ -3184,7 +3195,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
             placement = str(exposure.get("placement") or "")
             canonical_placement = (
                 "collection_header"
-                if kind == "create"
+                if kind == "create" and placement != "details_action"
                 else "row_action"
                 if placement == "collection_header"
                 or (placement == "editor_danger" and kind != "delete")
@@ -3200,6 +3211,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
                         "target": f"$.commands[{command_index}].exposure.placement",
                     }
                 )
+    from .semantic_details import uses_detail_choices
     from .semantic_workspace import has_untitled_workspace_groups
     candidate_layout = candidate.get("layout")
     try:
@@ -3212,6 +3224,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 related_record_preconditions=any("related_record_precondition" in row
                                                  for row in candidate.get("commands") or []),
                 _record_copy_candidate=any(isinstance(view, Mapping) and "record_title" in view for view in candidate.get("views") or []),
+                review_details=uses_detail_choices(candidate),
                 _surface_candidate_refs={str(surface.get("capability_ref")) for surface in candidate.get("capability_surfaces") or [] if isinstance(surface, Mapping)})
         ).validate(candidate)
     except ValidationError as exc:
@@ -3387,6 +3400,10 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 else None
             )
             normalized_view["region_role"] = str(raw_view["region_role"])
+            if raw_view.get("detail_presentation") is not None:
+                normalized_view["detail_presentation"] = raw_view["detail_presentation"]
+            if raw_view.get("initially_open") is True:
+                normalized_view["initially_open"] = True
             if raw_view.get("record_title"):
                 message = raw_view["record_title"]
                 normalized_view["record_title"] = {"key": f"view.{normalized_view['id']}.record_title",
@@ -3438,7 +3455,10 @@ def _canonicalize_semantic_prototype_candidate_v2(
             command_ids[str(raw_command.get("id") or "")] = str(
                 normalized_command["id"]
             )
-            normalized_command = {**normalized_command, "exposure": copy.deepcopy(raw_command["exposure"])}
+            exposure = copy.deepcopy(raw_command["exposure"])
+            if "details_view_ref" in exposure:
+                exposure["details_view_ref"] = _canonical_candidate_identifier(exposure["details_view_ref"], namespace="view")
+            normalized_command = {**normalized_command, "exposure": exposure}
             related = raw_command.get("related_record_precondition")
             if related is not None:
                 normalized_command["related_record_precondition"] = copy.deepcopy(related)
@@ -4310,7 +4330,7 @@ def _semantic_v2_model_findings(
         elif placement == "editor_danger" and not any(
             other is not command
             and other.get("view_ref") == view_ref
-            and (other.get("exposure") or {}).get("placement") in {"collection_header", "row_action"}
+            and (other.get("exposure") or {}).get("placement") in {"collection_header", "row_action", "details_action"}
             for other in document.get("commands") or []
         ):
             exposure_error = "a modal editor_danger command needs a sibling command that opens the same editor"
@@ -4604,8 +4624,9 @@ def _validate_semantic_prototype_v2(
     if workspace_findings:
         raise SemanticPrototypeValidationError(workspace_findings)
     from .semantic_record_copy import record_title_findings
-    if copy_findings := record_title_findings(document):
-        raise SemanticPrototypeValidationError(copy_findings)
+    from .semantic_details import detail_choice_findings
+    if detail_findings := record_title_findings(document) + detail_choice_findings(document):
+        raise SemanticPrototypeValidationError(detail_findings)
     all_fields: dict[str, dict[str, Any]] = {}
     for resource in resources.values():
         for field in resource["fields"]:
@@ -5076,6 +5097,11 @@ def _compile_declared_editor_exposure(
         return False
     selection = str(editor["inputs"]["selectedStateKey"])
     surface = str(view.get("surface", "inline"))
+    if any(command["exposure"]["placement"] == "details_action" for command in commands):
+        from .semantic_details import bind_detail_editor
+        selection = f"{selection}__editor_{_digest(view['id'])[7:19]}"
+        bind_detail_editor(editor, selection)
+        application["desktop"]["pageSchema"].setdefault("initialState", {})[selection] = ""
     collections = [
         item
         for item in document["views"]
@@ -5145,6 +5171,13 @@ def _compile_declared_editor_exposure(
         if placement in {"editor_primary", "editor_danger"}:
             if form_button:
                 form_button["kind"] = "danger" if placement == "editor_danger" else "primary"
+            continue
+        if placement == "details_action":
+            from .semantic_details import compile_detail_opener
+            detail = next(widget for widget in widgets if widget["id"] == exposure["details_view_ref"])
+            compile_detail_opener(detail, command, form_button, selection=selection, modal_id=modal_id, source_map=source_map)
+            external_openers += 1
+            record_openers += 1
             continue
         if not collection_widgets:
             raise BuilderWorkflowError(
@@ -5445,7 +5478,10 @@ def _compile_semantic_prototype_v2(
             resource_commands, document["relationships"],
             resource_type=lambda identity: _runtime_resource_type(identity, project_ref, runtime_scope_ref),
         )
-        command_policies = _prototype_command_policies(slice_document["commands"], resource, required=bool(related_preconditions))
+        details_actions = any((command.get("exposure") or {}).get("placement") == "details_action"
+                              for command in resource_commands)
+        command_policies = _prototype_command_policies(slice_document["commands"], resource,
+                                                       required=bool(related_preconditions) or details_actions)
         if command_policies:
             policy["commands"] = command_policies
         if related_preconditions:
@@ -5629,6 +5665,8 @@ def _compile_semantic_prototype_v2(
     compile_query_toolbars(document, webui, source_map)
     compile_query_scopes(document, webui, source_map)
     compile_selection_filters(document, webui, source_map)
+    from .semantic_details import compile_detail_choices
+    compile_detail_choices(document, webui, source_map)
     from .semantic_media import compile_media
     compile_media(document, webui, prototype_resources, source_map)
     compile_presentations(document, webui, source_map)
