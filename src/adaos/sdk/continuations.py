@@ -21,12 +21,13 @@ def is_replay() -> bool:
 def defer_current(*, key: str, retry_after_s: float = 3, ttl_s: float = 3600) -> dict[str, Any]:
     """Durably repeat this exact admitted invocation until complete/blocked/expiry.
 
-    Requires a mutating HTTP invocation with verified caller, stable request and
-    idempotency identities, and tools.<name>.durable_replay=true in the resolved
-    skill manifest. Core retains the exact tool, arguments, caller, webspace and
-    runtime source. It rechecks caller rights and durable approvals on every step;
-    no credential or one-time action approval is replayed. No other tool/arguments
-    can be selected. Register AFTER atomic run/input snapshot persistence and
+    Requires a verified local mutation with stable request and idempotency identities,
+    ``workspace.write`` and ``tools.<name>.durable_replay=true`` in the resolved
+    skill manifest. For an exact Application invocation Core records the accepted
+    parent and delivers child attempts with the original SDK request/idempotency
+    identity. Each delivery checks the original grant and exact selected runtime.
+    Logical/remote execution and one-time approvals are ineligible for this adapter.
+    Register AFTER atomic run/input snapshot persistence and
     BEFORE paid submission. The same replay must load that snapshot/receipt,
     reconcile existing provider jobs, and never recapture current mutable inputs.
     Delivery is at least once, including after process restart; paid effects need

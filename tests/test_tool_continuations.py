@@ -48,7 +48,7 @@ async def test_approval_reconciliation_reads_sqlite_off_owner(fixture, monkeypat
 def test_continuation_database_closes_and_does_not_repeat_schema_install(tmp_path, monkeypatch):
     path = tmp_path / "continuations.sqlite3"
     with queue._connect(path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
     with pytest.raises(sqlite3.ProgrammingError):
         db.execute("SELECT 1")
 
@@ -210,7 +210,8 @@ def test_read_tool_can_observe_but_cannot_complete_even_for_owner(fixture):
 
 
 def test_scoped_continuation_observation_replays_committed_states_across_nodes(fixture, tmp_path):
-    from adaos.services.continuation_observation import project_events
+    from adaos.domain.execution import ExecutionAttempt
+    from adaos.services.continuation_observation import project_events, record_execution
     from adaos.services.operation_registry import OperationRegistry
 
     f = fixture
@@ -228,26 +229,37 @@ def test_scoped_continuation_observation_replays_committed_states_across_nodes(f
     due(f)
     claim = queue._claim(path, time.time())
     assert claim["id"] == operation
+    with queue._connect(path) as db:
+        record_execution(db, operation, ExecutionAttempt(
+            attempt_id="attempt.fixture", owner_ref="skill:sample", spec_id="fixture",
+            spec_digest="sha256:" + "a" * 64, provider_id="local-process", provider_attempt_id="attempt.fixture",
+            idempotency_key="private-attempt-key", status="running",
+            resource_observations=({"rss_bytes": 4096, "cpu_seconds": 1.25, "private": "private-metric"},),
+        ))
     with verified_caller(f.actor), verified_invocation(request_id="finish", idempotency_key="k"):
         with queue.admitted_tool(f.ctx, f.manager, f.body, f.request, mutating=True):
             queue.current_record("private-operation-key", outcome="completed")
 
     registry = OperationRegistry(tmp_path / "registry", "tenant", "member")
-    assert project_events(registry, path, 10) == 3
+    assert project_events(registry, path, 10) == 4
     assert project_events(registry, path, 10) == 0
     foreign = OperationRegistry(tmp_path / "registry", "other-tenant", "member")
-    assert project_events(foreign, path, 10) == 4
+    assert project_events(foreign, path, 10) == 5
     assert not foreign.snapshot()["items"]
     hub = OperationRegistry(tmp_path / "hub", "tenant", "hub")
     request = registry.request("hub")
     hub.respond("member", request)  # interruption before acknowledgement
     registry.acknowledge("hub", hub.respond("member", request))
     history = hub.history("member", operation)
-    assert [row["stage"] for row in history] == ["planned", "waiting", "applying", "completed"]
+    assert [row["stage"] for row in history] == ["planned", "waiting", "applying", "applying", "completed"]
+    assert history[-1]["execution"] == {"attempt_id": "attempt.fixture", "provider_id": "local-process",
+                                         "status": "running", "rss_bytes": 4096, "cpu_seconds": 1.25}
     assert len({row["started_at"] for row in history}) == 1
     assert not hub.snapshot(webspace_id="another")["items"]
     assert all(row["kind"] == "continuation" and row["webspace_id"] == "desktop" for row in history)
-    assert all(secret not in json.dumps(history) for secret in ("private-operation-key", "photo-1", "intent-1", "owner"))
+    assert all(secret not in json.dumps(history) for secret in (
+        "private-operation-key", "photo-1", "intent-1", "owner", "private-attempt-key", "private-metric",
+    ))
 
 
 def test_continuation_without_verified_desktop_stays_with_its_owner(fixture, tmp_path):

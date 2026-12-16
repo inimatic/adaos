@@ -8,7 +8,7 @@ from typing import Callable
 from uuid import uuid4
 
 from adaos.domain.application_access import ApplicationAccessGrant
-from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationEnvelope
+from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationControl, InvocationEnvelope
 from adaos.services.invocation_journal import InvocationJournal
 
 
@@ -92,6 +92,26 @@ class LocalInvocationAttempt:
     def snapshot(self) -> InvocationAttempt:
         with self._lock:
             return self._attempt
+
+
+class ContinuationInvocationAttempt(LocalInvocationAttempt):
+    """A leased Core dispatch of the same accepted, local operation."""
+
+    def __init__(self, parent: InvocationEnvelope, *, intent_key: str, deadline_at: float,
+                 journal: InvocationJournal, verify_lease: Callable[[], None]):
+        if parent.logical_target is not None or parent.approval_ref is not None or parent.effect != "local_write":
+            raise InvocationAdmissionError("authority_invalid", "continuation_parent_ineligible")
+        envelope = replace(
+            parent, invocation_id="inv:" + uuid4().hex, parent_invocation_id=parent.invocation_id,
+            created_at=time.time(), control=InvocationControl(parent.control.request_id, intent_key, deadline_at),
+        )
+        super().__init__(envelope, journal=journal)
+        self.original_control = parent.control
+        self.verify_lease = verify_lease
+
+    def accept(self) -> None:
+        self.verify_lease()
+        super().accept()
 
 
 class MemberInvocationAttempt(LocalInvocationAttempt):

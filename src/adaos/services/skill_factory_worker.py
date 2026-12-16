@@ -548,6 +548,7 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.workflow.invoke",
     "adaos.sdk.execution.capabilities",
     "adaos.sdk.execution.cancel",
+    "adaos.sdk.execution.python_spec",
     "adaos.sdk.execution.spec",
     "adaos.sdk.execution.submit",
     "adaos.sdk.execution.reconcile",
@@ -649,8 +650,7 @@ def _implementation_sdk_contract_bundle(checks=()) -> dict[str, Any]:
     included = {entry["name"] for entry in bundle["contracts"]}
     bundle["contracts"].extend(copy.deepcopy(catalog[name]) for name in sorted(selected - included))
     bundle["authority"]["content_digest"] = "sha256:" + hashlib.sha256(
-        json.dumps({"contracts": bundle["contracts"], "responses": bundle["response_contracts"]},
-                   ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return bundle
 
@@ -724,8 +724,11 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             "application_execution": {
                 "skill_capability": "execution.jobs",
                 "admission": "Declare execution.jobs in the skill capabilities and the Application permission profile for this workload.",
+                "caller_authority": "Use an admitted local_write queue tool with workspace.write and the Application role capability for that tool. An executable's owner and data roots come from Core skill context.",
                 "submission": "Discover provider limits with adaos.sdk.execution.capabilities. Persist the admitted input and logical run ID before submitting an immutable spec with a stable attempt idempotency key.",
-                "recovery": "Reconcile the existing attempt after startup. For a confirmed lost attempt, admit a new attempt of the same run under the retry budget and restore the latest compatible application checkpoint.",
+                "python_worker": "From an admitted tool call execution.python_spec(spec_id, module, arguments, run_id=..., budget=..., resources=...). This uses the prepared skill's Python dependencies in a detached process. Inside the worker use sdk.skill_env.skill_data_root_path() to resolve the existing owner data; a worker has no caller tool authority.",
+                "recovery": "A short Core continuation reconciles the existing local-process attempt after Core restart. A healthy detached process continues with the same attempt. For a confirmed lost attempt, admit a new attempt of the same run under the retry budget and restore the latest compatible application checkpoint.",
+                "lifecycle": "Core drain fences new invocation dispatch and waits for admitted short steps. Detached attempts may outlive Core. Application data cutover uses the declared owner's drain and rehydrate hooks. Fence new submissions and wait for or checkpoint and stop writers before data copy. These hooks have owner lifecycle authority and no admitted caller invocation. Rehydrate restores persisted owner state and progress. Arming a continuation for a different selected release needs a fresh admitted tool invocation.",
                 "observation": "Execution attempts retain heartbeats and resource observations. Bind them to an admitted Core operation receiver where available. Report a missing receiver as an integration gap. UI subscriptions observe progress. Explicit commands control the run.",
                 "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
             },
@@ -749,16 +752,21 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             "durable_continuation": (
                 "For automatic multi-step jobs use adaos.sdk.continuations.defer_current "
                 "after atomic immutable snapshot persistence and before effects; declare "
-                "tools.<tool>.durable_replay=true. Core repeats the exact admitted "
-                "invocation with its original request/idempotency identity. On replay "
+                "tools.<tool>.durable_replay=true on the local_write tool using workspace.write. "
+                "Core handles both Development compatibility and exact local Application calls. "
+                "Lifecycle and startup hooks without an admitted mutation cannot arm caller-bound continuations. "
+                "Exact delivery creates a linked child attempt with the original SDK "
+                "request/idempotency identity. No open page or published browser materialization is required. "
+                "Logical/remote targets and one-time approvals do not qualify. On replay "
                 "load its existing receipt/run, never recapture mutable inputs. Call "
                 "continuations.complete(key) on terminal state. Durable delivery is "
                 "at least once; all effects require durable idempotent submit receipts. "
-                "Rights, grants, webspace and exact source are checked on every step. "
+                "Rights, grants, webspace and exact source are checked on every step. Keep replay steps short. "
+                "By default TTL is capped at 7200 seconds. A tool can declare continuation_max_ttl_seconds up to 86400. "
                 "No daemon threads, browser timer executing paid work, invented "
                 "caller/approval, or application-owned Core credentials. Prefer an "
                 "admitted subscription for progress and use an addressed read for initial state. "
-                "Core mirrors scoped continuation stages in the operations section of "
+                "Core mirrors scoped continuation stages and observed execution attempt CPU time and resident memory in the operations section of "
                 "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
                 "operation_id on the originating node, including after reconnect. "
                 "For a headless job returning a result to its original conversation, "

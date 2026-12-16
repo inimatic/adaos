@@ -172,6 +172,16 @@ def run(attempt_dir: Path) -> int:
         {str(key): str(value) for key, value in dict(runtime.get("environment") or {}).items()}
     )
     started_at = _now()
+    _atomic_json(attempt_dir / "executor-process.json", {"pid": os.getpid(), "created": psutil.Process().create_time()})
+    launch_deadline = runtime.get("launch_deadline")
+    attempt = json.loads((attempt_dir / "attempt.json").read_text(encoding="utf-8"))
+    if attempt.get("cancellation") or launch_deadline is not None and time.time() >= float(launch_deadline):
+        _atomic_json(receipt_path, {
+            "status": "cancelled" if attempt.get("cancellation") else "failed",
+            "started_at": started_at, "finished_at": _now(),
+            "failure": {"reason": "cancelled_by_owner" if attempt.get("cancellation") else "provider_launch_expired"},
+        })
+        return 2
 
     receipt: dict[str, Any]
     try:
@@ -199,6 +209,7 @@ def run(attempt_dir: Path) -> int:
         return 2
 
     tracked = psutil.Process(process.pid)
+    _atomic_json(attempt_dir / "payload-process.json", {"pid": process.pid, "created": tracked.create_time()})
     cpu_cores = resources.get("cpu_cores")
     if cpu_cores is not None:
         try:

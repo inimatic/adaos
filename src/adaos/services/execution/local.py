@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import psutil
+from filelock import FileLock
 
 from adaos.domain.execution import (
     ExecutionAttempt,
@@ -170,7 +171,7 @@ class LocalProcessExecutor:
         if not roots:
             raise ValueError("at least one allowed working-directory root is required")
         self._allowed_roots = roots
-        self._lock = threading.RLock()
+        self._lock = FileLock(self._root / ".attempts.lock")
 
     def _attempt_dir(self, attempt_id: str) -> Path:
         token = str(attempt_id or "").strip()
@@ -258,6 +259,8 @@ class LocalProcessExecutor:
                 raise ExecutionContractError(
                     "run has an unknown provider outcome; reconcile it before retry"
                 )
+            if any(not item.terminal for item in predecessors):
+                raise ExecutionContractError("run has an active execution attempt")
             preemptions = tuple(
                 item
                 for item in predecessors
@@ -273,7 +276,9 @@ class LocalProcessExecutor:
             if attempt_number > spec.budget.max_attempts:
                 raise ExecutionContractError("execution attempt budget exhausted")
 
-            attempt_dir.mkdir(parents=True, exist_ok=False)
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            if spec_path.exists() and _load_json(spec_path).get("digest") != spec.digest:
+                raise ExecutionContractError("idempotency key is already bound to a different execution spec")
             trusted_environment = {
                 str(name): str(value)
                 for name, value in dict(runtime_environment or {}).items()
@@ -286,6 +291,7 @@ class LocalProcessExecutor:
                     "runtime": {
                         "data_owner_ref": spec.data_owner_ref,
                         "environment": trusted_environment,
+                        "launch_deadline": time.time() + 30,
                     },
                 },
             )
@@ -372,15 +378,27 @@ class LocalProcessExecutor:
 
     @staticmethod
     def _process_alive(attempt: ExecutionAttempt) -> bool:
-        if attempt.pid is None or attempt.process_create_time is None:
-            return False
+        return LocalProcessExecutor._identified_process(attempt.pid, attempt.process_create_time) is not None
+
+    @staticmethod
+    def _identified_process(pid: int | None, created: float | None) -> psutil.Process | None:
+        if pid is None or created is None:
+            return None
         try:
-            process = psutil.Process(attempt.pid)
-            if abs(process.create_time() - attempt.process_create_time) > 0.01:
-                return False
-            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        except (psutil.Error, OSError):
-            return False
+            process = psutil.Process(pid)
+            if abs(process.create_time() - created) > 0.01:
+                return None
+            return process if process.is_running() and process.status() != psutil.STATUS_ZOMBIE else None
+        except psutil.NoSuchProcess:
+            return None
+
+    @classmethod
+    def _read_process(cls, path: Path) -> psutil.Process | None:
+        try:
+            record = _load_json(path)
+        except FileNotFoundError:
+            return None
+        return cls._identified_process(int(record["pid"]), float(record["created"]))
 
     def reconcile(self, attempt_id: str, *, owner_ref: str) -> ExecutionAttempt:
         with self._lock:
@@ -388,6 +406,10 @@ class LocalProcessExecutor:
             if attempt.terminal:
                 return attempt
             attempt_dir = self._attempt_dir(attempt_id)
+            if attempt.pid is None:
+                worker = self._read_process(attempt_dir / "executor-process.json")
+                if worker is not None:
+                    attempt = replace(attempt, pid=worker.pid, process_create_time=worker.create_time())
             receipt_path = attempt_dir / "receipt.json"
             if not receipt_path.exists() and not self._process_alive(attempt):
                 for _ in range(10):
@@ -472,7 +494,12 @@ class LocalProcessExecutor:
                     )
                 self._write_attempt(attempt)
                 return attempt
-            if attempt.status != "unknown":
+            launch_deadline = (_load_json(attempt_dir / "spec.json").get("runtime") or {}).get("launch_deadline")
+            unresolved_launch = attempt.pid is None and launch_deadline is not None and time.time() < float(launch_deadline)
+            payload = self._read_process(attempt_dir / "payload-process.json")
+            if attempt.status != "unknown" or unresolved_launch or payload is not None:
+                if attempt.status == "unknown":
+                    return attempt
                 unknown = replace(
                     attempt,
                     status="unknown",
@@ -534,6 +561,21 @@ class LocalProcessExecutor:
                     except psutil.Error:
                         pass
             attempt_dir = self._attempt_dir(attempt_id)
+            payload = self._read_process(attempt_dir / "payload-process.json")
+            if payload is not None:
+                try:
+                    payload.kill()
+                    payload.wait(timeout=5.0)
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.Error:
+                    return cancelling
+            if cancelling.pid is None:
+                # A detached launcher may still be starting. Its committed
+                # cancellation intent fences payload launch in the worker.
+                worker = self._read_process(attempt_dir / "executor-process.json")
+                if worker is not None:
+                    return cancelling
             receipt = {
                 "status": "cancelled",
                 "started_at": attempt.started_at,

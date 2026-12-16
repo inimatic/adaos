@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -22,7 +23,7 @@ _STAGES = {"queued", "testing", "verification", "publishing", "confirming", "com
            "protect_and_adopt_data", "adopt_configuration", "publish_verify", "confirm_stable_channel",
            "planned", "applying", "reconciling", "retrying", "blocked", "waiting", "checkpointed"}
 _KEYS = {"node_id", "operation_id", "application_id", "webspace_id", "kind", "status", "stage",
-         "revision", "started_at", "updated_at", "release_digest", "version"}
+         "revision", "started_at", "updated_at", "release_digest", "version", "execution"}
 
 
 def _identifier(value):
@@ -55,6 +56,20 @@ def validate_metadata(row):
         raise ValueError("Invalid operation state")
     if "release_digest" in row and not _DIGEST.fullmatch(str(row["release_digest"])):
         raise ValueError("Invalid release identity")
+    if "execution" in row:
+        from adaos.domain.execution import EXECUTION_STATUSES
+
+        execution = row["execution"]
+        if (row["kind"] != "continuation" or not isinstance(execution, dict)
+                or execution.keys() - {"attempt_id", "provider_id", "status", "rss_bytes", "cpu_seconds"}
+                or not _identifier(execution.get("attempt_id")) or not _identifier(execution.get("provider_id"))
+                or not isinstance(execution.get("status"), str) or execution["status"] not in EXECUTION_STATUSES):
+            raise ValueError("Invalid continuation execution observation")
+        if "rss_bytes" in execution and not _count(execution["rss_bytes"]):
+            raise ValueError("Invalid execution resident memory")
+        cpu = execution.get("cpu_seconds", 0)
+        if type(cpu) not in {int, float} or not 0 <= cpu < 2**63 or not math.isfinite(cpu):
+            raise ValueError("Invalid execution CPU time")
     _timestamp(row.get("updated_at"))
     _timestamp(row.get("started_at"))
 

@@ -65,12 +65,12 @@ def operation_roles(profile):
 
 
 @pytest.fixture
-def world(tmp_path):
-    return build_invocation_world(tmp_path)
+def world(tmp_path, request):
+    return build_invocation_world(tmp_path, durable_tool=getattr(request, "param", False))
 
 
 def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
-                           resource_bundles=None):
+                           resource_bundles=None, durable_tool=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -106,6 +106,12 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
                 },
                 "additionalProperties": False,
             }} if tool == "write" else {}),
+        })
+    if durable_tool:
+        tools.append({
+            "name": "recover", "entry": "handlers.main:recover", "side_effects": "local_write",
+            "permissions": ["workspace.write"], "durable_replay": True,
+            "application_access": {"permission": "workspace.write", "capability": "app.write"},
         })
     if logical_operations:
         # Logical operation ids deliberately differ from physical tool names.
@@ -205,6 +211,25 @@ def read_attachment(ref):
     blob.read_bytes(ref)
     return {"ok": True, "ref": ref}
 """, encoding="utf-8")
+    if durable_tool:
+        with (handlers / "main.py").open("a", encoding="utf-8") as stream:
+            stream.write("""
+def recover(value):
+    import json
+    from adaos.sdk import continuations
+
+    identity = access.invocation()
+    key = identity["idempotency_key"]
+    previous = continuations.get(key)
+    receipt = continuations.defer_current(key=key, retry_after_s=1, ttl_s=120)
+    if previous is not None:
+        assert previous["id"] == receipt["id"]
+    if continuations.is_replay():
+        path = get_ctx().paths.state_dir() / "fixture-resumed.json"
+        path.write_text(json.dumps({"value": value, "identity": identity}), encoding="utf-8")
+        continuations.complete(key)
+    return receipt
+""")
     if resource_bundles is not None:
         with (handlers / "main.py").open("a", encoding="utf-8") as stream:
             stream.write("""

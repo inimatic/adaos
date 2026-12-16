@@ -91,10 +91,14 @@ def current_invocation() -> dict[str, Any] | None:
         return None
     if value.envelope is None:
         return dict(value.ingress)
+    from adaos.services.applications.invocation_attempt import ContinuationInvocationAttempt
+
+    control = (value.attempt.original_control if isinstance(value.attempt, ContinuationInvocationAttempt)
+               else value.envelope.control)
     return {
         **value.ingress, **value.envelope.projection(),
-        "request_id": value.envelope.control.request_id,
-        "idempotency_key": value.envelope.control.idempotency_key,
+        "request_id": control.request_id,
+        "idempotency_key": control.idempotency_key,
     }
 
 

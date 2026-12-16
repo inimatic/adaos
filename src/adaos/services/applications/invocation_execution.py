@@ -437,7 +437,10 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     from adaos.services.personalization_runtime import personalization_access_service
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.policy.invocation import current_invocation_attempt, invocation_is_executing
     from adaos.services.scenario.webspace_runtime import observe_invocation_materialization
+    from .invocation_attempt import ContinuationInvocationAttempt
+    from .invocation_authority import ApplicationInvocationAuthority
 
     authority_ctx = getattr(ctx, "authority_context", None) or ctx
     state = Path(getattr(ctx, "authority_state_dir", None) or authority_ctx.paths.state_dir())
@@ -445,12 +448,17 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
     session_id = principal.session_ref.removeprefix("session:") if principal.session_ref else None
     try:
         origin = envelope.origin
-        observed = observe_invocation_materialization(
-            origin.webspace_id, origin.materialization_generation, origin.scenario_id,
-            modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
-        )
-        if observed.materialization_digest != origin.materialization_digest:
-            raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
+        attempt = current_invocation_attempt()
+        if isinstance(attempt, ContinuationInvocationAttempt) and attempt.envelope == envelope and invocation_is_executing():
+            attempt.verify_lease()
+            ApplicationInvocationAuthority(state).recheck(envelope.application)
+        else:
+            observed = observe_invocation_materialization(
+                origin.webspace_id, origin.materialization_generation, origin.scenario_id,
+                modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
+            )
+            if observed.materialization_digest != origin.materialization_digest:
+                raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
         with use_ctx(authority_ctx):
             access = personalization_access_service(authority_ctx)
             desktop = DesktopAccessService(access=access)

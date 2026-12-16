@@ -473,6 +473,19 @@ class InvocationJournal:
             row = self._row(db, invocation_id) if db is not None else None
             return self._observation(row) if row is not None else None
 
+    def continuation_parent(self, invocation_id: str, envelope_digest: str) -> InvocationEnvelope:
+        """Resolve private evidence from a committed continuation registration."""
+        with self._read() as db:
+            row = self._row(db, invocation_id) if db is not None else None
+            if row is not None and row["envelope_digest"] == envelope_digest:
+                envelope = InvocationEnvelope.from_mapping(json.loads(row["envelope_json"]))
+                observation = self._observation(row, envelope)
+                if observation.attempt.accepted_at is not None and observation.attempt.outcome in {
+                    "accepted", "completed", "outcome_unknown",
+                }:
+                    return envelope
+        raise InvocationAdmissionError("authority_invalid", "continuation_parent_unavailable")
+
     def has_intent(self, principal: InvocationPrincipal, scope: ScopeRef, key: str) -> bool:
         with self._read() as db:
             return db is not None and db.execute(

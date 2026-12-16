@@ -437,6 +437,54 @@ def test_idempotent_result_cannot_bypass_current_revoked_grant(executor):
     assert (executor.ctx.paths.state_dir() / "fixture-write-count.txt").read_text() == "1"
 
 
+@pytest.mark.parametrize("world", [True], indirect=True)
+@pytest.mark.parametrize("revoke", [False, True])
+def test_exact_continuation_reconciles_without_browser_and_rechecks_grant(executor, monkeypatch, revoke):
+    import anyio
+    from adaos.services import tool_continuations
+    from adaos.services.invocation_journal import InvocationJournal
+    from adaos.services.scenario import webspace_runtime
+
+    initial = call(executor, issue_modal(executor.world).ref, tool="recover",
+                   args={"value": "immutable"}, request_id="resume-fixture")
+    assert initial.status_code == 200, initial.text
+    result = initial.json()
+    continuation_id = result["result"]["id"]
+    path = tool_continuations._database(executor.ctx)
+    with tool_continuations._connect(path) as db:
+        row = db.execute("SELECT id,binding,status FROM continuations WHERE id=?", (continuation_id,)).fetchone()
+        assert row["status"] == "waiting"
+        binding = json.loads(row["binding"])
+        assert binding["parent"]["invocation_id"] == result["invocation"]["invocation_id"]
+        assert binding["body"]["tool"] == "worker:recover"
+        assert binding["body"]["arguments"]["value"] == "immutable"
+        assert set(binding["body"]) == {"tool", "arguments"}
+        assert "invocation_context_ref" not in binding["body"]["arguments"]["_meta"]
+        db.execute("UPDATE continuations SET due=0 WHERE id=?", (continuation_id,))
+    monkeypatch.setattr(webspace_runtime, "observe_invocation_materialization", no_discovery)
+    if revoke:
+        executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision,
+                                      issuer_ref="user:owner")
+
+    assert anyio.run(tool_continuations.run_once, executor.ctx)
+    with tool_continuations._connect(path) as db:
+        row = db.execute("SELECT status,error FROM continuations WHERE id=?", (continuation_id,)).fetchone()
+    output = executor.ctx.paths.state_dir() / "fixture-resumed.json"
+    if revoke:
+        assert row["status"] == "blocked" and "application_grant_set_changed" in row["error"]
+        assert not output.exists()
+    else:
+        assert row["status"] == "completed", row["error"]
+        evidence = json.loads(output.read_text(encoding="utf-8"))
+        identity = evidence["identity"]
+        assert evidence["value"] == "immutable"
+        assert identity["parent_invocation_id"] == result["invocation"]["invocation_id"]
+        assert identity["idempotency_key"] == "resume-fixture"
+        observed = InvocationJournal(executor.world.state).current(identity["invocation_id"])
+        assert observed.attempt.outcome == "completed"
+    assert not anyio.run(tool_continuations.run_once, executor.ctx)
+
+
 def test_durable_completion_and_redacted_status_survive_response_buffer_loss(executor, monkeypatch):
     from adaos.domain.personalization_access import ScopeRef
     from adaos.sdk.web import webspace_invocation_observe

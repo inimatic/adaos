@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from contextlib import closing
+import json
+import math
 import sqlite3
 
+from adaos.domain.execution import ExecutionAttempt
 from adaos.services.operation_registry import _identifier
 
 
@@ -19,7 +22,7 @@ _STATES = {
 
 
 def install_journal(db):
-    if db.execute("PRAGMA user_version").fetchone()[0] >= 1:
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
         return
     db.executescript("""
         BEGIN IMMEDIATE;
@@ -32,6 +35,8 @@ def install_journal(db):
         CREATE TABLE IF NOT EXISTS observation_events (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, status TEXT NOT NULL,
             updated TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+        CREATE TABLE IF NOT EXISTS observation_execution (
+            id TEXT NOT NULL, seq INTEGER NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(id,seq));
         CREATE TRIGGER IF NOT EXISTS observe_continuation_creation AFTER INSERT ON observation_scopes
         BEGIN
             INSERT INTO observation_events(id,status,updated)
@@ -44,7 +49,7 @@ def install_journal(db):
         BEGIN
             INSERT INTO observation_events(id,status) VALUES(NEW.id,NEW.status);
         END;
-        PRAGMA user_version=1;
+        PRAGMA user_version=2;
         COMMIT;
     """)
 
@@ -59,6 +64,28 @@ def bind_observation(db, continuation_id, ctx, invocation):
                    (continuation_id, node, subnet, webspace))
 
 
+def record_execution(db: sqlite3.Connection, continuation_id: str, attempt: ExecutionAttempt) -> None:
+    if not _identifier(attempt.attempt_id) or not _identifier(attempt.provider_id):
+        return
+    detail = {"attempt_id": attempt.attempt_id, "provider_id": attempt.provider_id, "status": attempt.status}
+    if attempt.resource_observations:
+        sample = attempt.resource_observations[-1]
+        rss, cpu = sample.get("rss_bytes"), sample.get("cpu_seconds")
+        if type(rss) is int and 0 <= rss < 2**63:
+            detail["rss_bytes"] = rss
+        if type(cpu) in {int, float} and 0 <= cpu < 2**63 and math.isfinite(cpu):
+            detail["cpu_seconds"] = cpu
+    encoded = json.dumps(detail, sort_keys=True, separators=(",", ":"))
+    previous = db.execute("SELECT detail FROM observation_execution WHERE id=? ORDER BY seq DESC LIMIT 1",
+                          (continuation_id,)).fetchone()
+    if previous is not None and previous[0] == encoded:
+        return
+    event = db.execute("""INSERT INTO observation_events(id,status)
+        SELECT c.id,c.status FROM continuations c JOIN observation_scopes s ON c.id=s.id WHERE c.id=?""", (continuation_id,))
+    if event.rowcount:
+        db.execute("INSERT INTO observation_execution VALUES (?,?,?)", (continuation_id, event.lastrowid, encoded))
+
+
 def project_events(registry, path, limit):
     if not path.is_file():
         return 0
@@ -66,19 +93,22 @@ def project_events(registry, path, limit):
         cursor = registry.cursor(reader, "continuations")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
         source.execute("BEGIN")
-        if source.execute("PRAGMA user_version").fetchone()[0] < 1:
+        version = source.execute("PRAGMA user_version").fetchone()[0]
+        if version < 1:
             return 0
         epoch = source.execute("SELECT epoch FROM observation_identity WHERE singleton=1").fetchone()[0]
         start = cursor["seq"] if cursor["epoch"] == epoch else 0
-        rows = source.execute("""
-            SELECT e.seq,e.id,e.status,e.updated,s.started,s.webspace,s.node,s.subnet FROM observation_events e
+        attempt = ("(SELECT a.detail FROM observation_execution a WHERE a.id=e.id AND a.seq<=e.seq "
+                   "ORDER BY a.seq DESC LIMIT 1)" if version >= 2 else "NULL")
+        rows = source.execute(f"""
+            SELECT e.seq,e.id,e.status,e.updated,s.started,s.webspace,s.node,s.subnet,{attempt} FROM observation_events e
             JOIN observation_scopes s ON s.id=e.id
             WHERE e.seq>? ORDER BY e.seq LIMIT ?
         """, (start, limit)).fetchall()
     if not rows:
         return 0
     pending = []
-    for seq, operation_id, state, updated, started, webspace, node, subnet in rows:
+    for seq, operation_id, state, updated, started, webspace, node, subnet, execution in rows:
         if (node, subnet) != (registry.node_id, registry.subnet_id):
             continue
         status, stage = _STATES.get(state, ("unknown", None))
@@ -87,6 +117,10 @@ def project_events(registry, path, limit):
                "revision": seq, "updated_at": updated, "started_at": started}
         if stage:
             row["stage"] = stage
+        if execution:
+            row["execution"] = json.loads(execution)
+            if state == "waiting" and row["execution"]["status"] == "running":
+                row.update(status="running", stage="applying")
         pending.append(row)
     with registry.connect() as index, index:
         registry.begin_write(index)

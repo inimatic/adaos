@@ -63,6 +63,7 @@ from adaos.services.models.artifacts import (
 from adaos.services.mutation_lock import mutation_lock
 from adaos.services.root.client import RootHttpClient, RootHttpError
 from adaos.skills.runtime_runner import execute_tool, isolated_skill_import_state
+from adaos.services.execution.python_runtime import bind_python_runtime
 from adaos.services.skill.validation import SkillValidationService, ValidationReport
 from adaos.services.crypto.secrets_service import SecretsService
 from adaos.services.skill.secrets_backend import SkillSecretsBackend
@@ -3949,17 +3950,18 @@ class SkillManager:
                         resource_declaration_binding=resource_binding_sink[0],
                     )
                 step_started = time.perf_counter()
-                result = execute_tool(
-                    skill_dir,
-                    module=module,
-                    attr=attr,
-                    payload=payload,
-                    extra_paths=extra_paths,
-                    source_revision=source_revision,
-                )
-                call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
-                step_started = time.perf_counter()
-                result = _resolve_sync_tool_result(result)
+                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                    result = execute_tool(
+                        skill_dir,
+                        module=module,
+                        attr=attr,
+                        payload=payload,
+                        extra_paths=extra_paths,
+                        source_revision=source_revision,
+                    )
+                    call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
+                    step_started = time.perf_counter()
+                    result = _resolve_sync_tool_result(result)
                 call_timings["resolve_result_ms"] = (time.perf_counter() - step_started) * 1000.0
                 step_started = time.perf_counter()
                 self._persist_skill_env(env, slot)
@@ -4215,15 +4217,16 @@ class SkillManager:
 
         def _call_tool() -> Any:
             with use_ctx(ctx):
-                result = execute_tool(
-                    skill_dir,
-                    module=module,
-                    attr=attr,
-                    payload=payload,
-                    extra_paths=extra_paths,
-                    source_revision=source_revision,
-                )
-                return _resolve_sync_tool_result(result)
+                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                    result = execute_tool(
+                        skill_dir,
+                        module=module,
+                        attr=attr,
+                        payload=payload,
+                        extra_paths=extra_paths,
+                        source_revision=source_revision,
+                    )
+                    return _resolve_sync_tool_result(result)
 
         try:
             if not ctx.skill_ctx.set(name, skill_dir):
