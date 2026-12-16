@@ -3882,7 +3882,8 @@ def test_candidate_normalizes_structured_output_suffix_in_choice_state_literal()
     )
 
 
-def test_query_empty_accepts_selection_filter_as_reachable_equality_control() -> None:
+@pytest.mark.parametrize("empty_selection", ["show_all", "hide"])
+def test_query_empty_accepts_selection_filter_as_reachable_equality_control(empty_selection) -> None:
     brief, semantic = _multi_resource_fixture()
     people = semantic["resources"][1]
     people["records"].append(
@@ -3893,6 +3894,7 @@ def test_query_empty_accepts_selection_filter_as_reachable_equality_control() ->
         "field_ref": "work_owner_id",
         "source_view_ref": "people-list",
         "source_field_ref": None,
+        "empty_selection": empty_selection,
     }
     state = semantic["representative_states"][0]
     state.update(
@@ -3911,6 +3913,13 @@ def test_query_empty_accepts_selection_filter_as_reachable_equality_control() ->
     check = result["representative_state_checks"][0]
     assert check["proof"]["kind"] == "query_empty"
     assert check["matching_record_count"] == 0
+    page = result["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widget = next(widget for widget in page["widgets"] if widget["id"] == "work-list")
+    selection = widget["dataSource"]["query"]["filters"]["work_owner_id"]
+    if empty_selection == "hide":
+        assert widget["visibleIf"] == f"{selection} != null && {selection} !== ''"
+    else:
+        assert "visibleIf" not in widget
 
 
 def test_numeric_filter_compiles_to_number_input() -> None:

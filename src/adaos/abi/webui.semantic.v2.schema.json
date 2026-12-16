@@ -2105,7 +2105,7 @@
         "source_view_ref": { "$ref": "#/$defs/id" },
         "source_field_ref": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
         "effect": { "enum": ["filter", "emphasize"] },
-        "empty_selection": { "type": "string", "const": "show_all" }
+        "empty_selection": { "type": "string", "enum": ["show_all", "hide"] }
       }
     },
     "selectionPolicy": {

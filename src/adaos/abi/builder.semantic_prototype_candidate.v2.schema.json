@@ -2152,7 +2152,7 @@
         "source_view_ref": { "$ref": "#/$defs/id" },
         "source_field_ref": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }], "description": "Selected source record field, not the target field. Null means implicit id." },
         "effect": { "enum": ["filter", "emphasize"], "description": "filter narrows the target collection; emphasize keeps every target row visible and marks related rows." },
-        "empty_selection": { "type": "string", "const": "show_all", "description": "Before a source row is selected the target stays visible. Additional empty-selection policies remain an ABI extension point." }
+        "empty_selection": { "type": "string", "enum": ["show_all", "hide"], "description": "Use show_all for a directory before selection. Use hide with filter to omit a dependent view until the selected row supplies a relationship value, for example the previous edition of a result." }
       }
     },
     "selectionPolicy": {

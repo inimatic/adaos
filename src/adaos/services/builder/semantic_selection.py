@@ -89,6 +89,8 @@ def selection_findings(document):
             detail = 'selection_filter requires distinct source and target collections'
         elif source.get('presentation') == 'chart' or (source.get('selection') or {}).get('mode') == 'none':
             detail = 'selection_filter source must support record selection; charts do not'
+        elif link.get('empty_selection') == 'hide' and link.get('effect', 'filter') != 'filter':
+            detail = 'empty_selection=hide requires a filtered linked collection'
         elif link.get('effect', 'filter') == 'emphasize' and view.get('presentation') != 'table':
             detail = 'selection_filter effect=emphasize currently requires a table target'
         elif link.get('effect', 'filter') == 'filter' and link['field_ref'] in other_filters:
@@ -279,6 +281,14 @@ def compile_selection_filters(document, webui, source_map):
         else:
             target_widget['dataSource']['query'].setdefault('filters', {})[link['field_ref']] = f'$state.{value_key}'
             path = f"ui.application.desktop.pageSchema.widgets.@{view['id']}.dataSource.query.filters.{link['field_ref']}"
+            if link.get('empty_selection') == 'hide':
+                condition = f"$state.{value_key} != null && $state.{value_key} !== ''"
+                if existing := target_widget.get('visibleIf'):
+                    condition = f"({existing}) && ({condition})"
+                target_widget['visibleIf'] = condition
+                source_map.setdefault(f"view:{view['id']}", []).append(
+                    f"ui.application.desktop.pageSchema.widgets.@{view['id']}.visibleIf"
+                )
         source_map.setdefault(f"field:{link['field_ref']}", []).append(path)
         source_map.setdefault(f"view:{view['id']}", []).append(path)
         source_map.setdefault(f'field:{field}', []).append(path)
