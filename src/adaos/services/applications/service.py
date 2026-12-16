@@ -60,7 +60,7 @@ ApplicationOperationPublisher = Callable[[Mapping[str, Any]], Any]
 # release. Bump this only when the same immutable update intent can produce a
 # materially different reviewed plan (for example after adding native CBS
 # rebinding evidence). Existing operations remain immutable audit records.
-APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v4"
+APPLICATION_OPERATION_PLANNER_REVISION = "resolved-dependency-cbs-rebinding-edition-cut.v5"
 _OPERATION_LEASE_TIMEOUT = 900.0
 
 
@@ -1616,9 +1616,16 @@ class ApplicationService:
             for item in declarations
         ]
         diff = None
+        previous = None
         approval_permissions = list(profile.flat_permissions)
         approval_required = bool(approval_permissions)
         if previous_declarations is not None:
+            previous = {
+                "profile_digest": previous_declarations.permission_profile.digest,
+                "role_model_digest": canonical_payload_digest(
+                    [role.to_dict() for role in previous_declarations.application_roles]
+                ),
+            }
             diff = classify_access_profile_diff(
                 previous_declarations.permission_profile,
                 profile,
@@ -1639,6 +1646,7 @@ class ApplicationService:
             "schema": "adaos.application.permission_review.v1",
             "profile_digest": profile.digest,
             "role_model_digest": release.role_model_digest,
+            **({"previous": previous} if previous is not None else {}),
             "items": items,
             "required": [item.permission_id for item in profile.required],
             "optional": [item.permission_id for item in profile.optional],
@@ -2412,6 +2420,13 @@ class ApplicationService:
             try:
                 release = self.store.get_release(operation.application_id, target_digest)
                 declarations_match = self._access_declarations_match_review(release, permission_review)
+                if declarations_match and operation.kind == "update" and current_installation is not None:
+                    baseline_digest = current_installation.installed_release_digest
+                    baseline = (release if baseline_digest == target_digest
+                                else self.store.get_release(operation.application_id, baseline_digest))
+                    declarations_match = self._access_declarations_match_review(
+                        baseline, permission_review.get("previous") or {},
+                    )
             except (OSError, ValueError, ApplicationStoreError):
                 return self._reject_review_change(operation, "application_release_access_unavailable")
             if not declarations_match:

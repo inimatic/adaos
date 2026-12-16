@@ -736,9 +736,14 @@ def test_component_placement_changes_are_reviewed_and_revision_guarded(
     ]
 
 
-@pytest.mark.parametrize("kind", ("install", "update"))
+@pytest.mark.parametrize(
+    ("kind", "reviewed_address"),
+    (("install", "target"), ("update", "target"), ("update", "installed")),
+)
 @pytest.mark.parametrize("change", ("missing", "profile", "roles"))
-def test_install_and_update_recheck_exact_access_declarations_before_effects(service, monkeypatch, kind, change):
+def test_install_and_update_recheck_exact_access_declarations_before_effects(
+    service, monkeypatch, kind, reviewed_address, change,
+):
     def review(release, operation, revision):
         return service.plan_operation(
             "app_recipes", operation, release_digest=release.release_digest, expected_revision=revision,
@@ -753,19 +758,20 @@ def test_install_and_update_recheck_exact_access_declarations_before_effects(ser
     operation = review(target, kind, int(kind == "update"))
     grants = service.store.list_application_access_grants("app_recipes")
     installations = service.store.list_installations()
-    path = service.store._release_path(target.application_id, target.release_digest)
+    reviewed = base if reviewed_address == "installed" else target
+    path = service.store._release_path(reviewed.application_id, reviewed.release_digest)
     if change == "missing":
         path.unlink()
     else:
         if change == "profile":
-            profile = target.permission_profile.to_dict()
+            profile = reviewed.permission_profile.to_dict()
             profile["required"][0]["purpose"] = "A different purpose for the same declared permission"
-            changed = replace(target, permission_profile=profile)
+            changed = replace(reviewed, permission_profile=profile)
         else:
-            changed = replace(target, application_roles=(
+            changed = replace(reviewed, application_roles=(
                 {"id": "reader", "title": "Reader", "assignable_to": ["owner"], "grants": ["app.view"]},
             ))
-        assert changed.release_digest == target.release_digest
+        assert changed.release_digest == reviewed.release_digest
         path.write_text(json.dumps(changed.to_dict()), encoding="utf-8")
     monkeypatch.setattr(service, "executor", lambda _plan: pytest.fail("an invalid reviewed release reached the executor"))
     blocked = _apply_reviewed(service, operation)
@@ -777,21 +783,39 @@ def test_install_and_update_recheck_exact_access_declarations_before_effects(ser
     assert service.store.list_installations() == installations
 
 
-def test_older_install_review_accepts_the_declarations_bound_to_the_project_release(service, monkeypatch):
-    target = service.register_release(_release(lifecycle="stable"))
+@pytest.mark.parametrize("kind", ("install", "update"))
+def test_older_review_accepts_declarations_bound_to_the_project_release(service, monkeypatch, kind):
+    if kind == "update":
+        original = service.register_release(_release())
+        initial = service.plan_operation(
+            original.application_id, "install", release_digest=original.release_digest, expected_revision=0,
+            actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
+            idempotency_key="legacy-review-initial-install",
+        )
+        assert _apply_reviewed(service, initial).status == "succeeded"
+    target = service.register_release(_release(version="1.1.0", package_digest=DIGEST_B))
     permission_review = service._permission_review
 
     def legacy_review(release, **options):
         value = permission_review(release, **options)
         value.pop("role_model_digest")
+        value.pop("previous", None)
         return value
 
     monkeypatch.setattr(service, "_permission_review", legacy_review)
     reviewed = service.plan_operation(
-        target.application_id, "install", release_digest=target.release_digest, expected_revision=0,
+        target.application_id, kind, release_digest=target.release_digest, expected_revision=int(kind == "update"),
         actor_ref="user:owner", subnet_ref="subnet:sn_home", capability="applications.plan",
-        idempotency_key="legacy-install-review-declarations",
+        idempotency_key=f"legacy-{kind}-review-declarations",
     )
+    if kind == "update":
+        service.executor = lambda _plan: {
+            "ok": True,
+            "status": "succeeded",
+            "snapshot_receipt": {"snapshot_ref": "snapshot:older-review:1",
+                                 "source_release_digest": original.release_digest,
+                                 "consistency_boundary": "artifact_activation_transaction"},
+        }
     assert _apply_reviewed(service, reviewed).status == "succeeded"
     assert service.store.get_installation(target.application_id).installed_release_digest == target.release_digest
 
