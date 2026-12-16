@@ -259,6 +259,13 @@ def automation_data_contract() -> dict[str, Any]:
             "example": {"capabilities": ["storage.relational", "configuration.read", "configuration.write"]},
         },
         "declaration": {"schema": "adaos.skill.data_lifecycle.v1", "execution": "native_tools", "databases": [], "state_files": [], "coordination_files": [], "operational_evidence_files": [], "reconstructible_directories": []},
+        "background_owner_cutover": {
+            "lifecycle": {"drain": "drain", "rehydrate": "rehydrate"},
+            "declaration": "For a local background data owner, declare the native_tools data lifecycle with its databases list and reference both declared tools from skill.yaml lifecycle.",
+            "drain": "Stop accepting work that writes owner data and reach a persisted safe point before acknowledging the cutover.",
+            "rehydrate": "Open the selected owner's persisted data and reconcile eligible work after activation.",
+            "acceptance": "Prove the declared hooks on both sides of a real data cutover. Qualify interrupted execution and Core restart separately.",
+        },
         "database_fields": {"path": "relative SQLite filename under this skill's SDK data root",
             "migrations": "full ordered list of {version: positive integer, name: string, statements: SQL string[]}"},
         "state_file_fields": {
@@ -296,7 +303,7 @@ def automation_data_contract() -> dict[str, Any]:
             "Core snapshots accepted Stable and runs the pinned chain for each new Beta; Stable acceptance adopts Beta writes. Do not implement channel copying/resetting in handlers.",
             "Use adaos.sdk.data.configuration for declared non-secret settings; DEV is isolated and lifecycle inherits/adopts real settings. Secrets are separate scoped bindings.",
             "For new secret slots declare configuration.credentials.<name>.purpose and secrets.read/write, then use sdk.data.secrets. Values stay in the node vault; this adapter currently admits only the verified local owner, not delegated/background callers.",
-            "Local storage.blob attachments use the verified Core content-addressed adapter. Background services, shared mutable stores, remote blob providers and credential files require qualified adapters; report a platform gap instead of claiming migration support.",
+            "Local storage.blob attachments use the verified Core content-addressed adapter. For a local background owner use background_owner_cutover. Shared mutable stores, remote blob providers and credential files require provider-specific adapters.",
             "Use legacy_adoption: core_managed_only only for an explicit pre-lifecycle bridge whose old bucket contains Core skill memory and Core quarantine evidence, and whose target declares the skill_memory adapter. Any other file fails closed."
         ],
     }
@@ -714,7 +721,10 @@ def require_native_tools(manifest: Mapping[str, Any]) -> None:
         and rehydrate_tool in _declared_tool_names(manifest)
     )
     if not native_lifecycle:
-        raise ValueError("Background/lifecycle execution requires a verified owner drain adapter before data cutover")
+        raise ValueError(
+            "Background data cutover requires data_lifecycle.execution=native_tools with a databases list. "
+            "Declare the drain and rehydrate tools and reference them in lifecycle."
+        )
 
     # Validate the complete store declaration before a lifecycle receipt can
     # authorize any data movement. Runtime inventory later proves that no

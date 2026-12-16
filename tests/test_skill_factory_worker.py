@@ -476,6 +476,46 @@ def test_implementation_sdk_contract_explains_existing_communication_ports():
     assert "output_policy_revision" in contract["select_output_routes"]["confirmation"]
 
 
+def test_builder_sdk_bundle_exposes_native_background_job_contract():
+    from adaos.services.applications.data_lifecycle import require_native_tools
+
+    bundle = worker_module._implementation_sdk_contract_bundle()
+    contracts = bundle["manifest_contracts"]
+    execution = contracts["application_execution"]
+    assert execution["skill_capability"] == "execution.jobs"
+    assert {"adaos.sdk.execution.capabilities", "adaos.sdk.execution.cancel"} <= {
+        function["name"] for function in bundle["contracts"]
+    }
+
+    owner = contracts["owned_skill_data_lifecycle"]
+    lifecycle = owner["background_owner_cutover"]["lifecycle"]
+    manifest = {
+        "events": {"subscribe": ["sys.ready"]},
+        "lifecycle": lifecycle,
+        "tools": {name: {} for name in lifecycle.values()},
+    }
+    with pytest.raises(ValueError, match="data_lifecycle.execution=native_tools"):
+        require_native_tools(manifest)
+    require_native_tools({**manifest, "data_lifecycle": owner["declaration"]})
+
+
+@pytest.mark.parametrize(
+    ("brief", "durable_work"),
+    [
+        ("Возобновить распознавание после перезапуска Core", True),
+        ("Добавить прослушивание короткого отрывка выбранной записи", False),
+    ],
+)
+def test_builder_selects_recovery_guidance_for_the_requested_behavior(brief, durable_work):
+    rules = worker_module._selected_prompt_rule_capsules(
+        target_type="scenario", repair_hints={"evidence_text": brief}, context_packet={}
+    )
+    recovery = next((rule for rule in rules if rule["id"] == "adaos.builder.durable_work.v1"), None)
+    assert (recovery is not None) == durable_work
+    if recovery is not None:
+        assert any("manifest_contracts.application_execution" in rule for rule in recovery["rules"])
+
+
 def test_preservable_feedback_unwraps_latest_structured_outcome(tmp_path: Path) -> None:
     run_root = tmp_path / "run"
     (run_root / "output").mkdir(parents=True)

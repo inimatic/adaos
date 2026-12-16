@@ -546,6 +546,8 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.applications.operation_activity_contract",
     "adaos.sdk.workflow.ensure_instance",
     "adaos.sdk.workflow.invoke",
+    "adaos.sdk.execution.capabilities",
+    "adaos.sdk.execution.cancel",
     "adaos.sdk.execution.spec",
     "adaos.sdk.execution.submit",
     "adaos.sdk.execution.reconcile",
@@ -719,6 +721,14 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
         "contracts": contracts,
         "manifest_contracts": {
             "application_operation_activity": operation_activity_contract(),
+            "application_execution": {
+                "skill_capability": "execution.jobs",
+                "admission": "Declare execution.jobs in the skill capabilities and the Application permission profile for this workload.",
+                "submission": "Discover provider limits with adaos.sdk.execution.capabilities. Persist the admitted input and logical run ID before submitting an immutable spec with a stable attempt idempotency key.",
+                "recovery": "Reconcile the existing attempt after startup. For a confirmed lost attempt, admit a new attempt of the same run under the retry budget and restore the latest compatible application checkpoint.",
+                "observation": "Execution attempts retain heartbeats and resource observations. Bind them to an admitted Core operation receiver where available. Report a missing receiver as an integration gap. UI subscriptions observe progress. Explicit commands control the run.",
+                "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
+            },
             "owned_skill_data_lifecycle": automation_data_contract(),
             "supervised_service_stop": {
                 "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},
@@ -746,8 +756,8 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "at least once; all effects require durable idempotent submit receipts. "
                 "Rights, grants, webspace and exact source are checked on every step. "
                 "No daemon threads, browser timer executing paid work, invented "
-                "caller/approval, or application-owned Core credentials. A separate "
-                "read-only pageSchema.autoActions state probe can observe progress. "
+                "caller/approval, or application-owned Core credentials. Prefer an "
+                "admitted subscription for progress and use an addressed read for initial state. "
                 "Core mirrors scoped continuation stages in the operations section of "
                 "adaos.sdk.system.get_operational_snapshot. Correlate receipt.id with "
                 "operation_id on the originating node, including after reconnect. "
