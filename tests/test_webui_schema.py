@@ -18,6 +18,18 @@ def _load_schema() -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def test_large_form_attachments_require_qualified_skill_storage():
+    schema = _load_schema()
+    fields = Draft202012Validator({"$ref": "#/$defs/formField", "$defs": schema["$defs"]})
+    upload = {"id": "audio", "type": "fileUpload", "maxBytes": 3_000_000_000}
+    binding = {"uploadTarget": "meeting.upload", "readTarget": "meeting.read"}
+    assert fields.is_valid({**upload, **binding, "fileStorage": "skill"})
+    assert not fields.is_valid({**upload, **binding, "fileStorage": "prototype"})
+    assert not fields.is_valid({**upload, "fileStorage": "skill", "uploadTarget": "meeting.upload"})
+    assert not fields.is_valid(upload)
+    assert not fields.is_valid({**upload, **binding, "fileStorage": "skill", "maxBytes": 3_000_000_001})
+
+
 def _layout(
     *regions: tuple[str, str],
     pattern: str = "document",

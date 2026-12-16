@@ -3277,6 +3277,25 @@
       "type": "object",
       "additionalProperties": true,
       "required": ["id", "type"],
+      "if": {
+        "properties": {
+          "type": { "enum": ["fileUpload", "file_upload", "file"] },
+          "fileStorage": { "const": "skill" },
+          "file_storage": { "const": "skill" }
+        },
+        "allOf": [
+          { "anyOf": [{ "required": ["fileStorage"] }, { "required": ["file_storage"] }] },
+          { "anyOf": [{ "required": ["uploadTarget"] }, { "required": ["upload_target"] }] },
+          { "anyOf": [{ "required": ["readTarget"] }, { "required": ["read_target"] }] }
+        ]
+      },
+      "then": {
+        "description": "A qualified skill upload can declare the streamed Development limit. Core enforces the active placement and tool byte limit.",
+        "properties": { "maxBytes": { "maximum": 3000000000 }, "max_bytes": { "maximum": 3000000000 } }
+      },
+      "else": {
+        "properties": { "maxBytes": { "maximum": 67108864 }, "max_bytes": { "maximum": 67108864 } }
+      },
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "type": { "$ref": "#/$defs/formInputType" },
@@ -3372,8 +3391,8 @@
         "multiple": { "type": "boolean" },
         "maxFiles": { "type": "integer", "minimum": 1 },
         "max_files": { "type": "integer", "minimum": 1 },
-        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
-        "max_bytes": { "type": "integer", "minimum": 1, "maximum": 67108864 },
+        "maxBytes": { "type": "integer", "minimum": 1 },
+        "max_bytes": { "type": "integer", "minimum": 1 },
         "fileStorage": {
           "type": "string",
           "enum": ["prototype", "skill"],
