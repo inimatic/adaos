@@ -2131,6 +2131,10 @@
           "type": ["boolean", "null"],
           "description": "Open one details view on its source collection's explicitly selected initial record. Leave null on other views."
         },
+        "decision_after_field_ref": {
+          "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
+          "description": "In a reading view, place its decision after this visible evidence field. Leave null to keep decisions after all fields."
+        },
         "field_refs": { "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "presentation_options": { "anyOf": [{ "$ref": "#/$defs/presentationOptions" }, { "type": "null" }] },
         "section": { "anyOf": [{ "$ref": "#/$defs/viewSection" }, { "type": "null" }] },

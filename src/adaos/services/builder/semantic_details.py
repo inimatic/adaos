@@ -6,8 +6,11 @@ import copy
 from collections.abc import Mapping
 
 
+DETAIL_PROPERTIES = ("detail_presentation", "initially_open", "decision_after_field_ref")
+
+
 def uses_detail_choices(document):
-    return any(isinstance(view, Mapping) and ("detail_presentation" in view or "initially_open" in view)
+    return any(isinstance(view, Mapping) and any(key in view for key in DETAIL_PROPERTIES)
                for view in document.get("views") or []) or any(
         isinstance(command, Mapping) and isinstance(command.get("exposure"), Mapping)
         and command["exposure"].get("placement") == "details_action" for command in document.get("commands") or []
@@ -23,8 +26,8 @@ def detail_choice_provider_profile(contract, *, enabled, strict):
     for key in ("details_view_ref", "primary"):
         exposure["properties"].pop(key)
     if not enabled:
-        view["properties"].pop("detail_presentation")
-        view["properties"].pop("initially_open")
+        for key in DETAIL_PROPERTIES:
+            view["properties"].pop(key)
         return
     details["properties"].pop("collection_view_ref")
     if "collection_view_ref" in details["required"]:
@@ -44,6 +47,7 @@ def detail_choice_provider_profile(contract, *, enabled, strict):
 
 def detail_choice_findings(document):
     views = {view["id"]: view for view in document["views"]}
+    decision_views = _decision_views(document)
     primary_details = set()
     findings = []
     initial_view = None
@@ -58,6 +62,11 @@ def detail_choice_findings(document):
                                  "detail": "Open one details view initially. Its activating collection needs an explicit initial record."})
             else:
                 initial_view = view["id"]
+        if anchor := view.get("decision_after_field_ref"):
+            if view.get("detail_presentation") != "reading" or view["id"] not in decision_views or anchor not in view["field_refs"]:
+                findings.append({"code": "semantic.details_action_anchor_invalid",
+                                 "path": f"$.views.@{view['id']}.decision_after_field_ref",
+                                 "detail": "Anchor the decisions to an existing visible field of the reading view that owns them."})
     for command in document["commands"]:
         exposure = command.get("exposure") or {}
         if exposure.get("placement") != "details_action":
@@ -87,12 +96,18 @@ def detail_choice_findings(document):
     return findings
 
 
+def _decision_views(document):
+    return {command["exposure"].get("details_view_ref") for command in document["commands"]
+            if (command.get("exposure") or {}).get("placement") == "details_action"}
+
+
 def compile_detail_choices(document, webui, source_map):
     page = webui["ui"]["application"]["desktop"]["pageSchema"]
     widgets = {widget["id"]: widget for widget in page["widgets"]}
     views = {view["id"]: view for view in document["views"]}
-    decision_views = {command["exposure"]["details_view_ref"] for command in document["commands"]
-                      if (command.get("exposure") or {}).get("placement") == "details_action"}
+    field_kinds = {resource["id"]: {field["id"]: field["value_type"] for field in resource["fields"]}
+                   for resource in document["resources"]}
+    decision_views = _decision_views(document)
     for view_id, view in views.items():
         if view["role"] != "details":
             continue
@@ -102,11 +117,18 @@ def compile_detail_choices(document, webui, source_map):
             key, value = ("statusStrip", True) if presentation == "status" else ("presentation", "reading")
             widget["inputs"][key] = value
             source_map[f"view:{view_id}"].append(f"{ref}.inputs.{key}")
+        if presentation == "reading":
+            for entry in widget["inputs"]["fields"]:
+                if field_kinds[view["resource_ref"]][entry["id"]] in {"long_text", "attachment"}:
+                    entry["layout"] = "wide"
         if view_id not in decision_views:
             continue
         source = views[view["activation_source_view_ref"]]
         widget["inputs"].update(selectionMatch="exact", selectedStateKey=widget["selectedStateKey"],
                                 showReadState=True, readStatePresentation="attention")
+        if anchor := view.get("decision_after_field_ref"):
+            widget["inputs"]["actionsAfterField"] = anchor
+            source_map.setdefault(f"field:{anchor}", []).append(f"{ref}.inputs.actionsAfterField")
         for scope in source.get("scope_filters") or []:
             field = scope["field_ref"]
             widget["dataSource"]["query"]["filters"][field] = copy.deepcopy(scope["value"])

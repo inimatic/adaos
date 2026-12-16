@@ -613,6 +613,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             "identity helps. Use details_action beside the material for an existing record, with one primary decision. "
             "An activated details view reads the exact record from its source collection's permanent scope. "
             "When the first useful screen needs that material, initially_open can show one exact initial record. "
+            "When the decision should follow the key evidence, decision_after_field_ref names that visible field. "
             "Keep the declared editor, the related precondition and all stored effects in the same command."
         )
     result["user_prompt"] = canonical({"builder_request": dynamic})

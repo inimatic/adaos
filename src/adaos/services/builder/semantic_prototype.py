@@ -989,7 +989,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         contract["$defs"]["command"]["required"].append("exposure")
         if _strict_objects:
             contract["$defs"]["commandExposure"]["required"].append("collection_view_ref")
-        from .semantic_details import detail_choice_provider_profile
+        from .semantic_details import DETAIL_PROPERTIES, detail_choice_provider_profile
         detail_choice_provider_profile(contract, enabled=review_details, strict=_strict_objects)
         if _view_variants:
             # Record projections cannot use collection presentations or query links.
@@ -1002,8 +1002,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
             collection["properties"].pop("record_title", None)
-            collection["properties"].pop("detail_presentation", None)
-            collection["properties"].pop("initially_open", None)
+            for key in DETAIL_PROPERTIES:
+                collection["properties"].pop(key, None)
             collection["properties"]["presentation"] = copy.deepcopy(
                 collection["properties"]["presentation"]["anyOf"][0]
             )
@@ -1018,19 +1018,19 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             if (record_copy or review_details) and _strict_objects:
                 details["required"].append("record_title")
             if review_details and _strict_objects:
-                details["required"].extend(["detail_presentation", "initially_open"])
+                details["required"].extend(DETAIL_PROPERTIES)
             editor = copy.deepcopy(record)
             editor["properties"]["role"] = {"type": "string", "enum": ["editor"]}
             editor["properties"]["activation_source_view_ref"] = {"type": "null"}
             editor["properties"].pop("record_title", None)
-            editor["properties"].pop("detail_presentation", None)
-            editor["properties"].pop("initially_open", None)
+            for key in DETAIL_PROPERTIES:
+                editor["properties"].pop(key, None)
             editor['properties']['media'] = {'type': 'null'}
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
                 *collection_variants(collection, contract['$defs']), details, editor]}
         elif review_details and _strict_objects:
-            contract["$defs"]["view"]["required"].extend(["detail_presentation", "initially_open"])
+            contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
         if brief is not None:
             from .prototype_context import prototype_model_requirement_inventory
             inventory = prototype_model_requirement_inventory(brief)
@@ -3404,6 +3404,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 normalized_view["detail_presentation"] = raw_view["detail_presentation"]
             if raw_view.get("initially_open") is True:
                 normalized_view["initially_open"] = True
+            if anchor := raw_view.get("decision_after_field_ref"):
+                normalized_view["decision_after_field_ref"] = field_refs_by_resource[raw_resource_id].get(anchor, anchor)
             if raw_view.get("record_title"):
                 message = raw_view["record_title"]
                 normalized_view["record_title"] = {"key": f"view.{normalized_view['id']}.record_title",

@@ -2048,6 +2048,7 @@
         "role": { "enum": ["collection", "details", "editor"] },
         "detail_presentation": { "enum": ["status", "reading"] },
         "initially_open": { "const": true },
+        "decision_after_field_ref": { "$ref": "#/$defs/id" },
         "media": { "anyOf": [{ "$ref": "#/$defs/media" }, { "type": "null" }] },
         "region_role": { "$ref": "#/$defs/id" },
         "surface": { "enum": ["inline", "modal", "side_sheet"] },

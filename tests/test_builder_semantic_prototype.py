@@ -3136,7 +3136,8 @@ def test_reading_view_owns_one_primary_decision_on_its_exact_record(tmp_path):
     listing, details, editor, _ = candidate["views"]
     listing["scope_filters"] = [{"field_ref": "status", "value": "open"}]
     listing["initial_selection_id"] = "work-1"
-    details.update(detail_presentation="reading", activation_source_view_ref=listing["id"], initially_open=True)
+    details.update(detail_presentation="reading", activation_source_view_ref=listing["id"], initially_open=True,
+                   decision_after_field_ref="title")
     details["record_title"] = {"translations": {"en": "Review {title}", "ru": "Проверьте {title}"},
                                "parameters": [{"name": "title", "field_ref": "title"}]}
     editor["surface"] = "side_sheet"
@@ -3157,6 +3158,7 @@ def test_reading_view_owns_one_primary_decision_on_its_exact_record(tmp_path):
     detail_selection = detail["inputs"]["selectedStateKey"]
     form_selection = form["inputs"]["selectedStateKey"]
     assert detail["inputs"]["presentation"] == "reading" and detail["inputs"]["selectionMatch"] == "exact"
+    assert detail["inputs"]["actionsAfterField"] == "title"
     assert detail["title_i18n"]["dataParams"]["title"]["path"] == "title"
     assert page["initialState"]["__adaos_active_detail_source"] == listing["id"]
     assert page["initialState"][detail_selection] == "work-1"
