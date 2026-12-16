@@ -394,10 +394,12 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
         options = dict(options)
         aggregate_only = options.pop("aggregate_only")
-        marketplace_continuation = (
-            "marketplace" in options and read.mode == "current" and policy.visibility_ref == OWNER_APPLICATION_BROWSER
+        browser_continuation = (
+            not aggregate_only and exact_resource_ref is None
+            and read.mode == "current" and policy.visibility_ref == OWNER_APPLICATION_BROWSER
             and self.cursor_codec is not None and self.cursor_codec.decode_position is not None
         )
+        installed_continuation = browser_continuation and options["installed_only"]
         collection = _COLLECTION
         if aggregate_only:
             collection = next((name for name, flag in _FILTERED_AGGREGATE_COLLECTIONS.items() if options[flag]),
@@ -416,9 +418,10 @@ class ApplicationRegistryReadProvider:
                    "visibility": policy.visibility_ref, "authority": self.authority_ref}
         namespace = "application.registry.aggregate.current.v1" if aggregate_only else "application.registry.current.v1"
         change_collection = collection if aggregate_only else None
-        if marketplace_continuation:
-            # Keep the sorted offset across commits outside the published catalog.
-            # The cursor still binds the title, sort, installed filter, actor and Workspace.
+        if installed_continuation:
+            namespace = "application.registry.installed.current.v1"
+            change_collection = _INSTALLED_AGGREGATE_COLLECTION
+        elif browser_continuation and "marketplace" in options:
             namespace = "application.registry.marketplace.current.v1"
             change_collection = _PUBLIC_AGGREGATE_COLLECTION
         anchor = None
@@ -464,6 +467,17 @@ class ApplicationRegistryReadProvider:
             return self._failure(*failure)
         if page is None or not page.epoch_id:
             return self._failure("unavailable", unavailable_reason)
+        workspace_prefix = ""
+        if installed_continuation:
+            # The installed journal covers Application aggregates. The same WAL
+            # read supplies the generation of the merged Workspace Project rows.
+            if page.workspace_project_generation is None:
+                return self._failure("unavailable", "workspace_project_catalog_unprepared")
+            workspace_prefix = f"{page.workspace_project_generation}:"
+            if cursor:
+                if not prior_content.startswith(workspace_prefix):
+                    return self._failure("resync_required", "registry_workspace_project_cut_changed")
+                prior_content = prior_content.removeprefix(workspace_prefix)
         change_cut = None
         if change_collection is not None:
             if not page.change_epoch_id:
@@ -519,12 +533,12 @@ class ApplicationRegistryReadProvider:
                 return self._failure("resync_required", "registry_cut_mismatch")
             except (OSError, RuntimeError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
-        position_cut = change_cut or cut
+        position_content = workspace_prefix + (change_cut or cut).token
         if cursor:
             try:
                 if change_collection is not None:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
-                                                                 field_mask="summary", content_digest=position_cut.token)
+                                                                 field_mask="summary", content_digest=position_content)
                     if position.anchor != anchor or position.offset != offset:
                         raise ValueError("registry position changed")
                 else:
@@ -548,10 +562,10 @@ class ApplicationRegistryReadProvider:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
             try:
-                position_options = ({"anchor": records[-1].resource_ref.removeprefix("application:")}
+                position_options = ({"anchor": records[-1].resource_ref.partition(":")[2]}
                                     if change_collection is not None else {})
                 next_cursor = self.cursor_codec.encode(namespace=namespace, offset=offset + limit, query=binding,
-                                                       field_mask="summary", content_digest=position_cut.token, **position_options)
+                                                       field_mask="summary", content_digest=position_content, **position_options)
                 if len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
                     return self._failure("unavailable", "registry_cursor_unavailable")
             except (OSError, RuntimeError, ValueError):

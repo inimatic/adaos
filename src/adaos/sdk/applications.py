@@ -1935,7 +1935,8 @@ def _indexed_summary_page(
                                                 compact=True, catalog_cards_only=catalog_cards_only)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
-                                      page.change_epoch_id, page.change_sequence)
+                                      page.change_epoch_id, page.change_sequence,
+                                      workspace_project_generation=page.workspace_project_generation)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 

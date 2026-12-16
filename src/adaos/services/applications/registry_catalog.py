@@ -38,6 +38,7 @@ class CatalogCandidates:
     change_epoch_id: str = ""
     change_sequence: int = 0
     record_order: tuple[str, ...] = ()
+    workspace_project_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,7 @@ class CatalogSummaryPage:
     generation: int
     change_epoch_id: str = ""
     change_sequence: int = 0
+    workspace_project_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

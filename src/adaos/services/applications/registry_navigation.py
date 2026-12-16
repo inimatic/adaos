@@ -38,6 +38,7 @@ from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
+    WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
     ApplicationRegistryProjection,
     ApplicationRegistryProjectionError,
     execute_projection_schema,
@@ -1573,10 +1574,14 @@ class ApplicationNavigationProjection:
                 with _LOOKUP_LOCK:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
+                workspace_generation = (
+                    self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                    if request["installed_only"] and include_compatibility else None
+                )
                 outcome = "indexed"
                 return replace(result, release_summaries=summaries, epoch_id=epoch_id,
                                change_epoch_id=str(state["change_epoch_id"] or ""),
-                               change_sequence=int(state["change_sequence"]))
+                               change_sequence=int(state["change_sequence"]), workspace_project_generation=workspace_generation)
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("registry_catalog_read_failed") from exc
         finally:

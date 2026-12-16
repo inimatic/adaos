@@ -359,6 +359,55 @@ def test_installed_browser_searches_past_the_first_page_and_binds_the_continuati
     assert client.get(target, headers=paired, params=continuation).status_code == 409
 
 
+def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_members(reader, authority, monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.sdk.developer import compositions
+    from adaos.services.workspaces import index
+    from test_application_registry_projection import _project, _write_project
+
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(index, "workspace_exists", lambda ident: ident == "catalog-room")
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    app = FastAPI()
+    mount_runtime_routers(app)
+    route = "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    query = {"view": "installed", "sort": "application", "limit": 1}
+    with TestClient(app) as client:
+        first = client.get(route, headers=paired, params=query)
+        assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+        continuation = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+        original_page = client.get(route, headers=paired, params=continuation)
+        assert original_page.status_code == 200
+
+        outside = reader.store.get_application("beta")
+        assert reader.store.get_installation("beta").status == "removed"
+        reader.store.save_application(replace(outside, revision=2, display={"title": "Updated elsewhere"}), expected_revision=1)
+        retained = client.get(route, headers=paired, params=continuation)
+        assert retained.status_code == 200 and retained.json() == original_page.json()
+
+        entry = _project("legacy_a", "scenario:legacy_a")
+        entry["catalog"]["title"] = "A compatibility edition"
+        location = tmp_path / "projects"
+        _write_project(location, entry)
+        reader.projection.refresh_workspace_manifest(location / "legacy_a" / "project.yaml",
+            parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+        rejected = client.get(route, headers=paired, params=continuation)
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["reason_code"] == "registry_workspace_project_cut_changed"
+        fresh = client.get(route, headers=paired, params=query)
+        assert fresh.status_code == 200 and fresh.json()["items"][0]["application"]["application_id"] == "legacy_a"
+        next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
+        assert client.get(route, headers=paired, params=next_query).status_code == 200
+
+        alpha = reader.store.get_application("alpha")
+        reader.store.save_application(replace(alpha, revision=2), expected_revision=1)
+        assert client.get(route, headers=paired, params=next_query).status_code == 409
+
+
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
