@@ -77,7 +77,7 @@ if TYPE_CHECKING:
 
 
 _log = logging.getLogger("adaos.applications.registry_navigation")
-NAVIGATION_PROFILE_VERSION = 20
+NAVIGATION_PROFILE_VERSION = 21
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _CARD_CATALOG_INTENTS = """ AND NOT EXISTS (
     SELECT 1 FROM application_navigation_dirty_ref d

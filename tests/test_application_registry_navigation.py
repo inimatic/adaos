@@ -832,6 +832,23 @@ def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(reg
     assert receipt["phases_ms"]["source_witness_verification"] >= 0
 
 
+def test_catalog_card_checkpoint_schema_upgrades_an_existing_navigation_projection(registry):
+    r = registry
+    native_channel = r.store.read_application_runtime_channel(r.app.application_id)
+    r.projection.start_epoch(runtime_instance_id="upgraded-core")
+    with sqlite3.connect(r.projection.db_path) as con:
+        con.execute("ALTER TABLE application_navigation_state DROP COLUMN card_change_sequence")
+        con.execute("DROP TABLE application_catalog_card_change")
+        con.execute("UPDATE application_navigation_state SET profile_version=20 WHERE singleton=1")
+
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    assert r.nav.lookup("scenario:editor", runtime=True) == (r.app.application_id,)
+    assert r.store.read_application_runtime_channel(r.app.application_id) == native_channel
+    with r.nav._read() as con:
+        assert con.execute("SELECT card_change_sequence FROM application_navigation_state").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM application_catalog_card_change").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("restart", ["graceful", "graceful_new_bytes", "graceful_corrupt_interface", "unsealed", "discarded"])
 def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry, monkeypatch, restart):
     r = registry
