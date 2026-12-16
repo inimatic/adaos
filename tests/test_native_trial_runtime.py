@@ -329,6 +329,22 @@ def test_native_trial_checks_current_release_manifest_once(activation_record, mo
         NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest)
 
 
+def test_native_trial_rejects_an_activation_changed_during_admission(activation_record, monkeypatch):
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
+
+    store, release, _ = activation_record
+    original_get = ApplicationRuntimeTransition.get
+
+    def observe_transition(transition, operation_id):
+        result = original_get(transition, operation_id)
+        store.update("candidate-example", status="detaching")
+        return result
+
+    monkeypatch.setattr(ApplicationRuntimeTransition, "get", observe_transition)
+    with pytest.raises(TrialRuntimeUnavailable, match="activation changed during runtime resolution"):
+        NativeTrialRuntime.resolve(get_ctx(), "candidate-example", release.release_digest)
+
+
 def test_native_trial_checks_migration_at_the_application_owning_its_project(activation_record, monkeypatch):
     from adaos.domain.application import Application, RuntimeSelection
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict

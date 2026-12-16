@@ -120,12 +120,14 @@ class NativeTrialRuntime:
     @observe_read("application.trial_executor_authority")
     def resolve(cls, owner: AgentContext, candidate_id: str, release_digest: str, *,
                 application_id: str | None = None) -> "NativeTrialRuntime":
-        runtime = cls._resolve_immutable(owner, candidate_id, release_digest)
         state = Path(owner.paths.state_dir())
-        with read_phase("trial_current_activation"):
-            record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
-        if not record or record.get("status") not in {"active", "completed"}:
+        activations = TrialActivationStore(state / "artifact_pipeline/trial-activations")
+        with read_phase("trial_activation"):
+            observed = activations.load_observed(candidate_id)
+        if observed is None:
             raise TrialRuntimeUnavailable("Trial is missing or inactive")
+        record, source = observed
+        runtime = cls._runtime_from_activation(owner, state, candidate_id, release_digest, record)
         from .registry_navigation import NavigationProjectionUnavailable
         from .runtime_channel import ApplicationRuntimeChannel
         from .runtime_transition import ApplicationRuntimeTransition
@@ -163,6 +165,9 @@ class NativeTrialRuntime:
                 raise TrialRuntimeUnavailable("Trial snapshot migration is not committed; completion or recovery required")
         elif record.get("data_mode") != "empty":
             raise TrialRuntimeUnavailable("Native Trial data mode is not qualified")
+        with read_phase("trial_current_activation"):
+            if not activations.observation_current(candidate_id, source):
+                raise TrialRuntimeUnavailable("Trial activation changed during runtime resolution")
         return runtime
 
     @classmethod
@@ -172,6 +177,12 @@ class NativeTrialRuntime:
         state = Path(owner.paths.state_dir())
         with read_phase("trial_activation"):
             record = TrialActivationStore(state / "artifact_pipeline/trial-activations").load(candidate_id)
+        return cls._runtime_from_activation(owner, state, candidate_id, release_digest, record,
+                                            for_data_recovery=for_data_recovery)
+
+    @classmethod
+    def _runtime_from_activation(cls, owner: AgentContext, state: Path, candidate_id: str, release_digest: str,
+                                 record: dict | None, *, for_data_recovery: bool = False) -> "NativeTrialRuntime":
         if not record or record.get("status") not in {"active", "completed"}:
             raise TrialRuntimeUnavailable("Trial is missing or inactive")
         expiry = record.get("expires_at")

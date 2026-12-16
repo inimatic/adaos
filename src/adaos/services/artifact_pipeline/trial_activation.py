@@ -1067,16 +1067,28 @@ class TrialActivationStore:
         return self.root / f"{token}.json"
 
     def load(self, candidate_id: str) -> dict[str, Any] | None:
+        observed = self.load_observed(candidate_id)
+        return observed[0] if observed is not None else None
+
+    def load_observed(self, candidate_id: str) -> tuple[dict[str, Any], bytes] | None:
+        """Return the validated native record and the bytes it came from."""
         path = self.path(candidate_id)
         if not path.is_file():
             return None
         try:
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+            source = path.read_bytes()
+            payload = json.loads(source.decode("utf-8-sig"))
         except Exception as exc:
             raise TrialActivationError(f"cannot read TrialActivation: {exc}") from exc
         if not isinstance(payload, Mapping) or payload.get("schema") != TRIAL_ACTIVATION_SCHEMA:
             raise TrialActivationError("invalid TrialActivation record")
-        return dict(payload)
+        return dict(payload), source
+
+    def observation_current(self, candidate_id: str, source: bytes) -> bool:
+        try:
+            return self.path(candidate_id).read_bytes() == source
+        except OSError:
+            return False
 
     def save(self, record: Mapping[str, Any]) -> dict[str, Any]:
         candidate_ref = record.get("candidate_ref")
