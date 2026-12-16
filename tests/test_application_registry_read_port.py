@@ -219,10 +219,21 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert enrichment == ["alpha", "beta"]
     assert [item.resource_ref for item in reference.records] == ["application:alpha", "application:beta"]
 
+    market_options = {**options, "sort": "application"}
+    market_first = client.get(url, headers=owner_headers, params=market_options)
+    assert market_first.status_code == 200 and market_first.json()["pagination"]["has_more"]
+    market_cursor = market_first.json()["pagination"]["next_cursor"]
+    market_next = {**market_options, "cursor": market_cursor}
+    market_second = client.get(url, headers=owner_headers, params=market_next)
+    assert market_second.status_code == 200
+    assert client.get(url, headers=owner_headers, params={**market_next, "sort": "updated"}).status_code == 409
+
     private = reader.store.get_application("managed")
     reader.store.save_application(replace(private, revision=2), expected_revision=1)
     continued = client.get(url + "/snapshot", headers=owner_headers, params={**options, "cursor": cursor})
     assert continued.status_code == 200 and continued.json() == second_page
+    retained_market_page = client.get(url, headers=owner_headers, params=market_next)
+    assert retained_market_page.status_code == 200 and retained_market_page.json() == market_second.json()
     alpha = reader.store.get_application("alpha")
     reader.store.save_application(replace(alpha, visibility="private", revision=2), expected_revision=1)
     args = {"after": checkpoint, "limit": 1}
@@ -230,6 +241,7 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert client.post(url + "/changes", headers=guest_headers, json=args).status_code == 403
     assert client.post((url + "/changes").replace(room, other_room), headers=owner_headers, json=args).status_code == 409
     assert client.get(url + "/snapshot", headers=owner_headers, params={**options, "cursor": cursor}).status_code == 409
+    assert client.get(url, headers=owner_headers, params=market_next).status_code == 409
 
     with monkeypatch.context() as changes_only:
         changes_only.setattr(sdk, "_indexed_summary_page", lambda **_: pytest.fail("change read hydrated a catalog page"))

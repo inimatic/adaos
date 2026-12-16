@@ -394,6 +394,10 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "registry_retained_snapshot_unavailable")
         options = dict(options)
         aggregate_only = options.pop("aggregate_only")
+        marketplace_continuation = (
+            "marketplace" in options and read.mode == "current" and policy.visibility_ref == OWNER_APPLICATION_BROWSER
+            and self.cursor_codec is not None and self.cursor_codec.decode_position is not None
+        )
         collection = _COLLECTION
         if aggregate_only:
             collection = next((name for name, flag in _FILTERED_AGGREGATE_COLLECTIONS.items() if options[flag]),
@@ -411,13 +415,19 @@ class ApplicationRegistryReadProvider:
         binding = {"query": query_identity, "actor": actor.to_dict(), "scope": scope.to_dict(),
                    "visibility": policy.visibility_ref, "authority": self.authority_ref}
         namespace = "application.registry.aggregate.current.v1" if aggregate_only else "application.registry.current.v1"
+        change_collection = collection if aggregate_only else None
+        if marketplace_continuation:
+            # Keep the sorted offset across commits outside the published catalog.
+            # The cursor still binds the title, sort, installed filter, actor and Workspace.
+            namespace = "application.registry.marketplace.current.v1"
+            change_collection = _PUBLIC_AGGREGATE_COLLECTION
         anchor = None
         prior_content = ""
         if cursor:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
             try:
-                if aggregate_only:
+                if change_collection is not None:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
                                                                  field_mask="summary", content_digest=None)
                     anchor, offset = position.anchor, position.offset
@@ -441,11 +451,11 @@ class ApplicationRegistryReadProvider:
             page = self.read_page(**options, offset=0 if aggregate_only else offset, limit=limit + 1,
                                   exact_application_id=exact_application_id,
                                   exact_project_id=exact_project_id,
+                                  after_application_id=anchor if aggregate_only else None,
                                   include_workspace_compatibility=(
                                       not aggregate_only
                                       and (exact_resource_ref is None or exact_project_id is not None)
-                                  ),
-                                  after_application_id=anchor, **summary_options)
+                                  ), **summary_options)
         except NavigationProjectionUnavailable as exc:
             page, unavailable_reason = None, exc.reason_code
         except (OSError, RuntimeError, ValueError):
@@ -454,13 +464,14 @@ class ApplicationRegistryReadProvider:
             return self._failure(*failure)
         if page is None or not page.epoch_id:
             return self._failure("unavailable", unavailable_reason)
-        if aggregate_only:
+        change_cut = None
+        if change_collection is not None:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
-            change_binding = self._change_binding(actor, scope, policy.visibility_ref, collection)
+            change_binding = self._change_binding(actor, scope, policy.visibility_ref, change_collection)
             try:
-                cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
-                if read.cut is not None:
+                change_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
+                if aggregate_only and read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
                     if read.mode == "exact" and prior != page.change_sequence:
@@ -469,14 +480,16 @@ class ApplicationRegistryReadProvider:
                         return self._failure("resync_required", "registry_cut_changed")
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
-            if cursor and read.mode == "current" and collection in _FILTERED_AGGREGATE_COLLECTIONS:
+            if cursor and read.mode == "current" and change_collection in _FILTERED_AGGREGATE_COLLECTIONS:
                 continuation = self._filtered_continuation_cut(
-                    prior_content, cut, sequence=page.change_sequence, epoch=page.change_epoch_id,
+                    prior_content, change_cut, sequence=page.change_sequence, epoch=page.change_epoch_id,
                     binding=change_binding, actor=actor, scope=scope,
                 )
                 if isinstance(continuation, RegistryPage):
                     return continuation
-                cut = continuation
+                change_cut = continuation
+        if aggregate_only and change_cut is not None:
+            cut = change_cut
         else:
             try:
                 cut = self._current_cut(
@@ -506,11 +519,12 @@ class ApplicationRegistryReadProvider:
                 return self._failure("resync_required", "registry_cut_mismatch")
             except (OSError, RuntimeError):
                 return self._failure("unavailable", "registry_cursor_unavailable")
+        position_cut = change_cut or cut
         if cursor:
             try:
-                if aggregate_only:
+                if change_collection is not None:
                     position = self.cursor_codec.decode_position(cursor, namespace=namespace, query=binding,
-                                                                 field_mask="summary", content_digest=cut.token)
+                                                                 field_mask="summary", content_digest=position_cut.token)
                     if position.anchor != anchor or position.offset != offset:
                         raise ValueError("registry position changed")
                 else:
@@ -534,9 +548,10 @@ class ApplicationRegistryReadProvider:
             if self.cursor_codec is None:
                 return self._failure("unsupported", "registry_cursor_unavailable")
             try:
-                position_options = {"anchor": records[-1].resource_ref.removeprefix("application:")} if aggregate_only else {}
+                position_options = ({"anchor": records[-1].resource_ref.removeprefix("application:")}
+                                    if change_collection is not None else {})
                 next_cursor = self.cursor_codec.encode(namespace=namespace, offset=offset + limit, query=binding,
-                                                       field_mask="summary", content_digest=cut.token, **position_options)
+                                                       field_mask="summary", content_digest=position_cut.token, **position_options)
                 if len(next_cursor) > MAX_REGISTRY_CURSOR_LENGTH:
                     return self._failure("unavailable", "registry_cursor_unavailable")
             except (OSError, RuntimeError, ValueError):
