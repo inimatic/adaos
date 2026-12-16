@@ -2458,7 +2458,7 @@ class ApplicationNavigationProjection:
         return tuple(row["application_id"] for row in rows)
 
     def rebuild(self, store, *, cancelled: Callable[[], bool] = lambda: False,
-                only_if_unprepared: bool = False) -> dict[str, Any]:
+                only_if_unprepared: bool = False, owner_lock_timeout_s: float = 30.0) -> dict[str, Any]:
         """Explicit current-source reconciliation, never invoked by lookup.
 
         File owners are frozen by the existing mutation lock. Channel writes
@@ -2479,7 +2479,7 @@ class ApplicationNavigationProjection:
             return now
 
         phase = time.perf_counter()
-        with mutation_lock(store.lock_path, timeout_s=30.0):
+        with mutation_lock(store.lock_path, timeout_s=owner_lock_timeout_s):
             phase = finish_phase("owner_lock_wait", phase)
             check_cancelled()
             with self._write() as con:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.services.mutation_lock import MutationLockTimeout
 from .lifecycle import observe_effective_runtime_admission, workspace_release_kind
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
@@ -234,7 +235,14 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
 
     work = projection.work_state()
     if work == "unprepared":
-        result = projection.rebuild(store, cancelled=cancelled, only_if_unprepared=True)
+        # Startup prepares the same catalog independently. Continue the
+        # other lifecycle work while the native owner holds its barrier.
+        try:
+            result = projection.rebuild(
+                store, cancelled=cancelled, only_if_unprepared=True, owner_lock_timeout_s=0.0,
+            )
+        except MutationLockTimeout:
+            return {"status": "deferred", "reason": "navigation_owner_busy"}
         if result.get("status") == "ready" and not cancelled():
             # Complete the independent operation owner phase before
             # spending another reconciliation tick on unrelated work.

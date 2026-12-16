@@ -1630,6 +1630,28 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     assert reconcile_navigation_projection(owner) == {"status": "deferred"}
 
 
+def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.lifecycle_runtime import reconcile_navigation_projection
+    from adaos.services.mutation_lock import mutation_lock
+
+    store = ApplicationStore(tmp_path)
+    store.save_application(application(), expected_revision=0)
+    projection = ApplicationRegistryProjection(tmp_path)
+    projection.start_epoch(runtime_instance_id="starting")
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+
+    with ThreadPoolExecutor(max_workers=1) as helper:
+        with mutation_lock(store.lock_path):
+            reconciliation = helper.submit(reconcile_navigation_projection, owner)
+            assert reconciliation.result(timeout=3) == {"status": "deferred", "reason": "navigation_owner_busy"}
+            assert projection.navigation.work_state() == "unprepared"
+
+    assert reconcile_navigation_projection(owner)["status"] == "ready"
+    assert projection.navigation.work_state() == "ready"
+
+
 def test_startup_prepares_interactive_navigation_before_operation_history(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection
