@@ -376,6 +376,59 @@ def test_paired_launcher_reads_one_cut_for_session_and_bound_subject(prepared_pi
     assert cuts == [(None, (session.ref(), r.pins.user.actor.ref())), (session.ref(), None), (session.ref(), None)]
 
 
+@pytest.mark.parametrize('keeps_changing', [False, True])
+def test_prepared_owner_launcher_reobserves_a_changed_release_once(prepared_pins, monkeypatch, keeps_changing):
+    from test_application_registry_navigation import release
+
+    r = prepared_pins
+    app = r.store.get_application(r.stable.application_id)
+    second = r.store.put_release(release(app, 'stable_screen', version='2.0.0'))
+    third = r.store.put_release(release(app, 'stable_screen', version='3.0.0'))
+    changes = [second, third] if keeps_changing else [second]
+    current_cut = type(r.nav).desktop_catalog_cut
+    checked = []
+
+    def observe(navigation, **kwargs):
+        checked.append(kwargs['webspace_id'])
+        if changes:
+            next_release = changes.pop(0)
+            record = r.store.get_installation(app.application_id)
+            r.store.save_installation(replace(record, installed_release_digest=next_release.release_digest,
+                revision=record.revision + 1), expected_revision=record.revision)
+        return current_cut(navigation, **kwargs)
+
+    monkeypatch.setattr(type(r.nav), 'desktop_catalog_cut', observe)
+    if keeps_changing:
+        with pytest.raises(desktop_applications.DesktopPinChoicesUnavailable, match='desktop_pin_basis_changed'):
+            desktop_applications.desktop_application_launchers('desk', r.pins.owner)
+    else:
+        rows = desktop_applications.desktop_application_launchers('desk', r.pins.owner)
+        stable = next(item for item in rows if item['application_id'] == app.application_id)
+        assert stable['application_release_digest'] == second.release_digest
+    assert checked == ['desk', 'desk']
+
+
+def test_launcher_retry_rechecks_the_current_grant(prepared_pins, monkeypatch):
+    r = prepared_pins
+    current_cut = desktop_applications._current_launcher_cut
+    checked = []
+
+    def observe(observation, webspace_id):
+        checked.append(webspace_id)
+        if len(checked) == 1:
+            assert observation.choices[0]['application_id'] == r.beta.application_id
+            installation = r.store.get_installation(r.stable.application_id)
+            r.store.save_installation(replace(installation, status='removed', revision=installation.revision + 1),
+                                      expected_revision=installation.revision)
+            r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision,
+                                   issuer_ref=r.pins.owner.actor.ref())
+        current_cut(observation, webspace_id)
+
+    monkeypatch.setattr(desktop_applications, '_current_launcher_cut', observe)
+    assert desktop_applications.desktop_application_launchers('desk', r.pins.user) == []
+    assert checked == ['desk', 'desk']
+
+
 def test_prepared_owner_home_reads_compact_launchers_and_keeps_exact_legacy_titles(prepared_pins, monkeypatch):
     r = prepared_pins
     installed = r.store.get_installation(r.stable.application_id)

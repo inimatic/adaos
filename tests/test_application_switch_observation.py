@@ -830,6 +830,27 @@ def test_local_sdk_and_http_observe_same_current_native_launcher_and_delegated_p
                                   "title", "icon", "version", "release_stage", "installed", "pinned"}
             assert entry["application_release_digest"] == r.beta.release_digest
             assert "fixture-private-launcher-" not in exported.text
+
+        navigation = r.store._navigation_projection()
+        read_cut = type(navigation).desktop_catalog_cut
+        reads = []
+
+        def change_during_catalog_read(projection, **kwargs):
+            if not reads:
+                app = r.store.get_application(r.beta.application_id)
+                r.store.save_application(replace(app, revision=app.revision + 1), expected_revision=app.revision)
+            reads.append(kwargs["webspace_id"])
+            return read_cut(projection, **kwargs)
+
+        with monkeypatch.context() as concurrent_writer:
+            concurrent_writer.setattr(type(navigation), "desktop_catalog_cut", change_during_catalog_read)
+            refreshed = client.get(catalog_path, headers=headers)
+        assert len(reads) >= 2 and set(reads) == {r.room}
+        assert refreshed.status_code == 200 and refreshed.headers["Cache-Control"] == "no-store"
+        assert [(item["application_id"], item["application_release_digest"]) for item in refreshed.json()["items"]] == [
+            (r.beta.application_id, r.beta.release_digest),
+        ]
+
         with verified_caller(principal.actor, scope):
             sdk = webspace_application_launcher_observe(r.room, "family_tasks", **expected)
             same_observation(sdk, http.json())
