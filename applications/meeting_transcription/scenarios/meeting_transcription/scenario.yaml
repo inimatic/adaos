@@ -1,6 +1,6 @@
 id: meeting_transcription
 name: meeting_transcription
-version: 0.2.1
+version: 0.2.2
 title: Расшифровка встреч
 description: Общая шкала записей мероприятия и проверка стенограмм его секций.
 type: desktop

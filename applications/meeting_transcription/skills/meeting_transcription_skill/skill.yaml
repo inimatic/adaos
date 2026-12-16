@@ -1,5 +1,5 @@
 name: meeting_transcription_skill
-version: 0.2.1
+version: 0.2.2
 description: Очередь CPU-распознавания, диаризация и редактирование стенограммы.
 entry: handlers/main.py
 default_tool: snapshot
