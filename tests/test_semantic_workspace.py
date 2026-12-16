@@ -155,6 +155,16 @@ def test_exploration_accepts_an_ordinary_layout_or_a_real_workspace():
     assert validator.is_valid({key: value for key, value in layout.items() if key != "workspace"})
     assert not validator.is_valid({**layout, "pattern": "flow"})
     assert not validator.is_valid({**layout, "workspace": {"groups": [], "mode_switcher": None, "compact_peers": None}})
+    group = workspace["groups"][0]
+    group["expanded"] = True
+    assert not validator.is_valid(layout)
+    group["layout"] = "disclosure"
+    assert validator.is_valid(layout)
+    group.update(layout="grid", expanded=None)
+    assert not validator.is_valid(layout)
+    group["columns"] = 2
+    assert validator.is_valid(layout)
+    group.update(layout="section", columns=None)
     for key in ("groups", "mode_switcher", "compact_peers"):
         composition = {"groups": [], "mode_switcher": None, "compact_peers": None}
         composition[key] = workspace[key]

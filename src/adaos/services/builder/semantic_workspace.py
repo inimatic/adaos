@@ -122,6 +122,23 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
     member_ref["description"] = ("Use the owning namespace and ID, for example view:review or surface:criteria. "
                                  "Reference an inline member declared in this group's exact region.")
 
+    groups = []
+    for group in definitions["workspaceGroup"]["anyOf"]:
+        properties = group["properties"]
+        layouts = properties["layout"]["enum"]
+        simple = [layout for layout in layouts if layout not in {"grid", "disclosure"}]
+        for choices in (simple, ["grid"] if "grid" in layouts else [], ["disclosure"] if "disclosure" in layouts else []):
+            if not choices:
+                continue
+            variant = copy.deepcopy(group)
+            variant["properties"].update(
+                layout={"type": "string", "enum": choices},
+                columns={**properties["columns"], "type": "integer"} if choices == ["grid"] else {"type": "null"},
+                expanded={"type": "boolean"} if choices == ["disclosure"] else {"type": "null"},
+            )
+            groups.append(variant)
+    definitions["workspaceGroup"] = {"anyOf": groups}
+
     composition = definitions["workspaceComposition"]
     # Each branch keeps the same closed object. The smaller ordinary layout
     # carries no workspace key when the design needs no extra composition.

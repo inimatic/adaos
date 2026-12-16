@@ -602,20 +602,12 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             "Relationship captions are optional and use short scalar fields, without long text. A required "
             "input still belongs in guard. Use a null precondition where the task has no related dependency."
         )
-    from .semantic_details import uses_detail_choices
+    from .semantic_details import REVIEW_PRESENTATION_GUIDANCE, uses_detail_choices
     explore_workspaces = bool((revision_design and revision_design["mode"] == "redesign")
                               or (dynamic.get("reference_artifacts") and not baseline_document))
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
-        dynamic["prototype_brief"]["record_review_presentation"] = (
-            "When the user decides based on an exact record, bring the material, its status and the decision together. "
-            "Use reading for long evidence, status for a short record summary and a localized record_title where record "
-            "identity helps. Use details_action beside the material for an existing record, with one primary decision. "
-            "An activated details view reads the exact record from its source collection's permanent scope. "
-            "When the first useful screen needs that material, initially_open can show one exact initial record. "
-            "When the decision should follow the key evidence, decision_after_field_ref names that visible field. "
-            "Keep the declared editor, the related precondition and all stored effects in the same command."
-        )
+        dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,

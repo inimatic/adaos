@@ -7,6 +7,18 @@ from collections.abc import Mapping
 
 
 DETAIL_PROPERTIES = ("detail_presentation", "initially_open", "decision_after_field_ref")
+REVIEW_PRESENTATION_GUIDANCE = (
+    "Bring the exact material, its status and the decision together. Use reading for long evidence, "
+    "status for a short observation and an internationalizable record_title where identity helps. "
+    "Use details_action for an existing record, with one primary decision. An activated details view reads "
+    "the exact record from its source collection's permanent scope. When the first useful screen needs that "
+    "material, initially_open can show one exact initial record. When people decide from the result itself, "
+    "put the decision immediately after the material field using decision_after_field_ref. Keep criteria, "
+    "prior decisions and additional explanation available after it or in a reachable disclosure. "
+    "On compact screens give the current material and decision room. Use the existing status and disclosure "
+    "presentations to avoid repeating project context. Keep the declared editor, the related precondition "
+    "and all stored effects in the same command."
+)
 
 
 def uses_detail_choices(document):
