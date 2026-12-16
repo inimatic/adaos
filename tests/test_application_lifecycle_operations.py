@@ -45,7 +45,7 @@ def test_finalize_uses_the_root_failure_wrapped_by_attestation_verification(stat
 
 
 @pytest.mark.asyncio
-async def test_lifecycle_observation_runs_while_a_confirmed_operation_is_executing(monkeypatch):
+async def test_lifecycle_observation_runs_while_a_confirmed_operation_is_executing(tmp_path, monkeypatch):
     import asyncio
     from contextlib import suppress
     from threading import Event
@@ -68,7 +68,8 @@ async def test_lifecycle_observation_runs_while_a_confirmed_operation_is_executi
     monkeypatch.setattr(promotion_reconciliation, "reconcile_completed_workspace_promotions", lambda _: None)
     monkeypatch.setattr(finalization_runtime, "reconcile_finalizations", run_operation)
     monkeypatch.setattr(lifecycle_runtime, "observe_lifecycle_leases", observe)
-    task = asyncio.create_task(lifecycle_runtime._run(object(), "test-observer"))
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    task = asyncio.create_task(lifecycle_runtime._run(owner, "test-observer"))
     try:
         await asyncio.wait_for(observed_during_operation.wait(), timeout=6)
     finally:
@@ -1054,12 +1055,19 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
     from adaos.services.artifact_pipeline.storage import atomic_write_json
-    from test_application_registry_navigation import application
+    from test_application_registry_navigation import application, installation, release, selection
 
     store = ApplicationStore(tmp_path)
     definitions = [application(f"app-{i:02}") for i in range(8)]
     for value in definitions:
         store.save_application(value, expected_revision=0)
+    placed = release(definitions[0])
+    unplaced = release(definitions[1])
+    for edition in (placed, unplaced):
+        store.put_release(edition)
+        store.save_installation(installation(edition), expected_revision=0)
+    store.save_runtime_selection(selection(placed, trial=False), expected_revision=0)
+    store.set_channel(placed.application_id, "stable", placed.release_digest, expected_release_digest=None)
     navigation = store._navigation_projection()
     navigation.rebuild(store)
     navigation.rebuild_operations(store)
@@ -1068,7 +1076,7 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     atomic_write_json(request, {"status": "pending", "request_digest": "existing-request"})
     # A retired Application's request must not be loaded or affect the current cut.
     request_path(tmp_path, "retired").write_text("invalid json", encoding="utf-8")
-    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path, workspace_dir=lambda: tmp_path / "workspace"))
     monkeypatch.setattr("adaos.services.publisher_directory.PublisherDirectory",
                         lambda _: SimpleNamespace(resolve=lambda ref, value: {"display_name": ref}))
     def forbidden(*args, **kwargs):
@@ -1080,12 +1088,24 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", forbidden)
     monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions", forbidden)
     monkeypatch.setattr(LifecycleEvents, "record", forbidden)
+    release_reads = []
+    read_record = ApplicationStore._verified_release_record
+
+    def observe_release_record(store, application_id, release_digest):
+        release_reads.append((application_id, release_digest))
+        return read_record(store, application_id, release_digest)
+
+    monkeypatch.setattr(ApplicationStore, "_verified_release_record", observe_release_record)
     assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
+    assert release_reads == [(edition.application_id, edition.release_digest) for edition in (placed, unplaced)]
     events = LifecycleEvents(tmp_path).poll()
     assert len(events["events"]) == len(definitions)
-    assert all(row["observation"]["admission"] == "not_selected" and
-               row["observation"]["application_revision"] == 1 and
-               row["observation"]["channel_revision"] == 0 for row in events["events"])
+    facts = {row["application_id"]: row["observation"] for row in events["events"]}
+    assert all(fact["application_revision"] == 1 for fact in facts.values())
+    assert facts[placed.application_id]["admission_kind"] == "stable"
+    assert facts[placed.application_id]["channel_revision"] == 1
+    assert facts[unplaced.application_id]["admission_kind"] == "installed_prerelease"
+    assert all(facts[item.application_id]["admission"] == "not_selected" for item in definitions[2:])
     assert [(row["application_id"], row["observation"]["materialization"]) for row in events["events"]
             if "materialization" in row["observation"]] == [(observed_request, "pending")]
     assert observe_lifecycle_leases(owner)["changed"] == 0

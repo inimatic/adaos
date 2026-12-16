@@ -1090,6 +1090,14 @@ class ApplicationStore:
     def get_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
         return copy.deepcopy(self._verified_release(application_id, release_digest))
 
+    def observe_workspace_release_inputs(self, application_id: str, release_digest: str) -> tuple[str, set[str]]:
+        """Return the lifecycle label and skill addresses from one verified release read."""
+        release = self._verified_release(application_id, release_digest)
+        project = release.project_release
+        skills = {item.artifact_id for item in (*project.components, *project.resolved_dependencies)
+                  if item.kind == "skill"}
+        return release.lifecycle, skills
+
     def get_release_access_declarations(
         self, application_id: str, release_digest: str, *, verify_release_record: bool = False,
     ) -> ReleaseAccessDeclarations:

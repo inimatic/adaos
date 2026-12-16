@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from adaos.sdk.core.decorators import subscribe
 from adaos.services.agent_context import get_ctx
 from adaos.domain.artifact_release import canonical_payload_digest
-from .lifecycle import observe_effective_runtime_admission
+from .lifecycle import observe_effective_runtime_admission, workspace_release_kind
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
@@ -108,15 +108,34 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
         source = selection.source if selection else "stable_installation" if baseline_active else None
         release_digest = selection.release_digest if selection else baseline.installed_release_digest if baseline_active else None
         runtime_root_ref = selection.runtime_root_ref if selection else "workspace" if baseline_active else None
+        application = applications.get(application_id)
+        channel_set = channel_sets.get(application_id, {})
         fact = {"source": source, "release_digest": release_digest, "runtime_root_ref": runtime_root_ref,
                 "webspace_ids": sorted(s.webspace_id for s in selections),
                 "selected_edition": selection.to_dict() if selection else None,
                 "edition_revision": snapshot.edition_revision if snapshot else 0,
                 "placements_revision": snapshot.placements_revision if snapshot else 0,
                 "admission": "admitted", "reason": "StableInstallation", "expires_at": None}
+        verified_lifecycle = None
+        if release_digest and runtime_root_ref == "workspace":
+            # Slot facts are live and can change under the same release. The
+            # immutable label and slot addresses come from the same read.
+            from .runtime_integrity import runtime_slot_observation
+            try:
+                verified_lifecycle, skills = store.observe_workspace_release_inputs(application_id, release_digest)
+                for skill in sorted(skills - slot_observations.keys()):
+                    slot_observations[skill] = runtime_slot_observation(Path(owner.paths.workspace_dir()) / "skills", skill)
+                fact["runtime_generation"] = canonical_payload_digest({skill: slot_observations[skill] for skill in sorted(skills)})
+            except (OSError, ValueError, KeyError):
+                fact["runtime_generation"] = "unavailable"
         try:
+            baseline_kind = None
+            if runtime_root_ref == "workspace" and baseline_active and release_digest == baseline.installed_release_digest:
+                baseline_kind = workspace_release_kind(store, application_id, release_digest,
+                                                       verified_lifecycle=verified_lifecycle,
+                                                       channels=channel_set.get("channels", {}) if application else None)
             admission = observe_effective_runtime_admission(
-                state, application_id, selection, baseline, now=observed, store=store,
+                state, application_id, selection, baseline, now=observed, store=store, baseline_kind=baseline_kind,
                 transition_pending=application_id in pending_applications,
             )
             # Remaining seconds is display-only, not a new event per tick.
@@ -125,32 +144,17 @@ def observe_lifecycle_leases(owner, *, now: datetime | None = None, observation:
         except (OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
         fact["transition_pending"] = application_id in pending_applications
-        application = applications.get(application_id)
         fact["application_revision"] = application.revision if application else None
         if application:
             fact['publisher_display_name'] = publishers.resolve(getattr(application, 'publisher_ref', ''),
                 getattr(application, 'publisher', {})).get('display_name')
-        fact["channel_revision"] = channel_sets.get(application_id, {}).get("revision", 0) if application else None
+        fact["channel_revision"] = channel_set.get("revision", 0) if application else None
         operation = latest_operations.get(application_id)
         if operation:
             fact['operation'] = {key: operation[key] for key in ('operation_id', 'status', 'revision')}
         fact["selections"] = [{key: getattr(item, key) for key in (
             "webspace_id", "source", "release_digest", "runtime_root_ref", "revision")}
             for item in sorted(selections, key=lambda item: item.webspace_id)]
-        if release_digest and runtime_root_ref == "workspace":
-            # The existing invalidation stream must also observe provenance
-            # adoption and same-version slot changes. Only bounded slot facts
-            # are read here; no package hashing, activation or repair.
-            from .runtime_integrity import runtime_slot_observation
-            try:
-                release = store.get_release(application_id, release_digest).project_release
-                skills = {item.artifact_id for item in (*release.components, *release.resolved_dependencies)
-                          if item.kind == "skill"}
-                for skill in sorted(skills - slot_observations.keys()):
-                    slot_observations[skill] = runtime_slot_observation(Path(owner.paths.workspace_dir()) / "skills", skill)
-                fact["runtime_generation"] = canonical_payload_digest({skill: slot_observations[skill] for skill in sorted(skills)})
-            except (OSError, ValueError, KeyError):
-                fact["runtime_generation"] = "unavailable"
         path = request_paths.get(materialization_request_name(application_id)) if request_paths else None
         if path is not None and path.is_file():
             materialization = json.loads(path.read_text(encoding="utf-8"))

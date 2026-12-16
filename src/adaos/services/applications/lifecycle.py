@@ -68,9 +68,11 @@ def _recovery_candidate_id(*, operation: Any, transition: Mapping[str, Any] | No
     return str(selected_candidate_id or "")
 
 
-def workspace_release_kind(store, application_id: str, digest: str, *, verified_lifecycle: str | None = None) -> str:
+def workspace_release_kind(store, application_id: str, digest: str, *, verified_lifecycle: str | None = None,
+                           channels: Mapping[str, str] | None = None) -> str:
     """The legacy stable_installation source means Workspace, not stability."""
-    channels = store.get_channels(application_id).get("channels", {}) if hasattr(store, "get_channels") else {}
+    if channels is None:
+        channels = store.get_channels(application_id).get("channels", {}) if hasattr(store, "get_channels") else {}
     if channels.get("stable") == digest:
         return "stable"
     if channels.get("prerelease") == digest:
@@ -112,7 +114,8 @@ def observe_effective_runtime_admission(state: Path, application_id: str, editio
     """Observe selection or the installed baseline without fabricating a placement."""
     if edition is not None:
         return observe_runtime_admission(state, edition, now=now, store=store,
-                                         transition_pending=transition_pending, installation=installation)
+                                         transition_pending=transition_pending, installation=installation,
+                                         workspace_kind=baseline_kind)
     baseline_active = installation is not None and installation.status == "active"
     if baseline_active:
         kind = baseline_kind or workspace_release_kind(store or ApplicationStore(state), application_id,
