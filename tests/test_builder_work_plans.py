@@ -44,7 +44,7 @@ def test_planning_application_pages_share_board_ownership_and_only_return_picker
                                             expected_revision=0)
     if prepared:
         plans.applications._navigation_projection().rebuild(plans.applications)
-        monkeypatch.setattr(plans, "publisher_applications", lambda: pytest.fail("scanned unrelated definitions"))
+        monkeypatch.setattr(plans.applications, "list_applications", lambda: pytest.fail("scanned unrelated definitions"))
     contract = next(item for item in contracts() if item.id == "applications.development.list_planning_applications")
     first = plans.list_applications(limit=1, require_addressed=prepared)
     second = plans.list_applications(offset=1, limit=1, require_addressed=prepared)
@@ -53,6 +53,7 @@ def test_planning_application_pages_share_board_ownership_and_only_return_picker
     assert first["page"]["has_more"] and not second["page"]["has_more"]
     items = [page["applications"][0]["application"] for page in (first, second)]
     assert [item["application_id"] for item in items] == ["app_recipes", "app_pasta"]
+    assert [app.application_id for app in plans.publisher_applications()] == [item["application_id"] for item in items]
     assert all(set(item) == {"application_id", "legacy_project_id", "display"} for item in items)
     assert plans.list_applications(offset=2)["applications"] == []
     assert plans.list_applications(offset=1 << 64)["applications"] == []
@@ -76,14 +77,16 @@ def test_planning_page_fences_both_publishers_during_native_ownership_change(pla
     unrelated = BuilderWorkPlans(plans.state_dir, "subnet:unrelated")
     pending = []
     with monkeypatch.context() as patched:
-        patched.setattr(type(navigation), "finish_definition", lambda self, intent, value: pending.append(intent))
+        patched.setattr(type(navigation), "finish_definition", lambda self, *commit: pending.append(commit))
         store.save_application(moved, expected_revision=1)
     assert store.get_application(moved.application_id) == moved
     assert unrelated.list_applications(require_addressed=True)["applications"] == []
     for affected in (plans, other):
         with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
             affected.list_applications(require_addressed=True)
-    navigation.finish_definition(pending[0], moved)
+        with pytest.raises(NavigationProjectionUnavailable, match="publisher_catalog_projection_pending"):
+            affected.publisher_applications()
+    navigation.finish_definition(*pending[0])
     assert plans.list_applications(require_addressed=True)["applications"] == []
     assert other.list_applications(require_addressed=True)["applications"][0]["application"]["application_id"] == moved.application_id
 

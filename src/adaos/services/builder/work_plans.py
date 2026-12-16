@@ -97,20 +97,23 @@ class BuilderWorkPlans:
         self.repairs = BuilderRepairService(self.state_dir)
         self.public_pointer = public_pointer
 
-    def publisher_applications(self):
+    def publisher_applications(self, *, offset: int = 0, limit: int | None = None, require_addressed: bool = False):
+        page = self.applications.publisher_application_page(self.publisher_ref, offset=offset, limit=limit)
+        if page is not None:
+            return list(page)
+        if require_addressed:
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
         owned = (app for app in self.applications.list_applications() if app.publisher_ref == self.publisher_ref)
-        return sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        ordered = sorted(owned, key=lambda app: (app.updated_at, app.application_id), reverse=True)
+        stop = None if limit is None else offset + limit
+        return ordered[offset:stop]
 
     @observe_read("builder.planning_applications")
     def list_applications(self, *, offset: int = 0, limit: int = 100, require_addressed: bool = False) -> dict:
         """List the publisher's plan targets using only Application definitions."""
         if offset < 0 or not 1 <= limit <= 100:
             raise ValueError("Invalid work plan page")
-        owned = self.applications.publisher_application_page(self.publisher_ref, offset=offset, limit=limit + 1)
-        if owned is None:
-            if require_addressed:
-                raise NavigationProjectionUnavailable("registry_profile_unprepared")
-            owned = self.publisher_applications()[offset:offset + limit + 1]
+        owned = self.publisher_applications(offset=offset, limit=limit + 1, require_addressed=require_addressed)
         rows = [{"application": {"application_id": app.application_id, "legacy_project_id": app.legacy_project_id,
                                  "display": {"title": app.display.get("title") or app.application_id}}}
                 for app in owned[:limit]]

@@ -1880,9 +1880,9 @@ class ApplicationNavigationProjection:
             return tuple((row["application_id"], row["definition_revision"]) for row in rows)
 
     def publisher_definition_page(
-        self, publisher_ref: str, *, offset: int, limit: int,
+        self, publisher_ref: str, *, offset: int, limit: int | None,
     ) -> tuple[PublisherDefinitionCandidate, ...] | None:
-        """Bounded definition witnesses for the current publisher's planning page."""
+        """Definition witnesses for the current publisher's planning scope."""
         with self._read() as con:
             if self._current_state(con) is None:
                 return None
@@ -1902,7 +1902,7 @@ class ApplicationNavigationProjection:
                             THEN json_extract(payload_json,'$.application.updated_at') END AS definition_updated_at
                    FROM application_index WHERE source_kind=? AND publisher_ref=?
                    ORDER BY definition_updated_at DESC, application_id DESC LIMIT ? OFFSET ?""",
-                (APPLICATION_STORE_SOURCE_KIND, publisher_ref, limit, min(offset, (1 << 63) - 1)),
+                (APPLICATION_STORE_SOURCE_KIND, publisher_ref, -1 if limit is None else limit, min(offset, (1 << 63) - 1)),
             )
             result = []
             for row in rows:

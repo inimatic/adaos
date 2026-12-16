@@ -304,9 +304,9 @@ class ApplicationStore:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
     def publisher_application_page(
-        self, publisher_ref: str, *, offset: int, limit: int,
+        self, publisher_ref: str, *, offset: int, limit: int | None,
     ) -> tuple[Application, ...] | None:
-        """Verify the bounded publisher page against the owning definitions."""
+        """Verify current publisher membership against its owning definitions."""
         from .registry_navigation import NavigationProjectionUnavailable
 
         navigation = self._navigation_projection()
