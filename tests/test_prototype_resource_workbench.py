@@ -329,6 +329,28 @@ def test_workbench_reports_effective_prototype_query_capabilities(tmp_path):
         _query(workbench, cursor="next-page")
 
 
+def test_prototype_decision_availability_works_without_a_related_record(tmp_path):
+    from adaos.services.resources.prototype import COMMAND_AVAILABILITY_FIELD, COMMAND_AVAILABILITY_INCLUDE
+
+    bundle = _bundle()
+    definition = bundle['resource_definition']
+    definition.setdefault('metadata', {})['prototype_policy'] = {
+        'commands': {'review': {'kind': 'transition', 'input_field_refs': [], 'required_field_refs': [],
+                                'fixed_values': {'status': 'done'}}},
+        'read_only_when': {'field_ref': 'title', 'operator': 'equals', 'value': 'Already reviewed'},
+    }
+    resource = PrototypeResourceService(state_dir=tmp_path).materialize(bundle)['state']['resource_type']
+    workbench = ResourceWorkbenchService(state_dir=tmp_path)
+    assert workbench.definition(resource)['query']['include'] == [COMMAND_AVAILABILITY_INCLUDE]
+
+    record = _query(workbench)['items'][0]
+    assert COMMAND_AVAILABILITY_FIELD not in record
+    projected = _query(workbench, filters={'id': record['id']}, include=[COMMAND_AVAILABILITY_INCLUDE])['items']
+    assert projected == [{**record, COMMAND_AVAILABILITY_FIELD: {'review': True}}]
+    with pytest.raises(ValueError, match='unsupported resource query fields: include'):
+        _query(workbench, include=['history'])
+
+
 def _operate(service: ResourceWorkbenchService, operation_id: str, **values) -> dict:
     return service.operate(
         {

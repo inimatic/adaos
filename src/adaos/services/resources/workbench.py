@@ -120,7 +120,7 @@ def _effective_query_definition(definition: Mapping[str, Any]) -> dict[str, Any]
         prototype_policy = _mapping(_mapping(result.get("metadata")).get("prototype_policy"))
         query["include"] = (
             [COMMAND_AVAILABILITY_INCLUDE]
-            if provider == "prototype" and prototype_policy.get("related_record_preconditions")
+            if provider == "prototype" and prototype_policy.get("commands")
             else []
         )
         # Only these adapters forward explicit sort requests today.
