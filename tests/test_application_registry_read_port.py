@@ -140,6 +140,7 @@ def test_browser_catalog_and_cbs_keep_owner_session_and_export_boundaries(reader
     assert secret not in response.text
     assert response.json()["pagination"] == {"cursor": "", "has_more": False, "next_cursor": None}
     assert observed[0]["webspace_id"] == "catalog-room" and observed[0]["limit"] == 101
+    assert observed[0]["catalog_cards_only"] is True
 
     summary = client.get(target + "/alpha/cbs", headers=paired)
     assert summary.status_code == 200 and summary.json() == sdk._get_application_cbs_summary("alpha")

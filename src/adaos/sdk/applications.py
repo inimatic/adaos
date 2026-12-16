@@ -51,7 +51,7 @@ from adaos.services.applications import (
     project_setup_state,
 )
 from adaos.services.applications.configuration import ApplicationConfigurationStore
-from adaos.services.applications.conditions import enrich_application_conditions
+from adaos.services.applications.conditions import application_condition_projection, enrich_application_conditions
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
@@ -1870,6 +1870,7 @@ def _indexed_summary_page(
     candidate_ids: tuple[str, ...] | None = None,
     enrich: bool = True,
     catalog_headers_only: bool = False,
+    catalog_cards_only: bool = False,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1930,7 +1931,8 @@ def _indexed_summary_page(
             _enrich_application_catalog_icons(models)
             models = [_compact_catalog_output(model) for model in models]
         elif models and enrich:
-            models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True)
+            models = _enrich_application_models(models, development={}, webspace_id=webspace_id,
+                                                compact=True, catalog_cards_only=catalog_cards_only)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence)
@@ -2105,6 +2107,7 @@ def _enrich_application_models(
     development: Mapping[str, Mapping[str, Any]],
     webspace_id: str | None,
     compact: bool = False,
+    catalog_cards_only: bool = False,
 ) -> list[dict[str, Any]]:
     webspace = str(webspace_id or "").strip()
     home_snapshot: Any = None
@@ -2184,6 +2187,14 @@ def _enrich_application_models(
             home = _home_projection(model, webspace_id, snapshot=home_snapshot)
             model["home"] = home
             model["pinned"] = bool(home.get("pinned"))
+            if catalog_cards_only:
+                # The Desktop card uses the same conditions and selected release.
+                # Its navigation and installation actions read the addressed Dashboard.
+                conditions = application_condition_projection(model)
+                model["attention"] = conditions["attention"]
+                model["release_cycle"] = conditions["release_cycle"]
+                enriched.append(_compact_catalog_output(model))
+                continue
             model["effective_navigation"] = _effective_navigation(
                 model, webspace_id=webspace_id, home=home
             )
