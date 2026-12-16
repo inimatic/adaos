@@ -84,6 +84,7 @@ _DECISION_INPUT_CACHE_STATS = {
     "release_invalidation_total": 0,
     "grant_collection_invalidation_total": 0,
     "source_retry_total": 0,
+    "source_unstable_total": 0,
     "eviction_total": 0,
     "prepared_owner_bypass_total": 0,
     "uncacheable_store_bypass_total": 0,
@@ -182,6 +183,7 @@ def _decision_inputs(
     if stable_signature != signature:
         with _DECISION_INPUT_CACHE_LOCK:
             _DECISION_INPUT_CACHE_STATS["source_retry_total"] += 1
+        retry_signature = stable_signature
         release = store.get_release(application_id, release_digest)
         grants = tuple(
             store.list_application_access_grants(
@@ -190,6 +192,10 @@ def _decision_inputs(
             )
         )
         stable_signature = _decision_input_signature(store, application_id, release_digest)
+        if stable_signature != retry_signature:
+            with _DECISION_INPUT_CACHE_LOCK:
+                _DECISION_INPUT_CACHE_STATS["source_unstable_total"] += 1
+            raise ApplicationAccessError("application_access_inputs_changed")
     with _DECISION_INPUT_CACHE_LOCK:
         if len(_DECISION_INPUT_CACHE) >= _DECISION_INPUT_CACHE_MAX:
             _DECISION_INPUT_CACHE.pop(next(iter(_DECISION_INPUT_CACHE)))

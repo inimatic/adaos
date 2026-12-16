@@ -192,6 +192,7 @@ class ApplicationAccessInputCacheDiagnostics(BaseModel):
     release_invalidation_total: int = Field(ge=0)
     grant_collection_invalidation_total: int = Field(ge=0)
     source_retry_total: int = Field(ge=0)
+    source_unstable_total: int = Field(ge=0)
     eviction_total: int = Field(ge=0)
     prepared_owner_bypass_total: int = Field(ge=0)
     uncacheable_store_bypass_total: int = Field(ge=0)
