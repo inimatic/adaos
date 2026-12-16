@@ -6896,7 +6896,6 @@ async def node_yjs_webspace_materialization_state(
     include_runtime: bool = False,
     verify_live: bool = False,
 ) -> dict[str, Any]:
-    conf = load_config()
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     rebuild = describe_webspace_rebuild_state(target_webspace_id)
     materialization = await _describe_yjs_materialization(
@@ -6918,7 +6917,7 @@ async def node_yjs_webspace_materialization_state(
     }
     if include_runtime:
         result["runtime"] = yjs_sync_runtime_snapshot(
-            role=conf.role,
+            role=load_config().role,
             webspace_id=target_webspace_id,
         )
     return result

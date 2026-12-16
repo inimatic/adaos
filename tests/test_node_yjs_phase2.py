@@ -2145,7 +2145,13 @@ def test_node_yjs_webspace_rebuild_state_endpoint_returns_lightweight_snapshot(m
 
 def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_snapshot(monkeypatch) -> None:
     webspace_id = "lightweight-materialization-probe"
-    monkeypatch.setattr(node_api_module, "load_config", lambda: SimpleNamespace(role="hub"))
+    configuration_reads = []
+
+    def load_configuration():
+        configuration_reads.append("hub")
+        return SimpleNamespace(role="hub")
+
+    monkeypatch.setattr(node_api_module, "load_config", load_configuration)
     monkeypatch.setattr(
         node_api_module,
         "describe_webspace_rebuild_state",
@@ -2180,6 +2186,7 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
 
     result = asyncio.run(node_api_module.node_yjs_webspace_materialization_state(webspace_id))
 
+    assert configuration_reads == []
     assert result.pop("convergence")["state"] == "unpublished"
     assert result == {
         "ok": True,
@@ -2203,6 +2210,9 @@ def test_node_yjs_webspace_materialization_state_endpoint_returns_lightweight_sn
             "request_id": "req-bench-1",
         },
     }
+    detailed = asyncio.run(node_api_module.node_yjs_webspace_materialization_state(webspace_id, include_runtime=True))
+    assert configuration_reads == ["hub"]
+    assert detailed["runtime"] == {"role": "hub", "webspace_id": webspace_id}
 
 
 @pytest.mark.parametrize("cache_state", ["empty", "previous_home", "checkpoint_behind", "previous_home_finalizing"])
