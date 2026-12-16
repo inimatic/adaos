@@ -1,5 +1,0 @@
-av==16.1.0
-filelock==3.32.2
-numpy==2.4.6
-transcribe-cpp==0.6.0
-transcribe-cpp-native==0.6.0
