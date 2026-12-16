@@ -2086,28 +2086,21 @@ def _new_shutdown_request_id(prefix: str = "runtime.shutdown") -> str:
 
 
 def _read_supervisor_forced_stop_marker() -> dict[str, Any] | None:
+    from adaos.services.runtime_forced_stop import read_forced_stop_records
+
     raw_path = str(os.getenv("ADAOS_RUNTIME_FORCED_STOP_MARKER") or "").strip()
     if not raw_path:
         return None
     path = Path(raw_path).expanduser()
-    if not path.is_file():
-        return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        records = read_forced_stop_records(path)
     except Exception as exc:
         return {
             "path": path,
             "valid": False,
             "error": f"{type(exc).__name__}: {exc}"[:500],
         }
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema") != "adaos.supervisor.forced_runtime_stop.v1"
-        or not str(payload.get("runtime_instance_id") or "").strip()
-        or payload.get("stage") not in {"forced_terminate", "forced_kill"}
-    ):
-        return {"path": path, "valid": False, "error": "forced_stop_marker_contract_invalid"}
-    return {"path": path, "valid": True, "payload": payload}
+    return {"path": path, "valid": True, "records": records} if records else None
 
 
 def _apply_supervisor_forced_stop_marker(
@@ -2115,20 +2108,16 @@ def _apply_supervisor_forced_stop_marker(
 ) -> tuple[dict[str, Any], bool]:
     if marker is None:
         return snapshot_trust, False
-    payload = marker.get("payload") if isinstance(marker.get("payload"), dict) else {}
     previous_runtime_instance_id = str(snapshot_trust.get("runtime_instance_id") or "")
-    matches_previous_runtime = (
-        marker.get("valid") is not True
-        or not previous_runtime_instance_id
-        or str(payload.get("runtime_instance_id") or "") == previous_runtime_instance_id
-    )
-    if not matches_previous_runtime:
-        return snapshot_trust, False
-    reason = (
-        "supervisor_forced_termination"
-        if marker.get("valid") is True
-        else "supervisor_forced_stop_marker_invalid"
-    )
+    valid = marker.get("valid") is True
+    payload = {}
+    if valid:
+        payload = next((record for record in marker["records"]
+                        if not previous_runtime_instance_id or record["runtime_instance_id"] == previous_runtime_instance_id),
+                       None)
+        if payload is None:
+            return snapshot_trust, False
+    reason = "supervisor_forced_termination" if valid else "supervisor_forced_stop_marker_invalid"
     result = {
         **snapshot_trust,
         "trusted_snapshot": False,
@@ -2141,22 +2130,26 @@ def _apply_supervisor_forced_stop_marker(
                 "marked_at": payload.get("marked_at"),
                 "reason": payload.get("reason"),
             }
-            if marker.get("valid") is True
+            if valid
             else {"status": "invalid"}
         ),
     }
     return result, True
 
 
-def _consume_supervisor_forced_stop_marker(marker: dict[str, Any] | None) -> None:
+def _consume_supervisor_forced_stop_marker(
+    marker: dict[str, Any] | None, *, runtime_instance_id: str | None,
+) -> None:
+    from adaos.services.runtime_forced_stop import consume_forced_stop_records
+
     if marker is None or marker.get("valid") is not True:
         return
     path = marker.get("path")
     if not isinstance(path, Path):
         return
     try:
-        path.unlink(missing_ok=True)
-    except OSError:
+        consume_forced_stop_records(path, marker["records"], runtime_instance_id=runtime_instance_id)
+    except (OSError, ValueError):
         logging.getLogger("adaos.application.registry_projection").warning(
             "failed to consume supervisor forced-stop marker path=%s", path,
         )
@@ -2201,7 +2194,7 @@ def _start_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any]
     app.state.application_registry_projection_forced_stop = forced_stop_applied
     app.state.application_registry_projection_seal_receipt = None
     app.state.application_registry_projection_seal_error = None
-    _consume_supervisor_forced_stop_marker(forced_stop_marker)
+    _consume_supervisor_forced_stop_marker(forced_stop_marker, runtime_instance_id=epoch.get("runtime_instance_id"))
     return payload
 
 

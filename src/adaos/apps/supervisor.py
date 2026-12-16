@@ -6707,6 +6707,8 @@ class SupervisorManager:
         stage: str,
         proc: subprocess.Popen[Any] | None = None,
     ) -> dict[str, Any]:
+        from adaos.services.runtime_forced_stop import SCHEMA, record_forced_stop
+
         target_proc = proc or self._proc
         runtime_instance_id = str(
             getattr(target_proc, "_adaos_runtime_instance_id", None)
@@ -6724,7 +6726,7 @@ class SupervisorManager:
         except Exception:
             pid = None
         payload = {
-            "schema": "adaos.supervisor.forced_runtime_stop.v1",
+            "schema": SCHEMA,
             "runtime_instance_id": runtime_instance_id,
             "stage": str(stage),
             "reason": str(reason or ""),
@@ -6732,7 +6734,7 @@ class SupervisorManager:
             "marked_at": time.time(),
         }
         path = _runtime_forced_stop_marker_path()
-        _write_json(path, payload)
+        record_forced_stop(path, payload)
         _LOG.warning(
             "marked Application registry snapshot untrusted after forced runtime stop stage=%s reason=%s runtime_instance_id=%s path=%s",
             stage,

@@ -591,6 +591,48 @@ def test_application_registry_start_rejects_supervisor_forced_stop_marker(
     assert marker.exists() is False
 
 
+@pytest.mark.parametrize("later_stop_during_startup", [False, True])
+def test_registry_start_preserves_forced_stop_witnesses_for_both_runtimes(
+    monkeypatch, tmp_path, later_stop_during_startup,
+) -> None:
+    from adaos.apps import supervisor
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    marker = tmp_path / "supervisor" / "application-registry-forced-stop.json"
+    monkeypatch.setenv("ADAOS_RUNTIME_FORCED_STOP_MARKER", str(marker))
+    monkeypatch.setattr(supervisor, "_runtime_forced_stop_marker_path", lambda: marker)
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token=None)
+    service = ApplicationRegistryProjection(tmp_path / "state")
+    predecessor = service.start_epoch(runtime_instance_id="runtime.previous")
+    service.seal_epoch(predecessor["epoch_id"], shutdown_request_id="shutdown.previous")
+    monkeypatch.setattr(api_server, "_application_registry_projection_service", lambda: service)
+    monkeypatch.setattr(api_server, "_runtime_identity_public_payload", lambda: {"runtime_instance_id": "runtime.next"})
+
+    def mark(instance, stage):
+        manager._record_forced_runtime_stop_marker(reason="test.forced_stop", stage=stage,
+            proc=types.SimpleNamespace(pid=101, _adaos_runtime_instance_id=instance))
+
+    mark("runtime.previous", "forced_kill")
+    if later_stop_during_startup:
+        start_epoch = service.start_epoch
+
+        def mark_then_start(**kwargs):
+            mark("runtime.next", "forced_terminate")
+            return start_epoch(**kwargs)
+
+        monkeypatch.setattr(service, "start_epoch", mark_then_start)
+    else:
+        mark("runtime.next", "forced_terminate")
+
+    startup = api_server._start_application_registry_projection_epoch(FastAPI())
+    prior = startup["previous_snapshot_trust"]
+    assert prior["reason"] == "supervisor_forced_termination"
+    assert prior["supervisor_forced_stop"]["runtime_instance_id"] == "runtime.previous"
+    assert prior["supervisor_forced_stop"]["stage"] == "forced_kill"
+    assert json.loads(marker.read_text(encoding="utf-8"))["runtime_instance_id"] == "runtime.next"
+
+
 def test_serving_core_requires_current_registry_even_if_epoch_open_fails(monkeypatch):
     from adaos.services.agent_context import get_ctx
 
