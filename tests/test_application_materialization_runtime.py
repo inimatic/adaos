@@ -448,6 +448,32 @@ def test_completed_requests_use_one_off_loop_catalog_snapshot(tmp_path, monkeypa
     assert len(calls) == 1 and calls[0] != owner_thread
 
 
+def test_ambient_reconciliation_observes_completed_request_after_an_addressed_channel_change(tmp_path):
+    from dataclasses import replace
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    native = ApplicationRuntimeChannel(tmp_path, "sample")
+    initial = RuntimeSelection(application_id="sample", webspace_id="desktop", source="stable_installation",
+                               release_digest="sha256:" + "a" * 64, runtime_root_ref="workspace", revision=1)
+    native.select(initial, expected_revision=0)
+    materialization.request_materialization(owner, "sample")
+    path = materialization.request_path(tmp_path, "sample")
+    original = json.loads(path.read_text(encoding="utf-8"))
+    atomic_write_json(path, {**original, "status": "completed"})
+    unrelated = ApplicationRuntimeChannel(tmp_path, "unrelated")
+    unrelated.path.write_bytes(b"not a channel database")
+
+    assert materialization._prepare_materialization_work(tmp_path, 8, 4, datetime.now(timezone.utc)) == []
+
+    native.select(replace(initial, webspace_id="mobile"), expected_revision=0, join_existing=True)
+    due = materialization._prepare_materialization_work(tmp_path, 8, 4, datetime.now(timezone.utc))
+    assert {room for _, room, _, _ in due} == {"desktop", "mobile"}
+    recovered = json.loads(path.read_text(encoding="utf-8"))
+    assert recovered["request_digest"] != original["request_digest"]
+    assert set(recovered["room_witnesses"]) == {"desktop", "mobile"}
+
+
 def test_pending_rebuilds_keep_owner_affinity_and_bound_work(tmp_path, monkeypatch):
     from adaos.services import component_updates
     from adaos.services.scenario import webspace_runtime

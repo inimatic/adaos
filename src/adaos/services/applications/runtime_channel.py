@@ -257,14 +257,21 @@ _REUSABLE_CHANNEL_DOCUMENT_LENGTH = 128 * 1024
 _decode_identical_channel_document = lru_cache(maxsize=16)(_decode_channel_document)
 
 
+def runtime_channel_record_key(application_id: str) -> str:
+    return hashlib.sha256(application_id.encode("utf-8")).hexdigest()
+
+
+def is_runtime_channel_record_key(value: str) -> bool:
+    return len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
 class ApplicationRuntimeChannel:
     def __init__(self, state_dir: Path, application_id: str):
         if not application_id:
             raise ValueError("Application identity is required")
         self.application_id = application_id
         self.state_dir = Path(state_dir)
-        self.path = self.state_dir / "applications/runtime_channels" / (
-            hashlib.sha256(application_id.encode("utf-8")).hexdigest() + ".sqlite3")
+        self.path = self.state_dir / "applications/runtime_channels" / f"{runtime_channel_record_key(application_id)}.sqlite3"
 
     def _decode_snapshot(self, raw: str | Mapping) -> RuntimeChannelSnapshot:
         # The supplied text comes from the current native read transaction.
@@ -422,11 +429,12 @@ class ApplicationRuntimeChannel:
         cls, state_dir: Path, *, include_pending: bool = False,
         pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
+        record_keys: set[str] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
-        This is fresh discovery, not an authority cache. Each channel is read
-        in one SQLite read transaction; execution must still acquire its lease.
+        Each channel is read in one SQLite transaction. Optional record keys
+        address the native files directly. Execution acquires its own lease.
         """
         values = []
         targets = []
@@ -439,13 +447,34 @@ class ApplicationRuntimeChannel:
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
         root = (Path(state_dir) / "applications/runtime_channels").absolute()
-        for path in root.glob("*.sqlite3"):
+        if record_keys is not None:
+            if not all(is_runtime_channel_record_key(key) for key in record_keys):
+                raise ValueError("Invalid native channel record key")
+            # When the requested keys cover the native catalog, retain the
+            # existing inventory walk and avoid probing missing named files.
+            if not any(path.stem not in record_keys for path in root.glob("*.sqlite3")):
+                record_keys = None
+        if record_keys is None:
+            paths = root.glob("*.sqlite3")
+        else:
+            paths = (root / f"{key}.sqlite3" for key in sorted(record_keys))
+        for path in paths:
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as connection:
                     connection.execute("BEGIN")
-                    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'").fetchone():
+                    if record_keys is None and not connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
+                    ).fetchone():
                         continue
-                    row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+                    try:
+                        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+                    except sqlite3.OperationalError as exc:
+                        if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+                                and not connection.execute(
+                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
+                                ).fetchone()):
+                            continue
+                        raise
                     if row is None:
                         raise RuntimeChannelConflict("Application channel record is missing")
                     try:
@@ -487,7 +516,11 @@ class ApplicationRuntimeChannel:
                                 raise RuntimeChannelConflict("Transition target owner differs from its channel")
                             targets.append(target)
             except sqlite3.OperationalError as exc:
-                if getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if (record_keys is not None and code == sqlite3.SQLITE_CANTOPEN
+                        and not path.exists() and not path.is_symlink()):
+                    continue
+                if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
                     raise RuntimeChannelConflict("Application channel is changing; retry when it is idle") from exc
                 raise
         return tuple(values), tuple(targets), frozenset(identities)

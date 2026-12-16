@@ -1720,19 +1720,26 @@ class ApplicationStore:
     def runtime_selection_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
+        channel_record_keys: set[str] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
-        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
+        from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot, runtime_channel_record_key
 
-        channels, pending, application_ids = ApplicationRuntimeChannel.read_catalog_snapshot(
+        channels, pending, native_application_ids = ApplicationRuntimeChannel.read_catalog_snapshot(
             self.state_dir, include_pending=include_pending,
             **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}),
             **({"channel_snapshots": channel_snapshots} if channel_snapshots is not None else {}),
+            **({"record_keys": channel_record_keys} if channel_record_keys is not None else {}),
         )
         # An empty channel is an authoritative removal tombstone and must mask
         # legacy JSON projections just as a selected channel does.
-        legacy = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-                  if item.application_id not in application_ids]
+        legacy_keys = (channel_record_keys - {runtime_channel_record_key(identity) for identity in native_application_ids}
+                       if channel_record_keys is not None else None)
+        legacy = []
+        if legacy_keys is None or legacy_keys:
+            legacy = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
+                      if item.application_id not in native_application_ids
+                      and (legacy_keys is None or runtime_channel_record_key(item.application_id) in legacy_keys)]
         if channel_snapshots is not None:
             grouped: dict[str, list[RuntimeSelection]] = {}
             for value in legacy:
@@ -1744,12 +1751,14 @@ class ApplicationStore:
 
     def runtime_channel_catalog_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
+        channel_record_keys: set[str] | None = None,
     ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
         snapshots: dict[str, RuntimeChannelSnapshot] = {}
         _, pending = self.runtime_selection_snapshot(
             include_pending=include_pending, pending_application_ids=pending_application_ids,
             channel_snapshots=snapshots,
+            channel_record_keys=channel_record_keys,
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 

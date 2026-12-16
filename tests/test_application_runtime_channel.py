@@ -234,6 +234,16 @@ def test_catalog_snapshot_preserves_native_retirement_and_legacy_identity(tmp_pa
     assert store.read_application_runtime_channel("retired") == by_id["retired"]
     assert store.read_application_runtime_channel("migration", authority_only=True) == by_id["migration"]
     assert set(store.list_runtime_selections()) == {current.read()[0], legacy}
+    unrelated = ApplicationRuntimeChannel(tmp_path, "unrelated")
+    unrelated.path.write_bytes(b"not a channel database")
+
+    addressed, pending = store.runtime_channel_catalog_snapshot(
+        channel_record_keys={ApplicationRuntimeChannel(tmp_path, app_id).path.stem
+                             for app_id in ("sample", "retired", "migration", "missing")},
+        include_pending=False,
+    )
+    assert {item.application_id: item for item in addressed} == by_id
+    assert not pending
 
 
 def test_edition_payload_has_identity_not_a_synthetic_placement():

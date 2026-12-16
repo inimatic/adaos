@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from uuid import uuid4
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from typing import Any
 from adaos.domain.application import utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from .runtime_channel import is_runtime_channel_record_key, runtime_channel_record_key
 from .store import ApplicationStore
 
 
@@ -88,7 +88,7 @@ def live_projection_ready(application_id: str, release_digest: str, webspace_id:
 
 
 def materialization_request_name(application_id: str) -> str:
-    return hashlib.sha256(application_id.encode()).hexdigest() + ".json"
+    return runtime_channel_record_key(application_id) + ".json"
 
 
 def request_path(state: Path, application_id: str) -> Path:
@@ -259,8 +259,16 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
         return []
     store = ApplicationStore(state)
     grouped = {}
+    keys = None
     if not scoped:
-        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
+        # Both durable owners address the Application by the same SHA-256 key.
+        # Historical filenames outside that format retain the legacy inventory.
+        stems = {path.stem for path in paths}
+        if all(is_runtime_channel_record_key(stem) for stem in stems):
+            keys = stems
+        channels, _ = store.runtime_channel_catalog_snapshot(
+            include_pending=False, channel_record_keys=keys,
+        )
         grouped = {snapshot.application_id: snapshot for snapshot in channels}
     due = []
     now_ts = now.timestamp()
@@ -276,11 +284,12 @@ def _prepare_materialization_work(state: Path, limit: int, room_limit: int, now:
             sequence = request["last_dispatch"]
             priority_streak = int(request.get("priority_streak") or 0)
         application_id = request["application_id"]
-        if scoped:
-            if request.get("status") == "completed" or request_path(state, application_id) != path:
-                continue
+        addressed = (scoped or keys is not None) and materialization_request_name(application_id) == path.name
+        if scoped and (request.get("status") == "completed" or not addressed):
+            continue
+        if scoped or (keys is not None and not addressed):
             try:
-                snapshot = store.read_application_runtime_channel(application_id, require_addressed=True)
+                snapshot = store.read_application_runtime_channel(application_id, require_addressed=scoped)
             except (NavigationProjectionUnavailable, RuntimeChannelConflict):
                 continue
         else:
