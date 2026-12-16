@@ -807,8 +807,12 @@ def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(reg
     assert last["epoch_id"] == previous["epoch_id"]
     assert last["generation"] == rebuilt["generation"]
     assert last["catalog_headers_written"] == rebuilt["definitions"]
-    assert last["phases_ms"]["native_sources"] >= 0
-    assert last["phases_ms"]["projection_materialization"] >= 0
+    timings = last["phases_ms"]
+    native_phases = ("definition_reads", "installation_and_grant_reads", "channel_reads",
+                     "release_and_interface_reads", "source_digest_verification")
+    assert all(timings[phase] >= 0 for phase in native_phases)
+    assert sum(timings[phase] for phase in native_phases) == pytest.approx(timings["native_sources"], abs=.01)
+    assert timings["projection_materialization"] >= 0
 
     r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
     current = r.projection.start_epoch(runtime_instance_id="restarted")

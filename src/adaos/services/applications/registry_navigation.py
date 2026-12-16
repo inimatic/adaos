@@ -2530,7 +2530,9 @@ class ApplicationNavigationProjection:
                                          "phases_ms": phases_ms},
                         )
                     return {"status": "ready", "generation": generation + 1, "reused": True}
+            native_sources_started = phase
             definitions, definition_digests = store.read_navigation_definitions()
+            phase = finish_phase("definition_reads", phase)
             installations, grants, owner_record_digests = store.read_navigation_installations_and_grants()
             installation_by_id = {item.application_id: item for item in installations}
             pending_installation_digests = {}
@@ -2542,6 +2544,7 @@ class ApplicationNavigationProjection:
                 if observed != installation_by_id[app_id]:
                     raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
                 pending_installation_digests[app_id] = source["content_digest"]
+            phase = finish_phase("installation_and_grant_reads", phase)
             channel_sets = store.list_channel_sets()
             check_cancelled()
             by_id = {item.application_id: item for item in definitions}
@@ -2552,6 +2555,7 @@ class ApplicationNavigationProjection:
                 )
             except RuntimeChannelConflict as exc:
                 raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
+            phase = finish_phase("channel_reads", phase)
             grouped = {snapshot.application_id: snapshot for snapshot in snapshots}
             descriptors: dict[tuple[str, str], dict[str, Any] | None] = {}
             pending_release_refs = set(pending_releases)
@@ -2595,11 +2599,13 @@ class ApplicationNavigationProjection:
                             store._require_release_owner(release)
                             pending_release_values[address] = release
                     descriptors[address] = descriptor
+            phase = finish_phase("release_and_interface_reads", phase)
             source_digest = store.navigation_source_digest(
                 release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
                 release_record_digests=release_record_digests,
             )
-            phase = finish_phase("native_sources", phase)
+            finish_phase("source_digest_verification", phase)
+            phase = finish_phase("native_sources", native_sources_started)
             with self._write() as con:
                 phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
