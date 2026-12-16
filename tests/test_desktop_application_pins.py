@@ -429,6 +429,32 @@ def test_launcher_retry_rechecks_the_current_grant(prepared_pins, monkeypatch):
     assert checked == ['desk', 'desk']
 
 
+def test_prepared_home_launcher_refresh_is_addressed_and_checks_current_access(prepared_pins, monkeypatch):
+    r = prepared_pins
+    target = r.beta.application_id
+    observed_applications = []
+    lookup = r.store.get_release
+
+    def observe(application_id, digest):
+        observed_applications.append(application_id)
+        return lookup(application_id, digest)
+
+    monkeypatch.setattr(r.store, 'get_release', observe)
+    index.set_workspace_pinned_applications_overlay('desk', ['scenario:family_tasks', 'scenario:stable_screen'])
+    for principal in (r.pins.owner, r.pins.user):
+        rows = desktop_applications.desktop_application_launchers('desk', principal, application_id=target)
+        assert [(row['application_id'], row['application_release_digest'], row['pinned']) for row in rows] == [
+            (target, r.beta.release_digest, True),
+        ]
+    assert observed_applications == [target, target]
+    assert desktop_applications.desktop_application_launchers(
+        'desk', r.pins.user, application_id=r.stable.application_id,
+    ) == []
+    r.access.revoke_access(r.grant.grant_id, expected_revision=r.grant.revision,
+                           issuer_ref=r.pins.owner.actor.ref())
+    assert desktop_applications.desktop_application_launchers('desk', r.pins.user, application_id=target) == []
+
+
 def test_prepared_owner_home_reads_compact_launchers_and_keeps_exact_legacy_titles(prepared_pins, monkeypatch):
     r = prepared_pins
     installed = r.store.get_installation(r.stable.application_id)

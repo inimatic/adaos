@@ -8027,21 +8027,25 @@ async def node_yjs_set_desktop_icon_media(webspace_id: str, payload: WebspaceIco
 
 
 @router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)], response_model=None)
-async def node_yjs_catalog_state(webspace_id: str, kind: str, view: str = "") -> dict[str, Any] | Response:
+async def node_yjs_catalog_state(webspace_id: str, kind: str, view: str = "",
+                                 application_id: str | None = None) -> dict[str, Any] | Response:
     target_webspace_id = _coerce_node_webspace_id(webspace_id)
     normalized_kind = "widgets" if str(kind or "").strip().lower() == "widgets" else "apps"
     if view == "application_launchers" and normalized_kind == "apps":
         from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_launchers
 
+        if application_id is not None and not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", application_id):
+            raise HTTPException(status_code=422, detail="invalid_application_id")
+        scope = {"application_id": application_id} if application_id is not None else {}
         principal = current_desktop_principal()
         try:
-            items = await asyncio.to_thread(desktop_application_launchers, target_webspace_id, principal)
+            items = await asyncio.to_thread(desktop_application_launchers, target_webspace_id, principal, **scope)
         except DesktopPinChoicesUnavailable as exc:
             raise HTTPException(status_code=409, detail={"error": "desktop_launchers_unavailable",
                                                         "reason_code": exc.reason_code,
                                                         "retryable": True}) from exc
         return JSONResponse(
-            {"ok": True, "webspace_id": target_webspace_id, "kind": normalized_kind, "items": items},
+            {"ok": True, "webspace_id": target_webspace_id, "kind": normalized_kind, "items": items, **scope},
             headers={"Cache-Control": "no-store"},
         )
     conf = load_config()

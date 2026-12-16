@@ -483,10 +483,10 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
         raise DesktopPinChoicesUnavailable('desktop_pin_native_fact_unavailable') from exc
 
 
-def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
+def desktop_application_launchers(webspace_id: str, principal, *, application_id: str | None = None) -> list[dict]:
     """Project current launcher metadata for a verified Workspace participant."""
     try:
-        return _observe_application_launchers(webspace_id, principal)
+        return _observe_application_launchers(webspace_id, principal, application_id=application_id)
     except DesktopPinChoicesUnavailable as exc:
         if exc.reason_code not in {
             'desktop_pin_basis_changed', 'desktop_pin_installation_changed', 'desktop_launcher_grant_scope_changed',
@@ -494,10 +494,10 @@ def desktop_application_launchers(webspace_id: str, principal) -> list[dict]:
             raise
     # A committed change crossed the read. Observe the complete current cut,
     # including attachment and grants, once more before withholding the result.
-    return _observe_application_launchers(webspace_id, principal)
+    return _observe_application_launchers(webspace_id, principal, application_id=application_id)
 
 
-def _observe_application_launchers(webspace_id: str, principal) -> list[dict]:
+def _observe_application_launchers(webspace_id: str, principal, *, application_id: str | None) -> list[dict]:
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.store import ApplicationStoreError
     from adaos.services.desktop_access import DesktopAccessService
@@ -506,11 +506,11 @@ def _observe_application_launchers(webspace_id: str, principal) -> list[dict]:
     initial = policy.require_attachment_manifest(principal, webspace_id)
     if initial.is_dev or initial.effective_source_mode != 'workspace':
         return []
-    if policy.access.owner in policy._subjects(principal):
+    if application_id is None and policy.access.owner in policy._subjects(principal):
         owner_launchers = _prepared_owner_launchers(webspace_id, principal, policy)
         if owner_launchers is not None:
             return owner_launchers
-    observation = _current_pin_observation(webspace_id, principal)
+    observation = _current_pin_observation(webspace_id, principal, application_id=application_id)
     store = get_application_service(observation.state_dir).store
     by_id = {candidate.release.application_id: candidate for candidate in observation.candidates}
     current = policy.require_attachment_manifest(principal, webspace_id)
