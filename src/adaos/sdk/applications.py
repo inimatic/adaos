@@ -1906,6 +1906,7 @@ def _indexed_summary_page(
     except SdkRuntimeNotInitialized:
         return None
     address = exact_application_id if not include_workspace_compatibility else None
+    card_cut = {"catalog_cards_only": True} if catalog_cards_only else {}
     for _attempt in range(2):
         page = projection.catalog_candidates(
             installed_only=installed_only, catalog_only=catalog_only,
@@ -1920,6 +1921,7 @@ def _indexed_summary_page(
             marketplace=marketplace,
             installed_presentation=installed_presentation,
             candidate_ids=candidate_ids,
+            **card_cut,
         )
         if page is None:
             return None  # unprepared migration/standalone compatibility only
@@ -1929,7 +1931,8 @@ def _indexed_summary_page(
                 release_summaries=page.release_summaries,
             )
         except FileNotFoundError as exc:
-            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
+            if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
+                                                  exact_application_id=address, **card_cut):
                 continue
             raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
         try:
@@ -1967,20 +1970,21 @@ def _indexed_summary_page(
         elif models and enrich:
             models = _enrich_application_models(models, development={}, webspace_id=webspace_id,
                                                 compact=True, catalog_cards_only=catalog_cards_only, **home_options)
-        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
+        if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
+                                          exact_application_id=address, **card_cut):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence,
                                       workspace_project_generation=page.workspace_project_generation,
-                                      home_pin_digest=pin_digest)
+                                      home_pin_digest=pin_digest, card_change_sequence=page.card_change_sequence)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 
 def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
-                             include_workspace_projects: bool = False):
-    """Private current aggregate change read for the authorized registry port."""
+                             include_workspace_projects: bool = False, catalog_cards_only: bool = False):
+    """Private current catalog change read for the authorized registry port."""
     return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(
         after=after, limit=limit, installed_only=installed_only, catalog_only=catalog_only,
-        include_workspace_projects=include_workspace_projects,
+        include_workspace_projects=include_workspace_projects, catalog_cards_only=catalog_cards_only,
     )
 
 

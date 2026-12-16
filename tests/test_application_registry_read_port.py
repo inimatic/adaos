@@ -526,6 +526,106 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
     assert denied.status_code == 403 and "changes" not in denied.json()
 
 
+def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits(reader, authority, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.services import application_launcher_events
+    from adaos.services.applications import registry_changes
+    from test_application_registry_navigation import release, selection
+
+    room, neighbor = "catalog-attachments", "catalog-neighbor"
+    for workspace in (room, neighbor):
+        workspace_index.ensure_workspace(workspace)
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(sdk, "_enrich_application_models", _ACTUAL_APPLICATION_ENRICHMENT)
+    store = reader.store
+    alpha = store.get_application("alpha")
+    alpha = store.save_application(replace(alpha, revision=2, display={"title": "A Alpha"}), expected_revision=1)
+    current = store.get_release("alpha", store.get_installation("alpha").installed_release_digest)
+    store.save_runtime_selection(selection(current, room=room, trial=False), expected_revision=0)
+    beta = store.get_application("beta")
+    store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+    store.set_channel("beta", "stable", store.get_installation("beta").installed_release_digest,
+                      expected_release_digest=None)
+    wakes = []
+    monkeypatch.setattr(application_launcher_events, "publish_application_catalog_changed",
+                        lambda _state, views: wakes.append(views))
+    app = FastAPI()
+    mount_runtime_routers(app)
+    paired = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
+    query = {"sort": "application", "limit": 1, "observe_changes": True, "observe_home_pins": True}
+    sdk_cut = aggregate_page(reader, installed_only=True).cut
+
+    with TestClient(app) as client:
+        def page_at(view, **params):
+            return client.get(route, headers=paired, params={**query, "view": view, **params})
+
+        def changes(after):
+            return client.post(route + "/changes", headers=paired, json={"after": after})
+
+        baselines = {}
+        for view in ("installed", "marketplace"):
+            response = page_at(view)
+            assert response.status_code == 200 and response.json()["pagination"]["has_more"]
+            assert response.json()["items"][0]["application"]["application_id"] == "alpha"
+            baselines[view] = response.json()
+
+        def assert_cards_current():
+            for view, baseline in baselines.items():
+                same = page_at(view)
+                assert same.status_code == 200 and same.json() == baseline
+                cursor = baseline["pagination"]["next_cursor"]
+                following = page_at(view, cursor=cursor)
+                assert following.status_code == 200 and following.json()["items"] != baseline["items"]
+                observed = changes(baseline["observation_cut"])
+                assert observed.status_code == 200 and observed.json()["changes"] == []
+                assert observed.json()["next_cut"] == baseline["observation_cut"]
+
+        navigation = reader.projection.navigation
+        finish = type(navigation).finish_selection
+        pending = []
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(type(navigation), "finish_selection",
+                                lambda *args, **kwargs: pending.append((args, kwargs)))
+            store.save_runtime_selection(selection(current, room=neighbor, trial=False), expected_revision=0)
+        assert_cards_current()
+        assert reader.provider.changes(after=sdk_cut, actor=reader.actor, scope=reader.scope, limit=10).status == "unavailable"
+
+        args, kwargs = pending.pop()
+        assert kwargs["placement_webspace_id"] == neighbor
+        finish(*args, **kwargs)
+        assert store.get_runtime_selection(neighbor, "alpha").release_digest == current.release_digest
+        assert_cards_current()
+        assert wakes == []
+        sdk_batch = reader.provider.changes(after=sdk_cut, actor=reader.actor, scope=reader.scope, limit=10)
+        assert sdk_batch.status == "ready"
+        assert [(item.resource_ref, item.kind) for item in sdk_batch.changes] == [("application:alpha", "upsert")]
+
+        # A burst of routing changes can retire a full SDK cursor while the
+        # Desktop's original card checkpoint is still current.
+        monkeypatch.setattr(registry_changes, "CHANGE_RETENTION", 2)
+        for _ in range(2):
+            assert store.detach_runtime_placement(store.get_runtime_selection(neighbor, "alpha")) == "detached"
+            store.save_runtime_selection(selection(current, room=neighbor, trial=False), expected_revision=0)
+        assert reader.provider.changes(after=sdk_cut, actor=reader.actor, scope=reader.scope, limit=10).status == "resync_required"
+        assert_cards_current()
+        assert wakes == []
+
+        updated = store.put_release(release(alpha, "alpha_screen", version="2.0.0"))
+        store.set_channel("alpha", "stable", updated.release_digest, expected_release_digest=current.release_digest)
+        assert wakes == [("installed", "marketplace")]
+        for view, baseline in baselines.items():
+            response = changes(baseline["observation_cut"])
+            assert response.status_code == 200
+            assert [item["resource_ref"] for item in response.json()["changes"]] == ["application:alpha"]
+            assert page_at(view, cursor=baseline["pagination"]["next_cursor"]).status_code == 409
+            assert page_at(view).json()["items"][0]["marketplace_release"]["version"] == "2.0.0"
+
+
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

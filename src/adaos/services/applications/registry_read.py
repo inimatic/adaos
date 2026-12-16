@@ -328,12 +328,16 @@ class ApplicationRegistryReadProvider:
         return RegistryCut(self.authority_ref, str(binding["profile"]), token)
 
     @staticmethod
+    def _card_catalog_epoch(epoch: str) -> str:
+        return canonical_payload_digest({"journal": epoch, "projection": "desktop_catalog_cards"})
+
+    @staticmethod
     def _browser_observation_epoch(epoch: str, workspace_projects: int | None, home_pins: str) -> str:
         return canonical_payload_digest({"journal": epoch, "workspace_projects": workspace_projects, "home_pins": home_pins})
 
     def _filtered_continuation_cut(
         self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
-        binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef,
+        binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef, catalog_cards_only: bool,
     ) -> RegistryCut | RegistryPage[dict[str, Any]]:
         if not prior_token or prior_token == current.token:
             return current
@@ -350,7 +354,8 @@ class ApplicationRegistryReadProvider:
             return self._failure("resync_required", "registry_cut_changed")
         # Prove continuity over the intervening owner commits. An empty scoped
         # slice certifies the same snapshot at the new global sequence.
-        batch = self.changes(after=previous, actor=actor, scope=scope, limit=distance)
+        batch = self._changes(after=previous, actor=actor, scope=scope, limit=distance,
+                              catalog_cards_only=catalog_cards_only)
         if batch.status != "ready":
             return self._failure(batch.status, batch.reason_code)
         if batch.changes or batch.next_cut != current:
@@ -503,18 +508,25 @@ class ApplicationRegistryReadProvider:
         if change_collection is not None:
             if not page.change_epoch_id:
                 return self._failure("unavailable", "registry_change_profile_unprepared")
+            card_continuation = browser_continuation and scope.kind == "webspace"
+            sequence = page.card_change_sequence if card_continuation else page.change_sequence
+            epoch = self._card_catalog_epoch(page.change_epoch_id) if card_continuation else page.change_epoch_id
             change_binding = self._change_binding(actor, scope, policy.visibility_ref, change_collection)
             try:
-                change_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id, binding=change_binding)
+                change_cut = self._change_cut(sequence=sequence, epoch=epoch, binding=change_binding)
                 if observe_changes and browser_continuation:
-                    observation_cut = change_cut
                     if browser_collection is not None:
                         if page.home_pin_digest is None:
                             return self._failure("unavailable", "workspace_home_pins_unavailable")
                         observation_binding = self._change_binding(actor, scope, policy.visibility_ref, browser_collection)
-                        epoch = self._browser_observation_epoch(page.change_epoch_id,
+                        observation_epoch = self._browser_observation_epoch(epoch,
                             page.workspace_project_generation if installed_continuation else None, page.home_pin_digest)
-                        observation_cut = self._change_cut(sequence=page.change_sequence, epoch=epoch, binding=observation_binding)
+                        observation_cut = self._change_cut(sequence=sequence, epoch=observation_epoch, binding=observation_binding)
+                    else:
+                        # The public membership feed remains available to
+                        # consumers that did not opt into Workspace cards.
+                        observation_cut = self._change_cut(sequence=page.change_sequence, epoch=page.change_epoch_id,
+                                                            binding=change_binding)
                 if aggregate_only and read.cut is not None:
                     prior = self.cursor_codec.decode(read.cut.token, namespace=_CHANGE_NAMESPACE, query=change_binding,
                         field_mask="aggregate-membership", content_digest=page.change_epoch_id)
@@ -526,8 +538,8 @@ class ApplicationRegistryReadProvider:
                 return self._failure("resync_required", "registry_cut_mismatch")
             if cursor and read.mode == "current" and change_collection in _FILTERED_AGGREGATE_COLLECTIONS:
                 continuation = self._filtered_continuation_cut(
-                    prior_content, change_cut, sequence=page.change_sequence, epoch=page.change_epoch_id,
-                    binding=change_binding, actor=actor, scope=scope,
+                    prior_content, change_cut, sequence=sequence, epoch=epoch,
+                    binding=change_binding, actor=actor, scope=scope, catalog_cards_only=card_continuation,
                 )
                 if isinstance(continuation, RegistryPage):
                     return continuation
@@ -1048,12 +1060,17 @@ class ApplicationRegistryReadProvider:
 
     def changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef,
                 limit: int) -> RegistryChangeBatch:
+        return self._changes(after=after, actor=actor, scope=scope, limit=limit)
+
+    def _changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef, limit: int,
+                 catalog_cards_only: bool = False) -> RegistryChangeBatch:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
         observed_membership = BROWSER_CATALOG_OBSERVATION_COLLECTIONS.get(after.collection_ref)
         includes_workspace = after.collection_ref == INSTALLED_BROWSER_OBSERVATION_COLLECTION
-        if observed_membership and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
+        catalog_cards_only = catalog_cards_only or observed_membership is not None
+        if catalog_cards_only and (policy.visibility_ref != OWNER_APPLICATION_BROWSER or scope.kind != "webspace"):
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
         if after.authority_ref != self.authority_ref or (not observed_membership and after.collection_ref not in {
             _AGGREGATE_COLLECTION, *_FILTERED_AGGREGATE_COLLECTIONS,
@@ -1077,6 +1094,8 @@ class ApplicationRegistryReadProvider:
             filters = {membership_filter: True} if membership_filter is not None else {}
             if includes_workspace:
                 filters["include_workspace_projects"] = True
+            if catalog_cards_only:
+                filters["catalog_cards_only"] = True
             batch = self.read_changes(after=sequence, limit=limit, **filters)
         except NavigationProjectionUnavailable as exc:
             batch, unavailable_reason = None, exc.reason_code
@@ -1094,7 +1113,8 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch(status, after=after, reason_code=reason)
         if batch is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
-        epoch = batch.epoch_id
+        journal_epoch = self._card_catalog_epoch(batch.epoch_id) if catalog_cards_only else batch.epoch_id
+        epoch = journal_epoch
         if includes_workspace and batch.workspace_project_generation is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
         if home_pin_digest is not None:
@@ -1115,7 +1135,7 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("unavailable", after=after, reason_code="registry_cursor_unavailable")
         event_profile = {"collection": membership_collection} if membership_filter is not None else {}
         changes = tuple(RegistryChange(
-            event_ref=canonical_payload_digest({"epoch": batch.epoch_id, "sequence": item.sequence, **event_profile}),
+            event_ref=canonical_payload_digest({"epoch": journal_epoch, "sequence": item.sequence, **event_profile}),
             resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,
         ) for item in batch.changes)
         return RegistryChangeBatch("ready", after=after, next_cut=next_cut, changes=changes, has_more=batch.has_more)

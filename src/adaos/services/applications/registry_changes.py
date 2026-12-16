@@ -12,6 +12,7 @@ CHANGE_RETENTION = 10_000
 PUBLIC_CATALOG_MEMBERSHIP = "(a.kind='application' AND a.visibility='public' AND COALESCE(a.stable_release_digest,'')!='')"
 _INSTALLED_MEMBERSHIP_TABLE = "application_catalog_installed_membership"
 _PUBLIC_MEMBERSHIP_TABLE = "application_catalog_public_membership"
+_CARD_CHANGE_TABLE = "application_catalog_card_change"
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +50,21 @@ def _ensure_membership_schema(con: sqlite3.Connection, table: str) -> None:
     )""")
 
 
+def _ensure_card_change_schema(con: sqlite3.Connection) -> None:
+    con.execute(f"""CREATE TABLE IF NOT EXISTS {_CARD_CHANGE_TABLE}(
+        sequence INTEGER PRIMARY KEY, application_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        before_installed INTEGER NOT NULL CHECK(before_installed IN (0,1)),
+        after_installed INTEGER NOT NULL CHECK(after_installed IN (0,1)),
+        before_public INTEGER NOT NULL CHECK(before_public IN (0,1)),
+        after_public INTEGER NOT NULL CHECK(after_public IN (0,1))
+    )""")
+
+
 def ensure_change_schema(con: sqlite3.Connection) -> None:
     columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
     for name, declaration in (
         ("change_epoch_id", "TEXT"), ("change_sequence", "INTEGER NOT NULL DEFAULT 0"),
+        ("card_change_sequence", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in columns:
             con.execute(f"ALTER TABLE application_navigation_state ADD COLUMN {name} {declaration}")
@@ -66,6 +78,7 @@ def ensure_change_schema(con: sqlite3.Connection) -> None:
     )
     for table in (_INSTALLED_MEMBERSHIP_TABLE, _PUBLIC_MEMBERSHIP_TABLE):
         _ensure_membership_schema(con, table)
+    _ensure_card_change_schema(con)
 
 
 def reset_change_epoch(con: sqlite3.Connection) -> None:
@@ -75,7 +88,10 @@ def reset_change_epoch(con: sqlite3.Connection) -> None:
     for table in (_INSTALLED_MEMBERSHIP_TABLE, _PUBLIC_MEMBERSHIP_TABLE):
         _ensure_membership_schema(con, table)
         con.execute(f"DELETE FROM {table}")
-    con.execute("UPDATE application_navigation_state SET change_epoch_id=?,change_sequence=0 WHERE singleton=1",
+    _ensure_card_change_schema(con)
+    con.execute(f"DELETE FROM {_CARD_CHANGE_TABLE}")
+    con.execute("""UPDATE application_navigation_state SET change_epoch_id=?,change_sequence=0,card_change_sequence=0
+                   WHERE singleton=1""",
                 ("apreg.changes." + uuid.uuid4().hex,))
 
 
@@ -95,26 +111,30 @@ def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> Cata
 
 def append_catalog_change(
     con: sqlite3.Connection, application_id: str,
-    before: CatalogHeaderWitness | None, after: CatalogHeaderWitness | None,
+    before: CatalogHeaderWitness | None, after: CatalogHeaderWitness | None, *, placement_only: bool = False,
 ) -> tuple[str, ...]:
     if before == after:
         return ()
-    state = con.execute("SELECT ready,change_epoch_id,change_sequence FROM application_navigation_state WHERE singleton=1").fetchone()
-    if state is None or state[0] != 1 or not state[1]:
+    state = con.execute("""SELECT ready,change_epoch_id,change_sequence,card_change_sequence
+                           FROM application_navigation_state WHERE singleton=1""").fetchone()
+    if state is None or state["ready"] != 1 or not state["change_epoch_id"]:
         return ()  # initial/repair rebuild establishes a fresh checkpoint
-    sequence = int(state[2]) + 1
+    epoch = state["change_epoch_id"]
+    sequence = int(state["change_sequence"]) + 1
     revision = after.revision if after is not None else before.revision
     con.execute("INSERT INTO application_catalog_change VALUES(?,?,?,?)",
                 (sequence, application_id, "upsert" if after is not None else "remove", revision))
     affected_views = []
+    memberships = []
     for view, table, before_member, after_member in (
         ("installed", _INSTALLED_MEMBERSHIP_TABLE, before and before.installed, after and after.installed),
         ("marketplace", _PUBLIC_MEMBERSHIP_TABLE, before and before.in_public_catalog, after and after.in_public_catalog),
     ):
         if before_member or after_member:
             affected_views.append(view)
+        memberships.extend((bool(before_member), bool(after_member)))
         statement = f"INSERT INTO {table} VALUES(?,?,?,?)"
-        membership = (state[1], sequence, bool(before_member), bool(after_member))
+        membership = (epoch, sequence, bool(before_member), bool(after_member))
         try:
             con.execute(statement, membership)
         except sqlite3.OperationalError as exc:
@@ -123,16 +143,29 @@ def append_catalog_change(
             _ensure_membership_schema(con, table)
             con.execute(statement, membership)
         con.execute(f"DELETE FROM {table} WHERE (epoch_id,sequence)<=(?,?) OR epoch_id>?",
-                    (state[1], sequence - CHANGE_RETENTION, state[1]))
+                    (epoch, sequence - CHANGE_RETENTION, epoch))
     con.execute("UPDATE application_navigation_state SET change_sequence=? WHERE singleton=1", (sequence,))
     con.execute("DELETE FROM application_catalog_change WHERE sequence<=?", (sequence - CHANGE_RETENTION,))
+    if (placement_only and before is not None and after is not None and before.revision == after.revision
+            and before.installed == after.installed and before.in_public_catalog == after.in_public_catalog):
+        return ()
+    # Both cuts commit with the same owner effect. The compact cards retain
+    # their own history so routing traffic cannot exhaust their checkpoints.
+    card_sequence = int(state["card_change_sequence"]) + 1
+    con.execute(f"INSERT INTO {_CARD_CHANGE_TABLE} VALUES(?,?,?,?,?,?,?)",
+                (card_sequence, application_id, revision, *memberships))
+    con.execute("UPDATE application_navigation_state SET card_change_sequence=? WHERE singleton=1", (card_sequence,))
+    con.execute(f"DELETE FROM {_CARD_CHANGE_TABLE} WHERE sequence<=?", (card_sequence - CHANGE_RETENTION,))
     return tuple(affected_views)
 
 
 def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: int, limit: int,
-                         installed_only: bool = False, catalog_only: bool = False) -> CatalogChangeSlice:
+                         installed_only: bool = False, catalog_only: bool = False,
+                         catalog_cards_only: bool = False) -> CatalogChangeSlice:
+    if catalog_cards_only and installed_only == catalog_only:
+        raise ValueError("a card journal needs one catalog membership filter")
     epoch = str(state["change_epoch_id"] or "")
-    current = int(state["change_sequence"])
+    current = int(state["card_change_sequence"] if catalog_cards_only else state["change_sequence"])
     def resync() -> CatalogChangeSlice:
         return CatalogChangeSlice(epoch, after, resync_required=True)
     if not epoch or after < 0 or after > current:
@@ -144,7 +177,14 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
         membership_table = _INSTALLED_MEMBERSHIP_TABLE
     elif catalog_only:
         membership_table = _PUBLIC_MEMBERSHIP_TABLE
-    if membership_table is not None:
+    if catalog_cards_only:
+        membership = "installed" if installed_only else "public"
+        rows = con.execute(
+            f"""SELECT sequence,application_id,'upsert',revision,before_{membership},after_{membership}
+                FROM {_CARD_CHANGE_TABLE} WHERE sequence>? ORDER BY sequence LIMIT ?""",
+            (after, limit + 1),
+        ).fetchall()
+    elif membership_table is not None:
         try:
             rows = con.execute(
                 f"""SELECT c.sequence,c.application_id,c.kind,c.revision,m.before_member,m.after_member

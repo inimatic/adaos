@@ -79,6 +79,9 @@ if TYPE_CHECKING:
 _log = logging.getLogger("adaos.applications.registry_navigation")
 NAVIGATION_PROFILE_VERSION = 20
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
+_CARD_CATALOG_INTENTS = """ AND NOT EXISTS (
+    SELECT 1 FROM application_navigation_dirty_ref d
+    WHERE d.application_id=n.application_id AND d.fact=n.fact AND d.view='placement_only')"""
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
 _OWNER_OPERATION_PREPARATION_META_PREFIX = "application_navigation.owner_operations_preparation.v1:"
@@ -658,7 +661,8 @@ class ApplicationNavigationProjection:
                     advance_desktop_cut(con)
                 if launcher_fact:
                     catalog_views = append_catalog_change(con, intent.application_id, catalog_before,
-                                                          catalog_header_witness(con, intent.application_id))
+                                                          catalog_header_witness(con, intent.application_id),
+                                                          placement_only=intent.placement_webspace_id is not None)
                 if intent.fact in _CATALOG_FACTS:
                     # Preserve a monotonic address even when an owner change
                     # returns the header payload to its former value.
@@ -1479,20 +1483,24 @@ class ApplicationNavigationProjection:
         return state
 
     @staticmethod
-    def _catalog_projection_pending(con: sqlite3.Connection, application_id: str | None = None) -> bool:
-        scope = " AND application_id=?" if application_id is not None else ""
+    def _catalog_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,
+                                    catalog_cards_only: bool = False) -> bool:
+        scope = " AND n.application_id=?" if application_id is not None else ""
+        visible_intents = _CARD_CATALOG_INTENTS if catalog_cards_only else ""
         params = (*_CATALOG_FACTS, application_id) if application_id is not None else _CATALOG_FACTS
         return con.execute(
-            "SELECT 1 FROM application_navigation_intent WHERE fact IN (?,?,?,?)" + scope + " LIMIT 1",
+            "SELECT 1 FROM application_navigation_intent n WHERE n.fact IN (?,?,?,?)"
+            + scope + visible_intents + " LIMIT 1",
             params,
         ).fetchone() is not None
 
     @staticmethod
-    def _installed_catalog_projection_pending(con: sqlite3.Connection) -> bool:
+    def _installed_catalog_projection_pending(con: sqlite3.Connection, *, catalog_cards_only: bool = False) -> bool:
         """Fence possible membership changes and edits to current installed-catalog rows."""
-        return con.execute("""
+        visible_intents = _CARD_CATALOG_INTENTS if catalog_cards_only else ""
+        return con.execute(f"""
             SELECT 1 FROM application_navigation_intent n
-            WHERE n.fact IN ('installation','selection')
+            WHERE (n.fact IN ('installation','selection')
                OR (n.fact IN ('definition','channels') AND (
                    EXISTS(SELECT 1 FROM application_index a
                           WHERE a.source_kind=? AND a.application_id=n.application_id
@@ -1501,7 +1509,8 @@ class ApplicationNavigationProjection:
                              WHERE i.application_id=n.application_id AND i.status!='removed')
                    OR EXISTS(SELECT 1 FROM application_selected_edition_index e
                              WHERE e.application_id=n.application_id
-                               AND json_extract(e.payload_json,'$.source')='local_trial')))
+                               AND json_extract(e.payload_json,'$.source')='local_trial'))))
+              {visible_intents}
             LIMIT 1
             """, (APPLICATION_STORE_SOURCE_KIND,)).fetchone() is not None
 
@@ -1530,9 +1539,12 @@ class ApplicationNavigationProjection:
 
     @staticmethod
     def _catalog_read_cut(con: sqlite3.Connection, state: sqlite3.Row,
-                          exact_application_id: str | None) -> tuple[int, str]:
+                          exact_application_id: str | None, *, catalog_cards_only: bool = False) -> tuple[int, str]:
         if exact_application_id is None:
-            return int(state["generation"]), str(state["epoch_id"] or "")
+            generation = int(state["generation"])
+            if catalog_cards_only:
+                generation -= int(state["placement_generation"])
+            return generation, str(state["epoch_id"] or "")
         row = con.execute(
             """SELECT catalog_generation FROM application_index
                WHERE source_kind=? AND application_id=? AND validation_status='valid'""",
@@ -1543,7 +1555,7 @@ class ApplicationNavigationProjection:
         return (int(row[0]) if row is not None else 0), str(state["change_epoch_id"] or "")
 
     @observe_read("application_registry.catalog_candidates")
-    def catalog_candidates(self, **request):
+    def catalog_candidates(self, *, catalog_cards_only: bool = False, **request):
         """Internal bounded catalog page under one committed index cut."""
         from .registry_catalog import catalog_candidates
 
@@ -1563,13 +1575,13 @@ class ApplicationNavigationProjection:
                 elif exact_id is None and request.get("exact_project_id") is None and request.get("installed_only"):
                     # In the Installed view, only an installed Application or
                     # local Beta claims a compatibility Project alias.
-                    pending = self._installed_catalog_projection_pending(con)
+                    pending = self._installed_catalog_projection_pending(con, catalog_cards_only=catalog_cards_only)
                 else:
-                    pending = self._catalog_projection_pending(con, exact_id)
+                    pending = self._catalog_projection_pending(con, exact_id, catalog_cards_only=catalog_cards_only)
                 if pending:
                     raise NavigationProjectionUnavailable("catalog_projection_pending")
                 address = exact_id if not include_compatibility else None
-                generation, epoch_id = self._catalog_read_cut(con, state, address)
+                generation, epoch_id = self._catalog_read_cut(con, state, address, catalog_cards_only=catalog_cards_only)
                 result = catalog_candidates(con, generation=generation, **request)
                 # Read all exact display summaries used by this page on this
                 # same WAL cut. Opening one SQLite connection per summary
@@ -1596,7 +1608,8 @@ class ApplicationNavigationProjection:
                 outcome = "indexed"
                 return replace(result, release_summaries=summaries, epoch_id=epoch_id,
                                change_epoch_id=str(state["change_epoch_id"] or ""),
-                               change_sequence=int(state["change_sequence"]), workspace_project_generation=workspace_generation)
+                               change_sequence=int(state["change_sequence"]), workspace_project_generation=workspace_generation,
+                               card_change_sequence=int(state["card_change_sequence"]))
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("registry_catalog_read_failed") from exc
         finally:
@@ -1604,14 +1617,17 @@ class ApplicationNavigationProjection:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "catalog", outcome)] += 1
 
     def catalog_cut_current(self, generation: int, *, epoch_id: str | None = None,
-                            exact_application_id: str | None = None) -> bool:
+                            exact_application_id: str | None = None, catalog_cards_only: bool = False) -> bool:
         with self._read() as con:
             state = self._current_state(con)
             if state is None:
                 return False
-            if exact_application_id is not None and self._catalog_projection_pending(con, exact_application_id):
+            if exact_application_id is not None and self._catalog_projection_pending(
+                con, exact_application_id, catalog_cards_only=catalog_cards_only,
+            ):
                 return False
-            current_generation, current_epoch = self._catalog_read_cut(con, state, exact_application_id)
+            current_generation, current_epoch = self._catalog_read_cut(con, state, exact_application_id,
+                                                                       catalog_cards_only=catalog_cards_only)
             return current_generation == generation and (epoch_id is None or current_epoch == epoch_id)
 
     @staticmethod
@@ -1666,7 +1682,7 @@ class ApplicationNavigationProjection:
             return "compatibility"
 
     def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
-                        include_workspace_projects: bool = False):
+                        include_workspace_projects: bool = False, catalog_cards_only: bool = False):
         """One bounded committed aggregate-catalog change slice."""
         from .registry_changes import read_catalog_changes
 
@@ -1674,13 +1690,13 @@ class ApplicationNavigationProjection:
             state = self._current_state(con)
             if state is None:
                 return None
-            pending = (self._installed_catalog_projection_pending(con) if installed_only
-                       else self._catalog_projection_pending(con))
+            pending = (self._installed_catalog_projection_pending(con, catalog_cards_only=catalog_cards_only)
+                       if installed_only else self._catalog_projection_pending(con, catalog_cards_only=catalog_cards_only))
             if pending:
                 raise NavigationProjectionUnavailable("catalog_projection_pending")
             batch = read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
-                installed_only=installed_only, catalog_only=catalog_only,
+                installed_only=installed_only, catalog_only=catalog_only, catalog_cards_only=catalog_cards_only,
             )
             if include_workspace_projects:
                 generation = self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)

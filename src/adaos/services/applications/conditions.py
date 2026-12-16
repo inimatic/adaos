@@ -111,10 +111,14 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
     operation = (model.get("lifecycle") or {}).get("operation") or model.get("operation") or {}
     from .lifecycle import _operation_superseded_by_selection
     active_digest = (model.get("active_release") or {}).get("release_digest")
+    # Native edition timestamps record release selection. A placement may
+    # have a later timestamp even though the same edition remains selected.
+    selections = ((model.get("selected_edition"),) if "selected_edition" in model
+                  else model.get("runtime_selections") or ())
     superseded = operation.get("superseded_by_runtime") or any(
         selection.get("release_digest") == active_digest
         and _operation_superseded_by_selection(operation, selection)
-        for selection in model.get("runtime_selections") or [] if isinstance(selection, Mapping))
+        for selection in selections if isinstance(selection, Mapping))
     if superseded:
         operation = {}
     progress = (model.get("lifecycle") or {}).get("transition") or {}

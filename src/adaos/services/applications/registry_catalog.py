@@ -39,6 +39,7 @@ class CatalogCandidates:
     change_sequence: int = 0
     record_order: tuple[str, ...] = ()
     workspace_project_generation: int | None = None
+    card_change_sequence: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,7 @@ class CatalogSummaryPage:
     change_sequence: int = 0
     workspace_project_generation: int | None = None
     home_pin_digest: str | None = None
+    card_change_sequence: int = 0
 
 
 @dataclass(frozen=True, slots=True)
