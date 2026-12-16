@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -121,6 +122,42 @@ def test_development_catalog_fences_pending_claims_at_compatibility_addresses(ca
     navigation.begin_definition(claimant.application_id, claimant)
     with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
         sdk.list_applications(view="summary", developed_only=True)
+
+
+def test_update_assessment_observes_only_requested_installed_applications(catalog, monkeypatch):
+    store, projection, service = catalog
+    alpha = store.get_application("alpha")
+    update = release(alpha, "alpha_screen", version="1.1.0")
+    store.put_release(update)
+    previous_digest = store.get_channels("alpha")["channels"]["stable"]
+    store.set_channel("alpha", "stable", update.release_digest, expected_release_digest=previous_digest)
+    request = {"application_ids": (" alpha ", "trial_app", "legacy_a", "alpha", "missing"), "webspace_id": "desktop"}
+
+    ready(projection, False)
+    expected = sdk.assess_updates(**request)
+    ready(projection, True)
+    assert {item["application_id"] for item in expected["items"]} == {"alpha", "trial_app", "legacy_a"}
+    assert expected["items"][0]["target_release_digest"] == update.release_digest
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("addressed assessment enumerated the catalog"))
+    addresses = []
+    original = store.get_application
+
+    def observe(identity):
+        addresses.append(identity)
+        return original(identity)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    projection.navigation.begin_definition("unrelated", application("unrelated", "unrelated_screen"))
+    assert sdk.assess_updates(**request) == expected
+    assert set(addresses) == {"alpha", "trial_app"}
+
+    projection.navigation.begin_definition("alpha", alpha)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_pending"):
+        sdk.assess_updates(**request)
+    ready(projection, False)
+    monkeypatch.setattr(sdk, "require_ctx", lambda _: SimpleNamespace(application_registry_profile_required=True))
+    with pytest.raises(NavigationProjectionUnavailable, match="registry_profile_unprepared"):
+        sdk.assess_updates(**request)
 
 
 def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_path):

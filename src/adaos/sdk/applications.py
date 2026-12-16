@@ -1854,6 +1854,7 @@ def _indexed_summary_page(
     marketplace: Mapping[str, Any] | None = None,
     installed_presentation: Mapping[str, Any] | None = None,
     candidate_ids: tuple[str, ...] | None = None,
+    enrich: bool = True,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1910,7 +1911,7 @@ def _indexed_summary_page(
         if page.record_order:
             positions = {application_id: index for index, application_id in enumerate(page.record_order)}
             models.sort(key=lambda model: positions[model["application"]["application_id"]])
-        if models and candidate_ids is None:
+        if models and enrich:
             models = _enrich_application_models(models, development={}, webspace_id=webspace_id, compact=True)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id, exact_application_id=address):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
@@ -2382,7 +2383,7 @@ def list_applications(
         development_page = _indexed_summary_page(
             installed_only=installed_only, catalog_only=False, available_only=False,
             include_projects=True, owner_application_id=None, query=None, offset=0,
-            limit=len(development), candidate_ids=tuple(development),
+            limit=len(development), candidate_ids=tuple(development), enrich=False,
         )
     models = (list(development_page.models) if development_page is not None
               else _application_models(installed_only=installed_only, summary=compact))
@@ -4473,7 +4474,7 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
         basis = navigation.desktop_launcher_basis(application_id=application_id, webspace_id=webspace_id or "")
     except SdkRuntimeNotInitialized:
         basis = None
-    if basis is None and _home_pin_profile_required():
+    if basis is None and _application_registry_profile_required():
         raise NavigationProjectionUnavailable("desktop_pin_basis_preparing")
     if basis is not None:
         store = _service().store
@@ -4509,7 +4510,7 @@ def _application_home_pin_facts(application_id: str, *, webspace_id: str | None 
     return _application_home_aliases(model), bool(model.get("installed"))
 
 
-def _home_pin_profile_required() -> bool:
+def _application_registry_profile_required() -> bool:
     try:
         ctx = require_ctx("sdk.applications")
     except SdkRuntimeNotInitialized:
@@ -4519,7 +4520,7 @@ def _home_pin_profile_required() -> bool:
 
 
 def _uses_native_home_pins(application_id: str) -> bool:
-    if not _home_pin_profile_required():
+    if not _application_registry_profile_required():
         return False
     try:
         return _service().store.get_application(application_id).kind == "application"
@@ -4667,7 +4668,7 @@ def _owner_home_targets(token: str) -> list[dict[str, Any]]:
         aliases = (token,)
         installed_model = None
     alias_set = set(aliases)
-    manifests = (workspace_index.observe_catalog_manifests() if _home_pin_profile_required()
+    manifests = (workspace_index.observe_catalog_manifests() if _application_registry_profile_required()
                  else workspace_index.list_workspaces())
     targets: list[dict[str, Any]] = []
     for row in manifests:
@@ -6078,30 +6079,36 @@ def assess_updates(
     webspace_id: str = "desktop",
 ) -> dict[str, Any]:
     """Return a bounded, side-effect-free Application update assessment."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 
+    max_items = 100
     requested = {
         str(value or "").strip()
         for value in (application_ids or ())
         if str(value or "").strip()
     }
-    if len(requested) > 100:
-        raise ValueError("application_ids cannot contain more than 100 items")
-    models = list_applications(
-        installed_only=True,
-        include_development=False,
-        webspace_id=webspace_id,
-        view="summary",
-    )
+    if len(requested) > max_items:
+        raise ValueError(f"application_ids cannot contain more than {max_items} items")
+    page = None
     if requested:
-        models = [
-            item
-            for item in models
-            if str((item.get("application") or {}).get("application_id") or "")
-            in requested
-        ]
-    if len(models) > 100:
+        page = _indexed_summary_page(
+            installed_only=True, catalog_only=False, available_only=False, include_projects=False,
+            owner_application_id=None, query=None, offset=0, limit=len(requested), webspace_id=webspace_id,
+            candidate_ids=tuple(sorted(requested)),
+        )
+        if page is None and _application_registry_profile_required():
+            raise NavigationProjectionUnavailable("registry_profile_unprepared")
+    if page is not None:
+        models = page.models
+    else:
+        models = list_applications(installed_only=True, include_development=False,
+                                   webspace_id=webspace_id, view="summary", limit=None if requested else max_items + 1)
+        if requested:
+            models = [model for model in models
+                      if str((model.get("application") or {}).get("application_id") or "") in requested]
+    if len(models) > max_items:
         raise ValueError(
-            "update assessment is limited to 100 Applications; "
+            f"update assessment is limited to {max_items} Applications; "
             "provide application_ids to narrow the scope"
         )
     items = []
@@ -6110,9 +6117,12 @@ def assess_updates(
         installation = model.get("installation") or {}
         active_release = model.get("active_release") or {}
         effective = model.get("update_offer") or model.get("effective_release") or {}
-        target_release = next((model.get(key) for key in ("prerelease_release", "marketplace_release", "installed_release")
-            if (model.get(key) or {}).get("release_digest") == effective.get("release_digest")),
-            effective.get("release") or {})
+        target_digest = effective.get("release_digest")
+        target_release = effective.get("release") or {}
+        if target_digest:
+            target_release = next((release for key in ("prerelease_release", "marketplace_release", "installed_release")
+                                   if (release := model.get(key)) and release.get("release_digest") == target_digest),
+                                  target_release)
         item = {
             "application_id": str(application.get("application_id") or ""),
             "title": str(
@@ -6122,7 +6132,7 @@ def assess_updates(
             ),
             "installed_version": active_release.get("version"),
             "available_version": target_release.get("version"),
-            "target_release_digest": effective.get("release_digest"),
+            "target_release_digest": target_digest,
             "installation_revision": installation.get("revision"),
             "update_available": bool(model.get("update_available")),
             "eligible": bool(

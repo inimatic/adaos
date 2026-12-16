@@ -774,6 +774,26 @@ def test_applications_plane_exposes_reviewed_bulk_update_flow(monkeypatch) -> No
     assert stub.calls[2][2]["capability"] == "applications.apply"
 
 
+@pytest.mark.parametrize("tool", ("applications.assess_updates", "applications.plan_updates"))
+def test_bulk_update_tools_report_an_addressed_registry_obligation(tool, monkeypatch):
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.root_mcp_errors import RootMcpToolError
+
+    def pending(**kwargs):
+        assert kwargs["application_ids"] == ("app_recipes",)
+        raise NavigationProjectionUnavailable("catalog_projection_pending")
+
+    sdk = SimpleNamespace(assess_updates=pending, plan_available_updates=pending)
+    monkeypatch.setattr(applications_plane, "_sdk", lambda: sdk)
+    with pytest.raises(RootMcpToolError) as error:
+        applications_plane.handlers()[tool](
+            {"application_ids": ["app_recipes"], "idempotency_key": "pending-plan", "_mcp_context": _context()},
+            dry_run=False,
+        )
+    assert error.value.code == "application_registry_unavailable"
+    assert error.value.details == {"reason_code": "catalog_projection_pending", "retryable": True}
+
+
 def test_applications_plane_lists_component_inventory(monkeypatch) -> None:
     stub = _StubSdk()
     monkeypatch.setattr(applications_plane, "_sdk", lambda: stub)

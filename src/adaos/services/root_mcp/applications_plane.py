@@ -4089,10 +4089,10 @@ def _handle_assess_updates(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
     return {
-        "assessment": _sdk().assess_updates(
+        "assessment": _read_application_registry(lambda: _sdk().assess_updates(
             application_ids=tuple(arguments.get("application_ids") or ()) or None,
             webspace_id=_webspace_id(arguments),
-        )
+        )),
     }
 
 
@@ -4102,14 +4102,14 @@ def _handle_plan_updates(arguments: dict[str, Any], *, dry_run: bool) -> dict[st
         return {"would_plan_updates": True, "request": request}
     actor_ref, subnet_ref = _context(arguments)
     return {
-        "batch": _sdk().plan_available_updates(
+        "batch": _read_application_registry(lambda: _sdk().plan_available_updates(
             application_ids=tuple(arguments.get("application_ids") or ()) or None,
             actor_ref=actor_ref,
             subnet_ref=subnet_ref,
             capability="applications.plan",
             idempotency_key=str(arguments.get("idempotency_key") or ""),
             webspace_id=_webspace_id(arguments),
-        )
+        )),
     }
 
 
