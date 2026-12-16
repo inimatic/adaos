@@ -400,6 +400,16 @@ class LocalProcessExecutor:
             return None
         return cls._identified_process(int(record["pid"]), float(record["created"]))
 
+    @classmethod
+    def _payload_alive(cls, attempt_dir: Path) -> bool:
+        if cls._read_process(attempt_dir / "payload-process.json") is not None:
+            return True
+        try:
+            processes = _load_json(attempt_dir / "heartbeat.json").get("payload_processes") or ()
+        except FileNotFoundError:
+            return False
+        return any(cls._identified_process(int(item["pid"]), float(item["created"])) is not None for item in processes)
+
     def reconcile(self, attempt_id: str, *, owner_ref: str) -> ExecutionAttempt:
         with self._lock:
             attempt = self._load_attempt(attempt_id, owner_ref)
@@ -496,8 +506,7 @@ class LocalProcessExecutor:
                 return attempt
             launch_deadline = (_load_json(attempt_dir / "spec.json").get("runtime") or {}).get("launch_deadline")
             unresolved_launch = attempt.pid is None and launch_deadline is not None and time.time() < float(launch_deadline)
-            payload = self._read_process(attempt_dir / "payload-process.json")
-            if attempt.status != "unknown" or unresolved_launch or payload is not None:
+            if attempt.status != "unknown" or unresolved_launch or self._payload_alive(attempt_dir):
                 if attempt.status == "unknown":
                     return attempt
                 unknown = replace(
@@ -576,6 +585,8 @@ class LocalProcessExecutor:
                 worker = self._read_process(attempt_dir / "executor-process.json")
                 if worker is not None:
                     return cancelling
+            if self._payload_alive(attempt_dir):
+                return cancelling
             receipt = {
                 "status": "cancelled",
                 "started_at": attempt.started_at,

@@ -90,7 +90,7 @@ def _drain_stream(stream: Any, path: Path, limit: int, state: dict[str, Any], ke
     state[key] = {"bytes_seen": seen, "bytes_written": written, "truncated": seen > written}
 
 
-def _resource_snapshot(process: psutil.Process) -> dict[str, Any]:
+def _resource_snapshot(process: psutil.Process) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     processes = [process]
     try:
         processes.extend(process.children(recursive=True))
@@ -98,8 +98,10 @@ def _resource_snapshot(process: psutil.Process) -> dict[str, Any]:
         pass
     rss = 0
     cpu_seconds = 0.0
+    identities = []
     for item in processes:
         try:
+            identities.append({"pid": item.pid, "created": item.create_time()})
             rss += int(item.memory_info().rss)
             cpu = item.cpu_times()
             cpu_seconds += float(cpu.user) + float(cpu.system)
@@ -110,7 +112,7 @@ def _resource_snapshot(process: psutil.Process) -> dict[str, Any]:
         "rss_bytes": rss,
         "cpu_seconds": round(cpu_seconds, 6),
         "process_count": len(processes),
-    }
+    }, identities
 
 
 def _declared_outputs(cwd: Path, values: list[str]) -> tuple[list[dict[str, Any]], str | None]:
@@ -248,12 +250,12 @@ def run(attempt_dir: Path) -> int:
     failure: dict[str, Any] | None = None
     monotonic_start = time.monotonic()
     while process.poll() is None:
-        snapshot = _resource_snapshot(tracked)
+        snapshot, identities = _resource_snapshot(tracked)
         observations.append(snapshot)
         observations = observations[-128:]
         _atomic_json(
             attempt_dir / "heartbeat.json",
-            {"at": snapshot["at"], "resource_observations": observations},
+            {"at": snapshot["at"], "resource_observations": observations, "payload_processes": identities},
         )
         if timeout_s is not None and time.monotonic() - monotonic_start > timeout_s:
             failure = {"reason": "wall_time_exceeded", "timeout_s": timeout_s}
