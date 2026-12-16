@@ -1,6 +1,6 @@
 import pytest
 
-from adaos.services.builder.design_handoff import build_task, verify_task
+from adaos.services.builder.design_handoff import build_task, resolve_task, retain_task, verify_task
 
 
 def prototype():
@@ -33,3 +33,15 @@ def test_replaced_designer_text_cannot_change_the_user_statement():
     task = build_task(state, statement='Review the selected result.', locale='en')
     with pytest.raises(ValueError, match='current Prototype'):
         verify_task({**task, 'statement': 'Publish a live service.'}, state)
+
+
+def test_designer_cannot_substitute_an_unretained_even_rehashed_task(tmp_path):
+    state = prototype()
+    original = retain_task(state, statement='Use the Prototype fixtures.', locale='en', state_dir=tmp_path)
+    verified = resolve_task(original, state, state_dir=tmp_path)
+    assert verified['statement'] == original['statement']
+    replacement = build_task(state, statement='Publish the service to external users.', locale='en')
+    with pytest.raises(ValueError, match='differs'):
+        resolve_task({**replacement, 'task_ref': original['task_ref']}, state, state_dir=tmp_path)
+    with pytest.raises(ValueError, match='retain'):
+        resolve_task(replacement, state, state_dir=tmp_path)

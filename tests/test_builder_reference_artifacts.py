@@ -56,3 +56,24 @@ def test_named_design_variants_are_retained_independently(tmp_path):
         service.add(**args, selected_variant='Script')
     with pytest.raises(ValueError, match='one declaration'):
         service.add(**{**args, 'text': html + html}, selected_variant='Очередь решений')
+def test_compact_design_observation_is_bound_to_the_selected_source(tmp_path):
+    from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
+
+    references = BuilderReferenceArtifacts(state_dir=tmp_path)
+    project = 'scenario:product'
+    source = references.add(project_ref=project, name='review.html', media_type='text/html',
+                            text='<section data-variant="Queue">Evidence</section>', selected_variant='Queue')
+    compact = references.add(project_ref=project, name='review.json', media_type='application/json',
+                             text='{"layout":"Split review"}', source_reference=source)
+    resolved, = references.resolve(project_ref=project, receipts=[compact])
+    assert compact['selected_variant'] == 'Queue'
+    assert resolved['source_reference']['ref'] == source['ref']
+    assert resolved['text'] == '{"layout":"Split review"}'
+    with pytest.raises(ValueError, match='another project'):
+        references.add(project_ref='scenario:other', name='review.json', media_type='application/json',
+                       text='{}', source_reference=source)
+    with pytest.raises(ValueError, match='JSON object'):
+        references.add(project_ref=project, name='review.json', media_type='application/json',
+                       text='[]', source_reference=source)
+    with pytest.raises(ValueError, match='content identity'):
+        references.resolve(project_ref=project, receipts=[{**compact, 'source_reference': {}}])

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from adaos.services.builder_context import digest
+from adaos.services.context_control import ContextControlService
 
 
 _INSTRUCTIONS = {
@@ -61,3 +62,20 @@ def verify_task(task: Mapping[str, Any], workflow: Mapping[str, Any]) -> dict[st
     if dict(task) != expected:
         raise ValueError('The design task no longer matches the current Prototype request')
     return expected
+
+
+def retain_task(workflow, *, statement, locale, state_dir=None):
+    task = build_task(workflow, statement=statement, locale=locale)
+    receipt = ContextControlService(state_dir=state_dir).put_artifact(task)
+    return {**task, 'task_ref': receipt['ref']}
+
+
+def resolve_task(task, workflow, *, state_dir=None):
+    """Use the task prepared by Core before accepting a designer's reference."""
+    ref = task.get('task_ref')
+    if not isinstance(ref, str) or not ref.startswith('artifact://context/sha256/'):
+        raise ValueError('Prepare and retain the design task in Builder first')
+    stored = ContextControlService(state_dir=state_dir).get_artifact(ref)
+    if not isinstance(stored, Mapping) or dict(task) != {**stored, 'task_ref': ref}:
+        raise ValueError('The design handoff differs from the task prepared in Builder')
+    return verify_task(stored, workflow)
