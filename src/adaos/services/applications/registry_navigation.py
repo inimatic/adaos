@@ -3023,9 +3023,10 @@ class ApplicationNavigationProjection:
                 con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
                 advance_owner_operation(con, family)
             records = []
-            for summary in owner.authoritative_operation_summaries():
-                check_cancelled()
-                records.append(summary)
+            with closing(owner.authoritative_operation_summaries()) as summaries:
+                for summary in summaries:
+                    check_cancelled()
+                    records.append(summary)
             with self._write() as con:
                 check_cancelled()
                 con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))

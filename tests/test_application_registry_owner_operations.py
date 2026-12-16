@@ -1,5 +1,6 @@
 from contextlib import closing
 from pathlib import Path
+from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from adaos.services.applications.development import ApplicationDevelopmentCoordi
 from adaos.services.applications.distribution_journal import DistributionOperationJournal
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.store import ApplicationStore
-from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 
 def _publish(coordinator, app, key, *, queue=False, source="dev", subnet="subnet:home"):
@@ -277,3 +278,39 @@ def test_old_profile_migrates_unprepared_and_epoch_reset_fences_native_reads(pre
     nav.registry.start_epoch(runtime_instance_id="test-new-epoch")
     with pytest.raises(NavigationProjectionUnavailable, match="profile_unprepared"):
         strict.summaries("target")
+
+
+def test_cancelled_authoring_preparation_retires_its_bounded_read_batch(prepared, monkeypatch):
+    coordinator, _, store, nav, operation, _ = prepared
+    for ordinal in range(34):
+        identity = f"appdevop.retained-{ordinal:02}"
+        atomic_write_json(coordinator._path(identity), {**operation, "operation_id": identity})
+    cancelled = Event()
+    observed = []
+    active = set()
+    lock = Lock()
+    original = coordinator._read
+
+    def cancel_after_read(path):
+        reader = current_thread().name
+        with lock:
+            observed.append(reader)
+            active.add(reader)
+        try:
+            return original(path)
+        finally:
+            cancelled.set()
+            with lock:
+                active.remove(reader)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(ApplicationDevelopmentCoordinator, "_read", staticmethod(cancel_after_read))
+        with pytest.raises(NavigationProjectionUnavailable, match="rebuild_cancelled"):
+            nav.rebuild_owner_operations(store, "authoring", cancelled=cancelled.is_set)
+    assert 1 <= len(observed) <= 16 and len(set(observed)) <= 4
+    assert all(name.startswith("application-authoring-recovery") for name in observed)
+    assert not active
+    by_family = nav.diagnostics()["owner_operations"]
+    assert not by_family["authoring"]["ready"] and by_family["authoring"]["current_records"] == 3
+    assert by_family["distribution"]["ready"]
+    assert nav.rebuild_owner_operations(store, "authoring")["operations_examined"] == 37

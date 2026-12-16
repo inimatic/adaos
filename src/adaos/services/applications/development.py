@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -217,11 +219,24 @@ class ApplicationDevelopmentCoordinator:
                                      require_addressed=self.require_addressed)
 
     def authoritative_operation_summaries(self):
-        for path in (self.root_path / "operations").glob("*.json"):
+        def verify(path: Path) -> dict[str, Any]:
             value = self._read(path)
             if path != self._path(value["operation_id"]):
                 raise ApplicationDevelopmentError("Application development operation identity mismatch")
-            yield owner_operation_summary("authoring", value)
+            return owner_operation_summary("authoring", value)
+
+        paths = (self.root_path / "operations").glob("*.json")
+        batch_size = 16
+        batch = tuple(islice(paths, batch_size))
+        if len(batch) < batch_size:
+            yield from map(verify, batch)
+            return
+        # Preparation holds the native authoring lock. Overlap file reads
+        # within a small batch and let shutdown retire those readers first.
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="application-authoring-recovery") as readers:
+            while batch:
+                yield from readers.map(verify, batch)
+                batch = tuple(islice(paths, batch_size))
 
     def list(self, application_id: str | None = None, *, actions: tuple[str, ...] | None = None,
              statuses: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
