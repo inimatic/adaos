@@ -6,18 +6,20 @@ import copy
 from collections.abc import Mapping
 
 
-DETAIL_PROPERTIES = ("detail_presentation", "initially_open", "decision_after_field_ref")
+DETAIL_PROPERTIES = ("detail_presentation", "initially_open", "decision_after_field_ref", "supporting_field_refs")
 REVIEW_PRESENTATION_GUIDANCE = (
     "Bring the exact material, its status and the decision together. Use reading for long evidence, "
     "status for a short observation and an internationalizable record_title where identity helps. "
     "Use details_action for an existing record, with one primary decision. An activated details view reads "
     "the exact record from its source collection's permanent scope. When the first useful screen needs that "
     "material, initially_open can show one exact initial record. When people decide from the result itself, "
-    "put the decision immediately after the material field using decision_after_field_ref. Keep criteria, "
-    "prior decisions and additional explanation available after it or in a reachable disclosure. "
-    "On compact screens give the current material and decision room. Use the existing status and disclosure "
+    "put the decision immediately after the material field using decision_after_field_ref. Use supporting_field_refs "
+    "to make secondary explanations available after the decision. Keep essential evidence outside the disclosure. "
+    "On compact screens give the current material and decision room. Higher priority puts an implicitly ordered "
+    "inline region earlier in the compact stack. Use the existing status and disclosure "
     "presentations to avoid repeating project context. Keep the declared editor, the related precondition "
-    "and all stored effects in the same command."
+    "and all stored effects in the same command. Core derives action visibility from the exact selected record "
+    "and the stored related precondition."
 )
 
 
@@ -74,11 +76,18 @@ def detail_choice_findings(document):
                                  "detail": "Open one details view initially. Its activating collection needs an explicit initial record."})
             else:
                 initial_view = view["id"]
-        if anchor := view.get("decision_after_field_ref"):
+        anchor = view.get("decision_after_field_ref")
+        if anchor:
             if view.get("detail_presentation") != "reading" or view["id"] not in decision_views or anchor not in view["field_refs"]:
                 findings.append({"code": "semantic.details_action_anchor_invalid",
                                  "path": f"$.views.@{view['id']}.decision_after_field_ref",
                                  "detail": "Anchor the decisions to an existing visible field of the reading view that owns them."})
+        supporting = set(view.get("supporting_field_refs") or ())
+        if supporting and (view.get("detail_presentation") != "reading" or view["role"] != "details"
+                           or not supporting < set(view["field_refs"]) or anchor in supporting):
+            findings.append({"code": "semantic.details_supporting_fields_invalid",
+                             "path": f"$.views.@{view['id']}.supporting_field_refs",
+                             "detail": "Use a proper subset of the reading fields outside the decision anchor."})
     for command in document["commands"]:
         exposure = command.get("exposure") or {}
         if exposure.get("placement") != "details_action":
@@ -133,6 +142,9 @@ def compile_detail_choices(document, webui, source_map):
             for entry in widget["inputs"]["fields"]:
                 if field_kinds[view["resource_ref"]][entry["id"]] in {"long_text", "attachment"}:
                     entry["layout"] = "wide"
+        if supporting := view.get("supporting_field_refs"):
+            widget["inputs"]["supportingFields"] = list(supporting)
+            source_map[f"view:{view_id}"].append(f"{ref}.inputs.supportingFields")
         if view_id not in decision_views:
             continue
         source = views[view["activation_source_view_ref"]]

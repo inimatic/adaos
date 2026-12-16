@@ -825,7 +825,8 @@
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "role": { "enum": ["navigation", "toolbar", "collection", "main", "detail", "inspector", "utility", "status", "commands"] },
-        "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "priority": { "type": "integer", "minimum": 0, "maximum": 100,
+          "description": "Higher numbers place implicitly ordered inline regions earlier when they stack on compact screens." },
         "scroll": { "enum": ["page", "region", "none"] },
         "wide": { "enum": ["pane", "stack"] },
         "compact": { "enum": ["stack", "drawer", "sheet", "hidden", "overflow", "route"] },
@@ -2134,6 +2135,10 @@
         "decision_after_field_ref": {
           "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
           "description": "In a reading view, place its decision after this visible evidence field. Leave null to keep decisions after all fields."
+        },
+        "supporting_field_refs": {
+          "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" },
+          "description": "In a reading view, supplementary fields the user can reveal after the main evidence and decision. Choose a subset of field_refs without the decision anchor. Use an empty list when all fields belong in the main view."
         },
         "field_refs": { "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
         "presentation_options": { "anyOf": [{ "$ref": "#/$defs/presentationOptions" }, { "type": "null" }] },

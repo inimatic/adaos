@@ -3072,6 +3072,8 @@
         "fieldStack": { "const": true, "description": "Read-only labelled values in a vertically stacked, readable presentation. These are not editable form controls or independent data sources." },
         "readStatePresentation": {"enum": ["always", "attention"], "description": "When showReadState is enabled, attention omits the quiet ready read control but retains busy, stale, unavailable and error observations and their exact retry."},
         "actionsAfterField": { "$ref": "#/$defs/fieldPath", "description": "Place the exact record's decision controls after this observed field in a reading view. When its value is unobserved the controls follow the visible fields." },
+        "supportingFields": { "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/fieldPath" }, "description": "Fields of the same reading view that can be unfolded after its main content and decisions." },
         "selectedStateKey": { "type": "string", "minLength": 1 },
         "selectionMatch": { "const": "exact", "description": "Resolve only the explicit scoped selection, never another row or the first keyed record." },
         "itemIdKey": { "$ref": "#/$defs/fieldPath" },
@@ -3092,6 +3094,8 @@
         {"not": {"required": ["statusStrip", "fieldStack"]}},
         {"if": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}},
          "then": {"not": {"anyOf": [{"required": ["statusStrip"]}, {"required": ["fieldStack"]}]}}},
+        {"if": {"required": ["supportingFields"]},
+         "then": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}}},
         {"if": {"required": ["actionsAfterField"]},
          "then": {"required": ["presentation", "selectionMatch"], "properties": {"presentation": {"const": "reading"}}}}]
     },

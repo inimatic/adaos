@@ -591,7 +591,12 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         result["base_request"].pop("reviewed_prototype_plan", None)
     if revision_design is not None:
         dynamic["prototype_brief"]["revision_design_scope"] = revision_design
-    related_record_preconditions = bool(revision_design) or any(
+        dynamic["prototype_brief"]["fixture_preservation"] = (
+            "Retain existing fixture records and cells. New fixture values, including relationship keys, "
+            "need exact source facts admitted for those record and field identities. Explain the current result "
+            "with localizable interface copy and existing data. Keep a new field optional until its data is admitted."
+        )
+    related_record_preconditions = not baseline_document or bool(revision_design) or any(
         row.get('related_record_precondition') for row in (baseline_document or {}).get('commands', ())
     )
     if related_record_preconditions:

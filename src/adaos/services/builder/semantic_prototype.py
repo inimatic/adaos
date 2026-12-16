@@ -3406,6 +3406,9 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 normalized_view["initially_open"] = True
             if anchor := raw_view.get("decision_after_field_ref"):
                 normalized_view["decision_after_field_ref"] = field_refs_by_resource[raw_resource_id].get(anchor, anchor)
+            if supporting := raw_view.get("supporting_field_refs"):
+                fields = field_refs_by_resource[raw_resource_id]
+                normalized_view["supporting_field_refs"] = [fields.get(field, field) for field in supporting]
             if raw_view.get("record_title"):
                 message = raw_view["record_title"]
                 normalized_view["record_title"] = {"key": f"view.{normalized_view['id']}.record_title",
