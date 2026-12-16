@@ -20,7 +20,6 @@ from contextlib import closing, contextmanager, nullcontext
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 import json
 import logging
 import sqlite3
@@ -446,39 +445,32 @@ class ApplicationNavigationProjection:
             if con is not None:
                 con.close()
 
-    def _open_read_connection(self) -> sqlite3.Connection | None:
-        path = self.registry.db_path
-        with read_phase("apreg.sqlite_open", measure_thread_cpu=True):
-            try:
-                return sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=_READ_TIMEOUT_SEC)
-            except sqlite3.OperationalError as exc:
-                # Preserve the unprepared case without a metadata probe on
-                # every successful addressed read. A present but unusable
-                # registry still fails the projection read.
-                code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
-                if code != sqlite3.SQLITE_CANTOPEN or path.is_file():
-                    raise
-                return None
-
     @contextmanager
-    def _read(self, *, retained_connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection | None]:
+    def _read(self) -> Iterator[sqlite3.Connection | None]:
+        path = self.registry.db_path
         try:
-            connection = retained_connection if retained_connection is not None else self._open_read_connection()
+            with read_phase("apreg.sqlite_open", measure_thread_cpu=True):
+                try:
+                    connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
+                                                 timeout=_READ_TIMEOUT_SEC)
+                except sqlite3.OperationalError as exc:
+                    # Preserve the unprepared case without a metadata probe on
+                    # every successful addressed read. A present but unusable
+                    # registry still fails the projection read.
+                    code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+                    if code != sqlite3.SQLITE_CANTOPEN or path.is_file():
+                        raise
+                    connection = None
             if connection is None:
                 yield None
                 return
-            lifetime = closing(connection) if retained_connection is None else nullcontext(connection)
-            with lifetime as con, read_phase("apreg.sqlite_read", measure_thread_cpu=True):
+            with closing(connection) as con, read_phase("apreg.sqlite_read", measure_thread_cpu=True):
                 con.row_factory = sqlite3.Row
                 con.execute("BEGIN")
-                try:
-                    exists = con.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_navigation_state'"
-                    ).fetchone()
-                    yield con if exists else None
-                finally:
-                    if retained_connection is not None:
-                        con.rollback()
+                exists = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_navigation_state'"
+                ).fetchone()
+                yield con if exists else None
         except sqlite3.DatabaseError as exc:
             raise NavigationProjectionUnavailable("registry_read_failed") from exc
 
@@ -1291,45 +1283,8 @@ class ApplicationNavigationProjection:
     def finish_access_grant(self, intent: NavigationIntent, value: ApplicationAccessGrant) -> None:
         self._finish(intent, lambda con: apply_grant_reference(con, value))
 
-    @contextmanager
-    def observe_access_grant_references(
-        self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
-    ) -> Iterator[Callable[[], tuple[AccessGrantReference, ...] | None]]:
-        """Use separate read transactions on one verified file for an owner observation."""
-        read = partial(self.access_grant_references, application_id, subject_ref, subject_refs=subject_refs)
-        path = self.registry.db_path
-        try:
-            source = path.stat()
-        except FileNotFoundError:
-            yield read
-            return
-        except OSError as exc:
-            raise NavigationProjectionUnavailable("registry_read_failed") from exc
-        if not source.st_ino:
-            yield read
-            return
-        try:
-            connection = self._open_read_connection()
-        except sqlite3.DatabaseError as exc:
-            raise NavigationProjectionUnavailable("registry_read_failed") from exc
-        if connection is None:
-            yield read
-            return
-
-        with closing(connection):
-            # Each call releases its transaction before returning. The native
-            # record read runs between snapshots and can overlap an owner commit.
-            yield partial(read, _connection=connection)
-            try:
-                current = path.stat()
-            except OSError as exc:
-                raise NavigationProjectionUnavailable("access_grant_membership_changed") from exc
-            if (source.st_dev, source.st_ino) != (current.st_dev, current.st_ino):
-                raise NavigationProjectionUnavailable("access_grant_membership_changed")
-
     def access_grant_references(
         self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
-        _connection: sqlite3.Connection | None = None,
     ) -> tuple[AccessGrantReference, ...] | None:
         """Read one Application's grant references within the supplied subject scope."""
         if subject_ref is not None:
@@ -1338,7 +1293,7 @@ class ApplicationNavigationProjection:
             subject_refs = (subject_ref,)
         outcome = "unavailable"
         try:
-            with self._read(retained_connection=_connection) as con:
+            with self._read() as con:
                 if self._current_state(con) is None:
                     outcome = "unprepared_fallback"
                     return None

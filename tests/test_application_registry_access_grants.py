@@ -1,7 +1,6 @@
 """Owner-committed current grant references in the existing APREG profile."""
 from dataclasses import replace
 from pathlib import Path
-import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -57,16 +56,13 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert calls == [grants.alice.grant_id]
 
 
-def test_prepared_grant_observation_uses_two_transactions_on_one_reader(grants, monkeypatch):
+def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grants, monkeypatch):
     root = grants.store.root
     grant_path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
-    db_path = grants.nav.registry.db_path
-    watched = {root, grant_path, db_path}
+    watched = {root, grant_path, grants.nav.registry.db_path}
     checks = []
-    transactions = []
     actual_stat = Path.stat
     actual_mkdir = Path.mkdir
-    actual_connect = sqlite3.connect
 
     def stat(path, *args, **kwargs):
         if path in watched:
@@ -78,41 +74,10 @@ def test_prepared_grant_observation_uses_two_transactions_on_one_reader(grants, 
             checks.append(("mkdir", path.name))
         return actual_mkdir(path, *args, **kwargs)
 
-    def connect(database, *args, **kwargs):
-        con = actual_connect(database, *args, **kwargs)
-        if database == db_path.as_uri() + "?mode=ro":
-            checks.append(("open", db_path.name))
-            con.set_trace_callback(transactions.append)
-        return con
-
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "mkdir", mkdir)
-    monkeypatch.setattr(sqlite3, "connect", connect)
     assert addressed(grants, "user:alice") == (grants.alice,)
-    assert checks == [("stat", db_path.name), ("open", db_path.name), ("stat", db_path.name)]
-    assert [statement for statement in transactions if statement in {"BEGIN", "ROLLBACK"}] == [
-        "BEGIN", "ROLLBACK", "BEGIN", "ROLLBACK",
-    ]
-
-
-def test_prepared_grant_observation_withholds_a_replaced_database(grants, monkeypatch):
-    db_path = grants.nav.registry.db_path
-    actual_stat = Path.stat
-    observations = 0
-
-    def stat(path, *args, **kwargs):
-        nonlocal observations
-        current = actual_stat(path, *args, **kwargs)
-        if path == db_path:
-            observations += 1
-            if observations > 1:
-                return SimpleNamespace(st_dev=current.st_dev, st_ino=current.st_ino + 1)
-        return current
-
-    monkeypatch.setattr(Path, "stat", stat)
-    with pytest.raises(NavigationProjectionUnavailable, match="access_grant_membership_changed"):
-        addressed(grants, "user:alice")
-    assert observations == 2
+    assert checks == []
 
 
 def test_desktop_navigation_reports_each_current_application_grant_read(grants, authority, monkeypatch):
