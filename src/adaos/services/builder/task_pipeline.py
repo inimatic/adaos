@@ -455,6 +455,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     if profile is not None:
         result['system_prompt'] = system_prompt
     dynamic = result["dynamic_request"]
+    reference_artifacts = dynamic.get('reference_artifacts')
+    reference_artifacts_digest = digest(reference_artifacts) if reference_artifacts else None
     instruction = dynamic["instruction"]
     supplied = result.get('task_source')
     source = admit_task_source(instruction, metadata={**metadata, **({'prototype_intent': supplied['intent'],
@@ -555,7 +557,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         retrieval=retrieval, context_strategy=strategy,
         provider_call_limit=provider_limit,
         candidate_repair_limit=metadata.get('builder_candidate_repair_limit'),
-        baseline_digest=digest(dynamic.get("current_semantic")) if dynamic.get("current_semantic") else None)
+        baseline_digest=digest(dynamic.get("current_semantic")) if dynamic.get("current_semantic") else None,
+        reference_artifacts_digest=reference_artifacts_digest)
     if seed.get("task_contract"):
         brief, receipt = seed, deterministic_receipt or (replay_receipt if replay else None)
         route = "single_stage"
@@ -659,7 +662,8 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         input_composition=composition,
         source_field_bindings=source_bindings,
         execution_origin_required=callable(getattr(run_observer,'bind_generation',None)),
-        execution_run_required=protocol=='v1', revision_design_scope=revision_design)
+        execution_run_required=protocol=='v1', revision_design_scope=revision_design,
+        reference_artifacts_digest=reference_artifacts_digest)
     result["interpretation_receipt"] = receipt
     if write_scope:
         dynamic['write_scope'] = write_scope

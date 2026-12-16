@@ -305,13 +305,38 @@ def candidate_status(
     )
 
 
-def add_reference(*, project_ref: str, name: str, media_type: str, text: str) -> dict[str, Any]:
+def add_reference(*, project_ref: str, name: str, media_type: str, text: str,
+                  selected_variant: str | None = None) -> dict[str, Any]:
     """Retain an explicit text/HTML design reference; never execute or fetch it."""
     from adaos.sdk import access
     access.require('applications.develop')
     access.require('workspace.write')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
-    return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type, text=text)
+    return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type,
+                                          text=text, selected_variant=selected_variant)
+
+
+def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en') -> dict[str, Any]:
+    """Export a design task for the owner's current, exact Prototype."""
+    from adaos.sdk import access
+    from adaos.services.builder.design_handoff import build_task
+
+    access.require('workspace.read')
+    state = _generation_workflow().describe('scenario', scenario_id, include_inspection=False)
+    return build_task(state, statement=statement, locale=locale)
+
+
+def validate_design_handoff(scenario_id: str, *, task: Mapping[str, Any],
+                            reference: Mapping[str, Any]) -> dict[str, Any]:
+    """Check the exact task base and retained project design before execution."""
+    from adaos.sdk import access
+    from adaos.services.builder.design_handoff import verify_task
+
+    access.require('workspace.read')
+    state = _generation_workflow().describe('scenario', scenario_id, include_inspection=False)
+    verified = verify_task(task, state)
+    result = reference_context(project_ref=verified['project_ref'], receipts=[reference])
+    return {**verified, 'reference': result[0]['receipt']}
 
 
 def reference_context(*, project_ref: str, receipts: list[Mapping[str, Any]]) -> list[dict[str, Any]]:

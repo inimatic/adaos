@@ -21,7 +21,7 @@ def compile_generation_plan(task, *, model, transport, retrieval="inline", conte
                             output_schema_digest=None, model_context_digest=None, execution_origin_required=False,
                             execution_run_required=False, semantic_input_profile=None,
                             capability_context_digest=None, input_composition=None, source_field_bindings=None,
-                            candidate_repair_limit=None, revision_design_scope=None):
+                            candidate_repair_limit=None, revision_design_scope=None, reference_artifacts_digest=None):
     active_requirements(task)
     if transport not in {"personal", "root"} or retrieval not in {"inline", "core_prefetch", "model_mcp"}:
         raise ValueError("Unknown generation transport or retrieval mode")
@@ -57,6 +57,7 @@ def compile_generation_plan(task, *, model, transport, retrieval="inline", conte
         **({'input_composition': copy.deepcopy(input_composition)} if semantic_input_profile is not None else {}),
         **({'source_field_bindings':copy.deepcopy(source_field_bindings)} if semantic_input_profile is not None and source_field_bindings else {}),
         **({'revision_design_scope': copy.deepcopy(revision_design_scope)} if revision_design_scope is not None else {}),
+        **({'reference_artifacts_digest': reference_artifacts_digest} if reference_artifacts_digest is not None else {}),
         **({'execution_origin_required':True} if execution_origin_required else {}),
         **({'execution_run_required':True} if execution_run_required else {}),
         "task_spec_digest": task["digest"], "brief_ref": task["brief_ref"], "brief_digest": task["brief_digest"],
@@ -191,6 +192,10 @@ def admit_generation_input(messages, *, model, text=None, reasoning=None, tools=
                 raise GenerationInputRejected('context.baseline_conflict', 'The semantic baseline changed after planning')
             if request.get('write_scope') != plan.get('write_scope'):
                 raise GenerationInputRejected('context.write_scope_conflict', 'The Core-admitted write scope changed or disappeared')
+            reference_digest = plan.get('reference_artifacts_digest')
+            if reference_digest is not None and digest(request.get('reference_artifacts')) != reference_digest:
+                raise GenerationInputRejected('context.design_reference_conflict',
+                    'Generation must keep the exact design reference selected for the admitted task')
             output = (text or {}).get('format') or {}
             discriminator = (output.get('schema') or {}).get('properties', {}).get('schema', {})
             identity = discriminator.get('const') or next(iter(discriminator.get('enum', [])), None)
@@ -301,5 +306,7 @@ def admit_generation_input(messages, *, model, text=None, reasoning=None, tools=
             'parent_request_id':(plan or {}).get('parent_request_id'),
             'required_retrieval_refs': required_retrieval_refs,
             'guidance_library_digest': (plan or {}).get('guidance_library_digest'),
+            **({'reference_artifacts_digest': plan['reference_artifacts_digest']}
+               if plan is not None and plan.get('reference_artifacts_digest') else {}),
             "admission_basis": "typed_envelope_and_requirement_projection",
             "semantic_acceptance": "requires_independent_candidate_and_runtime_checks"}

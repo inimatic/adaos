@@ -37,3 +37,22 @@ def test_reference_bounds_and_corruption_fail_before_context_submission(tmp_path
     path.write_text('corrupt',encoding='utf-8')
     with pytest.raises(ContextConflict,match='digest mismatch'):
         service.resolve(project_ref='scenario:retouch',receipts=[refs[0]])
+
+
+def test_named_design_variants_are_retained_independently(tmp_path):
+    service = BuilderReferenceArtifacts(state_dir=tmp_path)
+    html = ('<section data-variant="Очередь решений"></section>'
+            '<section data-variant="План &amp; решения"></section>'
+            '<script>const text = \'<section data-variant="Script"></section>\'</script>')
+    args = {'project_ref': 'scenario:review', 'name': 'mockup.html', 'media_type': 'text/html', 'text': html}
+    inbox = service.add(**args, selected_variant='Очередь решений')
+    plan = service.add(**args, selected_variant='План & решения')
+    assert inbox['digest'] != plan['digest']
+    assert inbox['content_sha256'] == plan['content_sha256']
+    assert service.resolve(project_ref='scenario:review', receipts=[inbox])[0]['selected_variant'] == 'Очередь решений'
+    with pytest.raises(ValueError, match='content identity mismatch'):
+        service.resolve(project_ref='scenario:review', receipts=[{**inbox, 'selected_variant': 'План & решения'}])
+    with pytest.raises(ValueError, match='one declaration'):
+        service.add(**args, selected_variant='Script')
+    with pytest.raises(ValueError, match='one declaration'):
+        service.add(**{**args, 'text': html + html}, selected_variant='Очередь решений')

@@ -1,0 +1,63 @@
+"""Export an owner's Prototype task for a design-only pass."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from adaos.services.builder_context import digest
+
+
+_INSTRUCTIONS = {
+    'en': (
+        'Create an interactive design candidate for the product brief below. Show the goal, the next decision, '
+        'the selected result and its evidence. Design the initial, waiting, returned and completed states that '
+        'the brief actually needs. Keep essential data and decisions reachable on a narrow screen. Use clearly '
+        'illustrative data. Give distinct alternatives named variants in the HTML. The result is a design reference '
+        'for Builder and does not establish additional requirements, integrations or permissions.'
+    ),
+    'ru': (
+        'Подготовьте интерактивный дизайн прототипа по брифу ниже. Покажите цель, ближайшее решение, '
+        'выбранный результат и данные для проверки. Изобразите начальное состояние, ожидание решения, '
+        'возврат и завершение, где этого требует бриф. На узком экране сохраните основные данные и действия. '
+        'Используйте учебные примеры. Если предложите несколько решений, дайте каждому своё название в HTML. '
+        'Builder использует результат как дизайн-референс. Требования, интеграции и разрешения определяет исходное задание.'
+    ),
+}
+
+
+def build_task(workflow: Mapping[str, Any], *, statement: str, locale: str) -> dict[str, Any]:
+    """Keep the original user statement distinct from the designer's instructions."""
+    scenario = workflow.get('object_id')
+    generation = workflow.get('generation')
+    if not scenario or workflow.get('object_type') != 'scenario' or type(generation) is not int:
+        raise ValueError('A retained scenario workflow is required for a design task')
+    if workflow.get('archived') or workflow.get('active_phase') != 'prototype':
+        raise ValueError('A design reference applies during Prototype')
+    if not isinstance(statement, str) or not statement.strip():
+        raise ValueError('The Prototype brief is required')
+    language = 'ru' if locale.lower().startswith('ru') else 'en'
+    source = {
+        'schema': 'adaos.builder.design_task.v1',
+        'project_ref': f'scenario:{scenario}',
+        'workflow_generation': generation,
+        'base_revision': (workflow.get('prototype') or {}).get('head_revision'),
+        'locale': language,
+        'statement': statement.strip(),
+    }
+    return {
+        **source,
+        'source_digest': digest(source),
+        'designer_prompt': f"{_INSTRUCTIONS[language]}\n\n{source['statement']}",
+    }
+
+
+def verify_task(task: Mapping[str, Any], workflow: Mapping[str, Any]) -> dict[str, Any]:
+    """A changed owner revision or request needs a new designer task."""
+    statement, locale = task.get('statement'), task.get('locale')
+    if not isinstance(statement, str) or not isinstance(locale, str):
+        raise ValueError('A complete design task is required')
+    expected = build_task(workflow, statement=statement, locale=locale)
+    if dict(task) != expected:
+        raise ValueError('The design task no longer matches the current Prototype request')
+    return expected
