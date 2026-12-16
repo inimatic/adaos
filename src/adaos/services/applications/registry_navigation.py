@@ -79,6 +79,7 @@ NAVIGATION_PROFILE_VERSION = 20
 _CATALOG_FACTS = ("definition", "installation", "selection", "channels")
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
+_OWNER_OPERATION_PREPARATION_META_PREFIX = "application_navigation.owner_operations_preparation.v1:"
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -3012,7 +3013,10 @@ class ApplicationNavigationProjection:
                                  cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Explicit preparation under the native owner barrier, not a read miss."""
         owner = owner_for_family(store.state_dir, family)
+        started = time.perf_counter()
         with mutation_lock(owner.lock_path, timeout_s=30.0):
+            locked = time.perf_counter()
+
             def check_cancelled():
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
@@ -3023,11 +3027,14 @@ class ApplicationNavigationProjection:
                 con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
                 advance_owner_operation(con, family)
             records = []
+            source_started = time.perf_counter()
             with closing(owner.authoritative_operation_summaries()) as summaries:
                 for summary in summaries:
                     check_cancelled()
                     records.append(summary)
+            source_finished = time.perf_counter()
             with self._write() as con:
+                projection_started = time.perf_counter()
                 check_cancelled()
                 con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
                 for summary in records:
@@ -3036,6 +3043,20 @@ class ApplicationNavigationProjection:
                 con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
                 con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
                 advance_owner_operation(con, family)
+                projection_finished = time.perf_counter()
+                preparation = {
+                    "schema": "adaos.application.registry_owner_operation_preparation.v1",
+                    "epoch_id": self._state(con)["epoch_id"], "prepared_at": utc_now(),
+                    "operations_examined": len(records),
+                    "phases_ms": {
+                        "owner_lock_wait": round((locked - started) * 1000, 3),
+                        "projection_fence": round((source_started - locked) * 1000, 3),
+                        "native_source": round((source_finished - source_started) * 1000, 3),
+                        "projection_acquire": round((projection_started - source_finished) * 1000, 3),
+                        "projection_rows": round((projection_finished - projection_started) * 1000, 3),
+                    },
+                }
+                self.registry._set_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family, preparation)
             return {"status": "ready", "operations_examined": len(records)}
 
     def invalidate_for_repair(self) -> bool:
@@ -3068,6 +3089,18 @@ class ApplicationNavigationProjection:
                           count(*) AS count,min(started_at) AS oldest
                    FROM application_navigation_intent GROUP BY family ORDER BY family"""
             ).fetchall()
+            owner_operations = {}
+            for row in con.execute("""SELECT s.family,s.ready,s.generation,
+                (SELECT count(*) FROM application_owner_operation_index o
+                 WHERE o.family=s.family) AS current_records
+                FROM application_owner_operation_state s ORDER BY s.family"""):
+                family = row["family"]
+                summary: dict[str, Any] = {"ready": row["ready"] == 1, "generation": row["generation"],
+                                           "current_records": row["current_records"]}
+                preparation = self.registry._get_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family)
+                if isinstance(preparation, dict) and preparation.get("epoch_id") == state["epoch_id"]:
+                    summary["last_preparation"] = preparation
+                owner_operations[family] = summary
             return {
                 "status": {1: "ready", 0: "unprepared"}.get(state["ready"], "rebuilding"),
                 "profile_version": state["profile_version"],
@@ -3087,14 +3120,7 @@ class ApplicationNavigationProjection:
                 "latest_operations": con.execute("SELECT count(*) FROM application_latest_operation_index").fetchone()[0],
                 "current_operation_records": con.execute("SELECT count(*) FROM application_operation_index").fetchone()[0],
                 "operation_generation": state["operation_generation"],
-                "owner_operations": {
-                    row["family"]: {"ready": row["ready"] == 1, "generation": row["generation"],
-                                    "current_records": row["current_records"]}
-                    for row in con.execute("""SELECT s.family,s.ready,s.generation,
-                        (SELECT count(*) FROM application_owner_operation_index o
-                         WHERE o.family=s.family) AS current_records
-                        FROM application_owner_operation_state s ORDER BY s.family""")
-                },
+                "owner_operations": owner_operations,
                 "access_generation": state["access_generation"],
                 "access_grant_references": con.execute("SELECT count(*) FROM application_access_grant_ref").fetchone()[0],
                 "desktop_generation": state["desktop_generation"],

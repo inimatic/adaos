@@ -282,6 +282,7 @@ def test_old_profile_migrates_unprepared_and_epoch_reset_fences_native_reads(pre
 
 def test_cancelled_authoring_preparation_retires_its_bounded_read_batch(prepared, monkeypatch):
     coordinator, _, store, nav, operation, _ = prepared
+    previous_preparation = nav.diagnostics()["owner_operations"]["authoring"]["last_preparation"]
     for ordinal in range(34):
         identity = f"appdevop.retained-{ordinal:02}"
         atomic_write_json(coordinator._path(identity), {**operation, "operation_id": identity})
@@ -312,5 +313,14 @@ def test_cancelled_authoring_preparation_retires_its_bounded_read_batch(prepared
     assert not active
     by_family = nav.diagnostics()["owner_operations"]
     assert not by_family["authoring"]["ready"] and by_family["authoring"]["current_records"] == 3
+    assert by_family["authoring"]["last_preparation"] == previous_preparation
     assert by_family["distribution"]["ready"]
     assert nav.rebuild_owner_operations(store, "authoring")["operations_examined"] == 37
+    state = nav.diagnostics()["owner_operations"]["authoring"]
+    assert state["ready"] and state["last_preparation"]["operations_examined"] == 37
+    phases = state["last_preparation"]["phases_ms"]
+    assert set(phases) == {"owner_lock_wait", "projection_fence", "native_source", "projection_acquire", "projection_rows"}
+    assert all(value >= 0 for value in phases.values())
+    nav.registry.start_epoch(runtime_instance_id="prepare-next-epoch")
+    state = nav.diagnostics()["owner_operations"]["authoring"]
+    assert not state["ready"] and "last_preparation" not in state

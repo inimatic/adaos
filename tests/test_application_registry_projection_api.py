@@ -22,6 +22,7 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     state_dir = tmp_path / "state"
     service = ApplicationRegistryProjection(state_dir)
     epoch = service.start_epoch(runtime_instance_id="runtime.api")
+    service.navigation.rebuild_owner_operations(ApplicationStore(state_dir), "authoring")
     service.seal_epoch(epoch["epoch_id"], shutdown_request_id="shutdown.api")
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: str(state_dir)))
 
@@ -44,6 +45,11 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert payload["seal_receipt"]["shutdown_request_id"] == "shutdown.api"
     assert payload["query_sources"]["application_installed_summaries"] == "sqlite_projection"
     assert payload["startup_status"] == "untrusted_rebuild"
+    authoring = payload["navigation"]["owner_operations"]["authoring"]
+    assert authoring["ready"]
+    assert authoring["last_preparation"]["epoch_id"] == epoch["epoch_id"]
+    assert authoring["last_preparation"]["operations_examined"] == 0
+    assert authoring["last_preparation"]["phases_ms"]["native_source"] >= 0
 
 
 def test_federated_catalog_diagnostics_explain_an_unprojected_trust_cut(tmp_path, monkeypatch):
