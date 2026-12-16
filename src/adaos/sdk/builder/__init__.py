@@ -37,12 +37,12 @@ from adaos.sdk.core.authoring import bind_authoring_operations as _bind_authorin
 for _module in (issues, lifecycle, review, source_recovery, sources):
     _bind_authoring(_module)
 _bind_authoring(artifacts, observe=("project_source_status", "get_draft"))
-_bind_authoring(applications, observe=(
+_bind_authoring(applications, exclude=("verify_candidate_access",), observe=(
     "list_planning_applications", "get_work_plan",
     "compare_editions", "read_edition_source", "project_access_contract",
     "production_webspace_id", "get_development_operation",
     "list_development_operations",
-))
+), external_write=("place_local_trial", "publisher_context"))
 _bind_authoring(automation, observe=(
     "standard_prompt_version", "control_reply", "get_clarification", "get_state",
     "get_diagnostics", "retained_recovery_offer", "trial_verification_evidence",
@@ -65,7 +65,7 @@ _bind_authoring(preview, observe=(
 ))
 _bind_authoring(project_catalog, observe=("list_projects",))
 _bind_authoring(releases, observe=("rollback_plan",))
-_bind_authoring(workflow, observe=(
+_bind_authoring(workflow, exclude=("transition", "record_project_placement"), observe=(
     "get_state", "get_workbench_state", "get_delivery_checkpoint", "project_release_lineage",
     "get_lifecycle_state", "get_traceability", "get_prototype_edit_context",
     "get_prototype_intake_context", "get_prototype_review_plan", "get_process_stages", "get_interaction_frame",

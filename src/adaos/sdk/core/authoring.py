@@ -55,14 +55,18 @@ def _require_admitted_authoring(ctx, effect: str) -> None:
         allowed = parent_effect == "ui_navigation" or parent_effect in _MUTATION_EFFECTS
     elif effect == "mutate":
         allowed = parent_effect in _MUTATION_EFFECTS
-    elif effect == "primary":
-        # Unreviewed/mixed-effect methods retain the exact primary gate.
-        # Declaring development somewhere in a tool's skill is not an
-        # attestation that every authoring effect fits that tool.
+    elif effect in {"primary", "external_write"}:
         allowed = (
             parent_effect in _MUTATION_EFFECTS
             and envelope.permission_id == _CAPABILITY
         )
+        if effect == "external_write":
+            # Reviewed release preparation may run in a tool whose primary
+            # permission is selected by its external write effect.
+            allowed = allowed or (
+                parent_effect == "external_write"
+                and envelope.permission_id == "network.egress"
+            )
     else:
         allowed = False
     if not allowed:
@@ -212,22 +216,24 @@ def _govern(function, *, effect: str = "primary"):
 
 
 def bind_authoring_operations(
-    module: Any, names=None, *, exclude=(), observe=(), navigate=(), mutate=(),
+    module: Any, names=None, *, exclude=(), observe=(), navigate=(), mutate=(), external_write=(),
 ):
-    """Bind SDK operations; only reviewed names may use a lower effect."""
-    if (set(observe) & set(navigate) or set(observe) & set(mutate)
-            or set(navigate) & set(mutate)):
-        raise ValueError("ambiguous authoring operation effect")
+    """Bind SDK operations with explicit effects for reviewed methods."""
+    effects = {}
+    for effect, operations in (
+        ("observe", observe), ("navigate", navigate), ("mutate", mutate),
+        ("external_write", external_write),
+    ):
+        for name in set(operations):
+            if name in effects:
+                raise ValueError("ambiguous authoring operation effect")
+            effects[name] = effect
     for name in names if names is not None else tuple(vars(module)):
         function = getattr(module, name, None)
         if (name.startswith("_") or name in exclude or not inspect.isfunction(function)
                 or function.__module__ != module.__name__):
             continue
-        effect = (
-            "observe" if name in observe else "navigate" if name in navigate
-            else "mutate" if name in mutate else "primary"
-        )
-        setattr(module, name, _govern(function, effect=effect))
+        setattr(module, name, _govern(function, effect=effects.get(name, "primary")))
 
 
 __all__: list[str] = []

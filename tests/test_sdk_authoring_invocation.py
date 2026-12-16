@@ -20,9 +20,10 @@ from adaos.domain.invocation import (
 )
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.sdk import access
+from adaos.sdk.builder import applications as builder_applications
 from adaos.sdk.builder import automation, preview, project_catalog, workflow
 from adaos.sdk.core import authoring
-from adaos.sdk.developer import projects
+from adaos.sdk.developer import compositions, projects
 from adaos.services.agent_context import get_ctx, use_ctx
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications.access import application_grant_set_digest
@@ -54,10 +55,14 @@ def authoring_case(tmp_path):
         owner.authority_state_dir = state
         app = application("authoring-fixture", "editor")
         initial = release(app, "editor", supporting=("skill:worker",))
+        tool_permissions = ["workspace.read", "workspace.write"]
         permissions = [
             {"id": "workspace.read", "purpose": "Observe"},
             {"id": "workspace.write", "purpose": "Edit fixture data"},
         ]
+        if primary == "network.egress":
+            tool_permissions.append(primary)
+            permissions.append({"id": primary, "purpose": "Retain the candidate source"})
         if capability_in_release:
             permissions.append({
                 "id": "applications.develop", "purpose": "Author fixture source",
@@ -105,7 +110,7 @@ def authoring_case(tmp_path):
         contract = tool_contract_from_manifest({
             "tools": {"catalog": {
                 "side_effects": effect,
-                "permissions": ["workspace.read", "workspace.write"] + (
+                "permissions": tool_permissions + (
                     ["applications.develop"] if capability_in_tool else []
                 ),
             }},
@@ -139,7 +144,7 @@ def authoring_case(tmp_path):
         source = tmp_path / "skill-source"
         source.mkdir()
         (source / "skill.yaml").write_text(json.dumps({
-            "name": "worker", "capabilities": ["applications.develop", "workspace.read", "workspace.write"],
+            "name": "worker", "capabilities": ["applications.develop", *tool_permissions],
         }), encoding="utf-8")
         scenario = owner.paths.dev_scenarios_dir() / "fixture"
         scenario.mkdir(parents=True)
@@ -231,6 +236,108 @@ def test_beta_access_review_can_read_saved_automation_evidence(authoring_case, m
         result = automation.trial_verification_evidence(object_type="scenario", object_id="fixture")
         assert result == {"status": "ready", "task_id": "task-fixture"}
         assert get_ctx() is case.trial
+
+
+def test_legacy_beta_preparation_from_admitted_external_write(authoring_case, monkeypatch):
+    from adaos.services.root.service import RootDeveloperService
+
+    case = authoring_case(effect="external_write", primary="network.egress")
+    monkeypatch.setattr(case.owner, "config", SimpleNamespace(subnet_id="fixture", zone_id="local"))
+    candidate = {"candidate_id": "candidate-fixture", "release_digest": digest("trial")}
+    events = []
+
+    def transition(_kind, _name, action, **_kwargs):
+        assert get_ctx() is case.owner
+        events.append(action)
+        return {"ok": True}
+
+    def record_placement(_kind, _name, placement, **_kwargs):
+        assert get_ctx() is case.owner
+        assert placement["result_ref"]["id"] == candidate["candidate_id"]
+        events.append("trial_placement")
+        return {"ok": True}
+
+    service = SimpleNamespace(transition=transition, record_project_placement=record_placement)
+    monkeypatch.setattr(workflow, "_service", lambda: service)
+    monkeypatch.setattr(compositions, "get", lambda _project_id: {})
+
+    def prepare(root, project_id, **kwargs):
+        assert root.ctx is case.owner
+        assert project_id == "fixture" and kwargs["permission_decision"]["approved"]
+        events.append("prepare")
+        return {"candidate": candidate}
+
+    def verify(project_id, candidate_id, **kwargs):
+        assert get_ctx() is case.owner
+        assert (project_id, candidate_id) == ("fixture", candidate["candidate_id"])
+        assert kwargs["release_scope"] == "trial"
+        events.append("verify")
+        return {"status": "passed"}
+
+    monkeypatch.setattr(RootDeveloperService, "prepare_project_candidate", prepare)
+    monkeypatch.setattr(RootDeveloperService, "get_artifact_candidate", lambda *_: {"candidate": candidate})
+    monkeypatch.setattr(builder_applications, "_verify_candidate_access", verify)
+    monkeypatch.setattr(builder_applications, "_ensure_application_for_project",
+                        lambda *_args, **_kw: SimpleNamespace(application_id="fixture"))
+    monkeypatch.setattr(NativeTrialRuntime, "_resolve_immutable",
+                        staticmethod(lambda *_: SimpleNamespace(project_id="fixture")))
+    monkeypatch.setattr(builder_applications, "artifact_signing_public_identity",
+                        lambda: {"release_key_ref": "fixture-key", "key_id": "fixture-fingerprint",
+                                 "algorithm": "ed25519", "issuer": "fixture"})
+
+    def place(ctx, application_id, candidate_id, **kwargs):
+        assert ctx is case.owner
+        assert (application_id, candidate_id) == ("fixture", candidate["candidate_id"])
+        assert kwargs["beta_data_source"] == "continue_beta"
+        assert kwargs["subnet_ref"] == "subnet:fixture"
+        events.append("place")
+        return {"status": "ready"}
+
+    monkeypatch.setattr("adaos.services.applications.local_runtime.prepare_local_trial", place)
+    monkeypatch.setattr(builder_applications, "_sync_local_trial_home", lambda *_args, **_kw: {})
+    monkeypatch.setattr(builder_applications, "_refresh_application_placements", lambda *_args, **_kw: {})
+    with accepted(case):
+        args = ("scenario", "fixture")
+        workflow.transition(*args, "candidate_preparation_started", metadata={"confirmed": True})
+        prepared = compositions.prepare_candidate(
+            "fixture", source_kind=args[0], source_name=args[1], source_revision="f" * 40,
+            change_ids=["checkpoint"], permission_decision={"approved": True},
+        )
+        candidate_id = prepared["candidate"]["candidate_id"]
+        builder_applications.verify_candidate_access("fixture", candidate_id, evidence=None, actor_ref="owner")
+        workflow.transition(*args, "candidate_prepared", metadata=candidate)
+        builder_applications.place_local_trial(
+            candidate_id, webspace_id="desktop", actor_ref="owner", beta_data_source="continue_beta",
+        )
+        workflow.record_project_placement(
+            *args, {"kind": "trial", "result_ref": {"id": candidate_id}}, expected_generation=2,
+        )
+        with pytest.raises(CallerAccessDenied, match="effect_ceiling"):
+            workflow.transition(*args, "publication_started")
+        with pytest.raises(CallerAccessDenied, match="effect_ceiling"):
+            builder_applications.verify_candidate_access(
+                "fixture", candidate_id, evidence={"release_scope": "publication"}, actor_ref="owner",
+            )
+        with pytest.raises(CallerAccessDenied, match="effect_ceiling"):
+            workflow.record_project_placement(*args, {"kind": "stable"}, expected_generation=3)
+        assert get_ctx() is case.trial
+    assert events == ["candidate_preparation_started", "prepare", "verify", "candidate_prepared",
+                      "place", "trial_placement"]
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"effect": "external_io", "primary": "network.egress"}, "effect_ceiling"),
+    ({"effect": "local_write", "primary": "workspace.write"}, "effect_ceiling"),
+    ({"effect": "external_write", "primary": "workspace.write"}, "effect_ceiling"),
+    ({"effect": "external_write", "primary": "network.egress", "capability_in_grant": False},
+     "permission_not_granted"),
+])
+def test_trial_preparation_requires_admitted_external_write_and_developer_grant(
+    authoring_case, options, reason,
+):
+    case = authoring_case(**options)
+    with accepted(case), pytest.raises(CallerAccessDenied, match=reason):
+        workflow.transition("scenario", "fixture", "candidate_preparation_started")
 
 
 @pytest.mark.parametrize("options,reason", [

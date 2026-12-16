@@ -5,6 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from adaos.sdk.core.authoring import _authoring_context
+
+
+_TRIAL_PREPARATION_ACTIONS = frozenset({
+    "candidate_preparation_started",
+    "candidate_prepared",
+    "candidate_preparation_failed",
+    "candidate_preparation_unknown",
+})
+
 
 def _service():
     from adaos.services.builder.workflow import BuilderWorkflowService
@@ -320,14 +330,22 @@ def record_project_placement(
     *,
     expected_generation: int,
 ) -> dict[str, Any]:
-    return dict(
-        _service().record_project_placement(
-            object_type,
-            object_id,
-            placement,
-            expected_generation=expected_generation,
+    placement = dict(placement)
+    # The compatibility Trial uses its derived placement id. Explicit ids
+    # may replace an existing record and require the primary permission.
+    trial = placement.get("kind") == "trial" and not placement.get("placement_id")
+    with _authoring_context(
+        "builder.workflow.record_project_placement",
+        effect="external_write" if trial else "primary",
+    ):
+        return dict(
+            _service().record_project_placement(
+                object_type,
+                object_id,
+                placement,
+                expected_generation=expected_generation,
+            )
         )
-    )
 
 
 def rebase_change(
@@ -378,17 +396,22 @@ def transition(
     metadata: Mapping[str, Any] | None = None,
     expected_generation: int | None = None,
 ) -> dict[str, Any]:
-    return dict(
-        _service().transition(
-            object_type,
-            object_id,
-            action,
-            actor=actor,
-            reason=reason,
-            metadata=metadata,
-            expected_generation=expected_generation,
+    action = str(action or "").strip().lower()
+    with _authoring_context(
+        "builder.workflow.transition",
+        effect="external_write" if action in _TRIAL_PREPARATION_ACTIONS else "primary",
+    ):
+        return dict(
+            _service().transition(
+                object_type,
+                object_id,
+                action,
+                actor=actor,
+                reason=reason,
+                metadata=metadata,
+                expected_generation=expected_generation,
+            )
         )
-    )
 
 
 def stage_prototype_review_evidence(object_type: str, object_id: str, *, expected_change_id: str,

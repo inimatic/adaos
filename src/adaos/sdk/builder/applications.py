@@ -12,6 +12,7 @@ import yaml
 
 from adaos.domain.application import Application, utc_now
 from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.core.authoring import _authoring_context
 from adaos.sdk.developer import compositions, projects
 from adaos.services.applications import (
     ApplicationAccessError,
@@ -406,6 +407,30 @@ def verify_candidate_access(
 ) -> dict[str, Any]:
     """Run access-aware Builder verification before a Candidate becomes Trial."""
 
+    payload = dict(evidence) if isinstance(evidence, Mapping) else {}
+    release_scope = str(payload.get("release_scope") or "trial").strip().lower()
+    with _authoring_context(
+        "builder.applications.verify_candidate_access",
+        effect="external_write" if release_scope == "trial" else "primary",
+    ):
+        return _verify_candidate_access(
+            project_id, candidate_id, payload=payload, release_scope=release_scope,
+            actor_ref=actor_ref, webspace_id=webspace_id, application_id=application_id,
+            publication_webspace_id=publication_webspace_id,
+        )
+
+
+def _verify_candidate_access(
+    project_id: str,
+    candidate_id: str,
+    *,
+    payload: Mapping[str, Any],
+    release_scope: str,
+    actor_ref: str,
+    webspace_id: str,
+    application_id: str | None,
+    publication_webspace_id: str | None,
+) -> dict[str, Any]:
     if application_id is not None:
         application = _application_service().store.get_application(application_id)
         if application.legacy_project_id != project_id:
@@ -429,9 +454,7 @@ def verify_candidate_access(
             "application_id": application.application_id,
             "release_digest": release.release_digest,
         }
-    payload = dict(evidence) if isinstance(evidence, Mapping) else {}
     management = ApplicationAccessManagementService(applications)
-    release_scope = str(payload.get("release_scope") or "trial").strip().lower()
     if release_scope == "publication":
         # Publication must promote the Final Verification that admitted the
         # exact healthy Trial.  Re-running the trial evidence under the
