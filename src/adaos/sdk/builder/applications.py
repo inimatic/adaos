@@ -24,6 +24,7 @@ from adaos.services.applications import (
     get_application_service,
     get_stable_source_publisher,
 )
+from adaos.services.applications.distribution import read_candidate_release_projection
 from adaos.services.artifact_pipeline.runtime_trust import artifact_signing_public_identity
 from adaos.services.applications.publication_readiness import candidate_publication_blocker
 from adaos.services.policy.skill_capabilities import require_skill_capability
@@ -412,8 +413,9 @@ def verify_candidate_access(
     else:
         application = _ensure_application_for_project(
             project_id, actor_ref=actor_ref, webspace_id=webspace_id)
-    distribution = _distribution_service()
-    release = distribution.candidate_release_projection(
+    applications = _application_service()
+    release = read_candidate_release_projection(
+        applications,
         application.application_id,
         candidate_id,
         publisher_ref=application.publisher_ref,
@@ -428,7 +430,7 @@ def verify_candidate_access(
             "release_digest": release.release_digest,
         }
     payload = dict(evidence) if isinstance(evidence, Mapping) else {}
-    management = ApplicationAccessManagementService(distribution.applications)
+    management = ApplicationAccessManagementService(applications)
     release_scope = str(payload.get("release_scope") or "trial").strip().lower()
     if release_scope == "publication":
         # Publication must promote the Final Verification that admitted the

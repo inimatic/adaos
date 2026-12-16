@@ -70,6 +70,43 @@ def _missing(exc: Exception) -> bool:
     )
 
 
+def read_candidate_release_projection(
+    applications: ApplicationService,
+    application_id: str,
+    candidate_id: str,
+    *,
+    publisher_ref: str,
+    candidates: CandidateStore | None = None,
+    releases: ReleaseRepository | None = None,
+) -> ApplicationRelease:
+    """Read the exact local Candidate for access verification."""
+    application = applications.store.get_application(application_id)
+    if application.publisher_ref != publisher_ref:
+        raise ApplicationDistributionError("only the Application publisher may verify a candidate")
+    state = applications.store.state_dir / "artifact_pipeline"
+    if candidates is None:
+        candidates = CandidateStore(state / "candidates")
+    if releases is None:
+        releases = ReleaseRepository(state / "release-cache")
+    candidate = candidates.load(candidate_id)
+    if candidate.project_id != application.legacy_project_id:
+        raise ApplicationDistributionError("candidate belongs to another Application")
+    plan = releases.get_release(candidate.project_id, candidate.release_digest)
+    if candidate.release_digest != str(plan.release.release_digest):
+        raise ApplicationDistributionError("candidate and immutable ProjectRelease digests differ")
+    if not candidate.validation_evidence:
+        raise ApplicationDistributionError("candidate has no deterministic validation evidence")
+    return ApplicationRelease(
+        application_id=application_id,
+        publisher_ref=publisher_ref,
+        project_release=plan.release,
+        accepted_candidate_id=candidate.candidate_id,
+        acceptance_evidence=candidate.validation_evidence,
+        provenance_refs=(candidate.digest, candidate.release_digest),
+        lifecycle="candidate",
+    )
+
+
 @dataclass(slots=True)
 class ApplicationDistributionService:
     applications: ApplicationService
@@ -353,33 +390,9 @@ class ApplicationDistributionService:
     ) -> ApplicationRelease:
         """Return a non-installable release view for pre-publication verification."""
 
-        application = self.applications.store.get_application(application_id)
-        if application.publisher_ref != publisher_ref:
-            raise ApplicationDistributionError(
-                "only the Application publisher may verify a candidate"
-            )
-        candidate = self.candidates.load(candidate_id)
-        if candidate.project_id != application.legacy_project_id:
-            raise ApplicationDistributionError(
-                "candidate belongs to another Application"
-            )
-        plan = self.releases.get_release(candidate.project_id, candidate.release_digest)
-        if candidate.release_digest != str(plan.release.release_digest):
-            raise ApplicationDistributionError(
-                "candidate and immutable ProjectRelease digests differ"
-            )
-        if not candidate.validation_evidence:
-            raise ApplicationDistributionError(
-                "candidate has no deterministic validation evidence"
-            )
-        return ApplicationRelease(
-            application_id=application_id,
-            publisher_ref=publisher_ref,
-            project_release=plan.release,
-            accepted_candidate_id=candidate.candidate_id,
-            acceptance_evidence=candidate.validation_evidence,
-            provenance_refs=(candidate.digest, candidate.release_digest),
-            lifecycle="candidate",
+        return read_candidate_release_projection(
+            self.applications, application_id, candidate_id, publisher_ref=publisher_ref,
+            candidates=self.candidates, releases=self.releases,
         )
 
     def _validate_addressed_reports(

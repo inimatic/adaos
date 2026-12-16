@@ -14,6 +14,7 @@ from adaos.services.applications import (
     ApplicationStore,
     DistributionOutcomeUnknown,
 )
+from adaos.services.applications.distribution import read_candidate_release_projection
 from adaos.services.artifact_pipeline.attestation_sets import (
     ArtifactAttestationRef,
     ReleaseAttestationSet,
@@ -302,6 +303,28 @@ def _service(tmp_path: Path):
         prepare_prerelease_catalog=_sealed_catalog,
     )
     return distribution, candidates, releases, packages, remote, admission
+
+
+def test_local_release_projection_uses_the_retained_candidate_and_publisher(tmp_path):
+    distribution, _, _, packages, _, admission = _service(tmp_path)
+    applications = distribution.applications
+    state = applications.store.state_dir / "artifact_pipeline"
+    candidates = CandidateStore(state / "candidates")
+    releases = ReleaseRepository(state / "release-cache")
+    candidate, plan = _accepted_candidate(tmp_path, version="1.0.0", base=None,
+        candidates=candidates, releases=releases, packages=packages, admission=admission)
+
+    projected = read_candidate_release_projection(
+        applications, "app_recipes", candidate.candidate_id, publisher_ref="subnet:publisher",
+    )
+    assert projected.project_release == plan.release
+    assert projected.accepted_candidate_id == candidate.candidate_id
+    assert projected.acceptance_evidence == candidate.validation_evidence
+    assert projected.lifecycle == "candidate"
+    with pytest.raises(ApplicationDistributionError, match="only the Application publisher"):
+        read_candidate_release_projection(
+            applications, "app_recipes", candidate.candidate_id, publisher_ref="subnet:other",
+        )
 
 
 @pytest.mark.parametrize('fault', ['missing_verifier', 'test_failure', 'different_candidate', 'tampered_receipt'])

@@ -822,10 +822,7 @@ def test_verify_candidate_access_reuses_exact_stored_trial_report(
             composition_lock=SimpleNamespace(permission_profile=profile)
         ),
     )
-    distribution = SimpleNamespace(
-        applications=object(),
-        candidate_release_projection=lambda *_args, **_kwargs: release,
-    )
+    local_applications = object()
     application = SimpleNamespace(
         application_id="media_center", publisher_ref="subnet:home"
     )
@@ -871,7 +868,9 @@ def test_verify_candidate_access_reuses_exact_stored_trial_report(
     monkeypatch.setattr(
         applications, "_ensure_application_for_project", lambda *_args, **_kwargs: application
     )
-    monkeypatch.setattr(applications, "_distribution_service", lambda: distribution)
+    monkeypatch.setattr(applications, "_distribution_service", lambda: pytest.fail("verification opened remote distribution"))
+    monkeypatch.setattr(applications, "_application_service", lambda: local_applications)
+    monkeypatch.setattr(applications, "read_candidate_release_projection", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(applications, "ApplicationAccessManagementService", _Management)
 
     result = applications.verify_candidate_access(
@@ -884,6 +883,7 @@ def test_verify_candidate_access_reuses_exact_stored_trial_report(
     assert result["status"] == "passed"
     assert result["reused"] is True
     assert result["verification"]["report"] == report
+    assert calls[0] == ("init", local_applications)
     assert result["permission_profile"]["verification_report_digest"] == report_digest
     admit = next(value for name, value in calls if name == "admit")
     assert admit[1]["release_digest"] == release_digest
@@ -915,14 +915,8 @@ def test_verify_candidate_access_without_exact_stored_report_still_fails(
             application_id="media_center", publisher_ref="subnet:home"
         ),
     )
-    monkeypatch.setattr(
-        applications,
-        "_distribution_service",
-        lambda: SimpleNamespace(
-            applications=object(),
-            candidate_release_projection=lambda *_args, **_kwargs: release,
-        ),
-    )
+    monkeypatch.setattr(applications, "_application_service", object)
+    monkeypatch.setattr(applications, "read_candidate_release_projection", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(applications, "ApplicationAccessManagementService", _Management)
 
     with pytest.raises(
@@ -976,14 +970,8 @@ def test_verify_candidate_access_promotes_exact_trial_for_publication(
     monkeypatch.setattr(
         applications, "_ensure_application_for_project", lambda *_args, **_kwargs: application
     )
-    monkeypatch.setattr(
-        applications,
-        "_distribution_service",
-        lambda: SimpleNamespace(
-            applications=object(),
-            candidate_release_projection=lambda *_args, **_kwargs: release,
-        ),
-    )
+    monkeypatch.setattr(applications, "_application_service", object)
+    monkeypatch.setattr(applications, "read_candidate_release_projection", lambda *_args, **_kwargs: release)
     monkeypatch.setattr(
         applications, "ApplicationAccessManagementService", lambda _store: management
     )
