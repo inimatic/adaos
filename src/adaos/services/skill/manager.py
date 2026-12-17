@@ -64,6 +64,7 @@ from adaos.services.mutation_lock import mutation_lock
 from adaos.services.root.client import RootHttpClient, RootHttpError
 from adaos.skills.runtime_runner import execute_tool, isolated_skill_import_state
 from adaos.services.execution.python_runtime import bind_python_runtime
+from adaos.services.scenario.projection_registry import bind_skill_projection_manifest
 from adaos.services.skill.validation import SkillValidationService, ValidationReport
 from adaos.services.crypto.secrets_service import SecretsService
 from adaos.services.skill.secrets_backend import SkillSecretsBackend
@@ -3933,7 +3934,6 @@ class SkillManager:
                         self, envelope.binding, resource_binding_sink=resource_binding_sink,
                     )
                     execution_grant = verify_current_invocation_access(ctx, envelope)
-                    self._load_runtime_data_projections(data, skill_name=name)
                     check_read_execution_deadline()
                     durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
@@ -3950,8 +3950,9 @@ class SkillManager:
                         resource_declaration_binding=resource_binding_sink[0],
                     )
                 step_started = time.perf_counter()
-                with bind_python_runtime(
-                    skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision,
+                with (
+                    bind_skill_projection_manifest(name, data),
+                    bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),
                 ):
                     result = execute_tool(
                         skill_dir,
@@ -4143,7 +4144,6 @@ class SkillManager:
             raise RuntimeError(f"skill '{name}' is deactivated: {reason}")
 
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self._load_runtime_data_projections(data, skill_name=name)
         tools = data.get("tools") or {}
         target_tool = _resolve_runtime_tool_name(tool, data.get("default_tool"), tools, snapshot_alias=False)
         if not target_tool:
@@ -4219,8 +4219,9 @@ class SkillManager:
 
         def _call_tool() -> Any:
             with use_ctx(ctx):
-                with bind_python_runtime(
-                    skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision,
+                with (
+                    bind_skill_projection_manifest(name, data),
+                    bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),
                 ):
                     result = execute_tool(
                         skill_dir,
@@ -4344,12 +4345,18 @@ class SkillManager:
         *,
         artifact_root: Path,
         verified_package: VerifiedArtifactPackage | None = None,
+        dev: bool = False,
     ) -> dict[str, Any]:
-        projection_total = self._load_runtime_data_projections(manifest, skill_name=name)
+        if dev:
+            replace_manifest = getattr(getattr(self.ctx, "projections", None), "replace_skill_manifest", None)
+            projection_total = replace_manifest(name, dict(manifest), source_path=artifact_root) if callable(replace_manifest) else 0
+        else:
+            projection_total = self._load_runtime_data_projections(manifest, skill_name=name)
         loaded = load_runtime_skill_declarations(
             name,
             manifest,
             artifact_root=artifact_root,
+            source_scoped=dev,
         )
         from adaos.services.resources.local import LocalCrudResourceService
 
@@ -6811,13 +6818,14 @@ class SkillManager:
         )
         slot_source_root = slot_paths.src_dir / "skills" / name
         resolved_manifest = self._read_json_dict(resolved_path)
-        mounted = runtime_skill_declarations_snapshot(name)
+        mounted = runtime_skill_declarations_snapshot(name, artifact_root=slot_source_root)
         if Path(str(mounted.get("artifact_root") or ".")).resolve() == slot_source_root.resolve():
             return active_slot
         self._load_runtime_declarations(
             name,
             resolved_manifest,
             artifact_root=slot_source_root,
+            dev=True,
         )
         return active_slot
 
@@ -6893,6 +6901,7 @@ class SkillManager:
             name,
             target_manifest,
             artifact_root=slot_source_root,
+            dev=True,
         )
         previous_active_version = env.resolve_active_version()
         previous_active_slot = env.read_active_slot(previous_active_version) if previous_active_version else None

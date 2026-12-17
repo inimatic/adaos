@@ -192,6 +192,7 @@ class _CtxHolder:
         execution_provider = LocalProcessExecutor(
             state_root=paths.state_dir(),
             allowed_roots=(paths.base_dir(), paths.skills_dir(), paths.state_dir(), paths.models_dir()),
+            bind_skill_data=True,
         )
         ctx = AgentContext(
             settings=settings,

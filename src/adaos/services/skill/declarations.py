@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 _LOCK = threading.Lock()
 _RUNTIME_DECLARATIONS: dict[tuple[str, str], dict[str, Any]] = {}
+_SOURCE_DECLARATIONS: dict[tuple[str, str, Path], dict[str, Any]] = {}
 
 
 def _runtime_scope() -> str:
@@ -94,6 +95,7 @@ def load_runtime_skill_declarations(
     manifest: Mapping[str, Any],
     *,
     artifact_root: Path,
+    source_scoped: bool = False,
 ) -> dict[str, Any]:
     """Cache the active artifact's routing metadata before skill code runs."""
 
@@ -125,7 +127,11 @@ def load_runtime_skill_declarations(
         "loaded_at": time.time(),
     }
     with _LOCK:
-        _RUNTIME_DECLARATIONS[(_runtime_scope(), name)] = record
+        scope = _runtime_scope()
+        if source_scoped:
+            _SOURCE_DECLARATIONS[scope, name, root] = record
+        else:
+            _RUNTIME_DECLARATIONS[scope, name] = record
     return dict(record)
 
 
@@ -140,13 +146,17 @@ def runtime_stream_receiver_patterns(skill_name: str) -> tuple[str, ...] | None:
         return tuple(record.get("receiver_patterns") or ())
 
 
-def runtime_skill_declarations_snapshot(skill_name: str | None = None) -> dict[str, Any]:
+def runtime_skill_declarations_snapshot(
+    skill_name: str | None = None, *, artifact_root: Path | None = None,
+) -> dict[str, Any]:
     token = str(skill_name or "").strip()
+    scope = _runtime_scope()
+    root = artifact_root.resolve() if artifact_root is not None else None
     with _LOCK:
         if token:
-            record = _RUNTIME_DECLARATIONS.get((_runtime_scope(), token))
+            record = (_SOURCE_DECLARATIONS.get((scope, token, root)) if root is not None
+                      else _RUNTIME_DECLARATIONS.get((scope, token)))
             return dict(record) if record is not None else {}
-        scope = _runtime_scope()
         return {name: dict(record) for (root, name), record in _RUNTIME_DECLARATIONS.items() if root == scope}
 
 
@@ -173,11 +183,14 @@ def runtime_service_activation_summary() -> dict[str, Any]:
 
 def clear_runtime_skill_declarations(skill_name: str | None = None) -> None:
     token = str(skill_name or "").strip()
+    scope = _runtime_scope()
     with _LOCK:
+        for key in list(_SOURCE_DECLARATIONS):
+            if key[0] == scope and (not token or key[1] == token):
+                _SOURCE_DECLARATIONS.pop(key)
         if token:
-            _RUNTIME_DECLARATIONS.pop((_runtime_scope(), token), None)
+            _RUNTIME_DECLARATIONS.pop((scope, token), None)
         else:
-            scope = _runtime_scope()
             for key in list(_RUNTIME_DECLARATIONS):
                 if key[0] == scope:
                     _RUNTIME_DECLARATIONS.pop(key)

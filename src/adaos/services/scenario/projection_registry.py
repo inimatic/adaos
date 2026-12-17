@@ -1,8 +1,11 @@
 # \src\adaos\services\scenario\projection_registry.py
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Mapping, Optional
 from adaos.services.scenarios.loader import read_manifest
 
 
@@ -37,6 +40,32 @@ class ProjectionRule:
     guard_visibility: Any = None
 
 
+_SkillRules = tuple[str, dict[tuple[str, str], ProjectionRule]]
+_ACTIVE_SKILL_RULES: ContextVar[_SkillRules | None] = ContextVar("adaos_projection_skill_rules", default=None)
+
+
+@contextmanager
+def bind_skill_projection_rules(rules: _SkillRules | None):
+    token = _ACTIVE_SKILL_RULES.set(rules)
+    try:
+        yield
+    finally:
+        _ACTIVE_SKILL_RULES.reset(token)
+
+
+def current_skill_projection_rules() -> _SkillRules | None:
+    return _ACTIVE_SKILL_RULES.get()
+
+
+@contextmanager
+def bind_skill_projection_manifest(name: str, manifest: Mapping[str, Any]):
+    rules = ProjectionRegistry._build_rules(
+        manifest.get("data_projections") or [], route_index=ProjectionRegistry._route_index(dict(manifest)),
+    )
+    with bind_skill_projection_rules((name, rules)):
+        yield
+
+
 class ProjectionRegistry:
     """
     Registry that maps (scope, slot) pairs used by ctx.*.set/get to
@@ -50,6 +79,7 @@ class ProjectionRegistry:
     def __init__(self) -> None:
         self._rules: Dict[tuple[str, str], ProjectionRule] = {}
         self._skill_rules: Dict[str, Dict[tuple[str, str], ProjectionRule]] = {}
+        self._source_skill_rules: dict[tuple[str, Path], dict[tuple[str, str], ProjectionRule]] = {}
         self._skill_rule_order: list[str] = []
         self._scenario_rules: Dict[tuple[str, str], ProjectionRule] = {}
         self._active_scenario_id: Optional[str] = None
@@ -151,7 +181,9 @@ class ProjectionRegistry:
                 )
         return rules
 
-    def replace_skill_manifest(self, skill_name: str, manifest: dict[str, Any]) -> int:
+    def replace_skill_manifest(
+        self, skill_name: str, manifest: dict[str, Any], *, source_path: Path | None = None,
+    ) -> int:
         """Replace one skill's complete default-rule layer atomically."""
 
         owner = str(skill_name or "").strip()
@@ -160,6 +192,9 @@ class ProjectionRegistry:
         payload = manifest if isinstance(manifest, dict) else {}
         entries = payload.get("data_projections") or []
         rules = self._build_rules(entries, route_index=self._route_index(payload))
+        if source_path is not None:
+            self._source_skill_rules[owner, source_path.resolve()] = rules
+            return len(rules)
         self._skill_rules[owner] = rules
         if owner not in self._skill_rule_order:
             self._skill_rule_order.append(owner)
@@ -260,10 +295,27 @@ class ProjectionRegistry:
 
     def resolve_rule(self, scope: str, slot: str) -> ProjectionRule | None:
         key = (str(scope).strip(), str(slot).strip())
+        bound = current_skill_projection_rules()
+        if bound is None and self._source_skill_rules:
+            from adaos.services.agent_context import get_ctx
+
+            try:
+                skill_ctx = getattr(get_ctx(), "skill_ctx", None)
+            except RuntimeError:
+                skill_ctx = None
+            current = skill_ctx.get() if skill_ctx is not None else None
+            if current is not None:
+                rules = self._source_skill_rules.get((current.name, current.path))
+                if rules is not None:
+                    bound = current.name, rules
+        if bound is not None and key in bound[1]:
+            return bound[1][key]
         scenario_rule = self._scenario_rules.get(key)
         if scenario_rule is not None:
             return scenario_rule
         for owner in reversed(self._skill_rule_order):
+            if bound is not None and owner == bound[0]:
+                continue
             rule = self._skill_rules.get(owner, {}).get(key)
             if rule is not None:
                 return rule

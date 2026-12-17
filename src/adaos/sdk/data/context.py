@@ -7,6 +7,11 @@ from pathlib import Path
 from typing import Optional, ParamSpec, TypeVar
 
 from adaos.services.agent_context import AgentContext, use_ctx
+from adaos.services.scenario.projection_registry import (
+    _SkillRules,
+    bind_skill_projection_rules,
+    current_skill_projection_rules,
+)
 from adaos.services.skill.context import SkillContextService
 from adaos.ports.skill_context import CurrentSkill
 
@@ -37,6 +42,7 @@ class SkillRuntimeBinding:
     _skill: CurrentSkill = field(repr=False)
     _revision: str = field(repr=False)
     _preview: dict | None = field(repr=False)
+    _projections: _SkillRules | None = field(repr=False)
 
     def run(self, callback: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
         """Run a synchronous callback in a fresh context with the captured runtime.
@@ -47,7 +53,11 @@ class SkillRuntimeBinding:
         """
 
         def invoke() -> _T:
-            with use_ctx(self._ctx), _bind_preview_data_binding(self._preview):
+            with (
+                use_ctx(self._ctx),
+                _bind_preview_data_binding(self._preview),
+                bind_skill_projection_rules(self._projections),
+            ):
                 if not SkillContextService(self._ctx).restore_current_skill(self._skill):
                     raise RuntimeError("could not restore the captured skill runtime")
                 _BACKGROUND_SOURCE.set((self._skill.path, self._revision))
@@ -64,7 +74,10 @@ def capture_runtime_binding() -> SkillRuntimeBinding:
         raise RuntimeError("capture_runtime_binding requires a loaded skill")
     path = Path(current.path).resolve()
     preview = _PREVIEW_DATA_BINDING.get()
-    return SkillRuntimeBinding(ctx, replace(current, path=path), _source_revision(path), dict(preview) if preview else None)
+    return SkillRuntimeBinding(
+        ctx, replace(current, path=path), _source_revision(path), dict(preview) if preview else None,
+        current_skill_projection_rules(),
+    )
 
 
 def _projection_runtime_scope(skill_id: str) -> tuple[str, str, str, str]:

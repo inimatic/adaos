@@ -100,6 +100,31 @@ def test_execution_observations_distinguish_node_gpu_from_cpu_attempt(tmp_path, 
         ExecutionService(ctx).observations((final.attempt_id,))
 
 
+def test_local_attempts_isolate_same_skill_and_reconcile_legacy_receipts(tmp_path):
+    work = tmp_path / "work"
+    dev = tmp_path / "dev"
+    work.mkdir()
+    dev.mkdir()
+    provider = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = _spec(tmp_path, sys.executable, "-c", "pass")
+    legacy = provider.submit(spec, idempotency_key="same-key", runtime_environment={
+        "ADAOS_SKILL_INTERNAL_DATA_ROOT": str(work),
+    })
+    work_provider = provider.for_owner_data(work, allowed_roots=(tmp_path,))
+    dev_provider = provider.for_owner_data(dev, allowed_roots=(tmp_path,))
+
+    assert work_provider.submit(spec, idempotency_key="same-key").attempt_id == legacy.attempt_id
+    with pytest.raises(OwnershipIsolationError):
+        dev_provider.reconcile(legacy.attempt_id, owner_ref=spec.owner_ref)
+    attempt = dev_provider.submit(spec, idempotency_key="same-key")
+    assert attempt.attempt_id != legacy.attempt_id
+    assert attempt.attempt_number == 1
+    with pytest.raises(OwnershipIsolationError):
+        work_provider.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref)
+    assert _wait_terminal(work_provider, legacy.attempt_id, owner_ref=spec.owner_ref, timeout_s=30).terminal
+    assert _wait_terminal(dev_provider, attempt.attempt_id, owner_ref=spec.owner_ref, timeout_s=30).terminal
+
+
 def test_python_worker_loads_runtime_dependencies_and_uses_its_owner_data(tmp_path, monkeypatch):
     from adaos.sdk import execution
     from adaos.services.execution.python_runtime import bind_python_runtime
@@ -503,10 +528,14 @@ def test_lost_heartbeat_enters_unknown_until_provider_recovers(tmp_path, monkeyp
     heartbeat = (
         tmp_path / "state" / "executions" / "local" / attempt.attempt_id / "heartbeat.json"
     )
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 10
     while not heartbeat.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
-    worker = __import__("psutil").Process(attempt.pid)
+    assert heartbeat.is_file()
+    # A Windows venv launcher may own the attempt PID while the Python
+    # child writes heartbeats. Suspend the process that owns the heartbeat.
+    identity = json.loads(heartbeat.with_name("executor-process.json").read_text(encoding="utf-8"))
+    worker = __import__("psutil").Process(identity["pid"])
     worker.suspend()
     try:
         heartbeat.write_text(

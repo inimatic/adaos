@@ -47,8 +47,12 @@ class ExecutionService:
     def _data_root(self, current: Any) -> Path:
         return _preview_data_root_path() or resolve_skill_data_root(self._ctx, current)
 
-    def _provider(self) -> Any:
+    def _provider(self, *, delegated_roots: tuple[Path, ...] = ()) -> Any:
         provider = getattr(self._ctx, "execution_provider", None)
+        if isinstance(provider, LocalProcessExecutor) and provider.bind_skill_data:
+            _, current = self._current()
+            data_root = self._data_root(current)
+            return provider.for_owner_data(data_root, allowed_roots=(Path(current.path), data_root, *delegated_roots))
         if provider is not None:
             return provider
         _, current = self._current()
@@ -100,7 +104,8 @@ class ExecutionService:
             "ADAOS_SKILL_ROOT": str(skill_root),
             "ADAOS_SKILL_MODE": "runtime",
         }
-        attempt = self._provider().submit(
+        delegated_roots = (skill_root, data_root) if data_owner_ref != owner_ref else ()
+        attempt = self._provider(delegated_roots=delegated_roots).submit(
             spec,
             idempotency_key=idempotency_key,
             runtime_environment=runtime_environment,

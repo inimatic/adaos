@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -56,8 +57,9 @@ def _heartbeat_stale(value: str) -> bool:
     return datetime.now(timezone.utc) - observed > timedelta(seconds=_heartbeat_timeout_s())
 
 
-def _attempt_id(owner_ref: str, idempotency_key: str) -> str:
-    digest = hashlib.sha256(f"{owner_ref}\0{idempotency_key}".encode("utf-8")).hexdigest()
+def _attempt_id(owner_ref: str, idempotency_key: str, owner_data_root: Path | None = None) -> str:
+    scope = f"{os.path.normcase(str(owner_data_root))}\0" if owner_data_root is not None else ""
+    digest = hashlib.sha256(f"{owner_ref}\0{scope}{idempotency_key}".encode("utf-8")).hexdigest()
     return f"attempt.{digest}"
 
 
@@ -164,7 +166,7 @@ class LocalProcessExecutor:
             hostile_isolation=False,
         )
 
-    def __init__(self, *, state_root: Path, allowed_roots: tuple[Path, ...]) -> None:
+    def __init__(self, *, state_root: Path, allowed_roots: tuple[Path, ...], bind_skill_data: bool = False) -> None:
         self._root = (Path(state_root).expanduser().resolve() / "executions" / "local").resolve()
         self._root.mkdir(parents=True, exist_ok=True)
         roots = tuple(Path(item).expanduser().resolve() for item in allowed_roots)
@@ -172,6 +174,24 @@ class LocalProcessExecutor:
             raise ValueError("at least one allowed working-directory root is required")
         self._allowed_roots = roots
         self._lock = FileLock(self._root / ".attempts.lock")
+        self.bind_skill_data = bind_skill_data
+        self._owner_data_root: Path | None = None
+
+    def for_owner_data(self, data_root: Path, *, allowed_roots: tuple[Path, ...]) -> "LocalProcessExecutor":
+        bound = copy.copy(self)
+        bound._owner_data_root = data_root.resolve()
+        bound._allowed_roots = tuple(root.resolve() for root in allowed_roots)
+        return bound
+
+    def _owns_attempt_data(self, attempt_dir: Path) -> bool:
+        if self._owner_data_root is None:
+            return True
+        try:
+            runtime = _load_json(attempt_dir / "spec.json")["runtime"]
+            root = runtime.get("owner_data_root") or runtime.get("environment", {}).get("ADAOS_SKILL_INTERNAL_DATA_ROOT")
+            return bool(root and Path(root).resolve() == self._owner_data_root)
+        except (OSError, KeyError, TypeError, ValueError):
+            return False
 
     def _attempt_dir(self, attempt_id: str) -> Path:
         token = str(attempt_id or "").strip()
@@ -197,6 +217,7 @@ class LocalProcessExecutor:
                 candidate.owner_ref == spec.owner_ref
                 and candidate.run_id == spec.run_id
                 and candidate.sample_generation == spec.sample_generation
+                and self._owns_attempt_data(path.parent)
             ):
                 matches.append(candidate)
         return matches
@@ -237,16 +258,18 @@ class LocalProcessExecutor:
             raise ExecutionContractError("idempotency_key must be non-empty")
         cwd = self._validate_spec(spec)
         owner_ref = validate_owner_ref(spec.owner_ref)
-        attempt_id = _attempt_id(owner_ref, key)
-        attempt_dir = self._attempt_dir(attempt_id)
-        attempt_path = attempt_dir / "attempt.json"
-        spec_path = attempt_dir / "spec.json"
-
         with self._lock:
+            attempt_id = _attempt_id(owner_ref, key, self._owner_data_root)
+            if self._owner_data_root is not None:
+                legacy_id = _attempt_id(owner_ref, key)
+                legacy_dir = self._attempt_dir(legacy_id)
+                if (legacy_dir / "attempt.json").is_file() and self._owns_attempt_data(legacy_dir):
+                    attempt_id = legacy_id
+            attempt_dir = self._attempt_dir(attempt_id)
+            attempt_path = attempt_dir / "attempt.json"
+            spec_path = attempt_dir / "spec.json"
             if attempt_path.exists():
-                existing = ExecutionAttempt.from_dict(_load_json(attempt_path))
-                if existing.owner_ref != owner_ref:
-                    self._raise_owner(existing, owner_ref)
+                self._load_attempt(attempt_id, owner_ref)
                 persisted_spec = _load_json(spec_path)
                 if str(persisted_spec.get("digest") or "") != spec.digest:
                     raise ExecutionContractError(
@@ -290,6 +313,7 @@ class LocalProcessExecutor:
                     "spec": spec.to_dict(),
                     "runtime": {
                         "data_owner_ref": spec.data_owner_ref,
+                        "owner_data_root": str(self._owner_data_root) if self._owner_data_root is not None else None,
                         "environment": trusted_environment,
                         "launch_deadline": time.time() + 30,
                     },
@@ -374,6 +398,8 @@ class LocalProcessExecutor:
         attempt = ExecutionAttempt.from_dict(_load_json(path))
         if attempt.owner_ref != owner:
             self._raise_owner(attempt, owner)
+        if not self._owns_attempt_data(path.parent):
+            raise OwnershipIsolationError("execution attempt belongs to a different skill data scope")
         return attempt
 
     @staticmethod
