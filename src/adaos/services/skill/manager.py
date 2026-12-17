@@ -3950,7 +3950,9 @@ class SkillManager:
                         resource_declaration_binding=resource_binding_sink[0],
                     )
                 step_started = time.perf_counter()
-                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                with bind_python_runtime(
+                    skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision,
+                ):
                     result = execute_tool(
                         skill_dir,
                         module=module,
@@ -4217,7 +4219,9 @@ class SkillManager:
 
         def _call_tool() -> Any:
             with use_ctx(ctx):
-                with bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths):
+                with bind_python_runtime(
+                    skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision,
+                ):
                     result = execute_tool(
                         skill_dir,
                         module=module,

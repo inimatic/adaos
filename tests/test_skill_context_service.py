@@ -1,12 +1,47 @@
 from __future__ import annotations
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from adaos.ports.skill_context import CurrentSkill
 from adaos.sdk.data import context as sdk_context
 from adaos.services.skill.context import SkillContextService
 from adaos.services.workspace_registry import write_workspace_registry
+
+
+def test_background_callback_uses_captured_skill_revision_and_preview_data(tmp_path):
+    from adaos.adapters.sdk.inproc_skill_context import InprocSkillContext
+    from adaos.sdk.data.preview_binding import _bind_preview_data_binding, _preview_data_root_path
+    from adaos.sdk.data.projections import get_projection_runtime
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.execution.python_runtime import bind_python_runtime
+
+    owner = SimpleNamespace(
+        paths=SimpleNamespace(state_dir=lambda: tmp_path / "state"), skill_ctx=InprocSkillContext(),
+    )
+    skill_dir = tmp_path / "dev" / "skills" / "weather_skill"
+    preview_root = tmp_path / "test-data"
+    with use_ctx(owner):
+        owner.skill_ctx.set_loaded("weather_skill", skill_dir)
+        default = get_projection_runtime("weather_skill")
+        with _bind_preview_data_binding({"_data_root": str(preview_root)}):
+            with bind_python_runtime(skill_dir, None, (), source_revision="first"):
+                binding = sdk_context.capture_runtime_binding()
+                loaded = get_projection_runtime("weather_skill")
+            with bind_python_runtime(skill_dir, None, (), source_revision="second"):
+                assert get_projection_runtime("weather_skill") is not loaded
+        assert get_projection_runtime("weather_skill") is default
+        owner.skill_ctx.set_loaded("weather_skill", tmp_path / "installed" / "skills" / "weather_skill")
+        assert get_projection_runtime("weather_skill") is not default
+        owner.skill_ctx.clear()
+
+    def observe():
+        return get_ctx(), sdk_context.get_current_skill().path, _preview_data_root_path(), get_projection_runtime("weather_skill")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(binding.run, observe).result() == (owner, skill_dir.resolve(), preview_root.resolve(), loaded)
+        assert pool.submit(owner.skill_ctx.get).result() is None
 
 
 class _SkillCtx:

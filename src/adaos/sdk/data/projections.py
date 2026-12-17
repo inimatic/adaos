@@ -1718,19 +1718,23 @@ def _default_stream_publish() -> Callable[..., Mapping[str, Any]]:
     return stream_publish
 
 
-_RUNTIMES: dict[str, ProjectionRuntime] = {}
+_RUNTIMES: dict[tuple[str, tuple[str, str, str, str]], ProjectionRuntime] = {}
 _RUNTIMES_LOCK = threading.RLock()
 
 
 def get_projection_runtime(skill_id: str, *, ctx_subnet: Any | None = None) -> ProjectionRuntime:
+    """Reuse projection state only within the active skill source and data realm."""
+    from adaos.sdk.data.context import _projection_runtime_scope
+
     token = str(skill_id or "unknown_skill").strip() or "unknown_skill"
     if ctx_subnet is not None:
         return ProjectionRuntime(token, ctx_subnet=ctx_subnet)
+    key = token, _projection_runtime_scope(token)
     with _RUNTIMES_LOCK:
-        runtime = _RUNTIMES.get(token)
+        runtime = _RUNTIMES.get(key)
         if runtime is None:
             runtime = ProjectionRuntime(token)
-            _RUNTIMES[token] = runtime
+            _RUNTIMES[key] = runtime
         return runtime
 
 
@@ -1788,11 +1792,14 @@ def restore_active_projection_demand(
 
 
 def clear_projection_runtime_state(skill_id: str | None = None) -> None:
+    from adaos.sdk.data.context import _projection_runtime_scope
+
     with _RUNTIMES_LOCK:
         if skill_id is None:
             _RUNTIMES.clear()
             return
-        _RUNTIMES.pop(str(skill_id or "").strip(), None)
+        token = str(skill_id or "").strip()
+        _RUNTIMES.pop((token, _projection_runtime_scope(token)), None)
 
 
 __all__ = [

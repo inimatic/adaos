@@ -72,6 +72,34 @@ def test_execution_service_exposes_owner_scoped_provider_capabilities(tmp_path) 
     assert "network_offline" not in snapshot["features"]
 
 
+def test_execution_observations_distinguish_node_gpu_from_cpu_attempt(tmp_path, monkeypatch):
+    from adaos.services.execution import node_resources
+
+    provider = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = _spec(tmp_path, sys.executable, "-c", "pass")
+    receipt = provider.submit(spec, idempotency_key="observe")
+    final = _wait_terminal(provider, receipt.attempt_id, owner_ref=spec.owner_ref)
+    monkeypatch.setattr(node_resources.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setattr(node_resources.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        stdout="0, Quadro K600, 1024, 176, [N/A]\n",
+    ))
+    monkeypatch.setattr(node_resources, "_gpu_snapshot", (0, None))
+    owner = SimpleNamespace(name="research_manager", path=tmp_path)
+    ctx = SimpleNamespace(
+        config=SimpleNamespace(node_id="local-test"), skill_ctx=SimpleNamespace(get=lambda: owner),
+        execution_provider=provider,
+    )
+    node, = ExecutionService(ctx).observations((final.attempt_id,))["nodes"]
+    assert node["node_id"] == "local-test"
+    assert node["accelerators"][0]["memory_total_mib"] == 1024
+    assert node["accelerators"][0]["usage_percent"] is None
+    assert node["attempts"][0]["accelerator_ids"] == []
+    assert node["attempts"][0]["status"] == "succeeded"
+    owner.name = "different_owner"
+    with pytest.raises(OwnershipIsolationError):
+        ExecutionService(ctx).observations((final.attempt_id,))
+
+
 def test_python_worker_loads_runtime_dependencies_and_uses_its_owner_data(tmp_path, monkeypatch):
     from adaos.sdk import execution
     from adaos.services.execution.python_runtime import bind_python_runtime
