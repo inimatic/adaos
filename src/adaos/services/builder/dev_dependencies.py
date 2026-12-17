@@ -563,7 +563,7 @@ def observe_dev_prototype_dependencies(scenario_id: str, *, webspace_id: str) ->
                 runtime = manifest.get("runtime") or {}
                 if runtime.get("kind") == "service" and runtime.get("in_process_events") is not True:
                     return {"ok": False, "reason": "dependency_service_needs_preflight"}
-                mounted = runtime_skill_declarations_snapshot(name)
+                mounted = runtime_skill_declarations_snapshot(name, source_scoped=True)
                 root = str(mounted.get("artifact_root") or "").strip()
                 expected = Path(str(status.get("resolved_manifest") or "")).parent / "src" / "skills" / name
                 if not root or Path(root).resolve() != expected.resolve() or str(manifest.get("version") or "") != str(version):
@@ -620,9 +620,9 @@ def prepare_dev_prototype_dependencies(
                 ) or {}
                 if manager is None:
                     manager = _skill_manager()
-                declaration_before = runtime_skill_declarations_snapshot(name)
+                declaration_before = runtime_skill_declarations_snapshot(name, source_scoped=True)
                 slot = manager.mount_dev_runtime(name)
-                declaration_after = runtime_skill_declarations_snapshot(name)
+                declaration_after = runtime_skill_declarations_snapshot(name, source_scoped=True)
                 mounted_root = str(declaration_after.get("artifact_root") or "").strip()
                 previous_root = str(declaration_before.get("artifact_root") or "").strip()
                 reactivation: dict[str, Any] | None = None

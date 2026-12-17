@@ -6818,7 +6818,7 @@ class SkillManager:
         )
         slot_source_root = slot_paths.src_dir / "skills" / name
         resolved_manifest = self._read_json_dict(resolved_path)
-        mounted = runtime_skill_declarations_snapshot(name, artifact_root=slot_source_root)
+        mounted = runtime_skill_declarations_snapshot(name, source_scoped=True)
         if Path(str(mounted.get("artifact_root") or ".")).resolve() == slot_source_root.resolve():
             return active_slot
         self._load_runtime_declarations(

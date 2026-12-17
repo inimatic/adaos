@@ -10,6 +10,7 @@ from typing import Any, Mapping
 _LOCK = threading.Lock()
 _RUNTIME_DECLARATIONS: dict[tuple[str, str], dict[str, Any]] = {}
 _SOURCE_DECLARATIONS: dict[tuple[str, str, Path], dict[str, Any]] = {}
+_SOURCE_SELECTIONS: dict[tuple[str, str], Path] = {}
 
 
 def _runtime_scope() -> str:
@@ -130,6 +131,7 @@ def load_runtime_skill_declarations(
         scope = _runtime_scope()
         if source_scoped:
             _SOURCE_DECLARATIONS[scope, name, root] = record
+            _SOURCE_SELECTIONS[scope, name] = root
         else:
             _RUNTIME_DECLARATIONS[scope, name] = record
     return dict(record)
@@ -147,15 +149,19 @@ def runtime_stream_receiver_patterns(skill_name: str) -> tuple[str, ...] | None:
 
 
 def runtime_skill_declarations_snapshot(
-    skill_name: str | None = None, *, artifact_root: Path | None = None,
+    skill_name: str | None = None, *, artifact_root: Path | None = None, source_scoped: bool = False,
 ) -> dict[str, Any]:
     token = str(skill_name or "").strip()
     scope = _runtime_scope()
     root = artifact_root.resolve() if artifact_root is not None else None
     with _LOCK:
         if token:
-            record = (_SOURCE_DECLARATIONS.get((scope, token, root)) if root is not None
-                      else _RUNTIME_DECLARATIONS.get((scope, token)))
+            if source_scoped and root is None:
+                root = _SOURCE_SELECTIONS.get((scope, token))
+            if source_scoped or root is not None:
+                record = _SOURCE_DECLARATIONS.get((scope, token, root)) if root is not None else None
+            else:
+                record = _RUNTIME_DECLARATIONS.get((scope, token))
             return dict(record) if record is not None else {}
         return {name: dict(record) for (root, name), record in _RUNTIME_DECLARATIONS.items() if root == scope}
 
@@ -188,6 +194,7 @@ def clear_runtime_skill_declarations(skill_name: str | None = None) -> None:
         for key in list(_SOURCE_DECLARATIONS):
             if key[0] == scope and (not token or key[1] == token):
                 _SOURCE_DECLARATIONS.pop(key)
+                _SOURCE_SELECTIONS.pop(key[:2], None)
         if token:
             _RUNTIME_DECLARATIONS.pop((scope, token), None)
         else:

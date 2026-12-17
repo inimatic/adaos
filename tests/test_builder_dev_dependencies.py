@@ -90,7 +90,7 @@ def test_observe_dependency_cut_is_read_only_and_checks_selected_identity(monkey
     monkeypatch.setattr(dev_dependencies, "_skill_names", lambda *_: ["photo_skill"])
     monkeypatch.setattr(dev_dependencies, "selected_data_binding", lambda *_args, **_kwargs: binding)
     monkeypatch.setattr(dev_dependencies, "runtime_skill_declarations_snapshot",
-                        lambda _: {"artifact_root": str(artifact_root)})
+                        lambda _, **kwargs: {"artifact_root": str(artifact_root)} if kwargs["source_scoped"] else {})
     baseline = dev_dependencies._dependency_fingerprint([{
         "name": "photo_skill", "source": "dev", "version": "1.2.3", "slot": "B",
         "ready": True, "source_manifest_digest": "sha256:source", "package_digest": "sha256:package",
@@ -115,7 +115,7 @@ def test_dev_preflight_mounts_declared_skills_without_opening_mock_provider(
     monkeypatch.setattr(
         dev_dependencies,
         "runtime_skill_declarations_snapshot",
-        lambda name: dict(manager.declarations.get(name) or {}),
+        lambda name, **_: dict(manager.declarations.get(name) or {}),
     )
     reloaded: list[str] = []
     monkeypatch.setattr(
@@ -171,7 +171,7 @@ def test_preview_service_declarations_need_an_exact_fixture_receipt(
     manager = _Manager(artifact_root="previously-mounted")
     monkeypatch.setattr(dev_dependencies, "get_ctx", lambda: ctx)
     monkeypatch.setattr(dev_dependencies, "_skill_manager", lambda: manager)
-    monkeypatch.setattr(dev_dependencies, "runtime_skill_declarations_snapshot", manager.declarations.get)
+    monkeypatch.setattr(dev_dependencies, "runtime_skill_declarations_snapshot", lambda name, **_: manager.declarations.get(name, {}))
     monkeypatch.setattr(dev_dependencies, "_scenario_manifest", lambda _: {"depends": ["photo_skill"]})
     monkeypatch.setattr(dev_dependencies, "selected_data_binding", lambda *args, **kwargs: {
         "mode": mode, "adapter": "prototype_data" if mode != "live_readonly" else "exact_cbs_mapping",
@@ -205,7 +205,7 @@ def test_dev_preflight_reuses_exact_mounted_process_handler(
     monkeypatch.setattr(
         dev_dependencies,
         "runtime_skill_declarations_snapshot",
-        lambda name: dict(manager.declarations.get(name) or {}),
+        lambda name, **_: dict(manager.declarations.get(name) or {}),
     )
     reloaded: list[str] = []
     monkeypatch.setattr(
@@ -252,7 +252,7 @@ def test_dev_preflight_mounts_exact_skill_backed_cbs_but_does_not_use_it(
     monkeypatch.setattr(
         dev_dependencies,
         "runtime_skill_declarations_snapshot",
-        lambda name: dict(manager.declarations.get(name) or {}),
+        lambda name, **_: dict(manager.declarations.get(name) or {}),
     )
     reloaded: list[str] = []
     monkeypatch.setattr(
