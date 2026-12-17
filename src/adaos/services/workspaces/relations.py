@@ -176,10 +176,10 @@ class WebspaceRelationshipRegistry:
 
     @staticmethod
     def preview_purposes_in_cut(con: sqlite3.Connection, target_ids: tuple[str, ...]) -> dict[str, str]:
-        """Observe only addressed preview topology inside an owner's read cut.
+        """Classify addressed previews for the desktop catalog inside the read cut.
 
-        No unrelated relation, metadata, or schema-repair obligation is
-        needed to decide whether a known DEV Workspace is discoverable.
+        A Builder child keeps its catalog purpose when its DEV host switches
+        to an application preview. Execution still uses the stored relations.
         """
         ids = tuple(dict.fromkeys(target_ids))
         if not ids or not con.execute(
@@ -190,12 +190,18 @@ class WebspaceRelationshipRegistry:
         for offset in range(0, len(ids), 128):
             chunk = ids[offset:offset + 128]
             placeholders = ",".join("?" for _ in chunk)
-            for source, target, purpose in con.execute(
-                f"""SELECT source_webspace_id,target_webspace_id,purpose FROM webspace_relations
-                    WHERE target_webspace_id IN ({placeholders})""", chunk,
+            for source, target, purpose, parent in con.execute(
+                f"""SELECT preview.source_webspace_id, preview.target_webspace_id, preview.purpose,
+                           host.source_webspace_id
+                    FROM webspace_relations AS preview
+                    LEFT JOIN webspace_relations AS host ON host.target_webspace_id=preview.source_webspace_id
+                    WHERE preview.target_webspace_id IN ({placeholders})""", chunk,
             ):
-                if target == preview_webspace_id(source):
-                    result[target] = purpose
+                if target != preview_webspace_id(source):
+                    continue
+                if parent is not None and source == preview_webspace_id(parent):
+                    purpose = BUILDER_SELF_HOST
+                result[target] = purpose
         return result
 
     def remove_outgoing(self, source_webspace_id: Any) -> WebspaceRelation | None:
