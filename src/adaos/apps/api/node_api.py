@@ -6347,6 +6347,7 @@ async def node_yjs_webspaces() -> dict[str, Any]:
                     "title": item.title,
                     "created_at": item.created_at,
                     "kind": item.kind,
+                    "preview_purpose": getattr(item, "preview_purpose", None),
                     "home_scenario": item.home_scenario,
                     "home_scenario_ref": getattr(item, "home_scenario_ref", None),
                     "source_mode": item.source_mode,

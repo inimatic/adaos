@@ -131,6 +131,24 @@ def test_development_application_is_visible_only_in_dev(desktop_catalog):
     assert [entry[0] for entry in catalog.list(space="dev")] == ["builder"]
 
 
+def test_dev_lists_projects_and_shared_management_without_work_launchers(desktop_catalog):
+    catalog = desktop_catalog
+    catalog.install()
+    for name in ("applications", "work_app", "alpha_app"):
+        catalog.scenario(name)
+
+    def declared(name):
+        project_ref = f"scenario:{name}"
+        return {**project(), "id": name, "primary_ref": project_ref,
+                "entrypoints": [{"id": "main", "presentation": project_ref}]}
+
+    catalog.projects.extend([declared("applications"), declared("work_app")])
+    catalog.developments.append(declared("alpha_app"))
+
+    assert [entry[0] for entry in catalog.list()] == ["applications", "builder", "work_app"]
+    assert [entry[0] for entry in catalog.list(space="dev")] == ["alpha_app", "applications", "builder"]
+
+
 def test_installation_publishes_one_application_without_workspace_copies(desktop_catalog):
     catalog = desktop_catalog
     catalog.install()
