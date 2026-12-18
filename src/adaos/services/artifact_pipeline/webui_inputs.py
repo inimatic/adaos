@@ -60,8 +60,9 @@ def webui_input_problem(
         str(item.get("name") or ""): item for item in declarations if isinstance(item, Mapping)
     }
     spec = tools.get(tool)
-    exports = (skill.get("exports") or {}).get("tools")
-    if not isinstance(spec, Mapping) or exports and tool not in exports:
+    exports = (skill.get("exports") or {}).get("tools") or ()
+    exported = {str(item.get("name") if isinstance(item, Mapping) else item) for item in exports}
+    if not isinstance(spec, Mapping) or exported and tool not in exported:
         return "tool is absent from the packaged interface"
     try:
         validate_operation_input(spec.get("input_schema"), arguments, unresolved=unresolved)

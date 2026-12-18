@@ -16,6 +16,7 @@ from adaos.services.artifact_pipeline.project_build import (
     ProjectReleaseBuildError,
     build_workspace_project_release,
     project_source_snapshot,
+    validate_project_webui_inputs,
     _validate_application_tool_permissions,
 )
 
@@ -223,6 +224,7 @@ def test_workspace_project_build_persists_exact_dependency_closure(
         release_repository=releases,
         active_workspace_lock=active_lock,
     )
+    assert validate_project_webui_inputs(first.plan, package_store.read) == 1
     second = build_workspace_project_release(
         project_dir=project_dir,
         workspace_root=workspace,
