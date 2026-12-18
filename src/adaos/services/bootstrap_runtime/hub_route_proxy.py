@@ -577,6 +577,10 @@ def _hub_route_local_http_timeout(path: str, headers: Any | None = None) -> tupl
         # The Core status read has a bounded 3s member observation wait.
         # Leave enough time to return its explicit unavailable response.
         return (0.5, 4.5)
+    if path_norm == "/api/node/join":
+        # A first pairing commits the device registry and its credential.
+        # Allow that write to finish within the joining client's 10s deadline.
+        return (1.5, 8.0)
     if re.match(r"^/api/skills/[^/]+/files/", path_norm):
         return (3.0, 300.0)
     if re.match(r"^/api/builder/projects/skill/[^/]+/artifacts/[^/]+/[^/]+/content$", path_norm):
