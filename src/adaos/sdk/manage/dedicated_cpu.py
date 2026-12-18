@@ -12,10 +12,12 @@ from adaos.sdk.core._ctx import require_ctx
 from adaos.services.desktop_access import require_sdk_desktop
 from adaos.services.join_codes import create as create_join_code
 from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope
-from adaos.services.policy.invocation import current_envelope
+from adaos.services.policy.invocation import current_accepted_executor_facts, current_envelope
 from adaos.services.policy.skill_capabilities import require_skill_capability
 from adaos.services.root.client import RootHttpClient, RootHttpError
+from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
 from adaos.services.subnet.link_manager import get_hub_link_manager
+from adaos.services.tool_continuations import is_admitted_development_mutation
 
 
 def _client(ctx: Any) -> RootHttpClient:
@@ -98,18 +100,61 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
         return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed"}
 
 
+def _require_development_owner(ctx: Any, reason: str) -> str:
+    current = ctx.skill_ctx.get()
+    request = access.invocation() or {}
+    desktop = request.get("webspace_id")
+    if current is None or not desktop or not is_admitted_development_mutation(current.name):
+        raise CallerAccessDenied(reason)
+    dev_root = ctx.paths.dev_skills_dir().resolve()
+    active = Path(current.path).resolve()
+    runtime_root = SkillRuntimeEnvironment(skills_root=dev_root, skill_name=current.name).runtime_root.resolve()
+    if active.name != current.name or not active.is_relative_to(dev_root) or (
+        active.parent != dev_root and not active.is_relative_to(runtime_root)
+    ):
+        raise CallerAccessDenied(reason)
+    require_sdk_desktop(desktop, administer=True)
+    return f"skill:{current.name}"
+
+
+def _workload_file_digest(ctx: Any, component_ref: str, files: tuple[str, ...]) -> str:
+    current = ctx.skill_ctx.get()
+    if current is None or component_ref != f"skill:{current.name}":
+        raise CallerAccessDenied("dedicated_workload_component_required")
+    root = Path(current.path).resolve()
+    digest = hashlib.sha256()
+    if len(files) > 16 or len(files) != len(set(files)):
+        raise ValueError("a bounded workload file selection is required")
+    for item in sorted(files):
+        relative = Path(item)
+        source = (root / relative).resolve()
+        if (relative.as_posix() != item or relative.is_absolute() or ".." in relative.parts or relative.suffix != ".py"
+                or not source.is_relative_to(root) or not source.is_file() or source.stat().st_size > 131_072):
+            raise ValueError("workload files must belong to the active skill source")
+        digest.update(item.encode() + b"\x00" + hashlib.sha256(source.read_bytes()).digest())
+    return "sha256:" + digest.hexdigest()
+
+
 def workload(cloud_node_id: str, *, files: tuple[str, ...] = ()) -> dict:
-    """Resolve the exact installed Application workload for a managed member."""
+    """Resolve the approved Application or DEV workload for a managed member."""
     from adaos.services.execution.dedicated_workload import METHOD
-    from adaos.services.policy.invocation import current_accepted_executor_facts
 
     ctx = require_ctx()
     access.require("workspace.write")
     require_skill_capability(ctx, "execution.jobs")
     envelope = current_envelope()
-    facts = current_accepted_executor_facts()
-    if envelope is None or facts is None or "execution.jobs" not in facts.grant.permission_ceiling:
-        raise CallerAccessDenied("dedicated_workload_application_grant_required")
+    grant_required = "dedicated_workload_application_grant_required"
+    if envelope is None:
+        if not files:
+            raise CallerAccessDenied(grant_required)
+        component_ref = _require_development_owner(ctx, grant_required)
+        package_digest = _workload_file_digest(ctx, component_ref, files)
+    else:
+        facts = current_accepted_executor_facts()
+        if facts is None or "execution.jobs" not in facts.grant.permission_ceiling:
+            raise CallerAccessDenied(grant_required)
+        component_ref = envelope.binding.component_ref
+        package_digest = _workload_file_digest(ctx, component_ref, files) if files else envelope.binding.package_digest
     node = _status(ctx).get("node") or {}
     if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready" or not node.get("connected"):
         raise RuntimeError("dedicated_workload_node_unavailable")
@@ -118,24 +163,7 @@ def workload(cloud_node_id: str, *, files: tuple[str, ...] = ()) -> dict:
     link = manager.application_execution_link_ref(member, require_protocol=True)
     if link is None:
         raise RuntimeError("dedicated_workload_link_unavailable")
-    package_digest = envelope.binding.package_digest
-    if files:
-        current = ctx.skill_ctx.get()
-        if current is None or envelope.binding.component_ref != f"skill:{current.name}":
-            raise CallerAccessDenied("dedicated_workload_component_required")
-        root = Path(current.path).resolve()
-        digest = hashlib.sha256()
-        if len(files) > 16 or len(files) != len(set(files)):
-            raise ValueError("a bounded workload file selection is required")
-        for item in sorted(files):
-            relative = Path(item)
-            source = (root / relative).resolve()
-            if (relative.as_posix() != item or relative.is_absolute() or ".." in relative.parts or relative.suffix != ".py"
-                    or not source.is_relative_to(root) or not source.is_file() or source.stat().st_size > 131_072):
-                raise ValueError("workload files must belong to the active skill source")
-            digest.update(item.encode() + b"\x00" + hashlib.sha256(source.read_bytes()).digest())
-        package_digest = "sha256:" + digest.hexdigest()
-    requested = {"component_ref": envelope.binding.component_ref, "package_digest": package_digest}
+    requested = {"component_ref": component_ref, "package_digest": package_digest}
     result = manager.rpc_call_sync(member, method=METHOD, params=requested, timeout=6, expected_link_ref=link)
     if (not isinstance(result, dict) or result.get("node_id") != member
             or any(result.get(key) != value for key, value in requested.items())):
@@ -147,10 +175,14 @@ def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
     ctx = require_ctx()
     access.require("workspace.write")
     require_skill_capability(ctx, "execution.dedicated.stop_idle")
-    scope = current_caller_scope()
-    if scope is None or scope.kind != "webspace" or current_envelope() is None:
-        raise CallerAccessDenied("dedicated_idle_stop_owner_required")
-    require_sdk_desktop(scope.id, administer=True)
+    owner_required = "dedicated_idle_stop_owner_required"
+    if current_envelope() is None:
+        _require_development_owner(ctx, owner_required)
+    else:
+        scope = current_caller_scope()
+        if scope is None or scope.kind != "webspace":
+            raise CallerAccessDenied(owner_required)
+        require_sdk_desktop(scope.id, administer=True)
     snapshot = _status(ctx)
     node = snapshot.get("node") or {}
     if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready":
