@@ -116,6 +116,12 @@ def list_device_objects(
     ]
 
 
+def read_desktop_device_inventory(
+    *, status: str | None = None, limit: int = 160,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[dict[str, Any]]]:
+    return _data_control_plane.read_desktop_device_inventory(status=status, limit=limit)
+
+
 def get_local_capacity_model():
     return _data_control_plane.get_local_capacity_model()
 

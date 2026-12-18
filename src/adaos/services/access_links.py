@@ -1819,7 +1819,7 @@ def _active_browser_runtime_peers() -> list[dict[str, Any]]:
     return peers
 
 
-def browser_snapshot() -> list[dict[str, Any]]:
+def browser_snapshot(*, include_parent_policy: bool = False) -> list[dict[str, Any]]:
     now = _now_ts()
     stored_entries = list_links("browser")
     # Policy may be written before the first post-rename heartbeat.  Keep it
@@ -1937,6 +1937,17 @@ def browser_snapshot() -> list[dict[str, Any]]:
                 },
             },
         )
+    if include_parent_policy:
+        for entry_id, entry in by_id.items():
+            parent_id, _, page_id = entry_id.partition("::")
+            if not page_id.startswith("page_"):
+                continue
+            parent = by_id.get(parent_id) or stored_by_id.get(parent_id)
+            if parent:
+                entry["parent_browser_policy"] = {
+                    key: parent.get(key)
+                    for key in ("display_name", "device_display_name", "hostname", "browser_family", "os_name", "form_factor")
+                }
     return list(by_id.values())
 
 

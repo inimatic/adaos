@@ -89,12 +89,18 @@ def _enrich_browser_link(entry: Mapping[str, Any] | None) -> dict[str, Any] | No
     return out
 
 
-def list_browser_links() -> list[dict[str, Any]]:
-    return [
+def list_browser_links(*, include_parent_policy: bool = False) -> list[dict[str, Any]]:
+    snapshot = _service.browser_snapshot(include_parent_policy=True) if include_parent_policy else _service.browser_snapshot()
+    links = [
         item
-        for item in (_enrich_browser_link(entry) for entry in _service.browser_snapshot())
+        for item in (_enrich_browser_link(entry) for entry in snapshot)
         if item is not None
     ]
+    if include_parent_policy:
+        for link in links:
+            if "parent_browser_policy" in link:
+                link["parent_browser_policy"] = _enrich_browser_link(link["parent_browser_policy"])
+    return links
 
 
 def list_member_links() -> list[dict[str, Any]]:
