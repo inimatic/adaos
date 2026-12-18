@@ -644,6 +644,10 @@ def _emit_entity_registry_changed(
                 reason=reason,
             )
             events.append({"topic": named_entities.ENTITY_REGISTRY_CHANGED, "payload": payload})
+            if kind == "redevice" and previous_online == current_online and previous_connection == current_connection:
+                from adaos.services.device_presence import DEVICE_INVENTORY_CHANGED
+
+                events.append({"topic": DEVICE_INVENTORY_CHANGED, "payload": {"kind": kind}})
         bus = get_ctx().bus
         for event in events:
             topic = str(event.get("topic") or "").strip()

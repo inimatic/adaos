@@ -5,6 +5,7 @@ from typing import Any, Mapping
 
 
 DEVICE_PRESENCE_CHANGED = "device.presence.changed"
+DEVICE_INVENTORY_CHANGED = "device.inventory.changed"
 DEFAULT_GRACE_SECONDS = 60
 
 
@@ -67,6 +68,7 @@ def project_device_presence(
 
 __all__ = [
     "DEFAULT_GRACE_SECONDS",
+    "DEVICE_INVENTORY_CHANGED",
     "DEVICE_PRESENCE_CHANGED",
     "project_device_presence",
 ]
