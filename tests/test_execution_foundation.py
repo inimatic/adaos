@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from adaos.domain.execution import (
@@ -123,6 +124,28 @@ def test_local_attempts_isolate_same_skill_and_reconcile_legacy_receipts(tmp_pat
         work_provider.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref)
     assert _wait_terminal(work_provider, legacy.attempt_id, owner_ref=spec.owner_ref, timeout_s=30).terminal
     assert _wait_terminal(dev_provider, attempt.attempt_id, owner_ref=spec.owner_ref, timeout_s=30).terminal
+
+
+@pytest.mark.parametrize("cores", [None, 1])
+def test_detached_local_jobs_leave_cpu_for_interactive_work_before_payload_start(tmp_path, cores):
+    if not hasattr(psutil.Process, "cpu_affinity"):
+        pytest.skip("platform has no process CPU affinity")
+    current = psutil.Process()
+    available = current.cpu_affinity()
+    if len(available) < 4:
+        pytest.skip("worker CPU reserve requires four available logical CPUs")
+    provider = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = _spec(tmp_path, sys.executable, "-c", (
+        "import json, pathlib, psutil; "
+        "pathlib.Path('payload-cpu.json').write_text(json.dumps(psutil.Process().cpu_affinity()))"
+    ))
+    spec = replace(spec, resources=ExecutionResourceRequest(cpu_cores=cores))
+    receipt = provider.submit(spec, idempotency_key="cpu-budget")
+    final = _wait_terminal(provider, receipt.attempt_id, owner_ref=spec.owner_ref, timeout_s=30)
+    assert final.status == "succeeded", final.failure
+    affinity = json.loads((tmp_path / "payload-cpu.json").read_text())
+    assert affinity == (available[:1] if cores else available[:-1])
+    assert current.cpu_affinity() == available
 
 
 def test_python_worker_loads_runtime_dependencies_and_uses_its_owner_data(tmp_path, monkeypatch):

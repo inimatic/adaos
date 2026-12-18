@@ -35,6 +35,23 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _reserve_interactive_cpu(cpu_cores: float | None) -> None:
+    """Set the detached worker's limits before its payload and descendants start."""
+    worker = psutil.Process()
+    try:
+        available = worker.cpu_affinity()
+        # Leave one of the eligible logical CPUs outside all local job masks
+        # on hosts that can spare it. Unbounded jobs share the rest normally.
+        eligible = available[:-1] if len(available) >= 4 else available
+        if cpu_cores is not None:
+            eligible = eligible[:max(1, math.ceil(cpu_cores))]
+        if eligible != available:
+            worker.cpu_affinity(eligible)
+    except (AttributeError, OSError, psutil.Error):
+        if cpu_cores is not None:
+            raise
+
+
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -185,6 +202,20 @@ def run(attempt_dir: Path) -> int:
         })
         return 2
 
+    cpu_cores = resources.get("cpu_cores")
+    try:
+        _reserve_interactive_cpu(float(cpu_cores) if cpu_cores is not None else None)
+    except (AttributeError, OSError, psutil.Error):
+        _atomic_json(receipt_path, {
+            "status": "failed",
+            "started_at": started_at,
+            "finished_at": _now(),
+            "failure": {"reason": "cpu_affinity_unavailable"},
+            "resource_observations": [],
+            "outputs": [],
+        })
+        return 2
+
     receipt: dict[str, Any]
     try:
         process = subprocess.Popen(
@@ -212,25 +243,6 @@ def run(attempt_dir: Path) -> int:
 
     tracked = psutil.Process(process.pid)
     _atomic_json(attempt_dir / "payload-process.json", {"pid": process.pid, "created": tracked.create_time()})
-    cpu_cores = resources.get("cpu_cores")
-    if cpu_cores is not None:
-        try:
-            available = tracked.cpu_affinity()
-            tracked.cpu_affinity(available[: max(1, min(len(available), math.ceil(float(cpu_cores))))])
-        except (psutil.Error, AttributeError):
-            _kill_tree(process)
-            process.wait(timeout=5.0)
-            receipt = {
-                "status": "failed",
-                "started_at": started_at,
-                "finished_at": _now(),
-                "exit_code": process.returncode,
-                "failure": {"reason": "cpu_affinity_unavailable"},
-                "resource_observations": [],
-                "outputs": [],
-            }
-            _atomic_json(receipt_path, receipt)
-            return 2
 
     stream_state: dict[str, Any] = {}
     stdout_thread = threading.Thread(

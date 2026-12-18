@@ -52,6 +52,8 @@ _CONTROL_METRICS: dict[str, Any] = {
     "max_queue_wait_ms": 0.0,
     "last_execution_ms": None,
     "max_execution_ms": 0.0,
+    "last_delivery_delay_ms": None,
+    "max_delivery_delay_ms": 0.0,
 }
 for _lane in _CONTROL_LANES:
     _STATE.update({f"{_lane}_{name}": value for name, value in _CONTROL_METRICS.items()})
@@ -355,6 +357,8 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
     context = contextvars.copy_context()
     call = partial(func, *args, **kwargs)
     queued_at = time.perf_counter()
+    native_finished_at: float | None = None
+
     def key(metric: str) -> str:
         return f"{lane}_{metric}"
     with _LOCK:
@@ -369,6 +373,7 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
         _STATE[key("submitted_total")] += 1
 
     def invoke():
+        nonlocal native_finished_at
         started_at = time.perf_counter()
         queue_ms = round((started_at - queued_at) * 1000.0, 3)
         with _LOCK:
@@ -393,6 +398,7 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
             if queue_ms >= 250.0 or execution_ms >= 1_000.0:
                 _LOG.warning("realtime control slow lane=%s function=%s queue_wait_ms=%.3f execution_ms=%.3f failed=%s",
                              lane, getattr(func, "__qualname__", type(func).__name__), queue_ms, execution_ms, failed)
+            native_finished_at = time.perf_counter()
     try:
         future = executor.submit(invoke)
     except BaseException:
@@ -407,7 +413,17 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
             if completed.cancelled():
                 _STATE[key("cancelled_total")] += 1
     future.add_done_callback(finished)
-    return await asyncio.wrap_future(future)
+    try:
+        return await asyncio.wrap_future(future)
+    finally:
+        if native_finished_at is not None and future.done() and not future.cancelled():
+            delay_ms = round((time.perf_counter() - native_finished_at) * 1000.0, 3)
+            with _LOCK:
+                _STATE[key("last_delivery_delay_ms")] = delay_ms
+                _STATE[key("max_delivery_delay_ms")] = max(_STATE[key("max_delivery_delay_ms")], delay_ms)
+            if delay_ms >= 250.0:
+                _LOG.warning("realtime control delivery delayed lane=%s function=%s owner_delay_ms=%.3f",
+                             lane, getattr(func, "__qualname__", type(func).__name__), delay_ms)
 
 
 async def run_runtime_browser_control(func, /, *args, **kwargs):

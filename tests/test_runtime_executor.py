@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+import time
 import pytest
 
 from adaos.services import runtime_executor
@@ -166,6 +167,32 @@ def test_browser_control_pending_capacity_tracks_native_completion_and_cancellat
     try:
         asyncio.run(_run())
     finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_control_delivery_delay_is_observed_separately_from_native_work():
+    runtime_executor._reset_runtime_default_executor_for_tests()
+    await runtime_executor.install_runtime_default_executor()
+    submitted = threading.Event()
+    release = threading.Event()
+
+    def observe():
+        submitted.set()
+        assert release.wait(5)
+        return "observed"
+
+    try:
+        task = asyncio.create_task(runtime_executor.run_runtime_revocation_control(observe))
+        assert await asyncio.to_thread(submitted.wait, 2)
+        release.set()
+        # A completed native invocation has to wait for this event loop turn.
+        time.sleep(0.1)
+        assert await task == "observed"
+        result = runtime_executor.runtime_default_executor_snapshot()
+        assert result["revocation_control_last_delivery_delay_ms"] >= 40
+    finally:
+        release.set()
         runtime_executor._reset_runtime_default_executor_for_tests()
 
 
