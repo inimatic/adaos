@@ -5813,6 +5813,7 @@ def _verify_expected_scenario_release(
     component_cut: tuple[int, str] | None = None,
     verified_component_cut: list[tuple[int, str]] | None = None,
     workspace_is_dev: bool | None = None,
+    open_destination: bool = True,
 ) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.runtime_selection import (
@@ -5838,6 +5839,7 @@ def _verify_expected_scenario_release(
                 return current
         observed = addressed_scenario_release_observation(
             ctx, webspace_id, scenario_id, observe_admission=True, **workspace_classification,
+            **({} if open_destination else {"open_destination": False}),
         )
         if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
