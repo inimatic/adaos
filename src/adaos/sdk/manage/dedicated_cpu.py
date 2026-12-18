@@ -1,0 +1,138 @@
+"""Owner controls and observations for the RU Dedicated CPU pilot."""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import NAMESPACE_URL, uuid5
+
+from adaos.sdk import access
+from adaos.sdk.core._ctx import require_ctx
+from adaos.services.desktop_access import require_sdk_desktop
+from adaos.services.join_codes import create as create_join_code
+from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope
+from adaos.services.policy.invocation import current_envelope
+from adaos.services.policy.skill_capabilities import require_skill_capability
+from adaos.services.root.client import RootHttpClient, RootHttpError
+from adaos.services.subnet.link_manager import get_hub_link_manager
+
+
+def _client(ctx: Any) -> RootHttpClient:
+    config = ctx.config
+    client = RootHttpClient.from_hub_config(config) if config.role == "hub" else None
+    if client is None:
+        raise RootHttpError("A registered Hub is required", status_code=503, error_code="cloud_hub_required")
+    return client
+
+
+def _status(ctx: Any) -> dict:
+    result = _client(ctx).request("POST", "/v1/dedicated-cpu", json={"action": "status"}, timeout=8)
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise RootHttpError("Cloud node status is unavailable", status_code=503, error_code="cloud_controller_unavailable")
+    node = result.get("node")
+    if node:
+        member_id = node.get("member_id")
+        node["connected"] = bool(member_id and get_hub_link_manager().is_connected(member_id))
+    return result
+
+
+def status() -> dict:
+    """Return the provider lifecycle state without exposing controller credentials."""
+    access.require("workspace.read")
+    try:
+        return _status(require_ctx())
+    except RootHttpError as error:
+        return {"ok": False, "node": None, "can_allocate": False,
+                "error": error.error_code or "cloud_controller_unavailable"}
+
+
+def _require_desktop_admin(ctx: Any) -> None:
+    access.require("workspace.write")
+    require_skill_capability(ctx, "desktop.settings.write")
+    scope = current_caller_scope()
+    envelope = current_envelope()
+    if scope is None or scope.kind != "webspace" or envelope is None or envelope.effect != "external_write":
+        raise CallerAccessDenied("cloud_node_admin_required")
+    require_sdk_desktop(scope.id, administer=True, capability="desktop.settings.write")
+
+
+def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
+    """Submit a reviewed create, start, or drain-and-stop intent."""
+    ctx = require_ctx()
+    _require_desktop_admin(ctx)
+    request = access.invocation() or {}
+    request_id = request.get("idempotency_key") or request.get("request_id")
+    if not request_id or action not in {"create", "start", "stop", "delete"}:
+        raise ValueError("a supported cloud node operation requires an invocation identity")
+    try:
+        snapshot = _status(ctx)
+        if action in {"create", "start"} and not snapshot.get("can_allocate"):
+            return {"ok": False, "error": "cloud_cpu_entitlement_required"}
+        subnet_id = str(ctx.config.subnet_id)
+        operation_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-cpu:{subnet_id}:{action}:{request_id}"))
+        body = {"action": action, "operation_id": operation_id}
+        if action in {"create", "start"}:
+            offer = snapshot.get("offer") or {}
+            if type(confirmed_hourly_kopecks) is not int or confirmed_hourly_kopecks != offer.get("hourly_kopecks"):
+                return {"ok": False, "error": "cloud_cpu_quote_confirmation_required"}
+            body["confirmed_hourly_kopecks"] = confirmed_hourly_kopecks
+        client = _client(ctx)
+        if action == "create":
+            existing = snapshot.get("node")
+            if existing and existing.get("operation_id") == operation_id:
+                return snapshot
+            if existing and existing.get("phase") not in {"failed", "released"}:
+                return {"ok": False, "error": "cloud_node_state_conflict"}
+            member_id = str(uuid5(NAMESPACE_URL, f"adaos:member:{operation_id}"))
+            admission = client.request("POST", "/v1/subnets/join-code",
+                                       json={"ttl_minutes": 30, "length": 12}, timeout=8)
+            pairing = create_join_code(subnet_id=subnet_id, ttl_seconds=1800, member_node_id=member_id, ctx=ctx)
+            root_url = client.base_url.rstrip("/")
+            body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]),
+                               "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code, "member_id": member_id}
+        return client.request("POST", "/v1/dedicated-cpu", json=body, timeout=10)
+    except RootHttpError as error:
+        return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed"}
+
+
+def workload(cloud_node_id: str) -> dict:
+    """Resolve the exact installed Application workload for a managed member."""
+    from adaos.services.execution.dedicated_workload import METHOD
+    from adaos.services.policy.invocation import current_accepted_executor_facts
+
+    ctx = require_ctx()
+    access.require("workspace.write")
+    require_skill_capability(ctx, "execution.jobs")
+    envelope = current_envelope()
+    facts = current_accepted_executor_facts()
+    if envelope is None or facts is None or "execution.jobs" not in facts.grant.permission_ceiling:
+        raise CallerAccessDenied("dedicated_workload_application_grant_required")
+    node = _status(ctx).get("node") or {}
+    if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready" or not node.get("connected"):
+        raise RuntimeError("dedicated_workload_node_unavailable")
+    member = node["member_id"]
+    manager = get_hub_link_manager()
+    link = manager.application_execution_link_ref(member, require_protocol=True)
+    if link is None:
+        raise RuntimeError("dedicated_workload_link_unavailable")
+    requested = {"component_ref": envelope.binding.component_ref, "package_digest": envelope.binding.package_digest}
+    result = manager.rpc_call_sync(member, method=METHOD, params=requested, timeout=6, expected_link_ref=link)
+    if (not isinstance(result, dict) or result.get("node_id") != member
+            or any(result.get(key) != value for key, value in requested.items())):
+        raise RuntimeError("dedicated_workload_receipt_mismatch")
+    return result
+
+
+def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
+    ctx = require_ctx()
+    access.require("workspace.write")
+    require_skill_capability(ctx, "execution.dedicated.stop_idle")
+    scope = current_caller_scope()
+    if scope is None or scope.kind != "webspace" or current_envelope() is None:
+        raise CallerAccessDenied("dedicated_idle_stop_owner_required")
+    require_sdk_desktop(scope.id, administer=True)
+    snapshot = _status(ctx)
+    node = snapshot.get("node") or {}
+    if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready":
+        return {"ok": True, "node": node}
+    operation = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-idle:{ctx.config.subnet_id}:{cloud_node_id}:{settled_batch}"))
+    return _client(ctx).request("POST", "/v1/dedicated-cpu", json={"action": "stop", "operation_id": operation}, timeout=8)
