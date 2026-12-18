@@ -8607,6 +8607,7 @@ def media_plane_runtime_snapshot(
     role: str,
     route_mode: str | None,
     connected_to_hub: bool | None,
+    inventory_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     role_norm = str(role or "").strip().lower()
     try:
@@ -8627,7 +8628,7 @@ def media_plane_runtime_snapshot(
             },
         }
 
-    runtime = _media_runtime_snapshot()
+    runtime = _media_runtime_snapshot(inventory_items) if inventory_items is not None else _media_runtime_snapshot()
     paths = runtime.get("paths") if isinstance(runtime.get("paths"), dict) else {}
     direct_local = paths.get("direct_local_http") if isinstance(paths.get("direct_local_http"), dict) else {}
     root_routed = paths.get("root_routed_http") if isinstance(paths.get("root_routed_http"), dict) else {}

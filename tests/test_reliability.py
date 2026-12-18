@@ -2893,6 +2893,25 @@ def test_yjs_sync_runtime_snapshot_accepts_webrtc_yjs_without_active_yws(monkeyp
     assert snapshot["transport"]["webrtc_open_yjs_channels"] == 1
 
 
+def test_media_plane_runtime_snapshot_reads_inventory_only_when_supplied(monkeypatch) -> None:
+    from adaos.services import media_library
+
+    def unexpected_scan():
+        pytest.fail("Runtime diagnostics must not list media files")
+
+    monkeypatch.setattr(media_library, "list_media_files", unexpected_scan)
+    scope = dict(role="hub", route_mode="hub", connected_to_hub=None)
+
+    health = media_plane_runtime_snapshot(**scope)
+    explicit = media_plane_runtime_snapshot(inventory_items=[{"size_bytes": 12}], **scope)
+
+    assert health["available"] is True
+    assert health["counts"]["file_total"] is None
+    assert health["counts"]["total_bytes"] is None
+    assert explicit["counts"]["file_total"] == 1
+    assert explicit["counts"]["total_bytes"] == 12
+
+
 def test_media_plane_runtime_snapshot_exposes_live_update_guard(monkeypatch) -> None:
     monkeypatch.setitem(
         sys.modules,

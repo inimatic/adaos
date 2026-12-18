@@ -8680,7 +8680,7 @@ async def media_reference_content(
 
 @router.get("/media/files", dependencies=[Depends(require_token)])
 async def list_media_library() -> dict[str, Any]:
-    snapshot = media_snapshot()
+    snapshot = await asyncio.to_thread(media_snapshot)
     snapshot["proxy_limits"] = {
         "root_routed_response_limit_bytes": ROOT_ROUTED_MEDIA_BODY_LIMIT_BYTES,
         "root_media_relay_max_upload_bytes": ROOT_MEDIA_RELAY_MAX_UPLOAD_BYTES,
@@ -8691,10 +8691,13 @@ async def list_media_library() -> dict[str, Any]:
 @router.get("/media/runtime", dependencies=[Depends(require_token)])
 async def media_runtime() -> dict[str, Any]:
     conf = load_config()
-    runtime = media_plane_runtime_snapshot(
+    items = await asyncio.to_thread(list_media_files)
+    runtime = await asyncio.to_thread(
+        media_plane_runtime_snapshot,
         role=str(getattr(conf, "role", "") or ""),
         route_mode=None,
         connected_to_hub=None,
+        inventory_items=items,
     )
     runtime["ok"] = True
     runtime["proxy_limits"] = {
@@ -8702,9 +8705,7 @@ async def media_runtime() -> dict[str, Any]:
         "root_media_relay_max_upload_bytes": ROOT_MEDIA_RELAY_MAX_UPLOAD_BYTES,
     }
     runtime["capabilities"] = media_capabilities()
-    runtime["files"] = {
-        "items": list_media_files(),
-    }
+    runtime["files"] = {"items": items}
     return runtime
 
 
