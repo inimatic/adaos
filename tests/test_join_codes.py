@@ -85,6 +85,40 @@ def test_targeted_join_code_requires_its_member_and_https_and_is_single_use() ->
     assert outcomes[0]["member_node_id"] == "member-1"
 
 
+def test_dedicated_trial_issues_invitation_from_hub_authority(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from adaos.sdk.manage import dedicated_cpu
+
+    owner = get_ctx()
+    trial = SimpleNamespace(config=SimpleNamespace(subnet_id="sn_trial"), authority_context=owner,
+                            paths=SimpleNamespace(base_dir=lambda: tmp_path / "isolated-trial"))
+    submitted = {}
+
+    def request(method, path, *, json, timeout):
+        assert method == "POST" and timeout > 0
+        if path == "/v1/subnets/join-code":
+            return {"code": "ABCDEF-GHJKLM"}
+        assert path == "/v1/dedicated-cpu"
+        submitted.update(json)
+        return {"ok": True}
+
+    monkeypatch.setattr(dedicated_cpu, "require_ctx", lambda: trial)
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda _: None)
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda _: {"can_allocate": True, "offer": {"hourly_kopecks": 636}})
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(base_url="https://root.test.invalid", request=request))
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"idempotency_key": "fixture-create"})
+
+    assert dedicated_cpu.change("create", confirmed_hourly_kopecks=636)["ok"]
+    pairing = submitted["pairing"]
+    assert pairing["registration_code"] == "ABCDEFGHJKLM"
+    assert "-" not in pairing["code"]
+    receipt = consume(code=pairing["code"], subnet_id="sn_trial", member_node_id=pairing["member_id"],
+                      protected_transport=True, ctx=owner)
+    assert receipt["member_node_id"] == pairing["member_id"]
+    assert not (trial.paths.base_dir() / "join_codes.json").exists()
+
+
 @pytest.mark.asyncio
 async def test_pairing_via_the_authenticated_root_loopback_uses_the_hub_invitation():
     from types import SimpleNamespace

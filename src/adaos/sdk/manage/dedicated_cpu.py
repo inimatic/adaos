@@ -87,7 +87,8 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
             member_id = str(uuid5(NAMESPACE_URL, f"adaos:member:{operation_id}"))
             admission = client.request("POST", "/v1/subnets/join-code",
                                        json={"ttl_minutes": 30, "length": 12}, timeout=8)
-            pairing = create_join_code(subnet_id=subnet_id, ttl_seconds=1800, member_node_id=member_id, ctx=ctx)
+            owner = getattr(ctx, "authority_context", None) or ctx
+            pairing = create_join_code(subnet_id=subnet_id, ttl_seconds=1800, member_node_id=member_id, ctx=owner)
             root_url = client.base_url.rstrip("/")
             body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]).replace("-", ""),
                                "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code.replace("-", ""),
