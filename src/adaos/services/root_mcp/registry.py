@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import threading
 from collections import OrderedDict
@@ -13,6 +14,7 @@ from typing import Any
 import yaml
 
 from adaos.build_info import BUILD_INFO
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.sdk.core.exporter import export as sdk_export
 from adaos.services.agent_context import get_ctx
 from adaos.services.companion.policy import enabled as companion_enabled
@@ -37,6 +39,9 @@ from .reports import control_report_registry_summary
 from .sessions import DEFAULT_CAPABILITY_PROFILES, mcp_session_registry_summary
 from .targets import managed_target_registry_summary
 from .tokens import DEFAULT_ACCESS_TOKEN_CAPABILITIES, access_token_registry_summary
+
+
+_LOG = logging.getLogger(__name__)
 
 
 DESCRIPTOR_CACHE_CLASS_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -2178,6 +2183,75 @@ def list_descriptor_sets() -> list[dict[str, Any]]:
     ]
 
 
+def _abi_overview_metadata(schema: Any, fallback_title: str) -> dict[str, Any] | None:
+    if not isinstance(schema, dict):
+        return None
+    dialect = schema.get("$schema")
+    canonical_id = schema.get("$id")
+    title = schema.get("title", fallback_title)
+    required = schema.get("required", [])
+    if (
+        not isinstance(dialect, str)
+        or not dialect.strip()
+        or ("$id" in schema and (not isinstance(canonical_id, str) or not canonical_id.strip()))
+        or not isinstance(title, str)
+        or not isinstance(required, list)
+        or any(not isinstance(name, str) for name in required)
+        or len(set(required)) != len(required)
+    ):
+        return None
+    try:
+        content_digest = canonical_payload_digest(schema)
+    except ValueError:
+        return None
+
+    abi: dict[str, Any] = {
+        "title": title or fallback_title,
+        "dialect": dialect,
+        "root_required_digest": canonical_payload_digest(sorted(required)),
+        "schema_content_digest": content_digest,
+    }
+    if canonical_id is None:
+        abi["version"] = None
+    else:
+        abi["canonical_id"] = canonical_id
+        version = re.search(r"\.(v[1-9][0-9]*)(?:\.schema\.json)?\Z", canonical_id)
+        if version:
+            abi["version"] = version.group(1)
+    return abi
+
+
+def project_abi_overviews(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich published list rows for individual ABI schemas."""
+    projected = []
+    for entry in entries:
+        descriptor_id = entry["descriptor_id"]
+        if entry["descriptor_class"] != "schema" or descriptor_id == "application_contracts":
+            projected.append(entry)
+            continue
+
+        abi = _abi_overview_metadata(_descriptor_payload(descriptor_id), entry["title"])
+        if abi is None:
+            _LOG.warning(
+                "schema_metadata_unavailable",
+                extra={"extra": {"descriptor_id": descriptor_id}},
+            )
+            projected.append(entry)
+            continue
+
+        overview = entry["overview"]
+        projected.append(
+            {
+                **entry,
+                "overview": {
+                    **overview,
+                    "metadata": {**overview["metadata"], "abi": abi},
+                },
+            }
+        )
+    return projected
+
+
 def descriptor_registry_summary() -> dict[str, Any]:
     items = list_descriptor_sets()
     return {
@@ -2307,6 +2381,7 @@ __all__ = [
     "list_descriptor_sets",
     "public_registry_item",
     "plane_registry_payload",
+    "project_abi_overviews",
     "scoped_plane_registry_descriptor",
     "record_descriptor_refresh",
 ]

@@ -2537,7 +2537,7 @@ async def root_mcp_descriptors(
         "ok": True,
         "auth": {"method": auth.get("method")},
         "scope": scope,
-        "descriptors": list_descriptor_registry(),
+        "descriptors": await asyncio.to_thread(list_descriptor_registry),
     }
 
 
