@@ -24,6 +24,7 @@ from adaos.sdk.core.decorators import tool
 from adaos.sdk.status import current_update_status
 
 __all__ = [
+    "get_local_node_labels",
     "get_operational_snapshot",
     "get_runtime_status",
     "get_runtime_controls",
@@ -1107,6 +1108,28 @@ def _technical_projection(
             if update.get(key) is not None
         },
     }
+
+
+def get_local_node_labels() -> dict[str, str]:
+    """Return the node and subnet labels from local configuration."""
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.node_config import load_config
+    from adaos.services.subnet_alias import display_subnet_alias, load_subnet_alias
+
+    active = get_ctx()
+    authority = getattr(active, "authority_context", None) or active
+    with use_ctx(authority):
+        config = getattr(authority, "config", None) or load_config()
+        subnet_id = str(getattr(config, "subnet_id", "") or "").strip()
+        try:
+            alias = load_subnet_alias(subnet_id=subnet_id) if subnet_id else None
+        except Exception:
+            alias = None
+        return {
+            "node_id": str(getattr(config, "node_id", "") or "").strip(),
+            "subnet_id": subnet_id,
+            "subnet_display_name": display_subnet_alias(alias, subnet_id) or "",
+        }
 
 
 def get_operational_snapshot(

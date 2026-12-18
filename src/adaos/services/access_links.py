@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
@@ -1772,14 +1773,25 @@ def _normalize_browser_session_freshness(entry: Mapping[str, Any], *, now: float
     return normalized
 
 
+def browser_runtime_snapshots() -> tuple[dict[str, Any], dict[str, Any]]:
+    # These transports keep their active sessions in process. Inventory reads
+    # can observe a running owner without importing an unused transport stack.
+    snapshots = []
+    for module_name, reader_name in (
+        ("adaos.services.yjs.gateway_ws", "active_browser_session_snapshot"),
+        ("adaos.services.webrtc.peer", "webrtc_peer_snapshot"),
+    ):
+        read = getattr(sys.modules.get(module_name), reader_name, None)
+        try:
+            snapshots.append(read() if callable(read) else {})
+        except Exception:
+            snapshots.append({})
+    return snapshots[0], snapshots[1]
+
+
 def _active_browser_runtime_peers() -> list[dict[str, Any]]:
     peers: list[dict[str, Any]] = []
-    try:
-        from adaos.services.yjs.gateway_ws import active_browser_session_snapshot
-
-        active = active_browser_session_snapshot()
-    except Exception:
-        active = {}
+    active, active_webrtc = browser_runtime_snapshots()
     for raw in list(active.get("peers") or []):
         if not isinstance(raw, Mapping):
             continue
@@ -1789,12 +1801,6 @@ def _active_browser_runtime_peers() -> list[dict[str, Any]]:
         row["online"] = True
         peers.append(row)
 
-    try:
-        from adaos.services.webrtc.peer import webrtc_peer_snapshot
-
-        active_webrtc = webrtc_peer_snapshot()
-    except Exception:
-        active_webrtc = {}
     for raw in list(active_webrtc.get("peers") or []):
         if not isinstance(raw, Mapping):
             continue

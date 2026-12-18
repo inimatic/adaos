@@ -47,3 +47,21 @@ def test_redevice_metadata_change_emits_inventory_invalidation_without_presence_
 
     assert ("device.inventory.changed", {"kind": "redevice"}) in topics
     assert not any(topic == "device.presence.changed" for topic, _ in topics)
+
+
+def test_device_inventory_observes_active_transports_without_loading_optional_runtime(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from adaos.services import access_links
+
+    yws = "adaos.services.yjs.gateway_ws"
+    rtc = "adaos.services.webrtc.peer"
+    monkeypatch.delitem(sys.modules, yws, raising=False)
+    monkeypatch.delitem(sys.modules, rtc, raising=False)
+    assert access_links.browser_runtime_snapshots() == ({}, {})
+    assert yws not in sys.modules and rtc not in sys.modules
+
+    snapshot = {"peers": [{"device_id": "browser-demo", "webspace_id": "desktop-demo"}]}
+    monkeypatch.setitem(sys.modules, yws, SimpleNamespace(active_browser_session_snapshot=lambda: snapshot))
+    assert access_links.browser_runtime_snapshots() == (snapshot, {})
