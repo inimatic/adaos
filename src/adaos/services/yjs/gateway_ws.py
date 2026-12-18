@@ -7785,6 +7785,7 @@ def live_webspace_materialized_payload(webspace_id: str) -> dict[str, Any] | Non
 _y_server_started = False
 _y_server_task: asyncio.Task[None] | None = None
 _room_locks: dict[str, asyncio.Lock] = {}
+_room_acquisitions: dict[str, asyncio.Task[YRoom]] = {}
 
 
 def _task_exception_summary(task: asyncio.Task[Any] | None) -> str | None:
@@ -7825,6 +7826,9 @@ def _recreate_y_server_after_failure(reason: str) -> None:
     except Exception:
         pass
     y_server = WorkspaceWebsocketServer(auto_clean_rooms=False)
+    for acquisition in _room_acquisitions.values():
+        acquisition.cancel()
+    _room_acquisitions.clear()
     _room_locks.clear()
     _y_server_started = False
     _y_server_task = None
@@ -10901,23 +10905,15 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
             await asyncio.sleep(min(0.25, remaining))
 
     yws_attempt_token = str(yws_attempt_id or "").strip()
-    token = _CURRENT_YWS_ATTEMPT_ID.set(yws_attempt_token)
-    try:
-        wait_task: asyncio.Task[YRoom] = asyncio.create_task(y_server.get_room(webspace))
-    finally:
-        _CURRENT_YWS_ATTEMPT_ID.reset(token)
     attempts = 0
 
-    def _consume_background_room_bootstrap(task: asyncio.Task[YRoom]) -> None:
+    def _release_room_acquisition(task: asyncio.Task[YRoom]) -> None:
+        if _room_acquisitions.get(webspace) is task:
+            _room_acquisitions.pop(webspace, None)
         try:
             task.result()
         except asyncio.CancelledError:
-            _ylog.warning(
-                "background yws room bootstrap task was cancelled webspace=%s dev=%s yws_attempt=%s",
-                webspace,
-                dev_id,
-                yws_attempt_token or None,
-            )
+            pass
         except Exception:
             _ylog.warning(
                 "background yws room bootstrap task failed webspace=%s dev=%s yws_attempt=%s",
@@ -10927,11 +10923,23 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
                 exc_info=True,
             )
 
+    # Authorizations belong to each connection. Room construction belongs to
+    # the current Core and survives an individual waiter's timeout or cancel.
+    wait_task = _room_acquisitions.get(webspace)
+    if wait_task is None or wait_task.done():
+        token = _CURRENT_YWS_ATTEMPT_ID.set(yws_attempt_token)
+        try:
+            wait_task = asyncio.create_task(y_server.get_room(webspace))
+        finally:
+            _CURRENT_YWS_ATTEMPT_ID.reset(token)
+        _room_acquisitions[webspace] = wait_task
+        wait_task.add_done_callback(_release_room_acquisition)
+
     try:
         while True:
             attempts += 1
             if timeout_s <= 0.0:
-                return await wait_task
+                return await asyncio.shield(wait_task)
 
             remaining_for_wait = max(max_wait_s - (time.perf_counter() - started), 0.0)
             if remaining_for_wait <= 0.0:
@@ -11007,7 +11015,6 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
             yws_attempt_id=yws_attempt_token,
             waited_s=waited_s,
         )
-        wait_task.add_done_callback(_consume_background_room_bootstrap)
         _ylog.warning(
             "leaving yws room bootstrap task running after room wait timeout webspace=%s dev=%s yws_attempt=%s waited_s=%.3f",
             webspace,
@@ -12303,17 +12310,25 @@ async def _process_events_command_impl(
             return None
         new_webspace = _coerce_gateway_webspace_id(target)
         target_scenario = str(payload.get("scenario_id") or "").strip()
+        phase = payload.get("attachment_phase")
         try:
             await _require_gateway_desktop_access(principal, new_webspace, attachment=True)
             switch_result: dict[str, Any] | None = None
-            if target_scenario:
+            if phase == "commit":
+                room = y_server.rooms.get(_shorten_webspace_id(new_webspace))
+                if room is None or not room.ready or (
+                    target_scenario and _room_current_scenario(room.ydoc) != target_scenario
+                ):
+                    await _ack(False, error="desktop_attachment_not_ready")
+                    return None
+            elif target_scenario:
                 from adaos.services.scenario.webspace_runtime import switch_webspace_scenario
 
                 switch_result = await switch_webspace_scenario(
                     new_webspace,
                     target_scenario,
                     set_home=False,
-                    wait_for_rebuild=True,
+                    wait_for_rebuild=phase != "prepare",
                     request_source="gateway_ws.desktop.webspace.use",
                     request_client=str(client_label or "").strip() or None,
                     **({"desktop_principal": principal} if principal is not None else {}),
@@ -12321,14 +12336,17 @@ async def _process_events_command_impl(
                 if not bool(switch_result.get("accepted", switch_result.get("ok", True))):
                     await _ack(False, error=str(switch_result.get("error") or "scenario_unavailable"))
                     return None
-            else:
+            elif phase != "prepare":
                 await ensure_webspace_ready(new_webspace)
-            await _update_device_presence(new_webspace, device_id or "dev-unknown")
             ack_data: dict[str, Any] = {"webspace_id": new_webspace}
             if target_scenario:
                 ack_data["scenario_id"] = target_scenario
                 if switch_result is not None:
                     ack_data["scenario_switch"] = switch_result
+            if phase == "prepare":
+                await _ack(data={**ack_data, "attachment_phase": "prepared"})
+                return None
+            await _update_device_presence(new_webspace, device_id or "dev-unknown")
             await _ack(data=ack_data)
             return new_webspace
         except Exception:

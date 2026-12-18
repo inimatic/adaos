@@ -6092,7 +6092,8 @@ def test_process_events_command_ensure_dev_returns_webspace_id(monkeypatch) -> N
     }
 
 
-def test_process_events_command_switches_scenario_before_using_webspace(monkeypatch) -> None:
+@pytest.mark.parametrize("staged", [False, True])
+def test_process_events_command_switches_scenario_before_using_webspace(monkeypatch, staged) -> None:
     from adaos.services.scenario import webspace_runtime as webspace_runtime_module
 
     responses: list[dict[str, object]] = []
@@ -6120,7 +6121,8 @@ def test_process_events_command_switches_scenario_before_using_webspace(monkeypa
         gateway_module.process_events_command(
             kind="desktop.webspace.use",
             cmd_id="cmd-navigation",
-            payload={"webspace_id": "dev1-dev", "scenario_id": "test04_recipes"},
+            payload={"webspace_id": "dev1-dev", "scenario_id": "test04_recipes",
+                     **({"attachment_phase": "prepare"} if staged else {})},
             device_id="browser-1",
             webspace_id="desktop",
             send_response=_send_response,
@@ -6128,13 +6130,55 @@ def test_process_events_command_switches_scenario_before_using_webspace(monkeypa
         )
     )
 
-    assert selected == "dev1-dev"
+    assert selected == (None if staged else "dev1-dev")
     assert calls[0][0] == "switch"
     assert calls[0][1][0:2] == ("dev1-dev", "test04_recipes")
-    assert calls[0][1][2]["wait_for_rebuild"] is True
-    assert calls[1] == ("presence", ("dev1-dev", "browser-1"))
+    assert calls[0][1][2]["wait_for_rebuild"] is not staged
+    if staged:
+        assert len(calls) == 1
+        assert responses[-1]["data"]["attachment_phase"] == "prepared"
+    else:
+        assert calls[1] == ("presence", ("dev1-dev", "browser-1"))
     assert responses[-1]["ok"] is True
     assert responses[-1]["data"]["scenario_id"] == "test04_recipes"
+
+
+def test_cold_desktop_prepares_without_moving_control_scope(monkeypatch) -> None:
+    rooms = {}
+    presence = []
+    responses = []
+    monkeypatch.setattr(gateway_module.y_server, "rooms", rooms)
+    async def unexpected_seed(*args, **kwargs):
+        raise AssertionError("a staged desktop is seeded by its Yjs room")
+
+    monkeypatch.setattr(gateway_module, "ensure_webspace_ready", unexpected_seed)
+
+    async def update_presence(webspace_id, device_id):
+        presence.append((webspace_id, device_id))
+
+    async def respond(response):
+        responses.append(response)
+
+    monkeypatch.setattr(gateway_module, "_update_device_presence", update_presence)
+
+    async def use(phase):
+        return await gateway_module.process_events_command(
+            kind="desktop.webspace.use", cmd_id=phase,
+            payload={"webspace_id": "target", "attachment_phase": phase},
+            device_id="browser-1", webspace_id="desktop", send_response=respond,
+        )
+
+    async def exercise():
+        assert await use("prepare") is None
+        assert responses[-1]["data"]["attachment_phase"] == "prepared"
+        assert await use("commit") is None
+        assert responses[-1]["error"] == "desktop_attachment_not_ready"
+        assert presence == []
+        rooms["target"] = SimpleNamespace(ready=True)
+        assert await use("commit") == "target"
+        assert presence == [("target", "browser-1")]
+
+    asyncio.run(exercise())
 
 
 def test_process_events_command_publishes_device_registered(monkeypatch) -> None:
@@ -8019,8 +8063,10 @@ def test_acquire_yws_room_shares_one_room_across_devices_in_same_webspace(monkey
     """Browser identity selects a connection, never a private Webspace state."""
     monkeypatch.setattr(gateway_module, "_YWS_ROOM_READY_TIMEOUT_S", 0.0)
     rooms: dict[str, object] = {}
+    calls = []
 
     async def _fake_get_room(name: str) -> object:
+        calls.append(name)
         await asyncio.sleep(0)
         return rooms.setdefault(name, object())
 
@@ -8051,6 +8097,7 @@ def test_acquire_yws_room_shares_one_room_across_devices_in_same_webspace(monkey
     assert first is second
     assert first is not other
     assert set(rooms) == {"dev1-dev", "desktop"}
+    assert sorted(calls) == ["desktop", "dev1-dev"]
 
 
 def test_acquire_yws_room_leaves_bootstrap_running_after_wait_timeout(monkeypatch) -> None:
