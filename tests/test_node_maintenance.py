@@ -93,6 +93,21 @@ def test_protected_or_overlapping_destinations_are_rejected(service, suffix):
         plan(service, service.locations.workspace / suffix)
 
 
+def test_storage_snapshot_skips_retired_roles_without_releasing_their_paths(service, tmp_path):
+    settings = service.locations.settings()
+    retired = tmp_path / "retained-storage"
+    settings["roles"]["repository_temp"] = {"active_path": str(retired), "desired_path": None}
+    storage.atomic_write_json(service.locations.settings_path, settings)
+    original = service.locations.settings_path.read_bytes()
+
+    snapshot = service.snapshot(section="storage")
+
+    assert {row["id"] for row in snapshot["locations"]} == storage.ROLES.keys()
+    assert service.locations.settings_path.read_bytes() == original
+    with pytest.raises(ValueError, match="Storage roles must have disjoint roots"):
+        plan(service, retired / "new")
+
+
 def test_nested_inventory_resumes_and_never_double_counts_completed_slices(service):
     source = service.locations.resolve("e2e_evidence")
     for index in range(17):

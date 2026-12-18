@@ -192,7 +192,11 @@ class StorageLocations:
         settings = self.settings()
         rows, volumes = [], {}
         for role, value in settings["roles"].items():
-            row = {"id": role, "title": ROLES[role][2], "owner": ROLES[role][3], **value}
+            spec = ROLES.get(role)
+            if spec is None:
+                # Retired placements still protect their paths in destination validation.
+                continue
+            row = {"id": role, "title": spec[2], "owner": spec[3], **value}
             row["status"] = "planned" if value.get("desired_path") and value["desired_path"] != value["active_path"] else "current"
             try:
                 observed = volume(Path(value["active_path"]))
