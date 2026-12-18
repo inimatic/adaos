@@ -89,8 +89,9 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
                                        json={"ttl_minutes": 30, "length": 12}, timeout=8)
             pairing = create_join_code(subnet_id=subnet_id, ttl_seconds=1800, member_node_id=member_id, ctx=ctx)
             root_url = client.base_url.rstrip("/")
-            body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]),
-                               "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code, "member_id": member_id}
+            body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]).replace("-", ""),
+                               "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code.replace("-", ""),
+                               "member_id": member_id}
         return client.request("POST", "/v1/dedicated-cpu", json=body, timeout=10)
     except RootHttpError as error:
         return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed"}
