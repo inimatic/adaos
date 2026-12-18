@@ -798,7 +798,8 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
     basis = desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut)
     application_ids = ({item.application_id for item in basis.installations}
                        | {item.application_id for item in (*basis.selected_editions, *basis.selections)})
-    refs = {(item.application_id, item.installed_release_digest) for item in basis.installations if item.status == "active"}
+    refs = {(item.application_id, item.installed_release_digest) for item in basis.installations
+            if item.status in {"active", "updating", "degraded"}}
     refs.update((item.application_id, item.release_digest) for item in (*basis.selected_editions, *basis.selections))
     workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'

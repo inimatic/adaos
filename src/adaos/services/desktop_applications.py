@@ -446,9 +446,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
             digest = selected.release_digest if selected is not None else installed[application_id].installed_release_digest
             release = inventory.releases.get((application_id, digest))
             display_title = app.display.get('title') or app.slug
-            # Older prepared interfaces substitute the Application id for an
-            # absent release title. Resolve that ambiguity at this exact digest.
-            if release is None or (release['catalog'].get('title') == application_id and display_title != application_id):
+            if release is None:
                 release = store.get_verified_release_projection(application_id, digest, include_components=True)
             entries = effective_release_entrypoints(app.entrypoints, status=release['entrypoint_status'],
                                                     release_entrypoints=release['entrypoints'])

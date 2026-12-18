@@ -493,34 +493,32 @@ def test_prepared_home_launcher_refresh_is_addressed_and_checks_current_access(p
     assert desktop_applications.desktop_application_launchers('desk', r.pins.user, application_id=target) == []
 
 
-def test_prepared_owner_home_reads_compact_launchers_and_keeps_exact_legacy_titles(prepared_pins, monkeypatch):
+@pytest.mark.parametrize(('authored_title', 'status'), [
+    ('Frozen Stable', 'active'), ('stable_pin', 'active'), (None, 'degraded'),
+])
+def test_prepared_owner_home_reads_compact_launchers_and_keeps_exact_legacy_titles(
+        prepared_pins, monkeypatch, authored_title, status):
     r = prepared_pins
     installed = r.store.get_installation(r.stable.application_id)
-    project = replace(r.stable.project_release, catalog={'title': 'Frozen Stable'}, release_digest=None).seal()
+    catalog = {'title': authored_title} if authored_title is not None else {}
+    project = replace(r.stable.project_release, catalog=catalog, release_digest=None).seal()
     stable = replace(r.stable, project_release=project, provenance_refs=(project.release_digest,))
     r.store.put_release(stable)
-    r.store.save_installation(replace(installed, installed_release_digest=stable.release_digest,
+    r.store.save_installation(replace(installed, installed_release_digest=stable.release_digest, status=status,
                                       revision=installed.revision + 1), expected_revision=installed.revision)
     index.set_workspace_pinned_applications_overlay('desk', ['scenario:stable_screen'])
     expected = desktop_applications.desktop_application_launchers
     with monkeypatch.context() as legacy:
         legacy.setattr(desktop_applications, '_prepared_owner_launchers', lambda *_: None)
         previous = expected('desk', r.pins.owner)
-    read_projection = r.store.get_verified_release_projection
-    compatibility_reads = []
-
-    def observe(application_id, release_digest, **kwargs):
-        compatibility_reads.append((application_id, release_digest))
-        return read_projection(application_id, release_digest, **kwargs)
-
     monkeypatch.setattr(r.store, 'get_installation', lambda *_: pytest.fail('prepared owner catalog reopened an installation'))
     monkeypatch.setattr(r.store, 'get_application', lambda *_: pytest.fail('prepared owner catalog reopened a definition'))
     monkeypatch.setattr(r.store, 'get_release', lambda *_: pytest.fail('prepared owner catalog opened a full release'))
-    monkeypatch.setattr(r.store, 'get_verified_release_projection', observe)
+    monkeypatch.setattr(r.store, 'get_verified_release_projection',
+                        lambda *_args, **_kwargs: pytest.fail('prepared owner catalog reopened a release title'))
     rows = expected('desk', r.pins.owner)
     assert rows == previous
-    assert [(row['release_stage'], row['pinned']) for row in rows] == [('beta', False), ('stable', True)]
-    assert compatibility_reads == [(r.beta.application_id, r.beta.release_digest)]
+    assert {row['release_stage']: row['pinned'] for row in rows} == {'beta': False, 'stable': True}
 
 
 def test_sdk_single_beta_pin_only_observes_its_addressed_release(prepared_pins, monkeypatch):
