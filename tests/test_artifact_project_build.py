@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -49,8 +50,9 @@ def test_package_admission_checks_runtime_permission_mapping(tmp_path, mapped):
             _validate_application_tool_permissions(built, profile)
 
 
+@pytest.mark.parametrize("invalid_call", [None, "enum", "required", "additionalProperties"])
 def test_workspace_project_build_persists_exact_dependency_closure(
-    tmp_path: Path,
+    tmp_path: Path, invalid_call: str | None,
 ) -> None:
     workspace = tmp_path / "workspace"
     _write_yaml(
@@ -90,9 +92,18 @@ def test_workspace_project_build_persists_exact_dependency_closure(
             },
         },
     )
-    (workspace / "scenarios" / "viewer_ui" / "webui.json").write_text(
-        '{"schema":"adaos.webui.v1","pages":[]}', encoding="utf-8"
-    )
+    arguments = {"section": "dashboard", "node": "$state.selectedNode"}
+    call = {"dataSource": {"kind": "skill", "name": "web_desktop_skill.overview", "params": arguments}}
+    if invalid_call == "enum":
+        arguments["section"] = "system_bootstrap"
+    elif invalid_call == "required":
+        arguments.pop("section")
+    elif invalid_call == "additionalProperties":
+        arguments["unexpected"] = "$event.value"
+        call = {"type": "callSkill", "target": "web_desktop_skill.overview", "params": arguments}
+    (workspace / "scenarios" / "viewer_ui" / "webui.json").write_text(json.dumps({
+        "schema": "adaos.webui.v1", "pages": [{"widgets": [call]}],
+    }), encoding="utf-8")
     project_dir = workspace / "projects" / "viewer"
     _write_yaml(
         project_dir / "project.yaml",
@@ -169,7 +180,13 @@ def test_workspace_project_build_persists_exact_dependency_closure(
     external_root = tmp_path / "installed" / "skills" / "web_desktop_skill"
     _write_yaml(
         external_root / "skill.yaml",
-        {"name": "web_desktop_skill", "version": "0.2.4"},
+        {"name": "web_desktop_skill", "version": "0.2.4", "tools": [{
+            "name": "overview", "entry": "handlers.main:overview",
+            "input_schema": {
+                "type": "object", "additionalProperties": False, "required": ["section", "node"],
+                "properties": {"section": {"enum": ["dashboard"]}, "node": {"type": "integer"}},
+            },
+        }]},
     )
     external = build_artifact_package(
         external_root,
@@ -187,6 +204,16 @@ def test_workspace_project_build_persists_exact_dependency_closure(
         updated_at="2026-09-02T00:00:00+00:00",
         components=(external.ref,),
     )
+
+    if invalid_call:
+        with pytest.raises(ProjectReleaseBuildError, match=rf"web_desktop_skill\.overview: .*:{invalid_call}"):
+            build_workspace_project_release(
+                project_dir=project_dir, workspace_root=workspace, source_ref=source,
+                package_store=package_store, release_repository=releases,
+                active_workspace_lock=active_lock,
+            )
+        assert not releases.release_digests_by_version("viewer")
+        return
 
     first = build_workspace_project_release(
         project_dir=project_dir,

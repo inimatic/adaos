@@ -131,7 +131,10 @@ def validate_component_input(
     validate_operation_input((tool.get("schema") or {}).get("input"), payload)
 
 
-def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
+def validate_operation_input(
+    schema: Any, payload: Mapping[str, Any], *,
+    unresolved: frozenset[tuple[str | int, ...]] = frozenset(),
+) -> None:
     """Apply the same input rule to an exact prepared or actual declaration."""
     from jsonschema.exceptions import SchemaError
     from referencing.exceptions import Unresolvable
@@ -152,11 +155,27 @@ def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
             key: value for key, value in payload.items()
             if key not in _TRANSPORT_INPUT_FIELDS or key in declared
         }
-        error = next(validator.iter_errors(arguments), None)
+        errors = validator.iter_errors(arguments)
+        error = next((error for error in errors if _input_error_is_definite(error, unresolved)), None)
     except (SchemaError, Unresolvable, TypeError, ValueError, RecursionError) as exc:
         raise InvocationAdmissionError("binding_unavailable", "input_schema_invalid") from exc
     if error is not None:
         raise InvocationAdmissionError("invalid_input", _input_validation_reason(error))
+
+
+def _input_error_is_definite(error: Any, unresolved: frozenset[tuple[str | int, ...]]) -> bool:
+    if not unresolved:
+        return True
+    path = tuple(error.absolute_path)
+    if any(path[:len(unknown)] == unknown for unknown in unresolved):
+        return False
+    if any(keyword in error.absolute_schema_path for keyword in ("then", "else", "dependentSchemas")):
+        return False
+    if error.validator in {"additionalProperties", "required"}:
+        return True
+    # A value-dependent error on a container can change when a binding inside
+    # it resolves. Sibling literal fields still have a definite result.
+    return not any(unknown[:len(path)] == path for unknown in unresolved)
 
 
 @dataclass(frozen=True, slots=True)
