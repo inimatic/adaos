@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+from base64 import b64decode
+from collections import Counter
+from copy import deepcopy
+from hashlib import sha256
 import json
+import logging
 import sys
 import types
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 
 
 def _make_client() -> TestClient:
@@ -2756,3 +2764,741 @@ def test_root_mcp_bearer_is_read_only_by_default(monkeypatch) -> None:
     payload = resp.json()
     assert payload["ok"] is False
     assert payload["response"]["error"]["code"] == "forbidden"
+
+
+_ABI_SCHEMA_FILES = {
+    "builder_task_schema": "abi/builder.task.v1.schema.json",
+    "builder_realize_request_schema": "abi/builder.realize_request.v1.schema.json",
+    "builder_draft_schema": "abi/builder.draft.v1.schema.json",
+    "skill_manifest_schema": "services/skill/skill_schema.json",
+    "scenario_manifest_schema": "abi/scenario.schema.json",
+    "nlu_teacher_schema": "abi/nlu.teacher.v1.schema.json",
+    "skill_factory_dev_node_registration_schema": "abi/skill_factory.dev_node_registration.v1.schema.json",
+    "skill_factory_dev_task_assignment_schema": "abi/skill_factory.dev_task_assignment.v1.schema.json",
+    "skill_factory_dev_result_schema": "abi/skill_factory.dev_result.v1.schema.json",
+    "skill_factory_dev_ready_event_schema": "abi/skill_factory.dev_ready_event.v1.schema.json",
+    "skill_factory_dev_task_failure_schema": "abi/skill_factory.dev_task_failure.v1.schema.json",
+    "descriptor_overview_row_schema": "abi/descriptor.overview_row.v1.schema.json",
+    "context_capsule_schema": "abi/context.capsule.v2.schema.json",
+    "context_relationship_schema": "abi/context.relationship.v1.schema.json",
+    "context_subject_binding_schema": "abi/context.subject_binding.v1.schema.json",
+    "context_plan_schema": "abi/context.plan.v1.schema.json",
+    "context_delta_schema": "abi/context.delta.v1.schema.json",
+    "context_receipt_schema": "abi/agent.context_receipt.v1.schema.json",
+    "context_memory_candidate_schema": "abi/context.memory_candidate.v1.schema.json",
+}
+
+
+@pytest.fixture(params=tuple(_ABI_SCHEMA_FILES))
+def abi_descriptor_id(request) -> str:
+    return request.param
+
+
+def _read_canonical_abi(descriptor_id: str) -> dict:
+    package_dir = Path(__file__).resolve().parents[1] / "src" / "adaos"
+    return json.loads((package_dir / _ABI_SCHEMA_FILES[descriptor_id]).read_text(encoding="utf-8"))
+
+
+def _descriptor_payload_without_delivery_times(value):
+    if isinstance(value, dict):
+        return {
+            key: _descriptor_payload_without_delivery_times(item)
+            for key, item in value.items()
+            if key not in {"generated_at", "fresh_until", "issued_at"}
+        }
+    if isinstance(value, list):
+        return [_descriptor_payload_without_delivery_times(item) for item in value]
+    return value
+
+
+def _expected_abi_overview(entry: dict, descriptor_id: str) -> dict:
+    identity = {
+        "row_id": descriptor_id,
+        "kind": "descriptor.schema",
+        "title": entry["title"],
+        "summary": entry["summary"],
+        "version": None,
+        "stability": "stable",
+        "side_effects": None,
+        "owner": "root",
+        "schema_id": descriptor_id,
+        "required_args_digest": None,
+        "capability_digest": canonical_payload_digest(entry["tags"]),
+    }
+    fingerprint = canonical_payload_digest(identity)
+    return {
+        "schema": "adaos.descriptor.overview_row.v1",
+        **identity,
+        "fingerprint": fingerprint,
+        "freshness": {"state": "descriptor_bound"},
+        "drill_down": {
+            "descriptor_id": descriptor_id,
+            "item_id": descriptor_id,
+            "content_hash": fingerprint,
+        },
+        "metadata": {},
+    }
+
+
+def test_abi_descriptor_keeps_overview_identity(abi_descriptor_id):
+    from adaos.services.root_mcp.service import list_descriptor_registry
+
+    entries = list_descriptor_registry()
+    [entry] = [item for item in entries if item["descriptor_id"] == abi_descriptor_id]
+    expected = _expected_abi_overview(entry, abi_descriptor_id)
+    overview = dict(entry["overview"])
+    overview["metadata"] = {
+        key: value for key, value in overview["metadata"].items() if key != "abi"
+    }
+
+    assert entry["descriptor_class"] == "schema"
+    assert entry["stability"] == "stable"
+    assert entry["source"] == {"kind": abi_descriptor_id, "published_by": "root"}
+    assert entry["drill_down"] == expected["drill_down"]
+    assert entry["fingerprint"] == expected["fingerprint"]
+    assert overview == expected
+
+
+def test_abi_descriptor_keeps_canonical_detail_and_etag(abi_descriptor_id, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+    from adaos.services.root_mcp.registry import get_descriptor_set
+
+    schema = _read_canonical_abi(abi_descriptor_id)
+    etag = canonical_payload_digest(_descriptor_payload_without_delivery_times(schema))
+    descriptor = get_descriptor_set(abi_descriptor_id, level="std")
+    overview = _expected_abi_overview(descriptor, abi_descriptor_id)
+
+    assert descriptor["descriptor_id"] == abi_descriptor_id
+    assert descriptor["overview"] == overview
+    assert descriptor["drill_down"] == overview["drill_down"]
+    assert descriptor["payload"] == schema
+    assert descriptor["etag"] == etag
+    assert descriptor["delivery"] == {"mode": "full", "etag": etag, "cache": "content-addressed"}
+    integrity = descriptor["metadata"]["integrity"]
+    assert integrity["status"] == "signed"
+    assert integrity["statement"]["content_digest"] == etag
+    assert integrity["statement"]["provenance"]["descriptor_id"] == abi_descriptor_id
+    assert integrity["signature"]["key_id"] == integrity["key"]["key_id"]
+    public_key = Ed25519PublicKey.from_public_bytes(b64decode(integrity["key"]["public_key_b64"]))
+    public_key.verify(
+        b64decode(integrity["signature"]["signature_b64"]),
+        canonical_json_bytes(integrity["statement"]),
+    )
+
+    exact = get_descriptor_item(abi_descriptor_id, abi_descriptor_id, level="std")
+    assert exact["schema"] == "adaos.descriptor.item.v1"
+    assert exact["descriptor_id"] == exact["item_id"] == abi_descriptor_id
+    assert exact["level"] == "std"
+    item = exact["item"]
+    assert item.keys() == descriptor.keys()
+    assert {key: value for key, value in item.items() if key != "metadata"} == {
+        key: value for key, value in descriptor.items() if key != "metadata"
+    }
+    receipt = exact["receipt"]
+    assert receipt["schema"] == "adaos.descriptor.item_receipt.v1"
+    assert receipt["descriptor_id"] == receipt["item_id"] == abi_descriptor_id
+    assert receipt["selection_reason"] == "exact_item_id"
+    assert receipt["descriptor_etag"] == etag
+    assert receipt["integrity"] == item["metadata"]["integrity"] == integrity
+    assert receipt["provenance"] == item["metadata"]["provenance"]
+    assert receipt["source_digests"]["item"] == canonical_payload_digest(item)
+
+    monkeypatch.setenv("ADAOS_ROOT_OWNER_TOKEN", "owner-abi-fixture")
+    with _make_client() as client:
+        response = client.get(
+            f"/v1/root/mcp/descriptors/{abi_descriptor_id}",
+            headers={"X-Owner-Token": "owner-abi-fixture"},
+            params={"if_none_match": etag},
+        )
+    assert response.status_code == 200
+    assert response.headers["etag"] == f'"{etag}"'
+    conditional = response.json()["descriptor"]
+    assert conditional["etag"] == etag
+    assert conditional["delivery"] == {
+        "mode": "not_modified",
+        "etag": etag,
+        "cache": "content-addressed",
+    }
+    assert conditional["payload"] is None
+    assert conditional["metadata"]["integrity"] == integrity
+
+
+def test_builder_abi_search_keeps_headers_digest_and_cursor():
+    from adaos.services.root_mcp.descriptor_search import search_descriptors
+    from adaos.services.root_mcp.registry import list_descriptor_sets
+
+    descriptor_ids = ["builder_task_schema", "builder_realize_request_schema"]
+    entries = {entry["descriptor_id"]: entry for entry in list_descriptor_sets()}
+    headers = []
+    for descriptor_id in descriptor_ids:
+        entry = entries[descriptor_id]
+        overview = _expected_abi_overview(entry, descriptor_id)
+        headers.append(
+            {
+                "descriptor_id": descriptor_id,
+                "item_id": descriptor_id,
+                "kind": overview["kind"],
+                "title": entry["title"],
+                "summary": entry["summary"],
+                "owner": "root",
+                "stability": "stable",
+                "fingerprint": overview["fingerprint"],
+                "drill_down": {"descriptor_id": descriptor_id, "item_id": descriptor_id},
+                "tags": entry["tags"],
+            }
+        )
+
+    query = "builder schema"
+    field_mask = [key for key in headers[0] if key != "tags"] + ["rank"]
+    digest = canonical_payload_digest({"items": headers, "field_mask": field_mask})
+    query_digest = canonical_payload_digest(
+        {"query": query, "descriptor_ids": sorted(descriptor_ids), "kinds": []}
+    )
+    first = search_descriptors(query, descriptor_ids=descriptor_ids, limit=1)
+    assert first["next_cursor"]
+    second = search_descriptors(
+        query, descriptor_ids=descriptor_ids, limit=1, cursor=first["next_cursor"]
+    )
+    for rank, (page, header) in enumerate(zip((first, second), headers, strict=True), start=1):
+        expected_item = {key: value for key, value in header.items() if key != "tags"}
+        assert page["schema"] == "adaos.descriptor.search.v1"
+        assert page["query_digest"] == query_digest
+        assert page["digest"] == digest
+        assert page["field_mask"] == field_mask
+        assert page["count"] == page["limit"] == 1
+        assert page["total_count"] == 2
+        assert page["offset"] == rank - 1
+        assert page["items"] == [{**expected_item, "rank": rank}]
+
+    assert first["has_more"] is True
+    assert second["has_more"] is False
+    assert second["next_cursor"] is None
+
+
+def test_descriptor_bundle_keeps_published_abi_details():
+    from adaos.services.root_mcp.registry import get_descriptor_set, list_descriptor_sets
+
+    entries = {
+        entry["descriptor_id"]: entry
+        for entry in list_descriptor_sets()
+        if entry["descriptor_id"] != "descriptor_bundle"
+    }
+    bundle = get_descriptor_set("descriptor_bundle", level="std")
+    payload = bundle["payload"]
+    assert payload["bundle_id"] == "root_descriptor_bundle"
+    assert payload["descriptor_count"] == len(entries)
+    assert [item["descriptor_id"] for item in payload["descriptors"]] == list(entries)
+    assert bundle["etag"] == canonical_payload_digest(
+        _descriptor_payload_without_delivery_times(payload)
+    )
+    assert bundle["metadata"]["integrity"]["statement"]["content_digest"] == bundle["etag"]
+
+    details = {item["descriptor_id"]: item for item in payload["descriptors"]}
+    for descriptor_id in _ABI_SCHEMA_FILES:
+        item = details[descriptor_id]
+        schema = _read_canonical_abi(descriptor_id)
+        overview = _expected_abi_overview(entries[descriptor_id], descriptor_id)
+        assert item["payload"] == schema
+        assert item["overview"] == overview
+        assert item["drill_down"] == overview["drill_down"]
+        assert item["fingerprint"] == overview["fingerprint"]
+        assert item["etag"] == canonical_payload_digest(
+            _descriptor_payload_without_delivery_times(schema)
+        )
+
+
+def _listed_abi_entry(descriptor_id):
+    from adaos.services.root_mcp.service import list_descriptor_registry
+
+    [entry] = [
+        item for item in list_descriptor_registry() if item["descriptor_id"] == descriptor_id
+    ]
+    return entry
+
+
+def _required_abi_metadata(entry):
+    metadata = entry["overview"]["metadata"].get("abi")
+    assert isinstance(metadata, dict), f"missing overview.metadata.abi for {entry['descriptor_id']}"
+    return metadata
+
+
+def _canonical_abi_sha256(schema):
+    encoded = json.dumps(
+        schema, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    return "sha256:" + sha256(encoded).hexdigest()
+
+
+@pytest.fixture
+def abi_loads(monkeypatch):
+    from adaos.services.root_mcp import registry
+
+    package_dir = Path(__file__).resolve().parents[1] / "src" / "adaos"
+    descriptor_ids = {package_dir / filename: key for key, filename in _ABI_SCHEMA_FILES.items()}
+    load_json = registry._load_json
+    loads = []
+
+    def record_schema_load(path):
+        descriptor_id = descriptor_ids.get(path)
+        if descriptor_id is not None:
+            loads.append(descriptor_id)
+        return load_json(path)
+
+    monkeypatch.setattr(registry, "_load_json", record_schema_load)
+    return loads
+
+
+@pytest.fixture
+def abi_catalog_client(monkeypatch):
+    monkeypatch.setenv("ADAOS_ROOT_OWNER_TOKEN", "owner-abi-catalog-fixture")
+    with _make_client() as client:
+        client.headers["X-Owner-Token"] = "owner-abi-catalog-fixture"
+        yield client
+
+
+def test_abi_catalog_metadata_matches_canonical_schema(abi_descriptor_id):
+    from jsonschema import Draft202012Validator
+
+    schema = _read_canonical_abi(abi_descriptor_id)
+    entry = _listed_abi_entry(abi_descriptor_id)
+    overview_schema = _read_canonical_abi("descriptor_overview_row_schema")
+    Draft202012Validator(overview_schema).validate(entry["overview"])
+    metadata = _required_abi_metadata(entry)
+
+    if "$id" in schema:
+        assert metadata["canonical_id"] == schema["$id"]
+        version = schema["$id"].removesuffix(".schema.json").rsplit(".", 1)[-1]
+        assert metadata["version"] == version
+    assert metadata["title"] == schema.get("title", entry["title"])
+    assert metadata["dialect"] == schema["$schema"]
+    assert metadata["schema_content_digest"] == _canonical_abi_sha256(schema)
+
+
+@pytest.mark.parametrize(
+    ("change", "same_digest"),
+    [
+        ("object-key-order", True),
+        ("array-order", False),
+        ("nested-constraint", False),
+        ("generated-at", False),
+        ("fresh-until-and-issued-at", False),
+    ],
+)
+def test_abi_full_digest_is_canonical_and_keeps_schema_unchanged(
+    monkeypatch, change, same_digest
+):
+    from adaos.services.root_mcp import registry
+
+    descriptor_id = "builder_realize_request_schema"
+    canonical = _read_canonical_abi(descriptor_id)
+    variant = deepcopy(canonical)
+    snapshot = variant["properties"]["snapshot_context"]["properties"]
+    match change:
+        case "object-key-order":
+            variant = {key: variant[key] for key in reversed(variant)}
+        case "array-order":
+            policy = variant["properties"]["realization_policy"]["properties"]
+            policy["classification"]["enum"].reverse()
+        case "nested-constraint":
+            variant["$defs"]["repoRef"]["properties"]["sparse_paths"]["minItems"] = 2
+        case "generated-at":
+            snapshot["generated_at"]["maxLength"] = 64
+        case "fresh-until-and-issued-at":
+            snapshot["fresh_until"] = {"type": "string", "format": "date-time"}
+            snapshot["issued_at"] = {"type": "string", "format": "date-time"}
+
+    expected = tuple(_canonical_abi_sha256(schema) for schema in (canonical, variant))
+    assert (expected[0] == expected[1]) is same_digest
+    entries = []
+    for schema in (canonical, variant, variant):
+        before = json.dumps(schema, ensure_ascii=False, allow_nan=False)
+        monkeypatch.setattr(registry, "_builder_realize_request_schema", lambda: schema)
+        entries.append(_listed_abi_entry(descriptor_id))
+        assert json.dumps(schema, ensure_ascii=False, allow_nan=False) == before
+
+    published_digests = tuple(
+        _required_abi_metadata(entry)["schema_content_digest"] for entry in entries
+    )
+    assert published_digests == (expected[0], expected[1], expected[1])
+
+
+def test_abi_catalog_derives_declared_version_from_uri(monkeypatch):
+    from adaos.services.root_mcp import registry
+
+    schema = _read_canonical_abi("builder_task_schema")
+    schema["$id"] = "adaos://abi/builder.task.v12.schema.json"
+    monkeypatch.setattr(registry, "_builder_task_schema", lambda: schema)
+
+    metadata = _required_abi_metadata(_listed_abi_entry("builder_task_schema"))
+    assert metadata["canonical_id"] == schema["$id"]
+    assert metadata["version"] == "v12"
+
+
+@pytest.mark.parametrize("page_kind", ["with-abi", "without-abi", "empty"])
+def test_abi_mcp_list_projects_only_returned_page(abi_catalog_client, abi_loads, page_kind):
+    from adaos.services.root_mcp.codex_bridge import _tool_text
+    from adaos.services.root_mcp.output_profile import measure_output
+    from adaos.services.root_mcp.registry import list_descriptor_sets
+
+    catalog = list_descriptor_sets()
+    abi_loads.clear()
+    offset = len(catalog) if page_kind == "empty" else 0
+    arguments = {"offset": offset}
+    if page_kind != "with-abi":
+        arguments["limit"] = 1
+    limit = arguments.get("limit", 8)
+    expected_ids = [item["descriptor_id"] for item in catalog[offset : offset + limit]]
+    expected_abis = [descriptor_id for descriptor_id in expected_ids if descriptor_id in _ABI_SCHEMA_FILES]
+    if page_kind == "with-abi":
+        assert 0 < len(expected_abis) < len(_ABI_SCHEMA_FILES)
+    else:
+        assert not expected_abis
+
+    call = abi_catalog_client.post(
+        "/v1/root/mcp/call",
+        json={"tool_id": "development.list_descriptor_sets", "arguments": arguments},
+    )
+    assert call.status_code == 200
+    envelope = call.json()["response"]
+    assert envelope["ok"] is True
+    page = envelope["result"]
+    assert [item["descriptor_id"] for item in page["descriptors"]] == expected_ids
+    assert page["count"] == len(expected_ids)
+    assert page["total_count"] == len(catalog)
+    assert page["limit"] == limit
+    assert page["offset"] == offset
+    has_more = offset + len(expected_ids) < len(catalog)
+    assert page["has_more"] is has_more
+    assert page["next_offset"] == (offset + len(expected_ids) if has_more else None)
+
+    # The profiler observes the final page. The bridge separately enforces
+    # its existing byte ceiling when rendering the result for a model.
+    profile = envelope["meta"]["trace"]["result"]
+    measurement = measure_output(page)
+    assert {key: profile[key] for key in measurement} == measurement
+    rendered = _tool_text(envelope)
+    projection = rendered["_meta"]["adaos/modelProjection"]
+    assert projection["output_limited"] is False
+    assert projection["bytes"] <= projection["limit_bytes"]
+    assert rendered["structuredContent"]["result"] == page
+
+    projected_ids = [
+        item["descriptor_id"] for item in page["descriptors"] if "abi" in item["overview"]["metadata"]
+    ]
+    assert projected_ids == expected_abis, "MCP page is missing the expected ABI overviews"
+    assert Counter(abi_loads) == Counter(expected_abis)
+
+
+def test_abi_http_catalog_preserves_unenriched_descriptors(abi_catalog_client):
+    from adaos.services.root_mcp.registry import list_descriptor_sets
+
+    expected = list_descriptor_sets()
+    response = abi_catalog_client.get("/v1/root/mcp/descriptors")
+    assert response.status_code == 200
+    rows = response.json()["descriptors"]
+    assert [row["descriptor_id"] for row in rows] == [row["descriptor_id"] for row in expected]
+    for row, base in zip(rows, expected, strict=True):
+        if base["descriptor_id"] not in _ABI_SCHEMA_FILES:
+            assert row == base
+
+    projected = {row["descriptor_id"] for row in rows if "abi" in row["overview"]["metadata"]}
+    assert projected == set(_ABI_SCHEMA_FILES), f"HTTP catalog is missing ABI overviews: {projected!r}"
+
+
+@pytest.mark.parametrize("surface", ["search", "descriptor-set", "descriptor-item", "scoped-plane"])
+def test_abi_discovery_and_detail_avoid_extra_schema_loads(
+    abi_catalog_client, abi_loads, surface
+):
+    from adaos.services.root_mcp.descriptor_search import get_descriptor_item, search_descriptors
+    from adaos.services.root_mcp.registry import get_descriptor_set
+
+    descriptor_id = "builder_task_schema"
+    if surface == "search":
+        result = search_descriptors("builder task", descriptor_ids=[descriptor_id], limit=1)
+        [header] = result["items"]
+        assert header["descriptor_id"] == descriptor_id
+        assert "metadata" not in header and "abi" not in header
+        assert abi_loads == []
+    elif surface == "scoped-plane":
+        response = abi_catalog_client.get("/v1/root/mcp/descriptors/mcp_plane_registry")
+        assert response.status_code == 200
+        result = response.json()["descriptor"]
+        assert result["delivery"]["cache"] == "current-scope"
+        assert result["cache"]["enabled"] is False
+        assert "abi" not in result["overview"]["metadata"]
+        assert abi_loads == []
+    else:
+        result = (
+            get_descriptor_set(descriptor_id)
+            if surface == "descriptor-set"
+            else get_descriptor_item(descriptor_id, descriptor_id)["item"]
+        )
+        assert "abi" not in result["overview"]["metadata"]
+        assert abi_loads == [descriptor_id]
+
+
+def test_abi_catalog_reports_unavailable_schema_metadata(monkeypatch):
+    from adaos.services.root_mcp import registry
+
+    descriptor_id = "builder_task_schema"
+    [base] = [
+        entry for entry in registry.list_descriptor_sets() if entry["descriptor_id"] == descriptor_id
+    ]
+    monkeypatch.setattr(registry, "_builder_task_schema", dict)
+
+    records = []
+
+    def capture_record(record: logging.LogRecord) -> bool:
+        records.append(record)
+        return True
+
+    logger = logging.getLogger(registry.__name__)
+    logger.addFilter(capture_record)
+    try:
+        entry = _listed_abi_entry(descriptor_id)
+    finally:
+        logger.removeFilter(capture_record)
+
+    assert entry == base
+    assert "abi" not in entry["overview"]["metadata"]
+    warnings = [
+        record
+        for record in records
+        if record.levelno == logging.WARNING
+        and "schema_metadata_unavailable" in record.getMessage()
+    ]
+    assert len(warnings) == 1, "missing schema_metadata_unavailable warning for builder_task_schema"
+    [warning] = warnings
+    fields = getattr(warning, "extra", {})
+    assert (getattr(warning, "descriptor_id", None) or fields.get("descriptor_id")) == descriptor_id
+    assert "payload" not in fields and "payload" not in vars(warning)
+    assert "{}" not in warning.getMessage()
+
+
+def test_abi_mcp_overview_digests_match_exact_item(abi_catalog_client, abi_descriptor_id):
+    from jsonschema import Draft202012Validator
+    from jsonschema.validators import validator_for
+    from adaos.services.root_mcp.registry import list_descriptor_sets
+
+    descriptor_id = abi_descriptor_id
+    canonical = _read_canonical_abi(descriptor_id)
+    validator_for(canonical).check_schema(canonical)
+    offset = [entry["descriptor_id"] for entry in list_descriptor_sets()].index(descriptor_id)
+    response = abi_catalog_client.post(
+        "/v1/root/mcp/call",
+        json={
+            "tool_id": "development.list_descriptor_sets",
+            "arguments": {"offset": offset, "limit": 1},
+        },
+    )
+    assert response.status_code == 200
+    envelope = response.json()["response"]
+    assert envelope["ok"] is True
+    [entry] = envelope["result"]["descriptors"]
+    assert entry["descriptor_id"] == descriptor_id
+    overview = entry["overview"]
+    Draft202012Validator(_read_canonical_abi("descriptor_overview_row_schema")).validate(overview)
+    assert overview["schema_id"] == descriptor_id
+    assert overview["stability"] == "stable"
+    locator = overview["drill_down"]
+    assert locator["descriptor_id"] == locator["item_id"] == descriptor_id
+    metadata = _required_abi_metadata(entry)
+
+    detail = abi_catalog_client.post(
+        "/v1/root/mcp/call",
+        json={
+            "tool_id": "development.get_descriptor_item",
+            "arguments": {
+                "descriptor_id": locator["descriptor_id"],
+                "item_id": locator["item_id"],
+                "level": "std",
+            },
+        },
+    )
+    assert detail.status_code == 200
+    envelope = detail.json()["response"]
+    assert envelope["ok"] is True
+    payload = envelope["result"]["descriptor_item"]["item"]["payload"]
+    assert payload == canonical
+    assert metadata["schema_content_digest"] == _canonical_abi_sha256(payload)
+    assert metadata.get("root_required_digest") == _canonical_abi_sha256(
+        sorted(payload.get("required", []))
+    ), f"incorrect root_required_digest for {descriptor_id}"
+
+
+@pytest.mark.parametrize("change", ["root-order", "root-membership", "nested-required", "absent-to-empty"])
+def test_abi_root_required_digest_normalizes_only_root(monkeypatch, change):
+    from jsonschema import Draft202012Validator
+    from adaos.services.root_mcp import registry
+
+    if change == "absent-to-empty":
+        descriptor_id = "nlu_teacher_schema"
+        loader = "_nlu_teacher_schema"
+    else:
+        descriptor_id = "builder_realize_request_schema"
+        loader = "_builder_realize_request_schema"
+    canonical = _read_canonical_abi(descriptor_id)
+    variant = deepcopy(canonical)
+    match change:
+        case "root-order":
+            variant["required"].reverse()
+        case "root-membership":
+            variant["required"].pop()
+        case "nested-required":
+            variant["$defs"]["repoRef"]["required"].pop()
+        case "absent-to-empty":
+            assert "required" not in canonical
+            variant["required"] = []
+
+    metadata = []
+    for schema in (canonical, variant):
+        Draft202012Validator.check_schema(schema)
+        before = deepcopy(schema)
+        monkeypatch.setattr(registry, loader, lambda: schema)
+        metadata.append(_required_abi_metadata(_listed_abi_entry(descriptor_id)))
+        assert schema == before
+
+    expected = [
+        _canonical_abi_sha256(sorted(schema.get("required", [])))
+        for schema in (canonical, variant)
+    ]
+    assert (expected[0] == expected[1]) is (change != "root-membership")
+    assert [item["schema_content_digest"] for item in metadata] == [
+        _canonical_abi_sha256(canonical), _canonical_abi_sha256(variant)
+    ]
+    assert metadata[0]["schema_content_digest"] != metadata[1]["schema_content_digest"]
+    assert [item.get("root_required_digest") for item in metadata] == expected
+
+
+@pytest.mark.parametrize("descriptor_id", ["skill_manifest_schema", "scenario_manifest_schema"])
+def test_abi_manifest_version_is_explicitly_null(descriptor_id):
+    schema = _read_canonical_abi(descriptor_id)
+    assert "$id" not in schema
+    assert "version" in schema["properties"]
+    metadata = _required_abi_metadata(_listed_abi_entry(descriptor_id))
+    assert "version" in metadata
+    assert metadata["version"] is None
+
+
+@pytest.mark.parametrize("required", [None, "schema", ["schema", 1], ["schema", "schema"]])
+def test_abi_invalid_required_preserves_unenriched_row(monkeypatch, required):
+    from jsonschema import Draft202012Validator, SchemaError
+    from adaos.services.root_mcp import registry
+
+    descriptor_id = "builder_task_schema"
+    schema = _read_canonical_abi(descriptor_id)
+    schema["required"] = required
+    with pytest.raises(SchemaError):
+        Draft202012Validator.check_schema(schema)
+    [base] = [
+        entry for entry in registry.list_descriptor_sets() if entry["descriptor_id"] == descriptor_id
+    ]
+    monkeypatch.setattr(registry, "_builder_task_schema", lambda: schema)
+    assert _listed_abi_entry(descriptor_id) == base
+
+
+def test_abi_unrecognized_declared_version_keeps_existing_projection(monkeypatch):
+    from adaos.services.root_mcp import registry
+
+    schema = _read_canonical_abi("builder_task_schema")
+    schema["$id"] = "adaos://abi/builder.task.v01.schema.json"
+    monkeypatch.setattr(registry, "_builder_task_schema", lambda: schema)
+    metadata = _required_abi_metadata(_listed_abi_entry("builder_task_schema"))
+    assert metadata["canonical_id"] == schema["$id"]
+    assert "version" not in metadata
+
+
+@pytest.mark.parametrize("descriptor_id", ["builder_task_schema", "builder_realize_request_schema"])
+def test_builder_abi_overview_is_smaller_than_exact_schema(descriptor_id):
+    from adaos.domain.artifact_release import canonical_json_bytes
+    from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+
+    entry = _listed_abi_entry(descriptor_id)
+    _required_abi_metadata(entry)
+    overview = entry["overview"]
+    locator = overview["drill_down"]
+    payload = get_descriptor_item(
+        locator["descriptor_id"], locator["item_id"], level="std"
+    )["item"]["payload"]
+    overview_json = canonical_json_bytes(overview)
+    full_json = canonical_json_bytes(payload)
+
+    assert len(overview_json) < len(full_json)
+    assert len(overview_json.decode("utf-8")) < len(full_json.decode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing-dialect",
+        "array",
+        "scalar",
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+        "null-dialect",
+        "numeric-dialect",
+        "empty-dialect",
+        "null-title",
+        "numeric-title",
+    ],
+)
+def test_abi_catalog_preserves_base_row_for_invalid_schema_metadata(monkeypatch, problem):
+    from adaos.services.root_mcp import registry
+    from adaos.services.root_mcp.service import list_descriptor_registry
+
+    descriptor_id = "builder_task_schema"
+    schema = _read_canonical_abi(descriptor_id)
+    match problem:
+        case "missing-dialect":
+            del schema["$schema"]
+        case "array":
+            schema = [schema]
+        case "scalar":
+            schema = True
+        case "nan":
+            schema["default"] = {"value": float("nan")}
+        case "positive-infinity":
+            schema["default"] = {"value": float("inf")}
+        case "negative-infinity":
+            schema["default"] = {"value": float("-inf")}
+        case "null-dialect":
+            schema["$schema"] = None
+        case "numeric-dialect":
+            schema["$schema"] = 1
+        case "empty-dialect":
+            schema["$schema"] = ""
+        case "null-title":
+            schema["title"] = None
+        case "numeric-title":
+            schema["title"] = 1
+
+    base_rows = {entry["descriptor_id"]: entry for entry in registry.list_descriptor_sets()}
+    monkeypatch.setattr(registry, "_builder_task_schema", lambda: schema)
+    records = []
+
+    def capture_record(record: logging.LogRecord) -> bool:
+        records.append(record)
+        return True
+
+    logger = logging.getLogger(registry.__name__)
+    logger.addFilter(capture_record)
+    try:
+        catalog = {entry["descriptor_id"]: entry for entry in list_descriptor_registry()}
+    finally:
+        logger.removeFilter(capture_record)
+
+    assert list(catalog) == list(base_rows)
+    assert catalog[descriptor_id] == base_rows[descriptor_id]
+    _required_abi_metadata(catalog["builder_realize_request_schema"])
+    warnings = [
+        record for record in records
+        if record.levelno == logging.WARNING and record.getMessage() == "schema_metadata_unavailable"
+    ]
+    assert len(warnings) == 1
+    [warning] = warnings
+    fields = getattr(warning, "extra", {})
+    assert (getattr(warning, "descriptor_id", None) or fields.get("descriptor_id")) == descriptor_id
+    assert "payload" not in fields and "payload" not in vars(warning)
