@@ -59,7 +59,7 @@ def _require_desktop_admin(ctx: Any) -> None:
     require_sdk_desktop(scope.id, administer=True, capability="desktop.settings.write")
 
 
-def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
+def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None) -> dict:
     """Submit a reviewed create, start, or drain-and-stop intent."""
     ctx = require_ctx()
     _require_desktop_admin(ctx)
@@ -71,6 +71,8 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
         snapshot = _status(ctx)
         if action in {"create", "start"} and not snapshot.get("can_allocate"):
             return {"ok": False, "error": "cloud_cpu_entitlement_required"}
+        if expected_member_id and expected_member_id != (snapshot.get("node") or {}).get("member_id"):
+            return {"ok": False, "error": "cloud_node_state_conflict"}
         subnet_id = str(ctx.config.subnet_id)
         operation_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-cpu:{subnet_id}:{action}:{request_id}"))
         body = {"action": action, "operation_id": operation_id}

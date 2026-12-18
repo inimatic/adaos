@@ -90,3 +90,11 @@ def test_dedicated_installed_workload_still_requires_the_accepted_grant(dedicate
     monkeypatch.setattr(dedicated_cpu, "current_accepted_executor_facts", lambda: SimpleNamespace(grant=grant))
     with pytest.raises(CallerAccessDenied, match="dedicated_workload_application_grant_required"):
         dedicated_cpu.workload("cloud", files=("worker.py",))
+
+
+def test_dedicated_power_action_rejects_a_tab_for_a_retired_member(dedicated_context, monkeypatch):
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "stop"})
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": {"member_id": "new-member"}})
+    result = dedicated_cpu.change("stop", expected_member_id="previous-member")
+    assert result == {"ok": False, "error": "cloud_node_state_conflict"}
