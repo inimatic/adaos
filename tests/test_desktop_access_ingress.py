@@ -379,8 +379,8 @@ def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_result", ["ok", "timeout", "revoked"])
-async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch, retry_result):
+@pytest.mark.parametrize("retry_result", ["ok", "recovered_after_timeout", "timeout", "revoked"])
+async def test_yws_keeps_frames_paused_until_fresh_access_or_pause_deadline(monkeypatch, retry_result):
     from adaos.services import desktop_access
 
     access_ready = asyncio.Event()
@@ -390,13 +390,16 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
     calls = []
     closed = []
 
-    async def observe(*args, **kwargs):
+    async def observe(*args, deadline, **kwargs):
         calls.append(access_ready.is_set())
         if len(calls) == 1:
             raise TimeoutError()
         recheck_started.set()
         await release.wait()
         if retry_result == "timeout":
+            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+            raise TimeoutError()
+        if retry_result == "recovered_after_timeout" and len(calls) == 2:
             raise TimeoutError()
         if retry_result == "revoked":
             raise PermissionError("desktop_access_revoked")
@@ -408,6 +411,8 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
     async def busy():
         closed.append("busy")
 
+    monkeypatch.setattr(desktop_access, "_DESKTOP_ACCESS_OBSERVATION_SECONDS", 0.25)
+    monkeypatch.setattr(desktop_access, "_DESKTOP_ACCESS_PAUSE_SECONDS", 0.5)
     monkeypatch.setattr(desktop_access, "_watch_desktop_access_once", observe)
     watcher = asyncio.create_task(desktop_access.watch_desktop_access(
         DesktopPrincipal(SubjectRef("user", "owner")), "b", denied,
@@ -418,12 +423,15 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
         assert calls == [True, False]
         assert not access_ready.is_set() and not closed
         release.set()
-        if retry_result == "ok":
+        if retry_result in {"ok", "recovered_after_timeout"}:
             await asyncio.wait_for(access_ready.wait(), 4)
             assert not watcher.done() and not closed
+            if retry_result == "recovered_after_timeout":
+                assert calls == [True, False, False]
         else:
             await asyncio.wait_for(watcher, 4)
             assert closed == ["busy" if retry_result == "timeout" else "denied"]
+            assert not access_ready.is_set()
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)

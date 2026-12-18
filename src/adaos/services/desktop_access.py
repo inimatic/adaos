@@ -816,6 +816,7 @@ async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | 
 
 
 _DESKTOP_ACCESS_OBSERVATION_SECONDS = 2.0
+_DESKTOP_ACCESS_PAUSE_SECONDS = 2 * _DESKTOP_ACCESS_OBSERVATION_SECONDS
 
 
 async def _watch_desktop_access_once(principal: DesktopPrincipal, desktop_id: str | None, *,
@@ -853,6 +854,7 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
     loop = asyncio.get_running_loop()
     log = logging.getLogger(__name__)
     recheck_now = False
+    paused_until: float | None = None
     while True:
         if not recheck_now:
             await asyncio.sleep(1)
@@ -865,6 +867,8 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
         started_counter = time.perf_counter()
         started_cpu = time.thread_time() if yws_attempt_id else 0.0
         deadline = started + _DESKTOP_ACCESS_OBSERVATION_SECONDS
+        if paused_until is not None:
+            deadline = min(deadline, paused_until)
         attempts = 0
         last_failure = "observation_timeout"
         checked = False
@@ -905,6 +909,7 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 await (close_busy or close)()
                 return
         if checked:
+            paused_until = None
             if access_ready is not None and not access_ready.is_set():
                 access_ready.set()
                 log.info("yws frames resumed after fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
@@ -916,10 +921,12 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
             )
             if access_ready is not None and access_ready.is_set():
-                # The carrier may wait for one more observation with its data path closed.
+                # Bound how long the carrier can wait with its data path closed.
                 access_ready.clear()
+                paused_until = finished + _DESKTOP_ACCESS_PAUSE_SECONDS
                 log.info("yws frames paused pending fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
                          desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id)
+            if paused_until is not None and finished < paused_until:
                 recheck_now = True
                 continue
             if yws_attempt_id:
