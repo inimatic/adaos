@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -20,6 +21,15 @@ from adaos.services.subnet.link_manager import get_hub_link_manager
 from adaos.services.tool_continuations import is_admitted_development_mutation
 
 
+_ROUTE = "/v1/dedicated-cpu"
+_observations: dict[tuple[str, str], dict | None] = {}
+_observation_lock = Lock()
+
+
+def _scope(ctx: Any) -> tuple[str, str]:
+    return str(ctx.config.subnet_id), str(getattr(ctx.config, "zone_id", ""))
+
+
 def _client(ctx: Any) -> RootHttpClient:
     config = ctx.config
     client = RootHttpClient.from_hub_config(config) if config.role == "hub" else None
@@ -29,13 +39,16 @@ def _client(ctx: Any) -> RootHttpClient:
 
 
 def _status(ctx: Any) -> dict:
-    result = _client(ctx).request("POST", "/v1/dedicated-cpu", json={"action": "status"}, timeout=8)
+    result = _client(ctx).request("POST", _ROUTE, json={"action": "status"}, timeout=8)
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise RootHttpError("Cloud node status is unavailable", status_code=503, error_code="cloud_controller_unavailable")
     node = result.get("node")
     if node:
         member_id = node.get("member_id")
         node["connected"] = bool(member_id and get_hub_link_manager().is_connected(member_id))
+        node = dict(node)
+    with _observation_lock:
+        _observations[_scope(ctx)] = node
     return result
 
 
@@ -49,6 +62,26 @@ def status() -> dict:
                 "error": error.error_code or "cloud_controller_unavailable"}
 
 
+def observed_node() -> dict | None:
+    """Use the most recent cloud observation alongside the local membership projection."""
+    access.require("workspace.read")
+    ctx = require_ctx()
+    if ctx.config.role != "hub":
+        return None
+    with _observation_lock:
+        node = _observations.get(_scope(ctx))
+        return dict(node) if node else None
+
+
+def quote(offer_id: str) -> dict:
+    """Read the selected configuration and subscription decision from zonal Root."""
+    access.require("workspace.read")
+    try:
+        return _client(require_ctx()).request("POST", _ROUTE, json={"action": "quote", "offer_id": offer_id}, timeout=8)
+    except RootHttpError as error:
+        return {"ok": False, "reason": error.error_code or "cloud_controller_unavailable"}
+
+
 def _require_desktop_admin(ctx: Any) -> None:
     access.require("workspace.write")
     require_skill_capability(ctx, "desktop.settings.write")
@@ -59,7 +92,8 @@ def _require_desktop_admin(ctx: Any) -> None:
     require_sdk_desktop(scope.id, administer=True, capability="desktop.settings.write")
 
 
-def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None) -> dict:
+def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None,
+           offer_id: str | None = None) -> dict:
     """Submit a reviewed create, start, or drain-and-stop intent."""
     ctx = require_ctx()
     _require_desktop_admin(ctx)
@@ -67,26 +101,39 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
     request_id = request.get("idempotency_key") or request.get("request_id")
     if not request_id or action not in {"create", "start", "stop", "delete"}:
         raise ValueError("a supported cloud node operation requires an invocation identity")
+    subnet_id = str(ctx.config.subnet_id)
+    operation_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-cpu:{subnet_id}:{action}:{request_id}"))
     try:
         snapshot = _status(ctx)
-        if action in {"create", "start"} and not snapshot.get("can_allocate"):
-            return {"ok": False, "error": "cloud_cpu_entitlement_required"}
-        if expected_member_id and expected_member_id != (snapshot.get("node") or {}).get("member_id"):
+        node = snapshot.get("node") or {}
+        operation = snapshot.get("operation") or {}
+        if operation_id in (node.get("operation_id"), operation.get("operation_id")):
+            return {**snapshot, "operation_id": operation_id}
+        if operation or (expected_member_id and expected_member_id != node.get("member_id")):
             return {"ok": False, "error": "cloud_node_state_conflict"}
-        subnet_id = str(ctx.config.subnet_id)
-        operation_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-cpu:{subnet_id}:{action}:{request_id}"))
         body = {"action": action, "operation_id": operation_id}
         if action in {"create", "start"}:
-            offer = snapshot.get("offer") or {}
+            if not snapshot.get("controller_online"):
+                return {"ok": False, "error": "cloud_controller_unavailable"}
+            if offer_id is None:
+                if not snapshot.get("can_allocate"):
+                    return {"ok": False, "error": "cloud_cpu_entitlement_required"}
+                offer = snapshot.get("offer") or {}
+            else:
+                offer = next((item for item in snapshot.get("offers", ()) if item.get("id") == offer_id), {})
+                if not offer.get("available"):
+                    return {"ok": False, "error": "cloud_offer_unavailable"}
+                if offer.get("entitled") is None:
+                    return {"ok": False, "error": "cloud_entitlement_unavailable"}
+                if not offer["entitled"]:
+                    return {"ok": False, "error": "cloud_cpu_entitlement_required"}
+                body["offer_id"] = offer_id
             if type(confirmed_hourly_kopecks) is not int or confirmed_hourly_kopecks != offer.get("hourly_kopecks"):
                 return {"ok": False, "error": "cloud_cpu_quote_confirmation_required"}
             body["confirmed_hourly_kopecks"] = confirmed_hourly_kopecks
         client = _client(ctx)
         if action == "create":
-            existing = snapshot.get("node")
-            if existing and existing.get("operation_id") == operation_id:
-                return snapshot
-            if existing and existing.get("phase") not in {"failed", "released"}:
+            if node and node.get("phase") not in {"failed", "released"}:
                 return {"ok": False, "error": "cloud_node_state_conflict"}
             member_id = str(uuid5(NAMESPACE_URL, f"adaos:member:{operation_id}"))
             admission = client.request("POST", "/v1/subnets/join-code",
@@ -97,9 +144,9 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
             body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]).replace("-", ""),
                                "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code.replace("-", ""),
                                "member_id": member_id}
-        return client.request("POST", "/v1/dedicated-cpu", json=body, timeout=10)
+        return client.request("POST", _ROUTE, json=body, timeout=10)
     except RootHttpError as error:
-        return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed"}
+        return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed", "operation_id": operation_id}
 
 
 def _require_development_owner(ctx: Any, reason: str) -> str:
@@ -190,4 +237,4 @@ def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
     if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready":
         return {"ok": True, "node": node}
     operation = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-idle:{ctx.config.subnet_id}:{cloud_node_id}:{settled_batch}"))
-    return _client(ctx).request("POST", "/v1/dedicated-cpu", json={"action": "stop", "operation_id": operation}, timeout=8)
+    return _client(ctx).request("POST", _ROUTE, json={"action": "stop", "operation_id": operation}, timeout=8)
