@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 import hashlib
+from io import BytesIO
 import json
 import logging
 from pathlib import Path
 import stat as stat_module
 from typing import Any, Callable, Dict, Iterable, Iterator, Tuple
+from zipfile import ZipFile
 
 import yaml
 
@@ -210,6 +213,50 @@ def read_manifest(
     return {}
 
 
+def _installed_management_scenario(scenario_id: str, space: str) -> tuple[Path, str] | None:
+    if scenario_id != "web_desktop" or space != "workspace":
+        return None
+
+    from adaos.services.applications.store import ApplicationStore
+
+    state_dir = Path(get_ctx().paths.state_dir())
+    store = ApplicationStore(state_dir)
+    try:
+        installation = store.get_installation(scenario_id)
+    except FileNotFoundError:
+        return None
+    if installation.status != "active":
+        return None
+    release = store.get_release(scenario_id, installation.installed_release_digest)
+    component = next(
+        (item for item in release.project_release.components if item.key == "scenario:web_desktop"), None,
+    )
+    if component is None:
+        raise ValueError("installed Management release is missing its scenario package")
+    return state_dir / "artifact_pipeline" / "packages", component.digest
+
+
+@lru_cache(maxsize=8)
+def _read_installed_scenario_content(package_root: Path, digest: str) -> Dict[str, Any]:
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+
+    archive, _ = ContentAddressedPackageStore(package_root).read_verified(digest)
+    with ZipFile(BytesIO(archive)) as package:
+        manifest = yaml.safe_load(package.read("scenario.yaml")) or {}
+        reference = (manifest.get("ui") or {}).get("manifest")
+        if not reference and "scenario.json" in package.namelist():
+            manifest = json.loads(package.read("scenario.json"))
+            reference = (manifest.get("ui") or {}).get("manifest")
+        if not reference:
+            return manifest
+        if Path(reference).name != reference:
+            raise ValueError("unsafe installed scenario UI descriptor")
+        webui = json.loads(package.read(reference))
+        if not isinstance(webui, dict) or not isinstance(webui.get("ui"), dict):
+            raise ValueError("installed scenario descriptor must contain a UI object")
+        return _merge_ui_manifest(manifest, webui)
+
+
 def read_content(scenario_id: str, *, space: str = "workspace") -> Dict[str, Any]:
     """
     Resolve runtime content from the canonical scenario manifest.
@@ -221,6 +268,12 @@ def read_content(scenario_id: str, *, space: str = "workspace") -> Dict[str, Any
 
     When ``space="dev"`` the loader looks under ``dev_scenarios_dir``.
     """
+    installed = _installed_management_scenario(scenario_id, space)
+    if installed is not None:
+        # Installed Management uses its admitted skill interface. Separate
+        # workspace edits must not inject calls into that release's page.
+        return copy.deepcopy(_read_installed_scenario_content(*installed))
+
     key = (str(scenario_id), str(space))
     for root in _candidate_roots(scenario_id, space):
         manifest_path = root / "scenario.yaml"
@@ -285,6 +338,10 @@ def scenario_source_fingerprint(scenario_id: str, *, space: str = "workspace") -
     if not token:
         return ""
     normalized_space = "dev" if str(space or "").strip() == "dev" else "workspace"
+    installed = _installed_management_scenario(token, normalized_space)
+    if installed is not None:
+        return installed[1].removeprefix("sha256:")
+
     files: list[tuple[str, str, int]] = []
     for root in _candidate_roots(token, normalized_space):
         root = Path(root)
@@ -414,7 +471,10 @@ def _resolve_ui_manifest(
             "scenario UI manifest must contain an object ui branch: %s", manifest_path
         )
         return content
+    return _merge_ui_manifest(content, manifest)
 
+
+def _merge_ui_manifest(content: Dict[str, Any], manifest: Dict[str, Any]) -> Dict[str, Any]:
     resolved = copy.deepcopy(content)
     resolved["ui"] = copy.deepcopy(manifest["ui"])
     for key in ("registry", "catalog", "webio"):
