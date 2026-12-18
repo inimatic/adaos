@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
@@ -94,7 +96,7 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None) -> dict:
         return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed"}
 
 
-def workload(cloud_node_id: str) -> dict:
+def workload(cloud_node_id: str, *, files: tuple[str, ...] = ()) -> dict:
     """Resolve the exact installed Application workload for a managed member."""
     from adaos.services.execution.dedicated_workload import METHOD
     from adaos.services.policy.invocation import current_accepted_executor_facts
@@ -114,7 +116,24 @@ def workload(cloud_node_id: str) -> dict:
     link = manager.application_execution_link_ref(member, require_protocol=True)
     if link is None:
         raise RuntimeError("dedicated_workload_link_unavailable")
-    requested = {"component_ref": envelope.binding.component_ref, "package_digest": envelope.binding.package_digest}
+    package_digest = envelope.binding.package_digest
+    if files:
+        current = ctx.skill_ctx.get()
+        if current is None or envelope.binding.component_ref != f"skill:{current.name}":
+            raise CallerAccessDenied("dedicated_workload_component_required")
+        root = Path(current.path).resolve()
+        digest = hashlib.sha256()
+        if len(files) > 16 or len(files) != len(set(files)):
+            raise ValueError("a bounded workload file selection is required")
+        for item in sorted(files):
+            relative = Path(item)
+            source = (root / relative).resolve()
+            if (relative.as_posix() != item or relative.is_absolute() or ".." in relative.parts or relative.suffix != ".py"
+                    or not source.is_relative_to(root) or not source.is_file() or source.stat().st_size > 131_072):
+                raise ValueError("workload files must belong to the active skill source")
+            digest.update(item.encode() + b"\x00" + hashlib.sha256(source.read_bytes()).digest())
+        package_digest = "sha256:" + digest.hexdigest()
+    requested = {"component_ref": envelope.binding.component_ref, "package_digest": package_digest}
     result = manager.rpc_call_sync(member, method=METHOD, params=requested, timeout=6, expected_link_ref=link)
     if (not isinstance(result, dict) or result.get("node_id") != member
             or any(result.get(key) != value for key, value in requested.items())):

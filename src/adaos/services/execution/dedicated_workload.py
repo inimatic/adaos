@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from ipaddress import ip_address
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 from adaos.services.agent_context import get_ctx
 
@@ -30,4 +32,10 @@ def workload_offer(request: dict) -> dict:
             or any(offer.get(key) != value for key, value in request.items())
             or not re.fullmatch(r"[A-Za-z0-9_-]{32,100}", offer.get("bearer", ""))):
         raise PermissionError("dedicated_workload_revision_mismatch")
+    endpoint = urlsplit(offer.get("url", ""))
+    if (endpoint.scheme != "https" or endpoint.username is not None or endpoint.port != 9443
+            or endpoint.path or endpoint.query or endpoint.fragment
+            or not ip_address(endpoint.hostname).is_global
+            or not offer.get("server_certificate", "").startswith("-----BEGIN CERTIFICATE-----")):
+        raise PermissionError("dedicated_workload_endpoint_invalid")
     return {**offer, "node_id": config.node_id}
