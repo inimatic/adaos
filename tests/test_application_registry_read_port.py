@@ -637,6 +637,43 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
             assert page_at(view).json()["items"][0]["marketplace_release"]["version"] == "2.0.0"
 
 
+def test_installed_card_changes_page_only_its_members_and_resync_on_a_gap(reader):
+    store = reader.store
+    navigation = reader.projection.navigation
+    beta = store.get_application("beta")
+    beta = store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+    public = store.get_installation("beta").installed_release_digest
+    store.set_channel("beta", "stable", public, expected_release_digest=None)
+    start = navigation.diagnostics()["card_change_sequence"]
+
+    for edit in range(5):
+        beta = store.save_application(replace(beta, revision=beta.revision + 1, display={"title": f"Beta {edit}"}),
+                                      expected_revision=beta.revision)
+    assert navigation.diagnostics()["card_change_sequence"] == start + 5
+
+    def installed_changes(after):
+        return navigation.catalog_changes(after=after, limit=1, installed_only=True, catalog_cards_only=True)
+
+    ignored = installed_changes(start)
+    assert not ignored.resync_required and not ignored.has_more
+    assert ignored.changes == () and ignored.next_sequence == start + 5
+
+    alpha = store.get_application("alpha")
+    for edit in range(2):
+        alpha = store.save_application(replace(alpha, revision=alpha.revision + 1, display={"title": f"Alpha {edit}"}),
+                                       expected_revision=alpha.revision)
+    page = installed_changes(start)
+    assert page.has_more and page.next_sequence == start + 6
+    assert [(item.application_id, item.revision) for item in page.changes] == [("alpha", alpha.revision - 1)]
+    following = installed_changes(page.next_sequence)
+    assert not following.has_more and following.next_sequence == start + 7
+    assert [(item.application_id, item.revision) for item in following.changes] == [("alpha", alpha.revision)]
+
+    with reader.projection._connect() as con:
+        con.execute("DELETE FROM application_catalog_card_change WHERE sequence=?", (start + 2,))
+    assert installed_changes(start).resync_required
+
+
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

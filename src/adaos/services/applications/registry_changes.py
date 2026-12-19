@@ -180,10 +180,27 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
     if catalog_cards_only:
         membership = "installed" if installed_only else "public"
         rows = con.execute(
-            f"""SELECT sequence,application_id,'upsert',revision,before_{membership},after_{membership}
-                FROM {_CARD_CHANGE_TABLE} WHERE sequence>? ORDER BY sequence LIMIT ?""",
-            (after, limit + 1),
+            f"""SELECT sequence,application_id,revision,after_{membership}
+                FROM {_CARD_CHANGE_TABLE} WHERE sequence>? AND sequence<=?
+                  AND (before_{membership}=1 OR after_{membership}=1)
+                ORDER BY sequence LIMIT ?""",
+            (after, current, limit + 1),
         ).fetchall()
+        has_more = len(rows) > limit
+        covered_through = int(rows[-1][0]) if has_more else current
+        # A filtered page can advance over unrelated records only if the
+        # underlying journal is continuous through its lookahead or upper cut.
+        if covered_through - after != len(rows):
+            covered = con.execute(
+                f"SELECT COUNT(*) FROM {_CARD_CHANGE_TABLE} WHERE sequence>? AND sequence<=?",
+                (after, covered_through),
+            ).fetchone()[0]
+            if covered != covered_through - after:
+                return resync()
+        observed = rows[:limit]
+        changes = tuple(CatalogChange(int(sequence), application_id, "upsert" if member else "remove", int(revision))
+                        for sequence, application_id, revision, member in observed)
+        return CatalogChangeSlice(epoch, int(observed[-1][0]) if has_more else current, changes, has_more)
     elif membership_table is not None:
         try:
             rows = con.execute(
