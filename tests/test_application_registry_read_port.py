@@ -239,6 +239,9 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert continued.status_code == 200 and continued.json() == second_page
     retained_market_page = client.get(url, headers=owner_headers, params=market_next)
     assert retained_market_page.status_code == 200 and retained_market_page.json() == market_second.json()
+    empty = client.post(url + "/changes", headers=owner_headers, json={"after": checkpoint, "limit": 1})
+    assert empty.status_code == 200 and empty.json()["changes"] == []
+    assert empty.json()["has_more"] is False and empty.json()["next_cut"] != checkpoint
     alpha = reader.store.get_application("alpha")
     reader.store.save_application(replace(alpha, visibility="private", revision=2), expected_revision=1)
     args = {"after": checkpoint, "limit": 1}
@@ -250,12 +253,7 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
 
     with monkeypatch.context() as changes_only:
         changes_only.setattr(sdk, "_indexed_summary_page", lambda **_: pytest.fail("change read hydrated a catalog page"))
-        empty = client.post(url + "/changes", headers=owner_headers, json=args)
-        assert empty.status_code == 200
-        assert empty.json()["changes"] == [] and empty.json()["has_more"] is True
-        resumed = empty.json()["next_cut"]
-        assert resumed != checkpoint
-        removal = client.post(url + "/changes", headers=owner_headers, json={"after": resumed, "limit": 1})
+        removal = client.post(url + "/changes", headers=owner_headers, json=args)
         assert removal.status_code == 200 and removal.headers["Cache-Control"] == "private, no-store"
     comparison = reader.provider.changes(after=reference.cut, actor=reader.actor, scope=reader.scope, limit=2)
     event, = comparison.changes
@@ -1429,9 +1427,12 @@ def test_installed_aggregate_changes_remove_uninstalled_apps_and_keep_local_beta
                               actor=r.actor, scope=r.scope, limit=1).status == "resync_required"
 
     beta = r.store.get_application("beta")
-    r.store.save_application(replace(beta, revision=2), expected_revision=1)
+    for _ in range(5):
+        beta = r.store.save_application(replace(beta, revision=beta.revision + 1), expected_revision=beta.revision)
     alpha_installation = r.store.get_installation("alpha")
     r.store.save_installation(replace(alpha_installation, status="removed", revision=2), expected_revision=1)
+    managed = r.store.get_application("managed")
+    r.store.save_application(replace(managed, revision=2), expected_revision=1)
     beta_installation = r.store.get_installation("beta")
     r.store.save_installation(replace(beta_installation, status="active", revision=2), expected_revision=1)
 
@@ -1441,14 +1442,13 @@ def test_installed_aggregate_changes_remove_uninstalled_apps_and_keep_local_beta
     with monkeypatch.context() as patch:
         patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("incremental changes hydrated a snapshot"))
         first = changes(installed.cut)
-        assert first.status == "ready" and first.has_more and not first.changes and first.next_cut != installed.cut
+        assert first.status == "ready" and first.has_more and first.next_cut != installed.cut
+        assert [(row.resource_ref, row.kind) for row in first.changes] == [("application:alpha", "remove")]
         second = changes(first.next_cut)
-        assert [(row.resource_ref, row.kind) for row in second.changes] == [("application:alpha", "remove")]
-        third = changes(second.next_cut)
-        assert [(row.resource_ref, row.kind) for row in third.changes] == [("application:beta", "upsert")]
-        assert not third.has_more
+        assert [(row.resource_ref, row.kind) for row in second.changes] == [("application:beta", "upsert")]
+        assert not second.has_more
     current = aggregate_page(r, installed_only=True, read=RegistryReadConstraint("at_least", installed.cut))
-    assert current.cut == third.next_cut
+    assert current.cut == second.next_cut
     assert {record.resource_ref for record in current.records} == {"application:beta", "application:trial_app"}
     assert "application:alpha" in {record.resource_ref for record in aggregate_page(r).records}
     r.policy["revision"] = "new-visibility"
@@ -1479,9 +1479,8 @@ def test_public_aggregate_changes_follow_confirmed_catalog_membership(reader, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("incremental changes hydrated a snapshot"))
-        empty = changes(snapshot.cut)
-        assert empty.status == "ready" and empty.has_more and not empty.changes and empty.next_cut != snapshot.cut
-        joined = changes(empty.next_cut)
+        joined = changes(snapshot.cut)
+        assert joined.status == "ready" and joined.has_more and joined.next_cut != snapshot.cut
         assert [(row.resource_ref, row.kind, row.revision) for row in joined.changes] == [
             ("application:beta", "upsert", 2),
         ]
@@ -1503,21 +1502,32 @@ def test_public_aggregate_changes_follow_confirmed_catalog_membership(reader, mo
     ("installed_only", "application_catalog_installed_membership"),
     ("catalog_only", "application_catalog_public_membership"),
 ])
-def test_change_gap_after_old_writer_requires_resync_only_for_that_profile(reader, membership_filter, membership_table):
+@pytest.mark.parametrize("missing_table", (False, True), ids=("missing-row", "missing-table"))
+def test_change_gap_after_old_writer_requires_resync_only_for_that_profile(
+    reader, membership_filter, membership_table, missing_table,
+):
     import sqlite3
 
     r = reader
     scoped = aggregate_page(r, **{membership_filter: True})
     complete = aggregate_page(r)
+    managed = r.store.get_application("managed")
+    r.store.save_application(replace(managed, revision=2), expected_revision=1)
+    unrelated_sequence = r.projection.navigation.diagnostics()["change_sequence"]
     alpha = r.store.get_application("alpha")
     r.store.save_application(replace(alpha, revision=2), expected_revision=1)
     # An older writer preserves the aggregate event and has no scoped membership witness.
     with sqlite3.connect(r.projection.db_path) as con:
-        con.execute(f"DROP TABLE {membership_table}")
+        if missing_table:
+            con.execute(f"DROP TABLE {membership_table}")
+        else:
+            con.execute(f"DELETE FROM {membership_table} WHERE sequence=?", (unrelated_sequence,))
     missing = r.provider.changes(after=scoped.cut, actor=r.actor, scope=r.scope, limit=4)
     assert missing.status == "resync_required" and not missing.changes and missing.next_cut is None
     aggregate = r.provider.changes(after=complete.cut, actor=r.actor, scope=r.scope, limit=4)
-    assert [(row.resource_ref, row.kind) for row in aggregate.changes] == [("application:alpha", "upsert")]
+    assert [(row.resource_ref, row.kind) for row in aggregate.changes] == [
+        ("application:managed", "upsert"), ("application:alpha", "upsert"),
+    ]
 
     fresh = aggregate_page(r, **{membership_filter: True})
     assert r.provider.changes(after=fresh.cut, actor=r.actor, scope=r.scope, limit=4).status == "ready"
@@ -2011,6 +2021,12 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
     }[membership_filter]
     assert snapshot_ids == expected_ids
 
+    if membership_filter is not None:
+        managed = store.get_application("managed")
+        for _ in range(3):
+            managed = store.save_application(
+                replace(managed, revision=managed.revision + 1), expected_revision=managed.revision,
+            )
     if installed_only:
         installation = store.get_installation("alpha")
         store.save_installation(replace(installation, status="removed", revision=2), expected_revision=1)
@@ -2023,12 +2039,13 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         alpha = store.get_application("alpha")
         store.save_application(replace(alpha, revision=2), expected_revision=1)
         expected_change = ("application:alpha", "upsert", 2)
-    changes = sdk.read_application_catalog_changes(snapshot_cut, limit=10)
+    changes = sdk.read_application_catalog_changes(snapshot_cut, limit=1)
     assert changes["ok"] is True
     assert [
         (item["resource_ref"], item["kind"], item["revision"])
         for item in changes["result"]["changes"]
     ] == [expected_change]
+    assert changes["result"]["has_more"] is False
     assert requests[-1] == (
         "applications.changes",
         "ApplicationsCatalogReader",
