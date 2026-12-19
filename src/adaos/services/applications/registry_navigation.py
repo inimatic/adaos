@@ -1125,6 +1125,37 @@ class ApplicationNavigationProjection:
                     (snapshot.observation_digest(), application_id))
         update_catalog_selection(self.registry, con, snapshot)
 
+    def _matches_placement_recovery(self, snapshot: RuntimeChannelSnapshot, webspace_id: str) -> bool:
+        """Verify that the native cut either kept the prior state or changed only this placement."""
+        if snapshot.legacy or snapshot.selected_edition is None:
+            return False
+        with self._read() as con:
+            previous = con.execute(
+                """SELECT s.selection_digest,e.placements_revision,p.payload_json
+                   FROM application_selected_edition_index e
+                   JOIN application_selected_release_index s ON s.application_id=e.application_id
+                   LEFT JOIN application_selected_placement_index p
+                     ON p.application_id=e.application_id AND p.webspace_id=?
+                   WHERE e.application_id=? AND e.transition_pending=0""",
+                (webspace_id, snapshot.application_id),
+            ).fetchone() if con is not None else None
+        if previous is None:
+            return False
+        prior_digest, prior_revision, prior_placement = previous
+        if snapshot.placements_revision == prior_revision:
+            return snapshot.observation_digest() == prior_digest
+        if snapshot.placements_revision != prior_revision + 1:
+            return False
+        placements = tuple(item for item in snapshot.placements if item.webspace_id != webspace_id)
+        try:
+            if prior_placement is not None:
+                placements += (RuntimeSelection.from_mapping(json.loads(prior_placement)),)
+            prior = replace(snapshot, placements=placements, placements_revision=prior_revision,
+                            placement_generations=None)
+        except (RuntimeChannelConflict, TypeError, ValueError):
+            return False
+        return prior.observation_digest() == prior_digest
+
     @staticmethod
     def _reconcile_placement_rows(con: sqlite3.Connection, snapshot: RuntimeChannelSnapshot) -> None:
         """Reconcile the owner's exact set without rewriting unchanged rooms."""
@@ -2853,11 +2884,15 @@ class ApplicationNavigationProjection:
         with self._read() as con:
             if con is None or self._state(con)["ready"] != 1:
                 return {"examined": 0, "recovered": 0, "pending": 0}
-            pending = tuple(NavigationIntent(row["application_id"], row["fact"], row["token"])
+            pending = tuple(NavigationIntent(row["application_id"], row["fact"], row["token"], row["placement_webspace_id"])
                             for row in con.execute(
-                """SELECT application_id,fact,token FROM application_navigation_intent
-                   WHERE started_at<=? AND (last_attempt_at IS NULL OR last_attempt_at<=?)
-                   ORDER BY COALESCE(last_attempt_at,started_at),application_id,fact LIMIT ?""",
+                """SELECT i.application_id,i.fact,i.token,(
+                       SELECT MIN(d.presentation_ref) FROM application_navigation_dirty_ref d
+                       WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement_only'
+                       HAVING COUNT(*)=1
+                   ) AS placement_webspace_id FROM application_navigation_intent i
+                   WHERE i.started_at<=? AND (i.last_attempt_at IS NULL OR i.last_attempt_at<=?)
+                   ORDER BY COALESCE(i.last_attempt_at,i.started_at),i.application_id,i.fact LIMIT ?""",
                 (cutoff, cutoff, max(1, min(int(limit), 100))),
             ))
         examined = recovered = 0
@@ -2932,24 +2967,33 @@ class ApplicationNavigationProjection:
                         # recovery-only compatibility path.
                         observed = store.observe_application_runtime_channel(app_id, authority_only=True)
                         snapshot = observed.snapshot
-                        edition = snapshot.selected_edition
-                        descriptor = None
-                        if edition is not None:
-                            try:
-                                release = store.get_release(app_id, edition.release_digest)
-                            except FileNotFoundError:
-                                pass
-                            else:
-                                descriptor = prepare_release_interface(release)
-                        def apply(con):
-                            if edition is not None and descriptor is None:
-                                con.execute(
-                                    """DELETE FROM application_release_interface
-                                       WHERE application_id=? AND release_digest=? AND compiler_version=?""",
-                                    (app_id, edition.release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
-                                )
-                            self._apply_selection(con, snapshot, descriptor,
-                                                  transition_pending=observed.transition_pending)
+                        webspace_id = intent.placement_webspace_id
+                        if (webspace_id is not None and not observed.transition_pending
+                                and self._matches_placement_recovery(snapshot, webspace_id)):
+                            def apply(con):
+                                self._apply_placement_change(con, snapshot, webspace_id)
+                        else:
+                            if webspace_id is not None:
+                                # An unexpected native change needs full selection reconciliation.
+                                intent = replace(intent, placement_webspace_id=None)
+                            edition = snapshot.selected_edition
+                            descriptor = None
+                            if edition is not None:
+                                try:
+                                    release = store.get_release(app_id, edition.release_digest)
+                                except FileNotFoundError:
+                                    pass
+                                else:
+                                    descriptor = prepare_release_interface(release)
+                            def apply(con):
+                                if edition is not None and descriptor is None:
+                                    con.execute(
+                                        """DELETE FROM application_release_interface
+                                           WHERE application_id=? AND release_digest=? AND compiler_version=?""",
+                                        (app_id, edition.release_digest, RELEASE_INTERFACE_COMPILER_VERSION),
+                                    )
+                                self._apply_selection(con, snapshot, descriptor,
+                                                      transition_pending=observed.transition_pending)
                     elif intent.fact == "channels":
                         from .registry_catalog import update_catalog_fact
                         try:

@@ -1407,6 +1407,56 @@ def test_current_reverse_lookup_uses_wal_snapshot_and_ignores_unrelated_channel_
             assert r.nav.component_candidates("skill:worker", webspace_id="desktop").selections[0].application_id == "sample"
 
 
+@pytest.mark.parametrize("after_effect", [False, True], ids=("before-commit", "after-commit"))
+def test_interrupted_placement_recovers_only_the_addressed_workspace(registry, monkeypatch, after_effect):
+    r = registry
+    original_cut = r.nav.materialization_cut(space="workspace", webspace_id="desktop")
+    assert original_cut is not None
+    before = r.nav.diagnostics()
+    code = """
+from dataclasses import replace
+from pathlib import Path
+import os, sys
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+channel = ApplicationRuntimeChannel(Path(sys.argv[1]), "sample")
+prior = channel.read_snapshot()
+if sys.argv[2] == "after":
+    ApplicationNavigationProjection.finish_selection = lambda *args, **kwargs: os._exit(73)
+else:
+    ApplicationRuntimeChannel._encode_snapshot = staticmethod(lambda *args: os._exit(73))
+channel.select(replace(prior.placements[0], webspace_id="neighbor"), expected_revision=0,
+               join_existing=True, expected_edition_revision=prior.edition_revision)
+raise AssertionError("crash point not reached")
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+               PYTHONDONTWRITEBYTECODE="1")
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before"],
+        env=env, capture_output=True, timeout=30,
+    )
+    assert child.returncode == 73, child.stderr.decode(errors="replace")
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+        r.nav.selections_for_webspace("neighbor")
+    assert r.nav.materialization_cut_current(original_cut, space="workspace", webspace_id="desktop")
+
+    def unexpected_release_read(*args):
+        pytest.fail("recovering a placement read the unchanged release")
+
+    monkeypatch.setattr(r.store, "get_release", unexpected_release_read)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 0, "recovered": 0, "pending": 0}
+    target = r.nav.selections_for_webspace("neighbor")
+    assert bool(target) is after_effect
+    assert target == tuple(item for item in r.store.read_application_runtime_channel("sample").placements
+                           if item.webspace_id == "neighbor")
+    assert r.nav.materialization_cut_current(original_cut, space="workspace", webspace_id="desktop")
+    after = r.nav.diagnostics()
+    assert after["change_sequence"] == before["change_sequence"] + int(after_effect)
+    assert after["card_change_sequence"] == before["card_change_sequence"]
+
+
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_abrupt_writer_exit_preserves_dirty_obligation(registry, after_effect):
     r = registry

@@ -526,7 +526,10 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
     assert denied.status_code == 403 and "changes" not in denied.json()
 
 
-def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits(reader, authority, monkeypatch):
+@pytest.mark.parametrize("recover_projection", (False, True), ids=("settled", "recovered"))
+def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits(
+    reader, authority, monkeypatch, recover_projection,
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from adaos.apps.api import desktop_application_registry as api
@@ -598,7 +601,12 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
 
         args, kwargs = pending.pop()
         assert kwargs["placement_webspace_id"] == neighbor
-        finish(*args, **kwargs)
+        if recover_projection:
+            assert navigation.recover_pending(store, older_than_seconds=0) == {
+                "examined": 1, "recovered": 1, "pending": 0,
+            }
+        else:
+            finish(*args, **kwargs)
         assert store.get_runtime_selection(neighbor, "alpha").release_digest == current.release_digest
         assert_cards_current()
         assert wakes == []
