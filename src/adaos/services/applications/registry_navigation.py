@@ -41,7 +41,6 @@ from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
-    WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
     ApplicationRegistryProjection,
     ApplicationRegistryProjectionError,
     execute_projection_schema,
@@ -1686,7 +1685,7 @@ class ApplicationNavigationProjection:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
                 workspace_generation = (
-                    self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                    self.registry._workspace_project_catalog_generation(con)
                     if request["installed_only"] and include_compatibility else None
                 )
                 outcome = "indexed"
@@ -1783,7 +1782,7 @@ class ApplicationNavigationProjection:
                 installed_only=installed_only, catalog_only=catalog_only, catalog_cards_only=catalog_cards_only,
             )
             if include_workspace_projects:
-                generation = self.registry._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+                generation = self.registry._workspace_project_catalog_generation(con)
                 return replace(batch, workspace_project_generation=generation)
             return batch
 

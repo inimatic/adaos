@@ -72,6 +72,57 @@ def identities(rows):
     ) for value in rows]
 
 
+def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_writers(catalog, tmp_path, monkeypatch):
+    from adaos.services import application_launcher_events
+    from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND
+
+    _, projection, _ = catalog
+    projects = tmp_path / "projects"
+    manifest = projects / "legacy_a" / "project.yaml"
+    schema = compositions._schema_path().read_bytes()
+    options = {"parser": compositions._parse_project, "schema_bytes": schema}
+    published = []
+    monkeypatch.setattr(application_launcher_events, "publish_application_catalog_changed",
+                        lambda _state, views: published.append(views))
+
+    def installed():
+        return sdk._indexed_summary_page(installed_only=True, catalog_only=False, available_only=False,
+                                         include_projects=False, owner_application_id=None, query=None,
+                                         offset=0, limit=10, enrich=False, catalog_cards_only=True)
+
+    before = installed()
+    projection.refresh_workspace_manifest(manifest, **options)
+    projection.rebuild_workspace_projects(projects, **options)
+    unchanged = installed()
+    assert unchanged.workspace_project_generation == before.workspace_project_generation
+    assert identities(unchanged.models) == identities(before.models)
+    assert published == []
+
+    changed = _project("legacy_a", "scenario:legacy_a")
+    changed["catalog"]["title"] = "Current compatibility title"
+    _write_project(projects, changed)
+    projection.refresh_workspace_manifest(manifest, **options)
+    current = installed()
+    assert current.workspace_project_generation > before.workspace_project_generation
+    assert current.models != before.models and published == [("installed",)]
+    changes = projection.navigation.catalog_changes(
+        after=before.card_change_sequence, limit=10, installed_only=True,
+        include_workspace_projects=True, catalog_cards_only=True,
+    )
+    assert changes.changes == () and changes.workspace_project_generation == current.workspace_project_generation
+
+    with closing(projection._connect()) as con, con:
+        # A previous Core can still move the source revision without
+        # certifying that installed compatibility membership stayed fixed.
+        source = projection._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        projection._set_meta(con, f"project_source_generation:{WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND}", source + 1)
+    legacy_generation = installed().workspace_project_generation
+    assert legacy_generation > current.workspace_project_generation
+    projection.refresh_workspace_manifest(manifest, **options)
+    assert installed().workspace_project_generation == legacy_generation
+    assert published == [("installed",)]
+
+
 def _development_membership(monkeypatch, application_ids):
     development = {
         identity: {"exists": True, "updated_at": f"2026-12-15T00:00:{ordinal:02d}+00:00"}

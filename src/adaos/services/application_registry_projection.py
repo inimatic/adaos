@@ -28,6 +28,7 @@ DEVELOPMENT_PROJECT_SOURCE_KIND = "dev_project"
 DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND = "dev_project_manifest"
 WORKSPACE_PROJECT_SOURCE_KIND = "workspace_project"
 WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
+_WORKSPACE_PROJECT_CATALOG_CUT_META_KEY = "workspace_project_catalog_cut"
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
@@ -690,9 +691,32 @@ class ApplicationRegistryProjection:
             raise ApplicationRegistryProjectionError("Invalid Project source generation")
         return value
 
-    def _advance_project_source_generation(self, con: sqlite3.Connection, source_kind: str) -> None:
+    def _workspace_project_catalog_generation(
+        self, con: sqlite3.Connection, *, source_generation: int | None = None,
+    ) -> int:
+        if source_generation is None:
+            source_generation = self._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        cut = self._get_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY)
+        if isinstance(cut, dict) and cut.get("source_generation") == source_generation:
+            generation = cut.get("catalog_generation")
+            if type(generation) is int and 0 <= generation <= source_generation:
+                return generation
+        # A previous writer only advances the source generation. In that case
+        # the previous catalog cut cannot certify the current compatibility view.
+        return source_generation
+
+    def _advance_project_source_generation(
+        self, con: sqlite3.Connection, source_kind: str, *, catalog_changed: bool = True,
+    ) -> None:
         current = self._project_source_generation(con, source_kind)
-        self._set_meta(con, f"project_source_generation:{source_kind}", current + 1)
+        next_generation = current + 1
+        if source_kind == WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND:
+            catalog_generation = (next_generation if catalog_changed else
+                                  self._workspace_project_catalog_generation(con, source_generation=current))
+            self._set_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY, {
+                "source_generation": next_generation, "catalog_generation": catalog_generation,
+            })
+        self._set_meta(con, f"project_source_generation:{source_kind}", next_generation)
 
     def start_epoch(
         self,
@@ -1429,7 +1453,7 @@ class ApplicationRegistryProjection:
             application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
             manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
         )
-        if result.get("status") == "completed":
+        if result.get("status") == "completed" and result.get("catalog_changed"):
             from .application_launcher_events import publish_application_catalog_changed
 
             publish_application_catalog_changed(self.state_dir, ("installed",))
@@ -1750,27 +1774,29 @@ class ApplicationRegistryProjection:
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
     ) -> None:
         """Refresh the exact Workspace compatibility row and its derived relations."""
-        self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
-                                       application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
-                                       manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
-        from .application_launcher_events import publish_application_catalog_changed
+        changed = self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
+                                                 application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
+                                                 manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        if changed:
+            from .application_launcher_events import publish_application_catalog_changed
 
-        publish_application_catalog_changed(self.state_dir, ("installed",))
+            publish_application_catalog_changed(self.state_dir, ("installed",))
 
     def _refresh_project_manifest(
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
         application_source_kind: str, manifest_source_kind: str,
-    ) -> None:
+    ) -> bool:
         raw = path.read_bytes()
         source_digest = _project_projection_source_digest(raw, _project_readme(path))
         project = parser(raw, schema_bytes)
         if project.get("id") != path.parent.name:
             raise ValueError("The Project manifest identity differs from its source directory")
-        self._upsert_project_manifest(project, manifest_path=path, schema_bytes=schema_bytes,
-                                      application_source_kind=application_source_kind,
-                                      manifest_source_kind=manifest_source_kind,
-                                      validator_version=APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
-                                      expected_source_digest=source_digest)
+        _, changed = self._upsert_project_manifest(project, manifest_path=path, schema_bytes=schema_bytes,
+                                                   application_source_kind=application_source_kind,
+                                                   manifest_source_kind=manifest_source_kind,
+                                                   validator_version=APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+                                                   expected_source_digest=source_digest)
+        return changed
 
     def upsert_development_project(
         self,
@@ -1781,18 +1807,19 @@ class ApplicationRegistryProjection:
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         expected_source_digest: str | None = None,
     ) -> dict[str, Any]:
-        return self._upsert_project_manifest(
+        payload, _ = self._upsert_project_manifest(
             project, manifest_path=manifest_path, schema_bytes=schema_bytes,
             application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
             manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
             validator_version=validator_version, expected_source_digest=expected_source_digest,
         )
+        return payload
 
     def _upsert_project_manifest(
         self, project: Mapping[str, Any], *, manifest_path: Path, schema_bytes: bytes,
         application_source_kind: str, manifest_source_kind: str, validator_version: str,
         expected_source_digest: str | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         path = Path(manifest_path).expanduser().resolve()
         schema_digest = _digest_bytes(bytes(schema_bytes))
         source_id = _source_identity(manifest_source_kind, path)
@@ -1876,11 +1903,14 @@ class ApplicationRegistryProjection:
                         last_known_good_digest=source_digest,
                     ),
                 )
-                self._advance_project_source_generation(con, manifest_source_kind)
-                if previous is None or previous["payload_digest"] != payload_digest or previous_aliases:
+                catalog_changed = (
+                    previous is None or previous["payload_digest"] != payload_digest or bool(previous_aliases)
+                )
+                self._advance_project_source_generation(con, manifest_source_kind, catalog_changed=catalog_changed)
+                if catalog_changed:
                     self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
-        return payload
+        return payload, catalog_changed
 
     def remove_development_project(self, project_id: str) -> None:
         token = str(project_id or "").strip()
@@ -3239,9 +3269,11 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
-                    self._advance_project_source_generation(con, manifest_source_kind)
-                    if previous_projects != project_launcher_witness(con, application_source_kind):
+                    catalog_changed = previous_projects != project_launcher_witness(con, application_source_kind)
+                    self._advance_project_source_generation(con, manifest_source_kind, catalog_changed=catalog_changed)
+                    if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
+                    payload = {**payload, "catalog_changed": catalog_changed}
                 source_watermark = self._source_watermark(con, manifest_source_kind)
                 projection_digest = self._projection_digest(con)
                 completed_at = _now()
