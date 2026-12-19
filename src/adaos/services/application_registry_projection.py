@@ -29,6 +29,7 @@ DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND = "dev_project_manifest"
 WORKSPACE_PROJECT_SOURCE_KIND = "workspace_project"
 WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
 _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY = "workspace_project_catalog_cut"
+_PROJECT_README_MAX_BYTES = 128 * 1024
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
@@ -94,8 +95,8 @@ def _digest(value: Any) -> str:
     return _digest_bytes(_json(value).encode("utf-8"))
 
 
-def _source_identity(source_kind: str, source_path: Path) -> str:
-    token = f"{source_kind}:{source_path.expanduser().resolve()}"
+def _source_identity(source_kind: str, resolved_path: Path) -> str:
+    token = f"{source_kind}:{resolved_path}"
     return "source." + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -204,12 +205,13 @@ def _project_manifest_digest(project: Mapping[str, Any]) -> str:
     return _digest(dict(project))
 
 
-def _project_readme(manifest_path: Path) -> str | None:
-    path = Path(manifest_path).resolve().parent / "README.md"
+def _project_readme(resolved_manifest: Path) -> str | None:
+    path = resolved_manifest.parent / "README.md"
     if not path.is_file() or path.is_symlink():
         return None
-    payload = path.read_bytes()
-    if len(payload) > 131_072:
+    with path.open("rb") as stream:
+        payload = stream.read(_PROJECT_README_MAX_BYTES + 1)
+    if len(payload) > _PROJECT_README_MAX_BYTES:
         raise ApplicationRegistryProjectionError("Project README exceeds 128 KiB")
     try:
         return payload.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -274,7 +276,7 @@ def _project_row(
         ),
         "default_install": bool((payload.get("install") or {}).get("default") is True),
         "primary_ref": str(primary.get("ref") or "").strip() or None,
-        "source_path": str(source_path.expanduser().resolve().parent),
+        "source_path": str(source_path.parent),
         "manifest_digest": manifest_digest,
         "source_kind": source_kind,
         "validation_status": "valid",
@@ -1545,14 +1547,16 @@ class ApplicationRegistryProjection:
                     source_generation=generation,
                 )
             scanned += 1
-            source_id = _source_identity(manifest_source_kind, manifest_path)
+            resolved_path = manifest_path.resolve()
+            source_id = _source_identity(manifest_source_kind, resolved_path)
             observed_at = _now()
             stat = None
             source_digest = None
             try:
-                stat = manifest_path.stat()
-                raw = manifest_path.read_bytes()
-                readme = _project_readme(manifest_path)
+                with resolved_path.open("rb") as manifest:
+                    stat = os.fstat(manifest.fileno())
+                    raw = manifest.read()
+                readme = _project_readme(resolved_path)
                 source_digest = _project_projection_source_digest(raw, readme)
                 cached = cached_sources.get(source_id)
                 if (
@@ -1632,7 +1636,7 @@ class ApplicationRegistryProjection:
                 project_id = str(project.get("id") or manifest_path.parent.name).strip()
                 row_payload = _project_row(
                     project,
-                    source_path=manifest_path,
+                    source_path=resolved_path,
                     readme=readme,
                     source_kind=application_source_kind,
                 )
@@ -1786,8 +1790,9 @@ class ApplicationRegistryProjection:
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
         application_source_kind: str, manifest_source_kind: str,
     ) -> bool:
-        raw = path.read_bytes()
-        source_digest = _project_projection_source_digest(raw, _project_readme(path))
+        observed_path = path.expanduser().resolve()
+        raw = observed_path.read_bytes()
+        source_digest = _project_projection_source_digest(raw, _project_readme(observed_path))
         project = parser(raw, schema_bytes)
         if project.get("id") != path.parent.name:
             raise ValueError("The Project manifest identity differs from its source directory")
@@ -1824,8 +1829,9 @@ class ApplicationRegistryProjection:
         schema_digest = _digest_bytes(bytes(schema_bytes))
         source_id = _source_identity(manifest_source_kind, path)
         with mutation_lock(self.lock_path):
-            stat = path.stat()
-            raw = path.read_bytes()
+            with path.open("rb") as manifest:
+                stat = os.fstat(manifest.fileno())
+                raw = manifest.read()
             readme = _project_readme(path)
             source_digest = _project_projection_source_digest(raw, readme)
             if expected_source_digest is not None and source_digest != expected_source_digest:
@@ -2502,7 +2508,8 @@ class ApplicationRegistryProjection:
     ) -> dict[str, Any]:
         project_id = manifest_path.parent.name
         source_ref = f"project:{project_id}"
-        source_id = _source_identity(manifest_source_kind, manifest_path)
+        resolved_path = manifest_path.expanduser().resolve()
+        source_id = _source_identity(manifest_source_kind, resolved_path)
         projection: dict[str, Any] = {"status": "unavailable"}
         retained = None
         if self.db_path.exists():
@@ -2550,8 +2557,8 @@ class ApplicationRegistryProjection:
                   "source_kind": manifest_source_kind, "projection": projection}
         source: dict[str, Any] = {"basis": "source"}
         try:
-            raw = manifest_path.read_bytes()
-            digest = _project_projection_source_digest(raw, _project_readme(manifest_path))
+            raw = resolved_path.read_bytes()
+            digest = _project_projection_source_digest(raw, _project_readme(resolved_path))
         except FileNotFoundError:
             return {**result, "source": {**source, "status": "missing"}}
         except OSError as exc:

@@ -600,7 +600,7 @@ def test_registry_projection_rebuild_reuses_unchanged_sources_without_manifest_p
     assert service.project_for_component("scenario:cached")[0]["id"] == "cached"
 
 
-def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path) -> None:
+def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path, monkeypatch) -> None:
     projects = tmp_path / "projects"
     project_ids = [f"project-{index:02d}" for index in range(12)]
     for project_id in project_ids:
@@ -611,11 +611,19 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     changed_id = project_ids[6]
     _write_project(projects, _project(changed_id, "scenario:changed"))
     parsed: list[bytes] = []
+    resolved: list[str] = []
+    resolve = Path.resolve
 
     def observe_parser(raw: bytes, schema: bytes) -> dict:
         parsed.append(raw)
         return compositions._parse_project(raw, schema)
 
+    def observe_resolution(path, *args, **kwargs):
+        if path.name == "project.yaml" and path.parent.parent == projects:
+            resolved.append(path.parent.name)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", observe_resolution)
     result = service.rebuild_development_projects(
         projects,
         parser=observe_parser,
@@ -629,6 +637,7 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     assert result["manifest_parse_validation_calls"] == 1
     assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert len(parsed) == 1
+    assert sorted(resolved) == project_ids
     with closing(service._connect()) as con:
         persisted = con.execute(
             "SELECT payload_json FROM projection_journal WHERE operation_id=?",
