@@ -1196,6 +1196,13 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
         store.save_installation(installation(edition), expected_revision=0)
     store.save_runtime_selection(selection(placed, trial=False), expected_revision=0)
     store.set_channel(placed.application_id, "stable", placed.release_digest, expected_release_digest=None)
+    retired = release(definitions[3])
+    store.put_release(retired)
+    store.save_runtime_selection(selection(retired, trial=False), expected_revision=0)
+    retired_channel = ApplicationRuntimeChannel(tmp_path, retired.application_id)
+    retired_channel.retire()
+    retired_snapshot = retired_channel.read_snapshot()
+    ApplicationRuntimeChannel(tmp_path, "retired-without-definition").retire()
     navigation = store._navigation_projection()
     navigation.rebuild(store)
     navigation.rebuild_operations(store)
@@ -1219,14 +1226,22 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     monkeypatch.setattr(LifecycleEvents, "record", forbidden)
     release_reads = []
     read_record = ApplicationStore._verified_release_record
+    channel_reads = []
+    decode_snapshot = ApplicationRuntimeChannel._decode_snapshot
 
     def observe_release_record(store, application_id, release_digest):
         release_reads.append((application_id, release_digest))
         return read_record(store, application_id, release_digest)
 
+    def observe_channel_snapshot(channel, document):
+        channel_reads.append(channel.application_id)
+        return decode_snapshot(channel, document)
+
     monkeypatch.setattr(ApplicationStore, "_verified_release_record", observe_release_record)
+    monkeypatch.setattr(ApplicationRuntimeChannel, "_decode_snapshot", observe_channel_snapshot)
     assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
     assert release_reads == [(edition.application_id, edition.release_digest) for edition in (placed, unplaced)]
+    assert sorted(channel_reads) == sorted([placed.application_id, retired.application_id])
     events = LifecycleEvents(tmp_path).poll()
     assert len(events["events"]) == len(definitions)
     facts = {row["application_id"]: row["observation"] for row in events["events"]}
@@ -1234,6 +1249,8 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert facts[placed.application_id]["admission_kind"] == "stable"
     assert facts[placed.application_id]["channel_revision"] == 1
     assert facts[unplaced.application_id]["admission_kind"] == "installed_prerelease"
+    assert facts[retired.application_id]["edition_revision"] == retired_snapshot.edition_revision
+    assert facts[retired.application_id]["placements_revision"] == retired_snapshot.placements_revision
     assert all(facts[item.application_id]["admission"] == "not_selected" for item in definitions[2:])
     assert [(row["application_id"], row["observation"]["materialization"]) for row in events["events"]
             if "materialization" in row["observation"]] == [(observed_request, "pending")]

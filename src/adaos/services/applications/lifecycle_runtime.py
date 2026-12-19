@@ -21,6 +21,7 @@ from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
     recover_materialization_requests, request_path,
 )
+from .runtime_channel import runtime_channel_record_key
 from .store import ApplicationStore
 
 if TYPE_CHECKING:
@@ -110,24 +111,29 @@ def observe_lifecycle_leases(
         applications[application.application_id] = application
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
+    channel_record_keys = None
     if due_applications is None:
         try:
-            installed_cut = navigation.lifecycle_installation_cut() if definitions is not None else None
+            runtime_cut = navigation.lifecycle_runtime_cut(tuple(applications)) if definitions is not None else None
         except NavigationProjectionUnavailable as exc:
             if require_addressed:
                 return deferred(exc.reason_code)
-            installed_cut = None
-        if installed_cut is None:
+            runtime_cut = None
+        if runtime_cut is None:
             if require_addressed:
                 return deferred("installation_profile_unprepared")
             installed, pending_installations = store.list_installations(), frozenset()
         else:
-            installed, pending_installations = installed_cut
+            installed, pending_installations = runtime_cut.installations, runtime_cut.pending_installations
+            channel_record_keys = {
+                runtime_channel_record_key(application_id) for application_id in runtime_cut.channel_application_ids
+            }
     installations = {item.application_id: item for item in installed}
     pending_applications: set[str] = set()
     if due_applications is None:
-        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
-                                                            pending_application_ids=pending_applications)
+        channels, _ = store.runtime_channel_catalog_snapshot(
+            include_pending=False, pending_application_ids=pending_applications, channel_record_keys=channel_record_keys,
+        )
         channel_sets = store.list_channel_sets()
         request_candidates = (state / "applications/materialization_requests").glob("*.json")
     else:

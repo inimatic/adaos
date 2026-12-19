@@ -75,7 +75,7 @@ from .registry_owner_operations import (
 from .registry_source_validation import CURRENT_VALIDATION_REPORT_JOIN, ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
-    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionFact, LifecycleDefinitionView
+    from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionFact, LifecycleDefinitionView, LifecycleRuntimeCut
     from .store import ReleaseAccessDeclarations
 
 
@@ -1921,9 +1921,9 @@ class ApplicationNavigationProjection:
             return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
 
     @observe_read("application_registry.lifecycle_installations")
-    def lifecycle_installation_cut(self) -> tuple[tuple[DesktopInstallationFact, ...], frozenset[str]] | None:
-        """Read compact installation state and its in-flight owner addresses together."""
-        from .registry_catalog import installation_facts
+    def lifecycle_runtime_cut(self, definition_ids: tuple[str, ...]) -> LifecycleRuntimeCut | None:
+        """Find the native channels that can contribute to this lifecycle observation."""
+        from .registry_catalog import LifecycleRuntimeCut, installation_facts
 
         with self._read() as con:
             if self._current_state(con) is None:
@@ -1931,7 +1931,15 @@ class ApplicationNavigationProjection:
             pending = frozenset(row[0] for row in con.execute(
                 "SELECT application_id FROM application_navigation_intent WHERE fact='installation'",
             ))
-            return installation_facts(con), pending
+            channels = tuple(row[0] for row in con.execute(
+                """SELECT application_id FROM application_selected_edition_index
+                   WHERE payload_json IS NOT NULL OR transition_pending=1
+                      OR application_id IN (SELECT value FROM json_each(?))
+                   UNION SELECT application_id FROM application_navigation_intent WHERE fact='selection'
+                   ORDER BY application_id""",
+                (json.dumps(definition_ids),),
+            ))
+            return LifecycleRuntimeCut(installation_facts(con), pending, channels)
 
     @observe_read("application_registry.lifecycle_deadline_scope")
     def lifecycle_deadline_scope(

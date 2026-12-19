@@ -120,6 +120,13 @@ class LifecycleDefinitionView:
     facts: tuple[LifecycleDefinitionFact, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class LifecycleRuntimeCut:
+    installations: tuple[DesktopInstallationFact, ...]
+    pending_installations: frozenset[str]
+    channel_application_ids: tuple[str, ...]
+
+
 def lifecycle_definition_facts(
     con: sqlite3.Connection, *, application_ids: tuple[str, ...] | None = None,
 ) -> tuple[LifecycleDefinitionFact, ...]:
