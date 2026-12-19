@@ -785,12 +785,16 @@ async def test_live_profile_is_prepared_off_owner_and_matches_following_native_a
     nav = world.service.authority.navigation
     with nav._write() as con:
         con.execute("UPDATE application_navigation_state SET epoch_id='live-profile-epoch' WHERE singleton=1")
+    world.store.save_runtime_selection(
+        selection(world.host_release, room="neighbor", trial=False), expected_revision=0,
+    )
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
     monkeypatch.setattr(runtime_module, "get_ctx", lambda: ctx)
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
     observed = runtime_selection.addressed_scenario_release_observation(
         ctx, "desktop", "web_desktop", observe_admission=True)
     assert observed.component_cut is not None and observed.admission_fact["admission"] == "admitted"
+    assert observed.component_cut[0] != nav.current_generation()
     identity = canonical_materialization_identity(
         webspace_id="desktop", scenario_id="web_desktop", user_id="guest",
         application_id=world.host.application_id, application_release_digest=world.host_release.release_digest,
@@ -815,6 +819,10 @@ async def test_live_profile_is_prepared_off_owner_and_matches_following_native_a
         assert cut == observed.component_cut
         if changed_cut:
             world.store.save_application(application("unrelated_owner", "other_screen"), expected_revision=0)
+        else:
+            world.store.save_runtime_selection(
+                selection(world.host_release, room="second_neighbor", trial=False), expected_revision=0,
+            )
         return profile, cut
     monkeypatch.setattr(ApplicationNavigationProjection, "observe_invocation_launch_profile", observe_profile)
     profile = await runtime_module.require_current_navigation_release(

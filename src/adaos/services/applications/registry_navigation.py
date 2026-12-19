@@ -1490,13 +1490,17 @@ class ApplicationNavigationProjection:
         surfaces: list[dict[str, str]],
     ) -> tuple[dict[str, Any] | None, tuple[int, str] | None]:
         """Observe this non-authorizing launch hint and its actual discovery cut."""
+        from .registry_catalog import workspace_placement_generation
         from .registry_launch_profiles import launch_profile
 
         with self._read() as con:
             state = self._current_state(con)
             if state is None:
                 return None, None
-            cut = (int(state["generation"]), state["epoch_id"]) if state["epoch_id"] else None
+            # Compare with the same Workspace-scoped component cut as the
+            # subsequent native admission of this presentation.
+            placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
+            cut = (self._component_generation(state, placements), state["epoch_id"]) if state["epoch_id"] else None
             return launch_profile(con, webspace_id, scenario_id, identity, surfaces), cut
 
     def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation) -> None:
