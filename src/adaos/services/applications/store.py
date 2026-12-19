@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 from collections import Counter, OrderedDict
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
@@ -256,6 +256,12 @@ def _decode_event_cursor(cursor: str | None) -> int:
     return sequence
 
 
+@dataclass(slots=True)
+class NavigationSourceObservation:
+    definition_digests: dict[Path, str] = field(default_factory=dict)
+    non_definition_digest: str | None = None
+
+
 class ApplicationStore:
     """Durable local Application aggregate state.
 
@@ -329,33 +335,57 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("publisher_definition_page_changed")
         return tuple(applications)
 
-    def read_navigation_definitions(self) -> tuple[tuple[Application, ...], dict[Path, str]]:
-        """Read definition records and their exact byte digests under the owner lock."""
+    def read_navigation_definitions(
+        self, *, prepared: Mapping[Path, tuple[str, dict[str, Any]]], preferred_applications: Iterable[str],
+        check_cancelled: Callable[[], None], observed_digests: Mapping[Path, str] | None = None,
+    ) -> tuple[dict[str, dict[str, Any]], dict[Path, str], set[str]]:
+        """Read definitions using digest observations made under the same owner lock."""
         digests: dict[Path, str] = {}
-        definitions = []
-        try:
-            entries = os.scandir(self.root / "definitions")
-        except FileNotFoundError:
-            return (), digests
-        with entries:
-            for entry in entries:
-                if not entry.is_dir():
-                    continue
-                path = Path(entry.path) / "current.json"
+        definitions: dict[str, dict[str, Any]] = {}
+        reused: set[str] = set()
+        if observed_digests is None:
+            try:
+                entries = os.scandir(self.root / "definitions")
+            except FileNotFoundError:
+                return definitions, digests, reused
+            with entries:
+                paths = [Path(entry.path) / "current.json" for entry in entries if entry.is_dir()]
+        else:
+            paths = list(observed_digests)
+        preferred_paths = {self._current_path("definitions", app_id) for app_id in preferred_applications}
+        paths.sort(key=lambda path: path not in preferred_paths)
+        for path in paths:
+            check_cancelled()
+            digest = observed_digests.get(path) if observed_digests is not None else None
+            previous = prepared.get(path)
+            content = None
+            if previous is None or previous[0] != digest:
                 try:
-                    payload = _read(path, source_digests=digests)
-                except ApplicationStoreError as exc:
-                    # A directory can retain older records without a current
-                    # definition. Opening the file is the presence check.
-                    if isinstance(exc.__cause__, FileNotFoundError):
-                        continue
-                    raise
-                definition = Application.from_mapping(payload)
-                if os.path.normcase(entry.name) != os.path.normcase(_key(definition.application_id)):
-                    raise ApplicationStoreError("Application path identity mismatch")
-                definitions.append(definition)
-        definitions.sort(key=lambda item: item.application_id)
-        return tuple(definitions), digests
+                    content = path.read_bytes()
+                except FileNotFoundError:
+                    # A directory can retain older records without a current definition.
+                    continue
+                except OSError as exc:
+                    raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
+                digest = hashlib.sha256(content).hexdigest()
+            if previous is not None and previous[0] == digest:
+                payload = previous[1]
+                reused.add(payload["application_id"])
+            else:
+                assert content is not None
+                try:
+                    raw = json.loads(content.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
+                if not isinstance(raw, Mapping):
+                    raise ApplicationStoreError(f"Application record {path.name} is not an object")
+                payload = Application.from_mapping(raw).to_dict()
+            application_id = payload["application_id"]
+            if os.path.normcase(path.parent.name) != os.path.normcase(_key(application_id)):
+                raise ApplicationStoreError("Application path identity mismatch")
+            digests[path] = digest
+            definitions[application_id] = payload
+        return dict(sorted(definitions.items())), digests, reused
 
     def read_navigation_installations_and_grants(
         self,
@@ -372,16 +402,18 @@ class ApplicationStore:
         definition_digests: Mapping[Path, str] | None = None,
         owner_record_digests: Mapping[Path, str] | None = None,
         release_record_digests: Mapping[tuple[str, str], str] | None = None,
+        observation: NavigationSourceObservation | None = None,
     ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
         collections = ("runtime_selections",)
         if owner_record_digests is None:
             collections = ("installations", "application_access_grants", *collections)
-        if definition_digests is None:
-            collections = ("definitions", *collections)
+        definition_paths = (set((root / "definitions").glob("*/current.json")) if definition_digests is None
+                            else definition_digests.keys())
         paths = [path for collection in collections
                  for path in (root / collection).glob("*/current.json")]
+        paths.extend(definition_paths)
         paths.extend((root / "channels").glob("*.json"))
         channels = tuple((root / "runtime_channels").glob("*.sqlite3"))
         paths.extend(channels)
@@ -394,6 +426,8 @@ class ApplicationStore:
             known_digests.update({path: release_record_digests[ref].removeprefix("sha256:")
                                   for path, ref in releases.items() if ref in release_record_digests})
         contents = []
+        observed_definitions = {}
+        non_definition_contents = []
         try:
             for path in sorted(set(paths) | releases.keys() | known_digests.keys()):
                 digest = known_digests.get(path)
@@ -405,11 +439,22 @@ class ApplicationStore:
                         if path not in releases:
                             return None
                         digest = None
-                contents.append((path.relative_to(root).as_posix(), digest))
+                item = (path.relative_to(root).as_posix(), digest)
+                contents.append(item)
+                if observation is not None:
+                    if path in definition_paths:
+                        observed_definitions[path] = digest
+                    else:
+                        non_definition_contents.append(item)
         except OSError:
             return None
         if any(path.exists() for path in sidecars):
             return None
+        if observation is not None:
+            observation.definition_digests = observed_definitions
+            observation.non_definition_digest = hashlib.sha256(
+                json.dumps(non_definition_contents, separators=(",", ":")).encode(),
+            ).hexdigest()
         return hashlib.sha256(json.dumps(contents, separators=(",", ":")).encode()).hexdigest()
 
     def _navigation_projection(self):

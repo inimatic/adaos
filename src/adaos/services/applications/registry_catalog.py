@@ -240,6 +240,7 @@ def write_catalog_header(
     placements_revision: int = 0,
     channels: Mapping[str, Any] | None = None,
     catalog_cleared: bool = False,
+    verify_existing: bool = False,
 ) -> bool:
     """Apply current owner facts and report whether the header changed."""
     from .store import application_definition_record_path
@@ -286,7 +287,13 @@ def write_catalog_header(
             (APPLICATION_STORE_SOURCE_KIND, application_id),
         ).fetchone()
         if previous is not None and tuple(previous) == (digest, source_id, source_path):
-            return False
+            if not verify_existing:
+                return False
+            try:
+                if canonical_payload_digest(_existing(con, application_id)) == digest:
+                    return False
+            except (TypeError, ValueError):
+                pass  # The verified native payload replaces a damaged header.
         con.execute(
             "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
             (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
@@ -305,7 +312,7 @@ def write_catalog_header(
 
 
 def update_catalog_definition(registry, con: sqlite3.Connection, application_id: str,
-                              definition: Mapping[str, Any] | None) -> None:
+                              definition: Mapping[str, Any] | None, *, verify_existing: bool = False) -> bool:
     if definition is None:
         with registry._ignore_missing_fts(con):
             con.execute(
@@ -313,18 +320,18 @@ def update_catalog_definition(registry, con: sqlite3.Connection, application_id:
                    (SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?)""",
                 (APPLICATION_STORE_SOURCE_KIND, application_id),
             )
-        con.execute("DELETE FROM application_index WHERE source_kind=? AND application_id=?",
-                    (APPLICATION_STORE_SOURCE_KIND, application_id))
+        removed = con.execute("DELETE FROM application_index WHERE source_kind=? AND application_id=?",
+                              (APPLICATION_STORE_SOURCE_KIND, application_id)).rowcount
         con.execute("DELETE FROM projection_source WHERE source_kind=? AND source_ref=?",
                     (APPLICATION_STORE_RECORD_SOURCE_KIND, f"application:{application_id}"))
-        return
+        return bool(removed)
     previous = _existing(con, application_id) or {}
-    write_catalog_header(registry, con, definition, installation=previous.get("installation"),
-                         selections=previous.get("runtime_selections") or (),
-                         selected_edition=previous.get("selected_edition"),
-                         edition_revision=previous.get("edition_revision", 0),
-                         placements_revision=previous.get("placements_revision", 0),
-                         channels=previous.get("channels"))
+    return write_catalog_header(registry, con, definition, installation=previous.get("installation"),
+                                selections=previous.get("runtime_selections") or (),
+                                selected_edition=previous.get("selected_edition"),
+                                edition_revision=previous.get("edition_revision", 0),
+                                placements_revision=previous.get("placements_revision", 0),
+                                channels=previous.get("channels"), verify_existing=verify_existing)
 
 
 def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any) -> None:

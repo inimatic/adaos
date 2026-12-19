@@ -18,6 +18,11 @@ if TYPE_CHECKING:
 
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+CURRENT_VALIDATION_REPORT_JOIN = """JOIN validation_report r ON r.report_id=(
+    SELECT report_id FROM validation_report WHERE source_id=s.source_id
+    AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
+    ORDER BY rowid DESC LIMIT 1
+)"""
 
 
 class ApplicationRecordFact(StrEnum):
@@ -44,12 +49,9 @@ class NativeSourceValidation:
 
     def read(self, con: sqlite3.Connection) -> dict[str, Any] | None:
         row = con.execute(
-            """SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
-               FROM projection_source s JOIN validation_report r ON r.report_id=(
-                   SELECT report_id FROM validation_report WHERE source_id=s.source_id
-                   AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
-                   ORDER BY rowid DESC LIMIT 1
-               ) WHERE s.source_id=? AND s.source_kind=?""",
+            f"""SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
+                FROM projection_source s {CURRENT_VALIDATION_REPORT_JOIN}
+                WHERE s.source_id=? AND s.source_kind=?""",
             (self.source_id, self.source_kind),
         ).fetchone()
         if row is None:

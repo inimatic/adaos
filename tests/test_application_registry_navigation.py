@@ -779,6 +779,7 @@ def test_unsealed_epoch_requires_authority_rebuild(registry):
 def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry, monkeypatch, changed):
     r = registry
     previous = r.projection.start_epoch(runtime_instance_id="previous")
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
     r.nav.rebuild(r.store)
     stopped = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
     assert stopped["seal_status"] == "verification_deferred"
@@ -789,13 +790,61 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
         r.store._current_path("definitions", "sample").write_text(json.dumps(updated.to_dict()), encoding="utf-8")
     else:
         monkeypatch.setattr(r.store, "read_navigation_definitions", lambda: pytest.fail("recompiled an unchanged navigation cut"))
+    monkeypatch.setattr(r.store, "read_navigation_installations_and_grants",
+                        lambda: pytest.fail("reconciled other owners for a definition-only change"))
 
+    neighbor_path = r.store._current_path("definitions", neighbor.application_id)
+    native_open = Path.open
+    reads = []
+
+    def observe_open(path, mode="r", *args, **kwargs):
+        if path == neighbor_path and mode in {"rb", "r"}:
+            reads.append(path)
+        return native_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
     r.projection.start_epoch(runtime_instance_id="new")
     assert r.nav.interactive_navigation_readiness() == "preparing"
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert bool(result.get("reused")) is (not changed)
+    assert reads == [neighbor_path]
     assert r.nav.lookup("scenario:new" if changed else "scenario:editor", runtime=False) == ("sample",)
+    expected_mode = "definition_edits_reconciled" if changed else "source_witness_reused"
+    assert r.nav.diagnostics()["last_preparation"]["mode"] == expected_mode
     assert r.nav.work_state() == "operations_unprepared"
+
+
+@pytest.mark.parametrize("installation_changed", (False, True))
+def test_closed_navigation_reuses_current_owner_definitions_when_other_sources_match(
+    registry, monkeypatch, installation_changed,
+):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    retired = r.store.save_application(application("retired", "retired_screen"), expected_revision=0)
+    r.nav.rebuild(r.store)
+
+    current = r.store.get_application("sample")
+    r.store.save_application(replace(
+        current, revision=current.revision + 1,
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:edited_screen"},),
+    ), expected_revision=current.revision)
+    r.store.save_application(application("new_app", "new_screen"), expected_revision=0)
+    r.store.delete_unpublished_application(retired.application_id, expected_revision=retired.revision)
+    if installation_changed:
+        r.store.save_installation(installation(r.beta), expected_revision=0)
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+
+    if not installation_changed:
+        monkeypatch.setattr(r.store, "read_navigation_definitions",
+                            lambda **_: pytest.fail("reconciled a complete owner-committed definition cut"))
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert bool(result.get("reused")) is (not installation_changed)
+    assert result["definitions_reused"] == 2 and result["definitions_validated"] == 0
+    assert r.nav.lookup("scenario:edited_screen", runtime=False) == ("sample",)
+    assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
+    assert r.nav.lookup("scenario:new_screen", runtime=False) == ("new_app",)
+    assert r.nav.lookup("scenario:retired_screen", runtime=False) == ()
 
 
 def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(registry):
@@ -891,9 +940,21 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         return prepare_release_interface(release)
 
     monkeypatch.setattr(registry_navigation, "prepare_release_interface", observe_compile)
+    validated = []
+    validate = Application.from_mapping
+
+    def observe_validation(cls, payload):
+        validated.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(Application, "from_mapping", classmethod(observe_validation))
     r.projection.start_epoch(runtime_instance_id="restarted")
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert result["status"] == "ready"
+    assert sorted(validated) == ([sample.application_id] if restart.startswith("graceful")
+                                 else [sample.application_id, unchanged.application_id])
+    assert result["definitions_validated"] == len(validated)
+    assert result["definitions_reused"] == 2 - len(validated)
     assert result["catalog_headers_written"] == len(rebuilt)
     assert rebuilt == ([sample.application_id] if restart.startswith("graceful")
                        else [sample.application_id, unchanged.application_id])
@@ -906,6 +967,55 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         assert dict(map(tuple, rows)) == {sample.application_id: "Restored offline",
                                          unchanged.application_id: "Saved before shutdown"}
     assert r.nav.lookup("scenario:obsolete", runtime=False) == ()
+
+
+@pytest.mark.parametrize("stale", ("validator", "catalog"))
+def test_closed_definition_reconciliation_revalidates_stale_evidence(registry, stale):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    # Advance a different source after preparation to exercise the per-record cut.
+    r.store.save_application(application("neighbor"), expected_revision=0)
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    validation = r.nav.current_record_validation_source("sample", ApplicationRecordFact.DEFINITION)
+    with r.projection._connect() as con:
+        if stale == "validator":
+            con.execute("UPDATE validation_report SET validator_version='previous' WHERE source_id=?",
+                        (validation.source_id,))
+        else:
+            con.execute("""UPDATE application_index SET payload_json=json_set(
+                          payload_json,'$.application.display.title','Damaged')
+                          WHERE source_kind='application_store' AND application_id='sample'""")
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert result["definitions_validated"] == 1
+    assert result["definitions_reused"] == 1
+    current = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
+    assert r.nav.observe_source_validation(validation, current)["status"] == "current"
+    with r.nav._read() as con:
+        payload = con.execute("""SELECT json_extract(payload_json,'$.application.display.title')
+                              FROM application_index WHERE source_kind='application_store' AND application_id='sample'""").fetchone()[0]
+    assert payload == r.app.display["title"]
+
+
+def test_definition_preparation_validates_selected_and_installed_applications_first(registry, monkeypatch):
+    r = registry
+    r.store.save_application(application("unbound"), expected_revision=0)
+    installed = r.store.save_application(application("installed"), expected_revision=0)
+    installed_release = r.store.put_release(release(installed))
+    r.store.save_installation(installation(installed_release), expected_revision=0)
+
+    validated = []
+    validate = Application.from_mapping
+
+    def observe_validation(cls, payload):
+        validated.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(Application, "from_mapping", classmethod(observe_validation))
+    assert r.nav.rebuild(r.store)["definitions_validated"] == 3
+    assert set(validated[:2]) == {r.app.application_id, installed.application_id}
+    assert validated[2:] == ["unbound"]
 
 
 def test_navigation_rebuild_reuses_verified_native_source_bytes(registry, monkeypatch):
