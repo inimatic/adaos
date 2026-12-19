@@ -197,21 +197,49 @@ def _record_materialization_request(state: Path, application_id: str, selections
 def recover_materialization_requests(owner: Any, *, application_ids: set[str] | None = None) -> dict:
     """Recover missing/changed stable selection receipts through one queue.
 
-    Serving updates supply their affected Applications. Startup discovers
-    missing requests from the channel catalog. A completed identical request
+    Serving updates supply their affected Applications. Startup takes its
+    candidate scope from the prepared registry. A completed identical request
     stays complete. The bounded scheduler rebuilds rooms from current navigation.
     """
     owner = getattr(owner, "authority_context", None) or owner
     if application_ids is not None and not application_ids:
         return {"status": "not_required", "requests": []}
     from adaos.services.workspaces.index import deleted_workspace_ids
+    from .registry_navigation import NavigationProjectionUnavailable
+    from .runtime_channel import RuntimeChannelConflict
 
     retired = deleted_workspace_ids()
     state = Path(owner.paths.state_dir())
     store = ApplicationStore(state)
-    if application_ids is not None and getattr(owner, "application_registry_profile_required", False):
-        channels = tuple(store.read_application_runtime_channel(app_id, require_addressed=True)
-                         for app_id in sorted(application_ids))
+    recovery_scope = None
+    deferred = False
+    if getattr(owner, "application_registry_profile_required", False):
+        if application_ids is None:
+            navigation = store._navigation_projection()
+            deleted = tuple(sorted(retired))
+            try:
+                recovery_scope = navigation.workspace_materialization_recovery_scope(deleted)
+            except NavigationProjectionUnavailable as exc:
+                return {"status": "deferred", "reason": exc.reason_code, "requests": []}
+            if recovery_scope is None:
+                return {"status": "deferred", "reason": "registry_profile_unprepared", "requests": []}
+            application_ids = set(recovery_scope[0])
+            deferred = bool(recovery_scope[1])
+        channels = []
+        for app_id in sorted(application_ids):
+            try:
+                channels.append(store.read_application_runtime_channel(app_id, require_addressed=True))
+            except (NavigationProjectionUnavailable, RuntimeChannelConflict):
+                if recovery_scope is None:
+                    raise
+                deferred = True
+        if recovery_scope is not None:
+            try:
+                current_scope = navigation.workspace_materialization_recovery_scope(deleted)
+            except NavigationProjectionUnavailable as exc:
+                return {"status": "deferred", "reason": exc.reason_code, "requests": []}
+            if current_scope != recovery_scope:
+                return {"status": "deferred", "reason": "registry_materialization_scope_changed", "requests": []}
     else:
         channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False)
     selected = {}
@@ -229,6 +257,8 @@ def recover_materialization_requests(owner: Any, *, application_ids: set[str] | 
             selected_edition=selected[app_id].selected_edition)}
         for app_id in sorted(selected)
     ]
+    if deferred:
+        return {"status": "deferred", "reason": "registry_materialization_scope_pending", "requests": requests}
     return {"status": "queued" if any(item["pending"] for item in requests)
             else "receipts_current" if requests else "not_required", "requests": requests}
 

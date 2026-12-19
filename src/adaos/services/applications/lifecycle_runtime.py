@@ -356,8 +356,8 @@ async def _reconcile(owner):
                 await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
                 await asyncio.to_thread(reconcile_finalizations, owner)
                 if not recovered_requests:
-                    await asyncio.to_thread(recover_materialization_requests, owner)
-                    recovered_requests = True
+                    recovered = await asyncio.to_thread(recover_materialization_requests, owner)
+                    recovered_requests = recovered["status"] != "deferred"
                 await reconcile_materializations(owner, dispatch=dispatch)
             except Exception:
                 _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)

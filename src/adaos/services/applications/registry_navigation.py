@@ -1943,6 +1943,29 @@ class ApplicationNavigationProjection:
             return (lifecycle_definition_facts(con, application_ids=ready),
                     installation_facts(con, application_ids=ready), pending)
 
+    @observe_read("application_registry.workspace_materialization_recovery_scope")
+    def workspace_materialization_recovery_scope(
+        self, deleted_webspaces: tuple[str, ...],
+    ) -> tuple[tuple[str, ...], frozenset[str]] | None:
+        """Find current Workspace placements eligible for durable queue recovery."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            pending = frozenset(row[0] for row in con.execute(
+                "SELECT application_id FROM application_navigation_intent WHERE fact='selection'",
+            ))
+            rows = con.execute(
+                """SELECT e.application_id FROM application_selected_edition_index e
+                   WHERE json_extract(e.payload_json,'$.source')='stable_installation'
+                     AND json_extract(e.payload_json,'$.runtime_root_ref')='workspace'
+                     AND EXISTS(SELECT 1 FROM application_selected_placement_index p
+                                WHERE p.application_id=e.application_id
+                                  AND p.webspace_id NOT IN (SELECT value FROM json_each(?)))
+                   ORDER BY e.application_id""",
+                (json.dumps(deleted_webspaces),),
+            )
+            return tuple(row[0] for row in rows if row[0] not in pending), pending
+
     @observe_read("application_registry.workspace_promotion_candidates")
     def workspace_promotion_candidates(self, publisher_ref: str) -> tuple[str, ...] | None:
         """Find installed Workspace editions whose completed promotions may need settlement."""

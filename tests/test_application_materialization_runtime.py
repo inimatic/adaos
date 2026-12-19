@@ -86,6 +86,63 @@ def test_stable_startup_uses_durable_queue_without_reopening_completed_or_addres
     assert recovered["request_digest"] != original["request_digest"]
 
 
+def test_serving_startup_recovers_only_addressed_stable_placements(tmp_path, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.workspaces import index
+    from test_application_registry_navigation import application, release, selection
+
+    store = ApplicationStore(tmp_path)
+    projection = ApplicationRegistryProjection(tmp_path)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path), application_registry_profile_required=True)
+    for app_id, room, trial in (("eligible", "desktop", False), ("retired", "deleted", False),
+                                ("trial", "preview", True)):
+        value = store.save_application(application(app_id, room), expected_revision=0)
+        exact = store.put_release(release(value, room))
+        store.save_runtime_selection(selection(exact, room=room, trial=trial), expected_revision=0)
+    monkeypatch.setattr(index, "deleted_workspace_ids", lambda: {"deleted"})
+
+    def forbid_inventory(*args, **kwargs):
+        pytest.fail("serving startup opened the full native channel inventory")
+
+    with monkeypatch.context() as preparing:
+        preparing.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", forbid_inventory)
+        assert materialization.recover_materialization_requests(owner)["status"] == "deferred"
+    projection.navigation.rebuild(store)
+    monkeypatch.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", forbid_inventory)
+    reads = []
+    read = ApplicationStore.read_application_runtime_channel
+
+    def observe_read(self, application_id, **kwargs):
+        reads.append(application_id)
+        return read(self, application_id, **kwargs)
+
+    monkeypatch.setattr(ApplicationStore, "read_application_runtime_channel", observe_read)
+    result = materialization.recover_materialization_requests(owner)
+    assert result["status"] == "queued"
+    assert reads == ["eligible"]
+    assert [row["application_id"] for row in result["requests"]] == ["eligible"]
+    path = materialization.request_path(tmp_path, "eligible")
+    queued = json.loads(path.read_text(encoding="utf-8"))
+    atomic_write_json(path, {**queued, "status": "completed"})
+    assert materialization.recover_materialization_requests(owner)["status"] == "receipts_current"
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "completed"
+    def observe_interrupted_change(self, application_id, **kwargs):
+        current = observe_read(self, application_id, **kwargs)
+        projection.navigation.begin_selection(current, projection.navigation.prepare_selection_interface(current))
+        return current
+
+    monkeypatch.setattr(ApplicationStore, "read_application_runtime_channel", observe_interrupted_change)
+    reads.clear()
+    result = materialization.recover_materialization_requests(owner)
+    assert result["reason"] == "registry_materialization_scope_changed" and result["requests"] == []
+    assert reads == ["eligible"]
+    reads.clear()
+    assert materialization.recover_materialization_requests(owner)["status"] == "deferred"
+    assert reads == []
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "completed"
+
+
 def test_deleted_room_during_durable_rebuild_settles_without_retry(tmp_path, monkeypatch):
     from adaos.services import component_updates
     from adaos.services.workspaces.index import WorkspaceDeletedError
@@ -219,7 +276,6 @@ async def test_core_lifecycle_reconciles_addressed_request_before_next_watchdog(
     owner, catalog_reads = setup_requests(tmp_path, monkeypatch, total=1, completed=True)
     for module, name in (
         (lifecycle_runtime, "reconcile_navigation_projection"),
-        (lifecycle_runtime, "recover_materialization_requests"),
         (activation_observation, "reconcile_activation_observation"),
         (catalog_observation, "reconcile_deployment_catalog_observation"),
         (operation_observation, "reconcile_operation_observation"),
@@ -228,6 +284,7 @@ async def test_core_lifecycle_reconciles_addressed_request_before_next_watchdog(
         (finalization_runtime, "reconcile_finalizations"),
     ):
         monkeypatch.setattr(module, name, lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(lifecycle_runtime, "recover_materialization_requests", lambda _: {"status": "not_required"})
 
     started, completed = asyncio.Event(), asyncio.Event()
     rebuilt = []
