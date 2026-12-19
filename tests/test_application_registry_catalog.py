@@ -206,6 +206,71 @@ def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_
         assert progress_ticks < 120, "Workspace aliases must probe the two owner indexes without ANALYZE"
 
 
+@pytest.mark.parametrize("installed", (False, True), ids=("marketplace", "installed"))
+def test_catalog_recency_pages_use_the_index_and_keep_definition_order(tmp_path, installed):
+    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND
+    from adaos.services.applications.registry_catalog import catalog_candidates
+
+    with closing(sqlite3.connect(":memory:")) as con:
+        ApplicationRegistryProjection(tmp_path)._ensure_schema(con)
+        dates = ("2026-12-19T13:00:00+02:00", "2026-12-19T12:00:00+00:00", "2026-12-19T22:00:00+10:00", None)
+        records = []
+        for ordinal in range(2000):
+            app_id = f"app_{ordinal:04d}"
+            records.append((APPLICATION_STORE_SOURCE_KIND, app_id, app_id, app_id, ordinal % 2,
+                            json.dumps({"application": {"updated_at": dates[ordinal % len(dates)]}})))
+        con.executemany(
+            """INSERT INTO application_index(source_kind,application_id,source_ref,title,installed,payload_json,
+                      kind,visibility,stable_release_digest,validation_status,description,search_text,payload_digest,updated_at)
+               VALUES(?,?,?,?,?,?,'application','public','sha256:fixture','valid','','','','')""",
+            records,
+        )
+        offset, limit = 3, 5
+        membership = " WHERE installed=1" if installed else ""
+        expected = tuple(row[0] for row in con.execute(
+            f"""SELECT application_id FROM application_index{membership}
+                ORDER BY julianday(json_extract(payload_json,'$.application.updated_at')) DESC, application_id
+                LIMIT ? OFFSET ?""", (limit, offset),
+        ))
+        options = {"sort": "updated", "title": ""}
+        presentation = {"installed_presentation": options} if installed else {
+            "marketplace": {**options, "installed": None}, "include_workspace_compatibility": False,
+        }
+        progress_ticks = 0
+
+        def measure_progress():
+            nonlocal progress_ticks
+            progress_ticks += 1
+            return 0
+
+        con.set_progress_handler(measure_progress, 100)
+        result = catalog_candidates(
+            con, generation=1, installed_only=installed, catalog_only=not installed, available_only=False,
+            include_projects=True, owner_application_id="", query="", offset=offset, limit=limit,
+            local_publisher_ref="subnet:fixture", **presentation,
+        )
+        con.set_progress_handler(None, 0)
+        assert result.application_ids == expected
+        assert progress_ticks < 15, "recency paging should stop at the requested range"
+
+
+def test_prepared_catalog_adds_recency_indexes_without_resetting_its_cut(catalog):
+    from adaos.services.applications.registry_catalog import INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX
+
+    _, projection, _ = catalog
+    before = projection.navigation.diagnostics()
+    with sqlite3.connect(projection.db_path) as con:
+        for index in (INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX):
+            con.execute(f"DROP INDEX {index}")
+    with closing(projection._connect()) as con:
+        names = {row[1] for row in con.execute("PRAGMA index_list(application_index)")}
+    assert {INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX} <= names
+    after = projection.navigation.diagnostics()
+    assert after["status"] == "ready"
+    assert after["generation"] == before["generation"]
+    assert after["card_change_sequence"] == before["card_change_sequence"]
+
+
 def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
     store, projection, _ = catalog
 

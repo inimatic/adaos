@@ -9,7 +9,7 @@ from adaos.services.application_registry_projection import APPLICATION_STORE_SOU
 
 
 CHANGE_RETENTION = 10_000
-PUBLIC_CATALOG_MEMBERSHIP = "(a.kind='application' AND a.visibility='public' AND COALESCE(a.stable_release_digest,'')!='')"
+PUBLIC_CATALOG_MEMBERSHIP = "(kind='application' AND visibility='public' AND COALESCE(stable_release_digest,'')!='')"
 _INSTALLED_MEMBERSHIP_TABLE = "application_catalog_installed_membership"
 _PUBLIC_MEMBERSHIP_TABLE = "application_catalog_public_membership"
 _CARD_CHANGE_TABLE = "application_catalog_card_change"

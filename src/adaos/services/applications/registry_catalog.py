@@ -26,6 +26,16 @@ from .registry_changes import PUBLIC_CATALOG_MEMBERSHIP
 from .runtime_channel import RuntimeChannelSnapshot
 
 
+INSTALLED_RECENCY_INDEX = "application_index_installed_recent"
+MARKETPLACE_RECENCY_INDEX = "application_index_marketplace_recent"
+# Only absolute dates from definitions contribute to the index. Legacy rows
+# without a date sort last, including compatibility Workspace Projects.
+_DEFINITION_RECENCY = """CASE WHEN json_valid(payload_json) THEN
+    CASE WHEN json_extract(payload_json,'$.application.updated_at') GLOB '????-??-??*'
+    THEN julianday(json_extract(payload_json,'$.application.updated_at')) END
+END"""
+
+
 @dataclass(frozen=True, slots=True)
 class CatalogCandidates:
     application_ids: tuple[str, ...]
@@ -182,6 +192,16 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
             except (ValueError, AttributeError):
                 pass  # the current owner rebuild replaces this legacy row
         update_header_columns(con, source_kind, app_id, title, description, definition=definition)
+    execute_projection_schema(con,
+        f"""
+        CREATE INDEX IF NOT EXISTS {INSTALLED_RECENCY_INDEX}
+            ON application_index(source_kind, {_DEFINITION_RECENCY} DESC, application_id)
+            WHERE validation_status='valid' AND (installed=1 OR local_beta=1);
+        CREATE INDEX IF NOT EXISTS {MARKETPLACE_RECENCY_INDEX}
+            ON application_index(source_kind, {_DEFINITION_RECENCY} DESC, application_id)
+            WHERE validation_status='valid' AND {PUBLIC_CATALOG_MEMBERSHIP};
+        """,
+    )
 
 
 def update_header_columns(
@@ -408,7 +428,7 @@ def _installed_catalog_rows(
     by_title = presentation["sort"] == "application"
     order_by = ("candidate.title_folded, candidate.application_id" if by_title else
                 "candidate.updated_at DESC, candidate.application_id")
-    updated_at = "NULL" if by_title else "julianday(json_extract(a.payload_json,'$.application.updated_at'))"
+    updated_at = "NULL" if by_title else _DEFINITION_RECENCY
     title = presentation["title"]
     return con.execute(
         f"""WITH matches AS (
@@ -493,7 +513,7 @@ def catalog_candidates(
             where.append("a.installed=0 AND a.local_beta=0")
         order_by = (
             "a.title_folded, a.application_id" if marketplace["sort"] == "application"
-            else "julianday(json_extract(a.payload_json,'$.application.updated_at')) DESC, a.application_id"
+            else f"{_DEFINITION_RECENCY} DESC, a.application_id"
         )
     clause = " AND ".join(where)
     projects: tuple[dict[str, Any], ...] = ()
