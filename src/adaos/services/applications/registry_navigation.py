@@ -17,11 +17,13 @@ authority rebuild; there is no hot-path repair scan.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
-from collections import Counter
+from collections import Counter, OrderedDict, deque
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from math import ceil
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -90,6 +92,9 @@ _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
 _LOOKUP_LOCK = Lock()
+_RECOVERY_TIMINGS: OrderedDict[tuple[str, str | None], deque[dict[str, Any]]] = OrderedDict()
+_RECOVERY_TIMING_PROFILES = 32
+_RECOVERY_TIMING_SAMPLES = 32
 
 
 class NavigationProjectionUnavailable(ApplicationRegistryProjectionError):
@@ -3029,34 +3034,50 @@ class ApplicationNavigationProjection:
         before observing it; a newer begin fences the old recovery. Recovery
         does not retry an effect or execute user code.
         """
-        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(0, older_than_seconds))).isoformat()
+        started = time.perf_counter()
+        now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=max(0, older_than_seconds))).isoformat()
         with self._read() as con:
-            if con is None or self._state(con)["ready"] != 1:
+            state = self._state(con) if con is not None else None
+            if state is None or state["ready"] != 1:
                 return {"examined": 0, "recovered": 0, "pending": 0}
-            pending = tuple(NavigationIntent(row["application_id"], row["fact"], row["token"], row["placement_webspace_id"])
-                            for row in con.execute(
+            epoch_id = state["epoch_id"]
+            pending = tuple((NavigationIntent(row["application_id"], row["fact"], row["token"], row["placement_webspace_id"]),
+                             row["queue_age_ms"]) for row in con.execute(
                 """SELECT i.application_id,i.fact,i.token,(
                        SELECT MIN(d.presentation_ref) FROM application_navigation_dirty_ref d
                        WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement_only'
                        HAVING COUNT(*)=1
-                   ) AS placement_webspace_id FROM application_navigation_intent i
+                   ) AS placement_webspace_id, (julianday(?) - julianday(i.started_at))*86400000 AS queue_age_ms
+                   FROM application_navigation_intent i
                    WHERE i.started_at<=? AND (i.last_attempt_at IS NULL OR i.last_attempt_at<=?)
                    ORDER BY COALESCE(i.last_attempt_at,i.started_at),i.application_id,i.fact LIMIT ?""",
-                (cutoff, cutoff, max(1, min(int(limit), 100))),
+                (now.isoformat(), cutoff, cutoff, max(1, min(int(limit), 100))),
             ))
+        phases = {"select_intents": time.perf_counter() - started, "owner_lock_wait": 0.0,
+                  "native_observation": 0.0, "projection_apply": 0.0, "retry_checkpoint": 0.0}
+        deferred_reasons: Counter[str] = Counter()
+        max_queue_wait_ms = 0.0
         examined = recovered = 0
-        for intent in pending:
+        for intent, queue_age_ms in pending:
             if cancelled():
                 break
             examined += 1
+            max_queue_wait_ms = max(max_queue_wait_ms, (queue_age_ms or 0) + (time.perf_counter() - started) * 1000)
             finished = False
+            lock_started = native_started = None
+            reason = "cancelled"
             try:
                 family = owner_operation_family(intent.fact)
                 # Authoring writes append progress through the Application
                 # owner. Never invert its owner -> Application lock order.
                 native_owner = owner_for_family(store.state_dir, family) if family else None
                 lock_path = native_owner.lock_path if native_owner is not None else store.lock_path
+                lock_started = time.perf_counter()
                 with mutation_lock(lock_path, timeout_s=0.25):
+                    native_started = time.perf_counter()
+                    phases["owner_lock_wait"] += native_started - lock_started
+                    lock_started = None
                     if cancelled():
                         break
                     app_id = intent.application_id
@@ -3217,14 +3238,30 @@ class ApplicationNavigationProjection:
                             def apply(con):
                                 self._apply_release(con, descriptor, release, source_digest)
                     else:
+                        reason = "unsupported_fact"
                         continue
-                    if not cancelled() and self._finish(intent, apply):
-                        recovered += 1
-                        finished = True
+                    apply_started = time.perf_counter()
+                    phases["native_observation"] += apply_started - native_started
+                    native_started = None
+                    if not cancelled():
+                        finished = self._finish(intent, apply)
+                        phases["projection_apply"] += time.perf_counter() - apply_started
+                        if finished:
+                            recovered += 1
+                        else:
+                            reason = "projection_not_settled"
             except Exception as exc:
+                reason = exc.reason_code if isinstance(exc, NavigationProjectionUnavailable) else type(exc).__name__
                 _log.debug("Application registry recovery deferred fact=%s reason=%s",
-                           intent.fact.split(":", 1)[0], type(exc).__name__)
+                           intent.fact.split(":", 1)[0], reason)
             finally:
+                completed = time.perf_counter()
+                if lock_started is not None:
+                    phases["owner_lock_wait"] += completed - lock_started
+                if native_started is not None:
+                    phases["native_observation"] += completed - native_started
+                if not finished:
+                    deferred_reasons[reason] += 1
                 # Rotate failures through bounded recovery rather than
                 # letting one permanently unavailable fact starve the rest.
                 if not finished and not cancelled():
@@ -3237,6 +3274,21 @@ class ApplicationNavigationProjection:
                             )
                     except (sqlite3.DatabaseError, NavigationProjectionUnavailable):
                         pass
+                    finally:
+                        phases["retry_checkpoint"] += time.perf_counter() - completed
+        if examined:
+            key = (str(self.registry.db_path), epoch_id)
+            with _LOOKUP_LOCK:
+                reports = _RECOVERY_TIMINGS.setdefault(key, deque(maxlen=_RECOVERY_TIMING_SAMPLES))
+                reports.append({
+                    "completed_at": utc_now(), "examined": examined, "recovered": recovered,
+                    "deferred_reasons": dict(deferred_reasons), "max_queue_wait_ms": round(max_queue_wait_ms, 3),
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                    "phases_ms": {name: round(duration * 1000, 3) for name, duration in phases.items()},
+                })
+                _RECOVERY_TIMINGS.move_to_end(key)
+                if len(_RECOVERY_TIMINGS) > _RECOVERY_TIMING_PROFILES:
+                    _RECOVERY_TIMINGS.popitem(last=False)
         return {"examined": examined, "recovered": recovered, "pending": examined - recovered}
 
     def work_state(self) -> str:
@@ -3392,6 +3444,15 @@ class ApplicationNavigationProjection:
                 if isinstance(preparation, dict) and preparation.get("epoch_id") == state["epoch_id"]:
                     summary["last_preparation"] = preparation
                 owner_operations[family] = summary
+            with _LOOKUP_LOCK:
+                recovery = tuple(_RECOVERY_TIMINGS.get((str(self.registry.db_path), state["epoch_id"]), ()))
+            recovery_queue: dict[str, Any] = {"recent_passes": len(recovery)}
+            if recovery:
+                recovery_queue["last_pass"] = deepcopy(recovery[-1])
+                recovery_queue["p95_ms"] = {
+                    metric: sorted(row[metric] for row in recovery)[ceil(.95 * len(recovery)) - 1]
+                    for metric in ("elapsed_ms", "max_queue_wait_ms")
+                }
             return {
                 "status": {1: "ready", 0: "unprepared"}.get(state["ready"], "rebuilding"),
                 "profile_version": state["profile_version"],
@@ -3401,6 +3462,7 @@ class ApplicationNavigationProjection:
                 "pending_intents": sum(row["count"] for row in pending),
                 "pending_by_family": {row["family"]: row["count"] for row in pending},
                 "oldest_pending_at": min((row["oldest"] for row in pending), default=None),
+                "recovery_queue": recovery_queue,
                 "prepared_release_interfaces": con.execute("SELECT count(*) FROM application_release_interface").fetchone()[0],
                 "selected_entrypoint_edges": con.execute("SELECT count(*) FROM application_selected_entrypoint_index").fetchone()[0],
                 "pending_runtime_fences": con.execute(

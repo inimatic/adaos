@@ -52,6 +52,57 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert authoring["last_preparation"]["phases_ms"]["native_source"] >= 0
 
 
+def test_registry_diagnostics_expose_current_epoch_recovery_queue(tmp_path, monkeypatch):
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from test_application_registry_navigation import application
+
+    service = ApplicationRegistryProjection(tmp_path)
+    store = ApplicationStore(tmp_path)
+    epoch = service.start_epoch(runtime_instance_id="runtime.recovery")
+    native = store.save_application(application("recovery_fixture_application"), expected_revision=0)
+    service.navigation.rebuild(store)
+    service.navigation.begin_definition(native.application_id, native)
+
+    def unavailable(*args):
+        raise NavigationProjectionUnavailable("definition_source_unavailable")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(store, "observe_current_record", unavailable)
+        assert service.navigation.recover_pending(store, older_than_seconds=0)["pending"] == 1
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    api = FastAPI()
+    api.include_router(registry_api.router, prefix="/api/application-registry")
+    api.dependency_overrides[registry_api.get_ctx] = lambda: ctx
+    monkeypatch.setenv("ADAOS_TOKEN", "recovery-diagnostics-token")
+    client = TestClient(api)
+    route = "/api/application-registry/diagnostics"
+    assert client.get(route).status_code == 401
+    auth = {"X-AdaOS-Token": "recovery-diagnostics-token"}
+
+    def observe():
+        response = client.get(route, headers=auth)
+        assert response.status_code == 200
+        return response.json()["navigation"]
+
+    blocked = observe()
+    assert blocked["epoch_id"] == epoch["epoch_id"]
+    assert blocked["pending_by_family"] == {"definition": 1}
+    queue = blocked["recovery_queue"]
+    assert queue["recent_passes"] == 1
+    last = queue["last_pass"]
+    assert last["examined"] == 1 and last["recovered"] == 0
+    assert last["deferred_reasons"] == {"definition_source_unavailable": 1}
+    assert all(value >= 0 for value in last["phases_ms"].values())
+    assert last["elapsed_ms"] >= last["phases_ms"]["owner_lock_wait"]
+    assert queue["p95_ms"]["max_queue_wait_ms"] == last["max_queue_wait_ms"]
+    assert native.application_id not in json.dumps(queue)
+
+    assert service.navigation.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert observe()["recovery_queue"]["recent_passes"] == 2
+    service.start_epoch(runtime_instance_id="runtime.restarted")
+    assert observe()["recovery_queue"] == {"recent_passes": 0}
+
+
 def test_federated_catalog_diagnostics_explain_an_unprojected_trust_cut(tmp_path, monkeypatch):
     from datetime import datetime, timezone
     from test_application_trusted_metadata import _authority, _target
