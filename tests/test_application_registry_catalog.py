@@ -98,6 +98,20 @@ def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_write
     assert identities(unchanged.models) == identities(before.models)
     assert published == []
 
+    claimed = _project("alpha", "scenario:alpha")
+    claimed["catalog"]["title"] = "Underlying Project behind the installed Application"
+    _write_project(projects, claimed)
+    projection.refresh_workspace_manifest(projects / "alpha" / "project.yaml", **options)
+    hidden = _project("hidden_project", "scenario:hidden_project")
+    hidden["publication"]["visibility"] = "hidden"
+    _write_project(projects, hidden)
+    claimed["catalog"]["title"] = "Corrected underlying Project"
+    _write_project(projects, claimed)
+    repaired = projection.rebuild_workspace_projects(projects, **options)
+    assert repaired["catalog_changed"] and not repaired["installed_catalog_changed"]
+    assert installed().workspace_project_generation == before.workspace_project_generation
+    assert published == []
+
     changed = _project("legacy_a", "scenario:legacy_a")
     changed["catalog"]["title"] = "Current compatibility title"
     _write_project(projects, changed)

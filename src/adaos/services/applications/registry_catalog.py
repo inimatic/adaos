@@ -29,6 +29,8 @@ from .runtime_channel import RuntimeChannelSnapshot
 INSTALLED_RECENCY_INDEX = "application_index_installed_recent"
 MARKETPLACE_RECENCY_INDEX = "application_index_marketplace_recent"
 CATALOG_TITLE_INDEX = "application_index_catalog_title"
+_VALID_APPLICATION_ROW = "a.source_kind=? AND a.validation_status='valid'"
+_INSTALLED_CATALOG_MEMBER = "(a.installed=1 OR a.local_beta=1)"
 # Only absolute dates from definitions contribute to the index. Legacy rows
 # without a date sort last, including compatibility Workspace Projects.
 _DEFINITION_RECENCY = """CASE WHEN json_valid(payload_json) THEN
@@ -511,10 +513,10 @@ def catalog_candidates(
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
         raise ValueError("catalog lookup cannot address both Application and Project")
-    common = ["a.source_kind=?", "a.validation_status='valid'"]
+    common = [_VALID_APPLICATION_ROW]
     common_args: list[Any] = [APPLICATION_STORE_SOURCE_KIND]
     if installed_only:
-        common.append("(a.installed=1 OR a.local_beta=1)")
+        common.append(_INSTALLED_CATALOG_MEMBER)
     unclaimed = _unclaimed_workspace_project(" AND ".join(common))
     claim_args = (*common_args, *common_args)
     where = list(common)
@@ -934,14 +936,34 @@ def workspace_placement_generation(con: sqlite3.Connection, webspace_id: str) ->
     return int(row[0]) if row is not None else 0
 
 
-def project_launcher_witness(con: sqlite3.Connection, source_kind: str) -> tuple:
-    """Only for the explicit project projection rebuild, never a launcher read."""
+def project_launcher_witness(con: sqlite3.Connection, source_kind: str, *,
+                             application_ids: tuple[str, ...] | None = None) -> tuple[tuple[str, str], ...]:
+    """Observe the affected projection rows in the owner's write transaction."""
     visibility = " AND visibility!='hidden'" if source_kind == WORKSPACE_PROJECT_SOURCE_KIND else ""
-    return tuple(tuple(row) for row in con.execute(
+    scope = " AND application_id IN (SELECT value FROM json_each(?))" if application_ids is not None else ""
+    params = (source_kind,) if application_ids is None else (source_kind, json.dumps(application_ids))
+    return tuple((row[0], row[1]) for row in con.execute(
         "SELECT application_id,payload_digest FROM application_index "
-        "WHERE source_kind=? AND validation_status='valid'" + visibility + " ORDER BY application_id",
-        (source_kind,),
+        "WHERE source_kind=? AND validation_status='valid'" + visibility + scope + " ORDER BY application_id",
+        params,
     ))
+
+
+def installed_project_membership_changed(con: sqlite3.Connection, *,
+                                         before: tuple[tuple[str, str], ...],
+                                         after: tuple[tuple[str, str], ...]) -> bool:
+    """Only an unclaimed visible Project can change Installed compatibility."""
+    if before == after:
+        return False
+    affected = sorted({identity for identity, _ in set(before).symmetric_difference(after)})
+    unclaimed = _unclaimed_workspace_project(
+        f"{_VALID_APPLICATION_ROW} AND {_INSTALLED_CATALOG_MEMBER}",
+    )
+    return con.execute(
+        f"""WITH changed(application_id) AS (SELECT value FROM json_each(?))
+            SELECT 1 FROM changed w WHERE {unclaimed} LIMIT 1""",
+        (json.dumps(affected), APPLICATION_STORE_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND),
+    ).fetchone() is not None
 
 
 def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int,

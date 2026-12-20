@@ -1456,7 +1456,7 @@ class ApplicationRegistryProjection:
             application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
             manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
         )
-        if result.get("status") == "completed" and result.get("catalog_changed"):
+        if result.get("status") == "completed" and result.get("installed_catalog_changed"):
             from .application_launcher_events import publish_application_catalog_changed
 
             publish_application_catalog_changed(self.state_dir, ("installed",))
@@ -1860,6 +1860,8 @@ class ApplicationRegistryProjection:
                 "error": None,
             }
             with self._connect() as con:
+                from .applications.registry_catalog import installed_project_membership_changed, project_launcher_witness
+
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
                 previous = con.execute(
@@ -1874,8 +1876,12 @@ class ApplicationRegistryProjection:
                         "SELECT application_id FROM application_index WHERE source_kind=? AND source_id=? AND application_id<>?",
                         (application_source_kind, source_id, project_id),
                     ).fetchall()
-                    for alias in previous_aliases:
-                        self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
+                for_workspace = application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND
+                addresses = (project_id, *(row["application_id"] for row in previous_aliases))
+                if for_workspace:
+                    previous_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
+                for alias in previous_aliases:
+                    self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
                 self._delete_project_row(con, project_id, source_kind=application_source_kind)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
@@ -1913,11 +1919,20 @@ class ApplicationRegistryProjection:
                 catalog_changed = (
                     previous is None or previous["payload_digest"] != payload_digest or bool(previous_aliases)
                 )
-                self._advance_project_source_generation(con, manifest_source_kind, catalog_changed=catalog_changed)
+                installed_catalog_changed = False
+                if for_workspace:
+                    current_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
+                    installed_catalog_changed = installed_project_membership_changed(
+                        con, before=previous_projects, after=current_projects,
+                    )
+                    catalog_changed = catalog_changed or previous_projects != current_projects
+                self._advance_project_source_generation(
+                    con, manifest_source_kind, catalog_changed=installed_catalog_changed if for_workspace else catalog_changed,
+                )
                 if catalog_changed:
                     self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
-        return payload, catalog_changed
+        return payload, installed_catalog_changed if for_workspace else catalog_changed
 
     def remove_development_project(self, project_id: str) -> None:
         token = str(project_id or "").strip()
@@ -3210,7 +3225,9 @@ class ApplicationRegistryProjection:
                     payload = {**payload, "reason": "project_registry_sources_changed", "indexed": 0}
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
-                    from .applications.registry_catalog import index_catalog_search, project_launcher_witness
+                    from .applications.registry_catalog import (
+                        index_catalog_search, installed_project_membership_changed, project_launcher_witness,
+                    )
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3283,8 +3300,17 @@ class ApplicationRegistryProjection:
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
                     index_catalog_search(self, con, source_kind=application_source_kind)
-                    catalog_changed = previous_projects != project_launcher_witness(con, application_source_kind)
-                    self._advance_project_source_generation(con, manifest_source_kind, catalog_changed=catalog_changed)
+                    current_projects = project_launcher_witness(con, application_source_kind)
+                    catalog_changed = previous_projects != current_projects
+                    installed_catalog_changed = False
+                    if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
+                        installed_catalog_changed = installed_project_membership_changed(
+                            con, before=previous_projects, after=current_projects,
+                        )
+                        payload = {**payload, "installed_catalog_changed": installed_catalog_changed}
+                    self._advance_project_source_generation(
+                        con, manifest_source_kind, catalog_changed=installed_catalog_changed,
+                    )
                     if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                     payload = {**payload, "catalog_changed": catalog_changed}

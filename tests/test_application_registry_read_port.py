@@ -402,9 +402,20 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         assert empty.status_code == 200 and empty.json()["changes"] == []
         assert empty.json()["next_cut"] != observation
 
+        location = tmp_path / "projects"
+        claimed = _project("alpha", "scenario:alpha")
+        claimed["catalog"]["title"] = "A Project already represented by its installed Application"
+        _write_project(location, claimed)
+        reader.projection.refresh_workspace_manifest(location / "alpha" / "project.yaml",
+            parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+        retained = client.get(route, headers=paired, params=continuation)
+        assert retained.status_code == 200 and retained.json() == original_page.json()
+        no_compatibility_change = client.post(route + "/changes", headers=paired,
+                                              json={"after": empty.json()["next_cut"]})
+        assert no_compatibility_change.status_code == 200 and no_compatibility_change.json()["changes"] == []
+
         entry = _project("legacy_a", "scenario:legacy_a")
         entry["catalog"]["title"] = "A compatibility edition"
-        location = tmp_path / "projects"
         _write_project(location, entry)
         reader.projection.refresh_workspace_manifest(location / "legacy_a" / "project.yaml",
             parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
