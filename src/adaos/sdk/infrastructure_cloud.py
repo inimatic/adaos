@@ -44,18 +44,24 @@ def require_observer() -> None:
     _require_operator()
 
 
-def _client() -> RootHttpClient:
+def _request(method: str, *, payload: dict | None = None) -> dict:
+    _require_operator()
+    if method == "POST":
+        _require_desktop_write()
+    elif method != "GET" or payload is not None:
+        raise ValueError("Invalid cloud operator request")
     token = str(os.getenv("ROOT_MGMNT_TOKEN") or os.getenv("ROOT_TOKEN") or "").strip()
     if not token:
         raise ObservationUnavailable("root_operator_connection_missing")
-    return RootHttpClient(base_url="https://ru.api.inimatic.com", timeout=6,
-                          default_headers={"X-Root-Mgmnt-Token": token, "X-Root-Mgmnt-Actor": "infra_ops.skill"})
+    client = RootHttpClient(base_url="https://ru.api.inimatic.com", timeout=6,
+                            default_headers={"X-Root-Mgmnt-Token": token, "X-Root-Mgmnt-Actor": "infra_ops.skill"})
+    return client.request(method, _PATH, **({"json": payload} if payload is not None else {}))
 
 
 def snapshot() -> dict:
     require_observer()
     try:
-        state = _client().request("GET", _PATH)
+        state = _request("GET")
     except RootHttpError as error:
         raise ObservationUnavailable() from error
     if not isinstance(state, dict) or state.get("ok") is not True or state.get("schema") != _SCHEMA:
@@ -63,14 +69,18 @@ def snapshot() -> dict:
     return state
 
 
-def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
-           offer_id: str | None = None, confirmed_hourly_kopecks: int | None = None) -> dict:
+def _require_desktop_write() -> None:
     access.require("workspace.write")
     envelope = current_envelope()
     scope = current_caller_scope()
     if scope is None or scope.kind != "webspace" or envelope is None or envelope.effect != "external_write":
         raise CallerAccessDenied("infrastructure_cloud_operator_action_required")
     require_sdk_desktop(scope.id, administer=True)
+
+
+def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
+           offer_id: str | None = None, confirmed_hourly_kopecks: int | None = None) -> dict:
+    _require_desktop_write()
     _require_operator()
     request = access.invocation() or {}
     intent = request.get("idempotency_key") or request.get("request_id")
@@ -87,7 +97,7 @@ def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
             raise ValueError("The live Dedicated quote requires confirmation")
         body.update(offer_id=offer_id, confirmed_hourly_kopecks=confirmed_hourly_kopecks)
     try:
-        receipt = _client().request("POST", _PATH, json=body)
+        receipt = _request("POST", payload=body)
     except ObservationUnavailable as error:
         return {"ok": False, "operation_id": body["operation_id"], "error": error.code}
     except RootHttpError as error:
