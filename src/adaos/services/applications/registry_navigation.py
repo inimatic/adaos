@@ -1928,11 +1928,12 @@ class ApplicationNavigationProjection:
 
     @observe_read("application_registry.lifecycle_installations")
     def lifecycle_runtime_cut(self, definition_ids: tuple[str, ...]) -> LifecycleRuntimeCut | None:
-        """Find the native channels that can contribute to this lifecycle observation."""
+        """Locate current channels and return settled retirement revisions for lifecycle."""
         from .registry_catalog import LifecycleRuntimeCut, installation_facts
 
         with self._read() as con:
-            if self._current_state(con) is None:
+            state = self._current_state(con)
+            if state is None:
                 return None
             pending = frozenset(row[0] for row in con.execute(
                 "SELECT application_id FROM application_navigation_intent WHERE fact='installation'",
@@ -1940,12 +1941,40 @@ class ApplicationNavigationProjection:
             channels = tuple(row[0] for row in con.execute(
                 """SELECT application_id FROM application_selected_edition_index
                    WHERE payload_json IS NOT NULL OR transition_pending=1
-                      OR application_id IN (SELECT value FROM json_each(?))
                    UNION SELECT application_id FROM application_navigation_intent WHERE fact='selection'
                    ORDER BY application_id""",
+            ))
+            empty_channels = tuple(RuntimeChannelSnapshot(row[0], row[1], None, (), row[2]) for row in con.execute(
+                """SELECT e.application_id,e.edition_revision,e.placements_revision FROM json_each(?) ids
+                   JOIN application_selected_edition_index e ON e.application_id=ids.value
+                   WHERE e.payload_json IS NULL AND e.transition_pending=0
+                     AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
+                                     WHERE n.application_id=e.application_id AND n.fact='selection')
+                   ORDER BY e.application_id""",
                 (json.dumps(definition_ids),),
             ))
-            return LifecycleRuntimeCut(installation_facts(con), pending, channels)
+            return LifecycleRuntimeCut(installation_facts(con), pending, channels, empty_channels,
+                                       int(state["generation"]), state["epoch_id"])
+
+    @observe_read("application_registry.lifecycle_empty_channels_current")
+    def lifecycle_empty_channels_current(self, cut: LifecycleRuntimeCut) -> bool:
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None or state["epoch_id"] != cut.epoch_id:
+                return False
+            if int(state["generation"]) == cut.generation:
+                return True
+            observed = [(item.application_id, item.edition_revision, item.placements_revision) for item in cut.empty_channels]
+            return con.execute(
+                """SELECT 1 FROM json_each(?) observed
+                   LEFT JOIN application_selected_edition_index e ON e.application_id=json_extract(observed.value,'$[0]')
+                   LEFT JOIN application_navigation_intent n ON n.application_id=e.application_id AND n.fact='selection'
+                   WHERE e.application_id IS NULL OR e.payload_json IS NOT NULL OR e.transition_pending<>0
+                      OR n.application_id IS NOT NULL
+                      OR e.edition_revision<>json_extract(observed.value,'$[1]')
+                      OR e.placements_revision<>json_extract(observed.value,'$[2]') LIMIT 1""",
+                (json.dumps(observed),),
+            ).fetchone() is None
 
     @observe_read("application_registry.lifecycle_deadline_scope")
     def lifecycle_deadline_scope(

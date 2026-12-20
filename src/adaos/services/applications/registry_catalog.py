@@ -128,6 +128,9 @@ class LifecycleRuntimeCut:
     installations: tuple[DesktopInstallationFact, ...]
     pending_installations: frozenset[str]
     channel_application_ids: tuple[str, ...]
+    empty_channels: tuple[RuntimeChannelSnapshot, ...]
+    generation: int
+    epoch_id: str | None
 
 
 def lifecycle_definition_facts(

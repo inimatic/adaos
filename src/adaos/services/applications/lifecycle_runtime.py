@@ -112,6 +112,7 @@ def observe_lifecycle_leases(
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
     channel_record_keys = None
+    runtime_cut = None
     if due_applications is None:
         try:
             runtime_cut = navigation.lifecycle_runtime_cut(tuple(applications)) if definitions is not None else None
@@ -147,6 +148,9 @@ def observe_lifecycle_leases(
         channel_sets = {application_id: store.get_channels(application_id) for application_id in applications}
         request_candidates = (request_path(state, application_id) for application_id in due_applications)
     request_paths = {path.name: path for path in request_candidates}
+    if runtime_cut is not None:
+        for snapshot in runtime_cut.empty_channels:
+            grouped[snapshot.application_id] = snapshot
     for snapshot in channels:
         if snapshot.selected_edition is not None or snapshot.application_id in grouped:
             grouped[snapshot.application_id] = snapshot
@@ -227,6 +231,15 @@ def observe_lifecycle_leases(
         observations[application_id] = fact
     phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
+    if runtime_cut is not None and runtime_cut.empty_channels:
+        # A channel write advances this cut before it takes effect. Avoid
+        # recording a retained retirement across a newer owner observation.
+        try:
+            current = navigation.lifecycle_empty_channels_current(runtime_cut)
+        except NavigationProjectionUnavailable as exc:
+            return deferred(exc.reason_code)
+        if not current:
+            return deferred("lifecycle_runtime_cut_changed")
     journal = LifecycleEvents(state)
     if observation is None or due_applications is not None:
         changed = journal.record_batch(observations.items(), observed_at=observed.isoformat())

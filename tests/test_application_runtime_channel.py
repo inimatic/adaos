@@ -236,12 +236,20 @@ def test_catalog_snapshot_preserves_native_retirement_and_legacy_identity(tmp_pa
     assert set(store.list_runtime_selections()) == {current.read()[0], legacy}
     unrelated = ApplicationRuntimeChannel(tmp_path, "unrelated")
     unrelated.path.write_bytes(b"not a channel database")
+    native_glob = Path.glob
 
-    addressed, pending = store.runtime_channel_catalog_snapshot(
-        channel_record_keys={ApplicationRuntimeChannel(tmp_path, app_id).path.stem
-                             for app_id in ("sample", "retired", "migration", "missing")},
-        include_pending=False,
-    )
+    def addressed_paths(path, pattern):
+        if path == unrelated.path.parent:
+            pytest.fail("addressed channel lookup enumerated the native directory")
+        return native_glob(path, pattern)
+
+    with monkeypatch.context() as current_io:
+        current_io.setattr(Path, "glob", addressed_paths)
+        addressed, pending = store.runtime_channel_catalog_snapshot(
+            channel_record_keys={ApplicationRuntimeChannel(tmp_path, app_id).path.stem
+                                 for app_id in ("sample", "retired", "migration", "missing")},
+            include_pending=False,
+        )
     assert {item.application_id: item for item in addressed} == by_id
     assert not pending
 

@@ -450,10 +450,6 @@ class ApplicationRuntimeChannel:
         if record_keys is not None:
             if not all(is_runtime_channel_record_key(key) for key in record_keys):
                 raise ValueError("Invalid native channel record key")
-            # When the requested keys cover the native catalog, retain the
-            # existing inventory walk and avoid probing missing named files.
-            if not any(path.stem not in record_keys for path in root.glob("*.sqlite3")):
-                record_keys = None
         if record_keys is None:
             paths = root.glob("*.sqlite3")
         else:

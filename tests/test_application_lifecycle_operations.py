@@ -1241,7 +1241,7 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     monkeypatch.setattr(ApplicationRuntimeChannel, "_decode_snapshot", observe_channel_snapshot)
     assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
     assert release_reads == [(edition.application_id, edition.release_digest) for edition in (placed, unplaced)]
-    assert sorted(channel_reads) == sorted([placed.application_id, retired.application_id])
+    assert channel_reads == [placed.application_id]
     events = LifecycleEvents(tmp_path).poll()
     assert len(events["events"]) == len(definitions)
     facts = {row["application_id"]: row["observation"] for row in events["events"]}
@@ -1267,10 +1267,34 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     assert changed["events"][0]["observation"]["application_revision"] == 2
     atomic_write_json(request, {"status": "completed", "request_digest": "existing-request"})
     assert observe_lifecycle_leases(owner)["changed"] == 1
-    completed = LifecycleEvents(tmp_path).poll(cursor=changed["observation_cursor"])["events"]
-    assert [(row["application_id"], row["observation"]["materialization"]) for row in completed] == [
+    completed = LifecycleEvents(tmp_path).poll(cursor=changed["observation_cursor"])
+    assert [(row["application_id"], row["observation"]["materialization"]) for row in completed["events"]] == [
         (observed_request, "completed"),
     ]
+    read_channels = ApplicationStore.runtime_channel_catalog_snapshot
+
+    def retire_unrelated_after_cut(store, **kwargs):
+        value = read_channels(store, **kwargs)
+        ApplicationRuntimeChannel(tmp_path, "unrelated-retirement").retire()
+        return value
+
+    with monkeypatch.context() as race:
+        race.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", retire_unrelated_after_cut)
+        assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": 0}
+
+    def restore_after_cut(store, **kwargs):
+        value = read_channels(store, **kwargs)
+        retired_channel.select(selection(retired, trial=False), expected_revision=0)
+        return value
+
+    with monkeypatch.context() as race:
+        race.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", restore_after_cut)
+        assert observe_lifecycle_leases(owner) == {"status": "deferred", "reason": "lifecycle_runtime_cut_changed"}
+    assert not LifecycleEvents(tmp_path).poll(cursor=completed["observation_cursor"])["events"]
+    assert observe_lifecycle_leases(owner)["changed"] == 1
+    updated = LifecycleEvents(tmp_path).poll(application_id=retired.application_id)["events"][-1]["observation"]
+    assert updated["release_digest"] == retired.release_digest
+    assert updated["edition_revision"] == retired_snapshot.edition_revision + 1
 
 
 def test_lifecycle_observer_keeps_an_interrupted_installation_local_to_its_application(tmp_path, monkeypatch):
