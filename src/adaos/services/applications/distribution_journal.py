@@ -80,6 +80,9 @@ class DistributionOperationJournal:
         if current is not None:
             return current
         # Standalone/bootstrap compatibility, never a prepared page miss.
+        from .registry_navigation import record_operation_inventory_fallback
+
+        record_operation_inventory_fallback(self.state_dir, "distribution_operation")
         return [summary for summary in self.authoritative_operation_summaries() if query.matches(summary)]
 
     def recent_history(self, application_id: str, *, limit: int,

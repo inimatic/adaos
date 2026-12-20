@@ -1917,7 +1917,7 @@ class ApplicationStore:
         actions: Iterable[str] | None = None, release_digest: str | None = None,
         latest_only: bool = False, require_addressed: bool = False, recent_limit: int | None = None,
     ) -> tuple[tuple[ApplicationOperation, ...], int]:
-        from .registry_navigation import NavigationProjectionUnavailable
+        from .registry_navigation import NavigationProjectionUnavailable, record_operation_inventory_fallback
         from .registry_operations import operation_summary_payload
 
         statuses = frozenset(statuses) if statuses is not None else None
@@ -1973,6 +1973,7 @@ class ApplicationStore:
         # Explicit compatibility/standalone bootstrap. The prepared owner
         # relation serves both latest and filtered record reads without this
         # old collection walk or its stat-bound per-operation summary cache.
+        record_operation_inventory_fallback(self.state_dir, "addressed_operation")
         values = sorted((value for value in self._operation_summaries()
             if (application_id is None or value['application_id'] == application_id)
             and (statuses is None or value['status'] in statuses)
@@ -2042,7 +2043,7 @@ class ApplicationStore:
         require_addressed: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Current per-Application status without copying historical execution plans."""
-        from .registry_navigation import NavigationProjectionUnavailable
+        from .registry_navigation import NavigationProjectionUnavailable, record_operation_inventory_fallback
         from .registry_operations import operation_summary_payload
 
         if application_id is not None and application_ids is not None:
@@ -2066,6 +2067,7 @@ class ApplicationStore:
         if indexed is None:
             if require_addressed:
                 raise NavigationProjectionUnavailable("operation_profile_unprepared")
+            record_operation_inventory_fallback(self.state_dir, "operation")
             for value in self._operation_summaries():
                 observe(value)
         else:

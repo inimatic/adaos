@@ -104,6 +104,12 @@ _RECOVERY_TIMING_PROFILES = 32
 _RECOVERY_TIMING_SAMPLES = 32
 
 
+def record_operation_inventory_fallback(state: Path, profile: str) -> None:
+    db_path = str(ApplicationRegistryProjection(state).db_path)
+    with _LOOKUP_LOCK:
+        _LOOKUP_COUNTS[(db_path, profile, "unprepared_fallback")] += 1
+
+
 class NavigationProjectionUnavailable(ApplicationRegistryProjectionError):
     """A current addressed read could not be proved."""
 
@@ -1480,7 +1486,7 @@ class ApplicationNavigationProjection:
             with self._read() as con:
                 if (con is None or self._state(con)["profile_version"] != NAVIGATION_PROFILE_VERSION
                         or not owner_operation_ready(con, family)):
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 result = owner_operation_candidates(con, family, query)
                 outcome = "indexed_with_pending" if result.pending else "indexed"
@@ -1624,13 +1630,15 @@ class ApplicationNavigationProjection:
     def operation_candidates(self, application_ids: Sequence[str] | None):
         from .registry_operations import operation_candidates
 
-        outcome = "unprepared_fallback"
+        outcome = "unavailable"
         try:
             with self._read() as con:
                 if con is None:
+                    outcome = "profile_unprepared"
                     return None
                 state = self._state(con)
                 if state["profile_version"] != NAVIGATION_PROFILE_VERSION or state["operations_ready"] != 1:
+                    outcome = "profile_unprepared"
                     return None
                 result = operation_candidates(con, application_ids)
                 outcome = "indexed_with_pending" if result.pending else "indexed"
@@ -1650,11 +1658,11 @@ class ApplicationNavigationProjection:
         try:
             with self._read() as con:
                 if con is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 state = self._state(con)
                 if state["profile_version"] != NAVIGATION_PROFILE_VERSION or state["operations_ready"] != 1:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 result = operation_record_candidates(con, application_id, statuses=statuses, actions=actions,
                                                      release_digest=release_digest, latest_only=latest_only,

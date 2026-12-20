@@ -65,6 +65,53 @@ def test_scope_latest_operation_without_historical_walk(operations, monkeypatch)
     assert after["operation_generation"] > before["operation_generation"]
 
 
+def test_operation_diagnostics_count_only_executed_inventory_fallbacks(tmp_path, monkeypatch):
+    from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from adaos.services.applications.distribution_journal import DistributionOperationJournal
+
+    store = ApplicationStore(tmp_path)
+    navigation = ApplicationRegistryProjection(tmp_path).navigation
+    authoring = ApplicationDevelopmentCoordinator(tmp_path, require_addressed=True)
+    distribution = DistributionOperationJournal(tmp_path)
+    queries = {
+        "operation": lambda strict: store.latest_operation_summaries(require_addressed=strict),
+        "addressed_operation": lambda strict: store.list_operations(require_addressed=strict),
+        "authoring_operation": lambda strict: (
+            authoring if strict else ApplicationDevelopmentCoordinator(tmp_path)
+        ).summaries(),
+        "distribution_operation": lambda strict: distribution.summaries("sample", require_addressed=strict),
+    }
+    with monkeypatch.context() as held:
+        def unexpected(*_args, **_kwargs):
+            pytest.fail("a required indexed read scanned native history")
+
+        held.setattr(ApplicationStore, "_operation_summaries", unexpected)
+        held.setattr(ApplicationDevelopmentCoordinator, "_legacy_summaries", unexpected)
+        held.setattr(DistributionOperationJournal, "authoritative_operation_summaries", unexpected)
+        for profile, read in queries.items():
+            reason = f"{profile.removeprefix('addressed_')}_profile_unprepared"
+            with pytest.raises(NavigationProjectionUnavailable, match=reason):
+                read(True)
+
+    counts = navigation.diagnostics()["process_lookup_counts"]
+    assert counts == {f"{profile}.profile_unprepared": 1 for profile in queries}
+    for read in queries.values():
+        assert not read(False)
+
+    counts = navigation.diagnostics()["process_lookup_counts"]
+    assert counts == {f"{profile}.{outcome}": count for profile in queries
+                      for outcome, count in (("profile_unprepared", 2), ("unprepared_fallback", 1))}
+
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    for family in ("authoring", "distribution"):
+        navigation.rebuild_owner_operations(store, family)
+    for profile, read in queries.items():
+        assert not read(True)
+        assert navigation.diagnostics()["process_lookup_counts"][f"{profile}.indexed"] >= 1
+        assert navigation.diagnostics()["process_lookup_counts"][f"{profile}.unprepared_fallback"] == 1
+
+
 def test_committed_operation_status_remains_observable_when_index_apply_fails(operations, monkeypatch):
     store, projection, _, current = operations
     failed = replace(current, revision=2, status="failed", recovery_reason="Needs exact diagnosis")
