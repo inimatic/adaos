@@ -360,6 +360,7 @@ async def _reconcile(owner):
                 _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(definition_sources.observe, application_store, cancelled=navigation_stop.is_set)
+                await asyncio.to_thread(definition_sources.discover, application_store, cancelled=navigation_stop.is_set)
             except Exception:
                 _LOG.warning("Application definition source reconciliation deferred", exc_info=True)
             try:
@@ -404,6 +405,7 @@ async def _reconcile(owner):
     finally:
         wakeup.close()
         navigation_stop.set()
+        definition_sources.close()
 
 
 async def _observe(owner):

@@ -470,6 +470,8 @@ class ApplicationRegistryProjection:
             );
             CREATE INDEX IF NOT EXISTS projection_source_ref
                 ON projection_source(source_kind, source_ref);
+            CREATE INDEX IF NOT EXISTS projection_definition_source_path
+                ON projection_source(source_path) WHERE source_kind='application_store_definition_record';
             CREATE INDEX IF NOT EXISTS projection_source_validation
                 ON projection_source(source_kind, validation_status);
 

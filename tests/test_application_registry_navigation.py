@@ -2089,6 +2089,91 @@ def test_definition_watch_reconciles_one_external_record_and_fences_invalid_repl
     assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
 
 
+def test_definition_watch_discovers_only_unobserved_native_addresses(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_definition_watch import DefinitionSourceWatch
+
+    r = registry
+    for index in range(12):
+        r.store.save_application(application(f"known_{index}"), expected_revision=0)
+    candidate = application("external_app", "external_screen")
+    duplicate = replace(application("duplicate_app", "duplicate_screen"), legacy_project_id="sample")
+    orphan = replace(application("lost_owner", "orphan_screen"), kind="project", owner_application_id="unknown")
+    for value in (candidate, duplicate, orphan):
+        store_module.atomic_write_json(r.store._current_path("definitions", value.application_id), value.to_dict())
+    store_module.atomic_write_json(r.store._current_path("definitions", "wrong_path"), candidate.to_dict())
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    monkeypatch.setattr(r.store, "read_navigation_definitions", lambda **_: pytest.fail("definition inventory traversed"))
+    monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("native inventory traversed"))
+
+    with closing(DefinitionSourceWatch()) as watch:
+        monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+        assert watch.discover(r.store)["examined"] == 0
+        assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+        monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+        receipts = [watch.discover(r.store, entry_limit=3, source_limit=1, budget_s=2) for _ in range(15)]
+
+    assert all(receipt["examined"] <= 3 and receipt["candidates"] <= 1 for receipt in receipts)
+    assert sum(receipt["reconciled"] for receipt in receipts) == 1
+    assert sum(receipt["rejected"] for receipt in receipts) >= 3
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("external_app",)
+    assert r.nav.lookup("scenario:duplicate_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:orphan_screen", runtime=False) == ()
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("external_app", 1)]
+    validation = r.nav.current_record_validation_source("external_app", ApplicationRecordFact.DEFINITION)
+    digest = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
+    assert r.nav.observe_source_validation(validation, digest)["status"] == "current"
+    assert r.nav.diagnostics()["pending_intents"] == 0
+
+
+def test_new_definition_waits_for_current_bytes_and_a_complete_transaction(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_definition_watch as watcher
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    proposed = application("external_app", "first_screen")
+    actual = replace(application("external_app", "current_screen"), revision=2)
+    path = r.store._current_path("definitions", proposed.application_id)
+    store_module.atomic_write_json(path, proposed.to_dict())
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    original_digest = watcher.definition_source_digest
+
+    def replace_before_publication(source_path):
+        assert source_path == path
+        store_module.atomic_write_json(path, actual.to_dict())
+        return original_digest(source_path)
+
+    with closing(watcher.DefinitionSourceWatch()) as watch, monkeypatch.context() as patch:
+        patch.setattr(watcher, "definition_source_digest", replace_before_publication)
+        assert watch.discover(r.store, budget_s=2)["deferred"] == 1
+    assert r.nav.lookup("scenario:first_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.catalog_changes(after=checkpoint, limit=100).changes == ()
+
+    original_apply = ApplicationNavigationProjection._apply_definition
+
+    def rollback(self, con, application_id, *args, **kwargs):
+        assert application_id == actual.application_id
+        original_apply(self, con, application_id, *args, **kwargs)
+        raise sqlite3.OperationalError("synthetic projection write interruption")
+
+    with closing(watcher.DefinitionSourceWatch()) as watch, monkeypatch.context() as patch:
+        patch.setattr(ApplicationNavigationProjection, "_apply_definition", rollback)
+        assert watch.discover(r.store, budget_s=2)["deferred"] == 1
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.catalog_changes(after=checkpoint, limit=100).changes == ()
+    assert r.nav.diagnostics()["pending_intents"] == 0
+
+    with closing(watcher.DefinitionSourceWatch()) as watch:
+        assert watch.discover(r.store, budget_s=2)["reconciled"] == 1
+        assert watch.discover(r.store, budget_s=2)["candidates"] == 0
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ("external_app",)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("external_app", 2)]
+
+
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.applications.lifecycle_runtime import reconcile_navigation_projection

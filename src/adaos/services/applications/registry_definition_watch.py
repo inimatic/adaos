@@ -1,11 +1,17 @@
-"""Reconcile missed edits to known native Application definition records."""
+"""Reconcile missed native Application definition writes in bounded passes."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Callable, Generator
+from dataclasses import dataclass, field
 import hashlib
+import json
 import logging
+import os
 from pathlib import Path
+import re
+import stat
+from threading import Lock
 import time
 from typing import TYPE_CHECKING
 
@@ -22,6 +28,7 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _IDENTITY_FIELDS = ("application_id", "legacy_project_id", "publisher_ref", "kind", "owner_application_id")
+_DEFINITION_RECORD_KEY = re.compile(r"[0-9a-f]{64}")
 
 
 def definition_source_digest(path: Path) -> str | None:
@@ -84,10 +91,132 @@ def _reconcile_definition(store: ApplicationStore, navigation: ApplicationNaviga
         return "deferred"
 
 
+def _definition_directory_entries(directory: Path) -> Generator[Path | None, None, None]:
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if _DEFINITION_RECORD_KEY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                    yield directory / entry.name / "current.json"
+                else:
+                    yield None
+    except FileNotFoundError:
+        return
+
+
+def _discover_definition(store: ApplicationStore, navigation: ApplicationNavigationProjection, path: Path,
+                         epoch_id: str | None, cancelled: Callable[[], bool]) -> str:
+    from .registry_navigation import NavigationProjectionUnavailable
+    from .store import ApplicationStoreError, application_definition_record_path
+
+    try:
+        with mutation_lock(store.lock_path, timeout_s=0.0):
+            for candidate, expected_kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+                info = candidate.lstat()
+                if not expected_kind(info.st_mode) or (
+                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                ):
+                    return "rejected"
+            content = path.read_bytes()
+            value = Application.from_mapping(json.loads(content.decode("utf-8")))
+            if application_definition_record_path(store.state_dir, value.application_id) != path:
+                return "rejected"
+            candidates = navigation.definition_ids(legacy_project_id=value.legacy_project_id)
+            if candidates is None:
+                return "deferred"
+            if value.application_id in candidates:
+                return "known"
+            if candidates:
+                return "rejected"
+            store._validate_application_relationships(value)
+            if cancelled():
+                return "deferred"
+            digest = "sha256:" + hashlib.sha256(content).hexdigest()
+            return navigation.apply_discovered_definition(value, digest, epoch_id=epoch_id)
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, MutationLockTimeout, NavigationProjectionUnavailable):
+        return "deferred"
+    except (ApplicationStoreError, KeyError, TypeError, ValueError):
+        return "rejected"
+
+
 @dataclass(slots=True)
 class DefinitionSourceWatch:
     after_application_id: str = ""
     epoch_id: str | None = None
+    _discovery_scope: tuple[Path, str | None] | None = None
+    _discovery_scan: Generator[Path | None, None, None] | None = None
+    _discovery_pending: deque[Path] = field(default_factory=deque)
+    _discovery_lock: Lock = field(default_factory=Lock)
+
+    def close(self) -> None:
+        with self._discovery_lock:
+            if self._discovery_scan is not None:
+                self._discovery_scan.close()
+                self._discovery_scan = None
+            self._discovery_pending.clear()
+
+    def discover(self, store: ApplicationStore, *, cancelled: Callable[[], bool] = lambda: False,
+                 entry_limit: int = 128, source_limit: int = 4, budget_s: float = 0.075) -> dict[str, int]:
+        """Find new records left by a local writer outside the prepared index."""
+        from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+        counts = {"examined": 0, "candidates": 0, "reconciled": 0, "rejected": 0, "deferred": 0}
+        if cancelled() or not runtime_shared_state_write_authorized():
+            return counts
+        started = time.monotonic()
+        navigation = store._navigation_projection()
+        with navigation._read() as con:
+            state = navigation._current_state(con)
+            if state is None:
+                return counts
+            epoch_id = state["epoch_id"]
+            directory = store.root / "definitions"
+            scope = (directory, epoch_id)
+            if self._discovery_scope != scope:
+                self.close()
+                self._discovery_scope = scope
+            with self._discovery_lock:
+                if cancelled():
+                    return counts
+                if not self._discovery_pending:
+                    if self._discovery_scan is None:
+                        self._discovery_scan = _definition_directory_entries(directory)
+                    paths = []
+                    for _ in range(max(1, min(256, entry_limit))):
+                        if cancelled() or counts["examined"] and time.monotonic() - started >= budget_s:
+                            break
+                        try:
+                            path = next(self._discovery_scan)
+                        except StopIteration:
+                            self._discovery_scan = None
+                            break
+                        counts["examined"] += 1
+                        if path is not None:
+                            paths.append(path)
+                    if paths:
+                        known = {row[0] for row in con.execute("""SELECT source_path
+                            FROM projection_source INDEXED BY projection_definition_source_path
+                            WHERE source_kind='application_store_definition_record'
+                            AND validation_status IN ('valid','removed')
+                            AND source_path IN (SELECT value FROM json_each(?))""",
+                            (json.dumps([str(path) for path in paths]),))}
+                        self._discovery_pending.extend(path for path in paths if str(path) not in known)
+        for _ in range(max(1, min(8, source_limit))):
+            if cancelled() or counts["candidates"] and time.monotonic() - started >= budget_s:
+                break
+            with self._discovery_lock:
+                if not self._discovery_pending:
+                    break
+                path = self._discovery_pending.popleft()
+            counts["candidates"] += 1
+            outcome = _discover_definition(store, navigation, path, epoch_id, cancelled)
+            if outcome in counts:
+                counts[outcome] += 1
+        if counts["reconciled"] or counts["rejected"]:
+            _LOG.info("Application definition source discovery counts=%s elapsed_ms=%.3f",
+                      counts, (time.monotonic() - started) * 1000)
+        return counts
 
     def observe(self, store: ApplicationStore, *, cancelled: Callable[[], bool] = lambda: False,
                 limit: int = 64, budget_s: float = 0.075) -> dict[str, int]:

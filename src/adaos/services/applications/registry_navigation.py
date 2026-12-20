@@ -681,45 +681,46 @@ class ApplicationNavigationProjection:
         ).fetchone()
         return row is not None and row[0] == intent.token
 
-    def _finish(self, intent: NavigationIntent, apply) -> bool:
+    def _apply_addressed_fact(self, con: sqlite3.Connection, application_id: str, fact: str, apply, *,
+                              placement_webspace_id: str | None = None) -> tuple[str, ...]:
+        from .registry_catalog import advance_desktop_cut, application_launcher_witness, installed_project_claim_changes
+        from .registry_changes import append_catalog_change, append_project_catalog_changes, catalog_header_witness
+
+        launcher_fact = not fact.startswith(("operation:", "grant:")) and owner_operation_family(fact) is None
+        shared_launcher = launcher_fact and placement_webspace_id is None
+        launcher_before = application_launcher_witness(con, application_id) if shared_launcher else None
+        catalog_before = catalog_header_witness(con, application_id) if launcher_fact else None
+        apply(con)
+        if shared_launcher and application_launcher_witness(con, application_id) != launcher_before:
+            advance_desktop_cut(con)
         catalog_views = ()
+        if launcher_fact:
+            catalog_after = catalog_header_witness(con, application_id)
+            catalog_views = append_catalog_change(con, application_id, catalog_before, catalog_after,
+                                                  placement_only=placement_webspace_id is not None)
+            if "installed" in catalog_views:
+                previous_claim = ((catalog_before.legacy_project_id or application_id)
+                                  if catalog_before is not None and catalog_before.installed else None)
+                current_claim = ((catalog_after.legacy_project_id or application_id)
+                                 if catalog_after is not None and catalog_after.installed else None)
+                if previous_claim != current_claim:
+                    append_project_catalog_changes(con, installed_project_claim_changes(
+                        con, application_id, before=previous_claim, after=current_claim,
+                    ))
+        if fact in _CATALOG_FACTS:
+            # Preserve a monotonic address even when the header returns to its former payload.
+            con.execute("""UPDATE application_index SET catalog_generation=(
+                SELECT generation+1 FROM application_navigation_state WHERE singleton=1
+                ) WHERE source_kind=? AND application_id=?""", (APPLICATION_STORE_SOURCE_KIND, application_id))
+        return catalog_views
+
+    def _finish(self, intent: NavigationIntent, apply) -> bool:
         try:
             with self._write() as con:
                 if not self._owns_intent(con, intent):
                     return False
-                from .registry_catalog import advance_desktop_cut, application_launcher_witness, installed_project_claim_changes
-                from .registry_changes import append_catalog_change, append_project_catalog_changes, catalog_header_witness
-
-                launcher_fact = (not intent.fact.startswith(("operation:", "grant:"))
-                                 and owner_operation_family(intent.fact) is None)
-                shared_launcher_fact = launcher_fact and intent.placement_webspace_id is None
-                launcher_before = application_launcher_witness(con, intent.application_id) if shared_launcher_fact else None
-                catalog_before = catalog_header_witness(con, intent.application_id) if launcher_fact else None
-                apply(con)
-                if shared_launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
-                    advance_desktop_cut(con)
-                if launcher_fact:
-                    catalog_after = catalog_header_witness(con, intent.application_id)
-                    catalog_views = append_catalog_change(con, intent.application_id, catalog_before, catalog_after,
-                                                          placement_only=intent.placement_webspace_id is not None)
-                    if "installed" in catalog_views:
-                        previous_claim = ((catalog_before.legacy_project_id or intent.application_id)
-                                          if catalog_before is not None and catalog_before.installed else None)
-                        current_claim = ((catalog_after.legacy_project_id or intent.application_id)
-                                         if catalog_after is not None and catalog_after.installed else None)
-                        if previous_claim != current_claim:
-                            append_project_catalog_changes(con, installed_project_claim_changes(
-                                con, intent.application_id, before=previous_claim, after=current_claim,
-                            ))
-                if intent.fact in _CATALOG_FACTS:
-                    # Preserve a monotonic address even when an owner change
-                    # returns the header payload to its former value.
-                    con.execute(
-                        """UPDATE application_index SET catalog_generation=(
-                               SELECT generation+1 FROM application_navigation_state WHERE singleton=1
-                           ) WHERE source_kind=? AND application_id=?""",
-                        (APPLICATION_STORE_SOURCE_KIND, intent.application_id),
-                    )
+                catalog_views = self._apply_addressed_fact(con, intent.application_id, intent.fact, apply,
+                                                           placement_webspace_id=intent.placement_webspace_id)
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
                 self._advance(con, intent.fact, placement_webspace_id=intent.placement_webspace_id, committed=True)
@@ -780,6 +781,35 @@ class ApplicationNavigationProjection:
                 source = self.current_record_validation_source(intent.application_id, ApplicationRecordFact.DEFINITION)
                 source.record(self.registry, con, status="removed")
         return self._finish(intent, apply)
+
+    def apply_discovered_definition(self, value: Application, source_bytes_digest: str, *, epoch_id: str | None) -> str:
+        """Publish an already observed native creation in one projection transaction."""
+        from adaos.services.application_launcher_events import publish_application_catalog_changed
+        from .registry_catalog import _existing
+        from .registry_definition_watch import definition_source_digest
+
+        application_id = value.application_id
+        source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
+
+        def apply(con):
+            self._apply_definition(con, application_id, value.to_dict(), source_bytes_digest=source_bytes_digest)
+
+        with self._write() as con:
+            state = self._current_state(con)
+            if state is None or state["epoch_id"] != epoch_id:
+                return "deferred"
+            if (_existing(con, application_id) or {}).get("application") is not None:
+                return "known"
+            if con.execute("""SELECT 1 FROM application_navigation_intent
+                WHERE application_id=? AND fact='definition'""", (application_id,)).fetchone():
+                return "deferred"
+            if definition_source_digest(source.path) != source_bytes_digest:
+                return "deferred"
+            views = self._apply_addressed_fact(con, application_id, "definition", apply)
+            self._advance(con, "definition", committed=True)
+        if views:
+            publish_application_catalog_changed(self.registry.state_dir, views)
+        return "reconciled"
 
     def begin_release(self, descriptor: Mapping[str, Any]) -> NavigationIntent:
         return self._begin(str(descriptor["application_id"]), "release:" + str(descriptor["release_digest"]),
