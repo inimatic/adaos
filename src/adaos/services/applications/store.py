@@ -2065,16 +2065,23 @@ class ApplicationStore:
             # A pending projection must not hide a durably committed
             # operation or report a stale running status after worker exit.
             # Read only its exact owner record, not all historical plans.
+            unavailable = []
             for reference in indexed.pending:
                 try:
                     operation = self.get_operation(reference.operation_id)
-                except FileNotFoundError as exc:
-                    if reference.previously_indexed:
-                        raise NavigationProjectionUnavailable("operation_source_unavailable") from exc
-                    continue  # before-effect intent has no new operation
+                except FileNotFoundError:
+                    if reference.indexed_created_at is not None:
+                        unavailable.append(reference)
+                    continue
                 if operation.application_id != reference.application_id:
                     raise ApplicationStoreError("ApplicationOperation identity mismatch")
                 observe(operation_summary_payload(operation.to_dict()))
+            for reference in unavailable:
+                current = latest.get(reference.application_id)
+                if current is None or (reference.indexed_created_at, reference.operation_id) >= (
+                    current["created_at"], current["operation_id"],
+                ):
+                    raise NavigationProjectionUnavailable("operation_source_unavailable")
         return tuple({k:v for k,v in value.items() if k != 'action'}
             for value in sorted(latest.values(), key=lambda item: (item['created_at'], item['operation_id']), reverse=True))
 

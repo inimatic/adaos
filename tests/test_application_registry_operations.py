@@ -273,11 +273,13 @@ def test_previously_committed_pending_operation_source_cannot_be_reported_absent
     assert projection.recover_pending(store, older_than_seconds=0)["pending"] == 1
 
 
-def test_restart_keeps_an_unavailable_committed_operation_at_its_address(operations):
+@pytest.mark.parametrize("remove_latest", [False, True])
+def test_restart_keeps_an_unavailable_committed_operation_at_its_address(operations, remove_latest):
     store, nav, old, current = operations
     neighboring = store.latest_application_operation("other", require_addressed=True)
-    nav.begin_operation(replace(old, revision=2))
-    path = store._current_path("operations", old.operation_id)
+    removed = current if remove_latest else old
+    nav.begin_operation(replace(removed, revision=2))
+    path = store._current_path("operations", removed.operation_id)
     retained = path.read_bytes()
     path.unlink()
 
@@ -288,8 +290,11 @@ def test_restart_keeps_an_unavailable_committed_operation_at_its_address(operati
     assert nav.diagnostics()["pending_intents"] == 1
     with pytest.raises(NavigationProjectionUnavailable, match="operation_source_unavailable"):
         store.latest_application_operation("sample", require_addressed=True)
-    with pytest.raises(NavigationProjectionUnavailable, match="operation_source_unavailable"):
-        store.latest_operation_summaries("sample", require_addressed=True)
+    if remove_latest:
+        with pytest.raises(NavigationProjectionUnavailable, match="operation_source_unavailable"):
+            store.latest_operation_summaries("sample", require_addressed=True)
+    else:
+        assert store.latest_operation_summaries("sample", require_addressed=True)[0]["operation_id"] == current.operation_id
     assert store.latest_application_operation("other", require_addressed=True) == neighboring
 
     path.write_bytes(retained)
