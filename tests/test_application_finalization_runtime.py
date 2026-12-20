@@ -15,6 +15,40 @@ from adaos.services.applications.service import ApplicationServiceError
 from adaos.services.root.client import RootHttpError
 
 
+def test_confirmed_finalization_waits_for_the_serving_operation_profile(verified_operations, monkeypatch):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+
+    ops, subnet, _, candidate = verified_operations
+    receipt = confirm(ops, subnet, candidate)
+    operation_id = receipt['operation_id']
+    before = ops.store.get_operation(operation_id)
+    navigation = ApplicationRegistryProjection(ops.state).navigation
+    assert navigation.rebuild(ops.store)['status'] == 'ready'
+    assert navigation.work_state() == 'operations_unprepared'
+    prior_counts = navigation.diagnostics()['process_lookup_counts']
+    monkeypatch.setattr(ops.owner, 'application_registry_profile_required', True, raising=False)
+    monkeypatch.setattr(ApplicationStore, '_operation_summaries', lambda *_: pytest.fail('serving scan of native history'))
+    effects = []
+
+    def publish(_self, operation):
+        effects.append(operation.operation_id)
+        return {'ok': True}
+
+    monkeypatch.setattr(ApplicationLifecycleOperations, '_effect', publish)
+    assert reconcile_finalizations(ops.owner) == []
+    assert ops.store.get_operation(operation_id) == before
+    assert effects == []
+    counts = navigation.diagnostics()['process_lookup_counts']
+    assert counts['addressed_operation.profile_unprepared'] > prior_counts.get('addressed_operation.profile_unprepared', 0)
+    assert counts.get('addressed_operation.unprepared_fallback', 0) == prior_counts.get('addressed_operation.unprepared_fallback', 0)
+
+    assert navigation.rebuild_operations(ops.store)['status'] == 'ready'
+    assert reconcile_finalizations(ops.owner) == [{'operation_id': operation_id, 'status': 'succeeded'}]
+    assert reconcile_finalizations(ops.owner) == []
+    assert effects == [operation_id]
+
+
 def test_recovery_relocation_rejects_finalize_before_publication_effects(verified_operations, monkeypatch):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
     from adaos.services.applications.transition_observation import operation_task
