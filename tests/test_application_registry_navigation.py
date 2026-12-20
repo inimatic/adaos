@@ -1993,6 +1993,7 @@ def test_definition_watch_reconciles_one_external_record_and_fences_invalid_repl
     sample = r.store.get_application("sample")
     path = r.store._current_path("definitions", sample.application_id)
     observe = r.store.observe_current_record
+    observe_definitions = r.store.read_navigation_definitions
     parsed = []
 
     def observe_one(application_id, *args):
@@ -2068,6 +2069,19 @@ def test_definition_watch_reconciles_one_external_record_and_fences_invalid_repl
     external(replace(latest, revision=6, lifecycle="retired"))
     assert DefinitionSourceWatch().observe(r.store, budget_s=2)["quarantined"] == 1
     assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    assert r.store.recover_current_record_projection("sample", ApplicationRecordFact.DEFINITION) == {
+        "status": "rejected", "reason": "external_definition_requires_owner_repair",
+    }
+
+    monkeypatch.setattr(r.store, "read_navigation_definitions", observe_definitions)
+    r.projection.start_epoch(runtime_instance_id="external-definition-restart")
+    with pytest.raises(NavigationProjectionUnavailable, match="external_definition_requires_owner_repair"):
+        r.nav.rebuild(r.store)
+    assert r.nav.pending_external_definition("sample")[0] is True
+    external(replace(latest, revision=7, display={"title": "Recovered after restart"}))
+    assert r.nav.rebuild(r.store)["status"] == "ready"
+    assert r.nav.pending_external_definition("sample") == (False, None)
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
 
 
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):

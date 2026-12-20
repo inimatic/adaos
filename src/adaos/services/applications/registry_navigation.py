@@ -1085,6 +1085,18 @@ class ApplicationNavigationProjection:
             record = source.read(con) if con is not None else None
         return source.view(record, current_bytes_digest)
 
+    def pending_external_definition(self, application_id: str) -> tuple[bool, dict[str, Any] | None]:
+        from .registry_catalog import _existing
+
+        with self._read() as con:
+            if con is None or not con.execute(
+                """SELECT 1 FROM application_navigation_dirty_ref
+                   WHERE application_id=? AND fact='definition' AND view='external_definition'""",
+                (application_id,),
+            ).fetchone():
+                return False, None
+            return True, (_existing(con, application_id) or {}).get("application")
+
     def _record_verified_release(self, con: sqlite3.Connection, source: NativeSourceValidation,
                                  source_bytes_digest: str, descriptor: Mapping[str, Any]) -> bool:
         return source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest, binding={
@@ -2753,6 +2765,8 @@ class ApplicationNavigationProjection:
         fails on its lock. The generation CAS excludes mutations started or
         projected while the authority snapshot was gathered.
         """
+        from .registry_catalog import _existing
+        from .registry_definition_watch import definition_source_digest, external_definition_matches
         from .store import NavigationSourceObservation
 
         def check_cancelled() -> None:
@@ -2790,6 +2804,11 @@ class ApplicationNavigationProjection:
                     (row["application_id"], row["fact"])
                     for row in con.execute("""SELECT application_id,fact FROM application_navigation_intent
                                              WHERE fact IN ('definition','installation')""")
+                }
+                external_definitions = {
+                    row[0]: (_existing(con, row[0]) or {}).get("application")
+                    for row in con.execute("""SELECT application_id FROM application_navigation_dirty_ref
+                                              WHERE view='external_definition' AND fact='definition'""")
                 }
                 reconcile_catalog = (
                     isinstance(witness, dict) and witness.get("epoch_id") == state["epoch_id"]
@@ -2894,6 +2913,10 @@ class ApplicationNavigationProjection:
                 prepared=verified_definitions or {}, preferred_applications=preferred_applications,
                 check_cancelled=check_cancelled, observed_digests=observed_definitions,
             )
+            for app_id, previous in external_definitions.items():
+                current = definitions.get(app_id)
+                if current is None or not external_definition_matches(store, previous, Application.from_mapping(current)):
+                    raise NavigationProjectionUnavailable("external_definition_requires_owner_repair")
             phase = finish_phase("definition_reads", phase)
             descriptors: dict[tuple[str, str], dict[str, Any] | None] = {}
             pending_release_refs = set(pending_releases)
@@ -2941,6 +2964,12 @@ class ApplicationNavigationProjection:
                 release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
                 release_record_digests=release_record_digests, observation=observation,
             )
+            for app_id in external_definitions:
+                check_cancelled()
+                path = self.current_record_validation_source(app_id, ApplicationRecordFact.DEFINITION).path
+                expected = definition_digests.get(path)
+                if expected is None or definition_source_digest(path) != "sha256:" + expected:
+                    raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
             phase = finish_phase("source_digest_verification", phase)
             phases_ms["native_sources"] = round((phase - native_sources_started) * 1000, 3)
             with self._write() as con:

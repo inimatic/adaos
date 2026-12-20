@@ -976,7 +976,15 @@ class ApplicationStore:
                     navigation.record_rejected_source(validation, source.get("content_digest"))
                 return {"status": "rejected", "reason": source["reason"]}
             if isinstance(value, Application):
-                intent = navigation.begin_definition(application_id, value)
+                from .registry_definition_watch import definition_source_digest, external_definition_matches
+
+                external, previous = navigation.pending_external_definition(application_id)
+                if external and not external_definition_matches(self, previous, value):
+                    navigation.record_rejected_source(validation, source["content_digest"])
+                    return {"status": "rejected", "reason": "external_definition_requires_owner_repair"}
+                intent = navigation.begin_definition(application_id, value, external_observation=external)
+                if external and definition_source_digest(validation.path) != source["content_digest"]:
+                    return {"status": "rejected", "reason": "external_definition_changed_during_recovery"}
                 changed = navigation.finish_definition(intent, value, source["content_digest"])
             else:
                 descriptor = navigation.prepare_release_reference(application_id, value.installed_release_digest) if (
