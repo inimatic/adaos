@@ -2014,6 +2014,32 @@ def test_committed_owner_mutation_invalidates_previous_graceful_seal(registry):
     assert not r.projection.snapshot_trust_state()["trusted_snapshot"]
 
 
+def test_sealed_navigation_checks_current_native_channel_bytes_before_reusing_headers(registry):
+    r = registry
+    next_release = r.store.put_release(release(r.app, "candidate_screen", version="1.1.0"))
+    current = r.store.set_channel("sample", "stable", r.beta.release_digest, expected_release_digest=None)
+    epoch = r.projection.start_epoch(runtime_instance_id="before-external-channel-write")
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    assert r.projection.seal_epoch(epoch["epoch_id"], shutdown_request_id="fixture-shutdown")["trusted"]
+    assert r.projection.snapshot_trust_state()["trusted_snapshot"]
+
+    # An older writer advances the authoritative pointer without publishing APREG.
+    store_module.atomic_write_json(r.store._channel_path("sample"), {**current, "revision": current["revision"] + 1,
+        "channels": {"stable": next_release.release_digest}})
+    startup_trust = {}
+    r.projection.start_epoch(runtime_instance_id="after-external-channel-write", startup_trust_sink=startup_trust)
+    assert startup_trust["trusted_snapshot"]
+    assert r.nav.work_state() == "unprepared"
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert result["catalog_headers_written"] == 1
+    assert result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    with r.nav._read() as con:
+        row = con.execute("""SELECT stable_release_digest FROM application_index
+            WHERE application_id='sample' AND source_kind=?""", (APPLICATION_STORE_SOURCE_KIND,)).fetchone()
+    assert row is not None and row[0] == next_release.release_digest
+    assert r.nav.selections_for_webspace("desktop")[0].release_digest == r.beta.release_digest
+
+
 def test_profile_upgrade_requires_a_new_current_authority_cut(registry):
     r = registry
     with sqlite3.connect(r.projection.db_path) as con:
