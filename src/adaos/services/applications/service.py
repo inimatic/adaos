@@ -3281,6 +3281,7 @@ class ApplicationService:
         installed_only: bool = False,
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
+        include_operations: bool = True,
     ) -> list[dict[str, Any]]:
         installations = {
             item.application_id: item
@@ -3304,11 +3305,12 @@ class ApplicationService:
             channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
                                for identity, values in legacy.items()}
         operations: dict[str, Any] = {}
-        if summary:
-            operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
-        else:
-            for operation in self.store.list_operations(latest_only=True):
-                operations.setdefault(operation.application_id, operation)
+        if include_operations:
+            if summary:
+                operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
+            else:
+                for operation in self.store.list_operations(latest_only=True):
+                    operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
         models: list[dict[str, Any]] = []
         if installed_only:

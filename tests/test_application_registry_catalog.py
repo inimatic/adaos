@@ -107,6 +107,22 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
                             if row["application"]["aggregate_backed"]]
 
 
+def test_automatic_update_intake_keeps_native_installation_guards_without_operation_history(catalog, monkeypatch):
+    from adaos.services.applications.auto_update import ApplicationAutoUpdateService
+
+    store, _, service = catalog
+    installed = store.get_installation("alpha")
+    unresolved = replace(installed, revision=installed.revision + 1,
+                         uncertain_operation_refs=("appop.unconfirmed",))
+    store.save_installation(unresolved, expected_revision=installed.revision)
+    monkeypatch.setattr(store, "list_operations", lambda **_: pytest.fail("update intake read operation history"))
+    result = ApplicationAutoUpdateService(store.state_dir, service).run(
+        subnet_ref="subnet:publisher", trigger="fixture", application_ids=["alpha"],
+    )
+    assert result["status"] == "completed" and result["candidate_count"] == 0
+    assert result["skipped"] == [{"application_id": "alpha", "reason": "uncertain_operation_present"}]
+
+
 def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_writers(catalog, tmp_path, monkeypatch):
     from adaos.services import application_launcher_events
     from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND

@@ -422,6 +422,7 @@ class ApplicationAutoUpdateService:
         models = self.application_service.list_models(
             installed_only=True,
             subscriber_subnet_ref=subnet,
+            include_operations=False,
         )
         candidates: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
