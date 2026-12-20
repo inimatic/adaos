@@ -2,35 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 import time
 
 from adaos.domain.application import APPLICATION_INSTALLATION_SCHEMA, ApplicationInstallation
 from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
-from .registry_definition_watch import native_record_directory_entries, read_native_record_bytes
+from .registry_definition_watch import (
+    is_current_native_record_address, native_record_directory_entries, read_native_record_bytes,
+)
 from .registry_navigation import ApplicationNavigationProjection, NavigationProjectionUnavailable
 from .store import ApplicationStore, ApplicationStoreError, application_installation_record_path
 
 
 _LOG = logging.getLogger(__name__)
+_MAX_NOTIFICATION_BATCH = 32
 
 
 def _reconcile_installation(
     store: ApplicationStore, navigation: ApplicationNavigationProjection, path: Path, content: bytes,
-    digest: str, epoch_id: str | None, cancelled: Callable[[], bool],
+    digest: str, epoch_id: str | None, cancelled: Callable[[], bool], *, owner_lock_timeout_s: float,
 ) -> str:
     value = ApplicationInstallation.from_mapping(json.loads(content.decode("utf-8")))
     if path != application_installation_record_path(store.state_dir, value.application_id):
         return "rejected"
 
-    with mutation_lock(store.lock_path, timeout_s=0.0):
+    with mutation_lock(store.lock_path, timeout_s=owner_lock_timeout_s):
         if cancelled():
             return "deferred"
         verified_release = None
@@ -56,9 +61,35 @@ class InstallationSourceWatch:
                 self._entries = None
             self._pending.clear()
 
+    def _periodic_paths(
+        self, scope: tuple[Path, str | None], limit: int, deadline: float, cancelled: Callable[[], bool],
+    ) -> tuple[list[Path], int]:
+        if scope != self._scope:
+            self.close()
+            self._scope = scope
+        examined = 0
+        with self._lock:
+            if cancelled():
+                return [], examined
+            if not self._pending:
+                if self._entries is None:
+                    self._entries = native_record_directory_entries(scope[0])
+                for _ in range(limit):
+                    if cancelled() or examined and time.monotonic() >= deadline:
+                        break
+                    try:
+                        entry = next(self._entries)
+                    except StopIteration:
+                        self._entries = None
+                        break
+                    examined += 1
+                    if entry is not None:
+                        self._pending.append(entry)
+            return list(self._pending), examined
+
     def observe(
         self, store: ApplicationStore, *, cancelled: Callable[[], bool] = lambda: False,
-        limit: int = 64, budget_s: float = 0.075,
+        limit: int = 64, budget_s: float = 0.075, notified_paths: tuple[Path, ...] | None = None,
     ) -> dict[str, int]:
         from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
@@ -73,27 +104,11 @@ class InstallationSourceWatch:
             if state is None:
                 return counts
             scope = (store.root / "installations", state["epoch_id"])
-            if scope != self._scope:
-                self.close()
-                self._scope = scope
-            with self._lock:
-                if cancelled():
-                    return counts
-                if not self._pending:
-                    if self._entries is None:
-                        self._entries = native_record_directory_entries(scope[0])
-                    for _ in range(limit):
-                        if cancelled() or counts["examined"] and time.monotonic() - started >= budget_s:
-                            break
-                        try:
-                            entry = next(self._entries)
-                        except StopIteration:
-                            self._entries = None
-                            break
-                        counts["examined"] += 1
-                        if entry is not None:
-                            self._pending.append(entry)
-                paths = list(self._pending)
+            if notified_paths is not None:
+                paths = [path for path in notified_paths[:limit] if is_current_native_record_address(scope[0], path)]
+                counts["examined"] = len(paths)
+            else:
+                paths, counts["examined"] = self._periodic_paths(scope, limit, started + budget_s, cancelled)
             known = {Path(row[0]): row[1] for row in con.execute("""
                 SELECT s.source_path,s.content_digest FROM projection_source s
                 WHERE s.source_kind='application_store_installation_record'
@@ -108,10 +123,11 @@ class InstallationSourceWatch:
         for path in paths:
             if cancelled() or counts["source_reads"] and time.monotonic() - started >= budget_s:
                 break
-            with self._lock:
-                if not self._pending:
-                    break
-                self._pending.popleft()
+            if notified_paths is None:
+                with self._lock:
+                    if not self._pending:
+                        break
+                    self._pending.popleft()
             counts["source_reads"] += 1
             try:
                 content = read_native_record_bytes(path)
@@ -127,7 +143,10 @@ class InstallationSourceWatch:
             if known.get(path) == digest:
                 continue
             try:
-                outcome = _reconcile_installation(store, navigation, path, content, digest, scope[1], cancelled)
+                outcome = _reconcile_installation(
+                    store, navigation, path, content, digest, scope[1], cancelled,
+                    owner_lock_timeout_s=0.15 if notified_paths is not None else 0.0,
+                )
             except (OSError, MutationLockTimeout, NavigationProjectionUnavailable):
                 outcome = "deferred"
             except (ApplicationStoreError, KeyError, TypeError, ValueError):
@@ -135,6 +154,74 @@ class InstallationSourceWatch:
             if outcome in counts:
                 counts[outcome] += 1
         if counts["reconciled"] or counts["rejected"] or counts["deferred"]:
-            _LOG.info("Application installation source reconciliation counts=%s elapsed_ms=%.3f",
+            _LOG.info("Application installation source reconciliation source=%s counts=%s elapsed_ms=%.3f",
+                      "notification" if notified_paths is not None else "watchdog",
                       counts, (time.monotonic() - started) * 1000)
         return counts
+
+
+async def observe_installation_notifications(store: ApplicationStore) -> None:
+    """Use native file notifications to wake addressed installation reconciliation."""
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        return
+    try:
+        from watchdog.events import FileSystemEventHandler
+        from watchdog.observers import Observer
+    except ImportError:
+        _LOG.info("Native Application installation notifications unavailable")
+        return
+
+    directory = store.root / "installations"
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    stopped = Event()
+    pending: dict[Path, None] = {}
+    lock = Lock()
+
+    class InstallationChanges(FileSystemEventHandler):
+        def on_any_event(self, event) -> None:
+            if stopped.is_set() or event.is_directory or event.event_type not in {"created", "modified", "moved"}:
+                return
+            path = Path(os.fsdecode(event.dest_path or event.src_path))
+            if not is_current_native_record_address(directory, path):
+                return
+            with lock:
+                if path in pending or len(pending) >= _MAX_NOTIFICATION_BATCH:
+                    return
+                if not pending:
+                    try:
+                        loop.call_soon_threadsafe(ready.set)
+                    except RuntimeError:
+                        return
+                pending[path] = None
+
+    observer = Observer()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        observer.schedule(InstallationChanges(), str(directory), recursive=True)
+        observer.start()
+    except (OSError, RuntimeError):
+        observer.stop()
+        if observer.is_alive():
+            await asyncio.to_thread(observer.join, 1)
+        _LOG.info("Native Application installation notifications deferred", exc_info=True)
+        return
+
+    watch = InstallationSourceWatch()
+    try:
+        while True:
+            await ready.wait()
+            with lock:
+                paths = tuple(pending)
+                pending.clear()
+                ready.clear()
+            try:
+                await asyncio.to_thread(watch.observe, store, cancelled=stopped.is_set, notified_paths=paths)
+            except Exception:
+                _LOG.warning("Addressed Application installation notification deferred", exc_info=True)
+    finally:
+        stopped.set()
+        observer.stop()
+        await asyncio.to_thread(observer.join, 1)

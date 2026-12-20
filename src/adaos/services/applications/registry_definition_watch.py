@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 _LOG = logging.getLogger(__name__)
 _IDENTITY_FIELDS = ("application_id", "legacy_project_id", "publisher_ref", "kind", "owner_application_id")
-_DEFINITION_RECORD_KEY = re.compile(r"[0-9a-f]{64}")
+_NATIVE_RECORD_KEY = re.compile(r"[0-9a-f]{64}")
 
 
 def native_record_digest(path: Path) -> str | None:
@@ -95,12 +95,17 @@ def native_record_directory_entries(directory: Path) -> Generator[Path | None, N
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
-                if _DEFINITION_RECORD_KEY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                if _NATIVE_RECORD_KEY.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
                     yield directory / entry.name / "current.json"
                 else:
                     yield None
     except FileNotFoundError:
         return
+
+
+def is_current_native_record_address(directory: Path, path: Path) -> bool:
+    return (path.name == "current.json" and path.parent.parent == directory
+            and _NATIVE_RECORD_KEY.fullmatch(path.parent.name) is not None)
 
 
 def read_native_record_bytes(path: Path) -> bytes:

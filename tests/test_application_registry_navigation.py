@@ -1,4 +1,5 @@
 """P0 owner-driven navigation profile: actual file/channel authorities."""
+import asyncio
 from contextlib import closing
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
@@ -2443,6 +2444,45 @@ def test_installation_watch_rejects_replayed_revision_and_rechecks_native_bytes(
     assert r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True).changes == ()
     assert observe()["reconciled"] == 1
     assert r.store.addressed_component_installations(references) == (latest,)
+
+
+@pytest.mark.asyncio
+async def test_native_installation_notification_reconciles_the_exact_address(registry, monkeypatch):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_installation_watch
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(registry_installation_watch, "native_record_directory_entries",
+                        lambda *_: pytest.fail("addressed notification walked the installation directory"))
+    started = asyncio.Event()
+    start = Observer.start
+
+    def record_start(observer):
+        start(observer)
+        started.set()
+
+    monkeypatch.setattr(Observer, "start", record_start)
+    task = asyncio.create_task(registry_installation_watch.observe_installation_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        installed = installation(r.beta)
+        path = r.store._current_path("installations", installed.application_id)
+        await asyncio.to_thread(store_module.atomic_write_json, path, installed.to_dict())
+        refs = frozenset({"scenario:editor"})
+
+        async def projection():
+            while True:
+                if await asyncio.to_thread(r.store.addressed_component_installations, refs) == (installed,):
+                    return
+                await asyncio.sleep(.05)
+
+        await asyncio.wait_for(projection(), timeout=8)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
