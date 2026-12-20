@@ -322,7 +322,7 @@ def test_prepared_catalog_adds_recency_indexes_without_resetting_its_cut(catalog
     assert after["card_change_sequence"] == before["card_change_sequence"]
 
 
-def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
+def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog, tmp_path):
     store, projection, _ = catalog
 
     def search_rows():
@@ -344,6 +344,39 @@ def test_full_catalog_rebuild_keeps_search_rows_bound_to_their_sources(catalog):
     assert search_rows() == expected
     assert projection.navigation.rebuild(store)["catalog_headers_written"] == 4
     assert search_rows() == expected
+
+    projects = tmp_path / "projects"
+    project = _project("alpha", "scenario:alpha")
+    project["catalog"]["title"] = "Workspace Project Alpha"
+    _write_project(projects, project)
+    (projects / "legacy_a" / "project.yaml").unlink()
+    projection.rebuild_workspace_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    expected[("workspace_project", "alpha")] = "Workspace Project Alpha"
+    del expected[("workspace_project", "legacy_a")]
+    assert search_rows() == expected
+    assert [row["id"] for row in projection.list_workspace_projects(query="Workspace Project Alpha")] == ["alpha"]
+
+    # Bulk repair has always used the last observed source of a duplicate
+    # legacy id. Its lookup relations must match that same source.
+    project["components"]["owned"][0]["ref"] = "scenario:other_alpha"
+    project["entrypoints"][0]["presentation"] = "scenario:other_alpha"
+    project["catalog"]["title"] = "Workspace Project Alternate"
+    alternate = projects / "zz_legacy_alias"
+    alternate.mkdir()
+    (alternate / "project.yaml").write_text(json.dumps(project), encoding="utf-8")
+    projection.rebuild_workspace_projects(
+        projects, parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes(),
+    )
+    expected[("workspace_project", "alpha")] = "Workspace Project Alternate"
+    assert search_rows() == expected
+    matches = projection.list_workspace_projects(query="Alternate")
+    assert [row["primary_ref"] for row in matches] == ["scenario:other_alpha"]
+    with projection.navigation._read() as con:
+        rows = con.execute("""SELECT component_ref FROM application_component_index
+                              WHERE source_kind='workspace_project' AND application_id='alpha'""").fetchall()
+        assert [row[0] for row in rows] == ["scenario:other_alpha"]
 
 
 def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_authority(catalog):

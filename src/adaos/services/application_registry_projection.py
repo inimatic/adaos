@@ -18,6 +18,7 @@ from adaos.domain.application_access import (
     ApplicationPermissionProfile,
     normalize_application_roles,
 )
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 
@@ -1880,19 +1881,19 @@ class ApplicationRegistryProjection:
                 self._insert_project(
                     con, payload, source_id=source_id, payload_digest=payload_digest
                 )
-                self._replace_project_components(
+                self._insert_project_components(
                     con,
                     project,
                     source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
-                self._replace_project_entrypoints(
+                self._insert_project_entrypoints(
                     con,
                     project,
                     source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
-                self._replace_project_permission_profile_and_roles(
+                self._insert_project_permission_profile_and_roles(
                     con,
                     project,
                     source_kind=application_source_kind,
@@ -3209,7 +3210,7 @@ class ApplicationRegistryProjection:
                     payload = {**payload, "reason": "project_registry_sources_changed", "indexed": 0}
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
-                    from .applications.registry_catalog import project_launcher_witness
+                    from .applications.registry_catalog import index_catalog_search, project_launcher_witness
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3248,27 +3249,32 @@ class ApplicationRegistryProjection:
                     )
                     for source in source_rows:
                         self._upsert_source(con, source)
-                    for row in rows:
+                    # Preserve the last observed manifest for a legacy id
+                    # collision. Its relations can be inserted once after
+                    # clearing this source's old index rows.
+                    projects = {row["payload"]["id"]: row for row in rows}
+                    for row in projects.values():
                         project = dict(row["project"])
                         self._insert_project(
                             con,
                             row["payload"],
                             source_id=str(row["source_id"]),
                             payload_digest=str(row["payload_digest"]),
+                            index_search=False,
                         )
-                        self._replace_project_components(
+                        self._insert_project_components(
                             con,
                             project,
                             source_kind=application_source_kind,
                             payload_digest=str(row["payload_digest"]),
                         )
-                        self._replace_project_entrypoints(
+                        self._insert_project_entrypoints(
                             con,
                             project,
                             source_kind=application_source_kind,
                             payload_digest=str(row["payload_digest"]),
                         )
-                        self._replace_project_permission_profile_and_roles(
+                        self._insert_project_permission_profile_and_roles(
                             con,
                             project,
                             source_kind=application_source_kind,
@@ -3276,6 +3282,7 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
+                    index_catalog_search(self, con, source_kind=application_source_kind)
                     catalog_changed = previous_projects != project_launcher_witness(con, application_source_kind)
                     self._advance_project_source_generation(con, manifest_source_kind, catalog_changed=catalog_changed)
                     if catalog_changed:
@@ -3407,7 +3414,7 @@ class ApplicationRegistryProjection:
                 source.get("validated_at"),
                 source.get("payload_digest"),
                 source.get("error"),
-                _json_pretty(dict(source)),
+                _json(dict(source)),
             ),
         )
 
@@ -3418,11 +3425,13 @@ class ApplicationRegistryProjection:
         *,
         source_id: str,
         payload_digest: str,
+        index_search: bool = True,
     ) -> None:
         source_kind = str(payload.get("source_kind") or DEVELOPMENT_PROJECT_SOURCE_KIND)
         application_id = str(payload["id"])
         title = str(payload.get("title") or application_id)
         description = str(payload.get("description") or "")
+        search_text = _search_text(application_id, title, description)
         row_values = (
             source_kind,
             application_id,
@@ -3441,11 +3450,14 @@ class ApplicationRegistryProjection:
             None,
             None,
             str(payload.get("source_path") or ""),
-            _search_text(application_id, title, description),
+            search_text,
             payload_digest,
             "valid",
             _now(),
-            _json_pretty(dict(payload)),
+            _json(dict(payload)),
+            application_id,
+            title.casefold(),
+            description.casefold(),
         )
         con.execute(
             """
@@ -3454,8 +3466,9 @@ class ApplicationRegistryProjection:
                 description, version, publisher_ref, visibility, lifecycle,
                 installed, local_beta, release_digest, stable_release_digest,
                 prerelease_release_digest, source_path, search_text,
-                payload_digest, validation_status, updated_at, payload_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                payload_digest, validation_status, updated_at, payload_json,
+                legacy_project_id, title_folded, description_folded
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(source_kind, application_id) DO UPDATE SET
                 source_ref=excluded.source_ref,
                 source_id=excluded.source_id,
@@ -3476,13 +3489,17 @@ class ApplicationRegistryProjection:
                 payload_digest=excluded.payload_digest,
                 validation_status=excluded.validation_status,
                 updated_at=excluded.updated_at,
-                payload_json=excluded.payload_json
+                payload_json=excluded.payload_json,
+                legacy_project_id=excluded.legacy_project_id,
+                owner_application_id=NULL,
+                definition_revision=NULL,
+                title_folded=excluded.title_folded,
+                description_folded=excluded.description_folded
             """,
             row_values,
         )
-        from .applications.registry_catalog import update_header_columns
-
-        update_header_columns(con, source_kind, application_id, title, description)
+        if not index_search:
+            return
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (source_kind, application_id),
@@ -3499,7 +3516,7 @@ class ApplicationRegistryProjection:
                     application_id,
                     title,
                     description,
-                    _search_text(application_id, title, description),
+                    search_text,
                 ),
             )
 
@@ -3700,7 +3717,7 @@ class ApplicationRegistryProjection:
             )
 
     @staticmethod
-    def _replace_project_components(
+    def _insert_project_components(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3708,10 +3725,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_component_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         components = (
             project.get("components")
             if isinstance(project.get("components"), Mapping)
@@ -3740,12 +3753,12 @@ class ApplicationRegistryProjection:
                     str(payload.get("exposure") or ""),
                     payload.get("package_digest"),
                     payload_digest,
-                    _json_pretty(payload),
+                    _json(payload),
                 ),
             )
 
     @staticmethod
-    def _replace_project_entrypoints(
+    def _insert_project_entrypoints(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3753,10 +3766,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         for raw in project.get("entrypoints") or []:
             if not isinstance(raw, Mapping):
                 continue
@@ -3782,10 +3791,10 @@ class ApplicationRegistryProjection:
                         or ""
                     ),
                     1 if payload.get("default") is True else 0,
-                    _json_pretty(payload.get("surfaces") or []),
-                    _json_pretty(payload.get("bindings") or {}),
+                    _json(payload.get("surfaces") or []),
+                    _json(payload.get("bindings") or {}),
                     payload_digest,
-                    _json_pretty(payload),
+                    _json(payload),
                 ),
             )
 
@@ -3801,8 +3810,10 @@ class ApplicationRegistryProjection:
         payload_digest: str,
         validation_status: str = "valid",
     ) -> None:
+        profile_payload = profile.to_dict()
+        digest = canonical_payload_digest(profile_payload)
         summary = {
-            "permission_profile_digest": profile.digest,
+            "permission_profile_digest": digest,
             "data_practices": dict(profile.data_practices),
             "privacy_labels": dict(profile.privacy_labels),
             "secrets": list(profile.secrets),
@@ -3836,14 +3847,14 @@ class ApplicationRegistryProjection:
                 application_id,
                 release_digest,
                 release_key,
-                profile.digest,
-                _json_pretty([item.permission_id for item in profile.required]),
-                _json_pretty([item.permission_id for item in profile.optional]),
-                _json_pretty(list(profile.flat_permissions)),
-                _json_pretty(summary),
+                digest,
+                _json([item.permission_id for item in profile.required]),
+                _json([item.permission_id for item in profile.optional]),
+                _json(list(profile.flat_permissions)),
+                _json(summary),
                 validation_status,
                 payload_digest,
-                _json_pretty(profile.to_dict()),
+                _json(profile_payload),
             ),
         )
 
@@ -3969,7 +3980,7 @@ class ApplicationRegistryProjection:
             )
 
     @staticmethod
-    def _replace_project_permission_profile_and_roles(
+    def _insert_project_permission_profile_and_roles(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3977,14 +3988,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_permission_profile_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
-        con.execute(
-            "DELETE FROM application_role_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         raw_profile = (
             project.get("permission_profile")
             if isinstance(project.get("permission_profile"), Mapping)

@@ -401,18 +401,14 @@ def prune_catalog_headers(registry, con: sqlite3.Connection, application_ids: Ab
             update_catalog_definition(registry, con, application_id, None)
 
 
-def index_catalog_search(registry, con: sqlite3.Connection) -> None:
+def index_catalog_search(registry, con: sqlite3.Connection, *,
+                         source_kind: str = APPLICATION_STORE_SOURCE_KIND) -> None:
     """Materialize search rows for a cleared catalog in its rebuild transaction."""
     with registry._ignore_missing_fts(con):
         con.execute(
-            """DELETE FROM application_index_fts WHERE rowid IN
-               (SELECT rowid FROM application_index WHERE source_kind=?)""",
-            (APPLICATION_STORE_SOURCE_KIND,),
-        )
-        con.execute(
             """INSERT INTO application_index_fts(rowid, application_id, title, description, search_text)
                SELECT rowid, application_id, title, description, search_text FROM application_index WHERE source_kind=?""",
-            (APPLICATION_STORE_SOURCE_KIND,),
+            (source_kind,),
         )
 
 
