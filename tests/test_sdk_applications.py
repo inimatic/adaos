@@ -1765,6 +1765,59 @@ def test_execution_placement_readiness_counts_components_not_raw_instances() -> 
     assert placement["observed_ready_component_count"] == 1
 
 
+def test_execution_placement_readiness_requires_a_selected_node():
+    from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
+
+    release_digest = "sha256:" + "a" * 64
+    package_digest = "sha256:" + "b" * 64
+    desired = ProjectDeployment("application-deployment:mail", "project:mail", release_digest, "home", 2,
+        (ComponentPlacementPolicy("skill:mail", "selected_nodes", selected_node_ids=("node-next",)),))
+    old_node = ComponentActivation("previous-mail", desired.deployment_id, "skill:mail", "node-old",
+                                   release_digest, package_digest, 1, "active")
+    placement = applications._execution_placement_payload(desired, (old_node,), partial=False)
+    assert placement["observed_active_count"] == 1
+    assert placement["observed_ready_component_count"] == 0
+
+
+def test_execution_placement_withholds_mixed_desired_and_activation_revisions(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
+    from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+    from adaos.services.project_deployment.store import ProjectDeploymentStore
+
+    release_digest = "sha256:" + "a" * 64
+    package_digest = "sha256:" + "b" * 64
+    target = ComponentPlacementPolicy("skill:mail", "selected_nodes", selected_node_ids=("node-old",))
+    initial = ProjectDeployment("application-deployment:mail", "project:mail", release_digest, "home", 1, (target,))
+    updated = replace(initial, revision=2, placements=(replace(target, selected_node_ids=("node-next",)),))
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    store.save_deployment(initial, expected_revision=0, actor_ref="user:owner", reason="initial placement")
+    old = ComponentActivation("previous-mail", initial.deployment_id, "skill:mail", "node-old",
+                              release_digest, package_digest, 1, "active")
+    store.put_activation(old)
+    ActivationObservationIndex(store).rebuild(only_if_needed=True)
+    observe = ProjectDeploymentStore.observe_activations
+
+    def update_before_observation(native, *args, **kwargs):
+        native.save_deployment(updated, expected_revision=1, actor_ref="user:owner", reason="placement owner changed")
+        native.put_activation(replace(old, activation_id="next-mail", node_id="node-next", generation=2))
+        return observe(native, *args, **kwargs)
+
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    with monkeypatch.context() as held:
+        held.setattr(ProjectDeploymentStore, "observe_activations", update_before_observation)
+        partial = applications._execution_placement_index(["mail"])["mail"]
+    assert partial["revision"] == 2 and partial["status"] == "unavailable" and partial["partial"]
+    assert partial["desired"][0]["selected_node_ids"] == ["node-next"]
+    assert partial["observed"] == []
+
+    current = applications._execution_placement_index(["mail"])["mail"]
+    assert current["revision"] == 2 and not current["partial"]
+    assert {row["node_id"] for row in current["observed"]} == {"node-old", "node-next"}
+    assert current["observed_ready_component_count"] == 1
+
+
 def test_application_show_enriches_only_the_requested_model(monkeypatch) -> None:
     models = [
         {

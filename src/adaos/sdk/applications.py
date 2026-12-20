@@ -1224,24 +1224,25 @@ def _execution_placement_payload(
     *,
     partial: bool,
 ) -> dict[str, Any]:
-    required_placements = tuple(
-        item
+    required_placements = {
+        item.component_ref: item
         for item in desired.placements
         if item.mode != "disabled" and int(item.min_instances or 0) > 0
-    )
+    }
     active_instances_by_component: dict[str, int] = {}
     for activation in activations:
-        if activation.status != "active" or (
-            getattr(desired, "release_digest", None)
-            and getattr(activation, "release_digest", None) != desired.release_digest
-        ):
+        placement = required_placements.get(activation.component_ref)
+        if (placement is None or activation.status != "active"
+                or (placement.selected_node_ids and activation.node_id not in placement.selected_node_ids)
+                or (getattr(desired, "release_digest", None)
+                    and getattr(activation, "release_digest", None) != desired.release_digest)):
             continue
         active_instances_by_component[activation.component_ref] = (
             active_instances_by_component.get(activation.component_ref, 0) + 1
         )
     ready_component_count = sum(
         1
-        for placement in required_placements
+        for placement in required_placements.values()
         if active_instances_by_component.get(placement.component_ref, 0)
         >= placement.min_instances
     )
@@ -1295,41 +1296,6 @@ def _unavailable_activation_observations(desired: Any) -> dict[str, Any]:
     return {**_execution_placement_payload(desired, (), partial=True), "status": "unavailable"}
 
 
-def _execution_placement_read_model(
-    application_id: str,
-    *,
-    store: ProjectDeploymentStore | None = None,
-) -> dict[str, Any]:
-    deployment_id = f"application-deployment:{application_id}"
-    try:
-        store = store or ProjectDeploymentStore(state_dir=_state_dir())
-        desired = store.get_deployment(deployment_id)
-    except FileNotFoundError:
-        return _empty_execution_placement(
-            application_id,
-            status="not_materialized",
-            managed=False,
-            partial=False,
-        )
-    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
-        return _empty_execution_placement(
-            application_id,
-            status="unavailable",
-            managed=True,
-            partial=True,
-        )
-    try:
-        observations = store.observe_activations((deployment_id,), limit_per_deployment=200)
-        if deployment_id not in observations.unavailable:
-            return _execution_placement_payload(
-                desired, observations.records[deployment_id],
-                partial=deployment_id in observations.partial,
-            )
-    except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
-        pass
-    return _unavailable_activation_observations(desired)
-
-
 def _execution_placement_index(
     application_ids: Sequence[str],
 ) -> dict[str, dict[str, Any]]:
@@ -1377,6 +1343,13 @@ def _execution_placement_index(
         application_id = requested[deployment_id]
         if observations is None or deployment_id in observations.unavailable:
             result[application_id] = _unavailable_activation_observations(desired)
+            continue
+        try:
+            current = store.get_deployment(deployment_id)
+        except (OSError, RuntimeError, ValueError, ProjectDeploymentStoreError):
+            current = None
+        if current != desired:
+            result[application_id] = _unavailable_activation_observations(current or desired)
         else:
             result[application_id] = _execution_placement_payload(
                 desired, observations.records[deployment_id],
