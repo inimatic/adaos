@@ -10,7 +10,7 @@ from adaos.sdk import access
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.root.management import require_operator
 from adaos.services.desktop_access import require_sdk_desktop
-from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope
+from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.policy.invocation import current_envelope
 from adaos.services.policy.skill_capabilities import require_skill_capability
 from adaos.services.root.client import RootHttpClient, RootHttpError
@@ -29,7 +29,7 @@ class ObservationUnavailable(RuntimeError):
 
 
 def _require_operator() -> None:
-    ctx = require_ctx("sdk.infrastructure_cloud")
+    ctx = require_ctx("sdk.dedicated_cloud")
     require_skill_capability(ctx, "external_provider.use")
     identity = access.application()
     skill = ctx.skill_ctx.get()
@@ -40,7 +40,9 @@ def _require_operator() -> None:
 
 def require_observer() -> None:
     """Authorize process-local observation and retained incident data."""
-    access.require("workspace.read")
+    envelope = current_envelope()
+    permission = "workspace.write" if envelope is not None and envelope.permission_id == "workspace.write" else "workspace.read"
+    access.require(permission)
     _require_operator()
 
 
@@ -72,10 +74,9 @@ def snapshot() -> dict:
 def _require_desktop_write() -> None:
     access.require("workspace.write")
     envelope = current_envelope()
-    scope = current_caller_scope()
-    if scope is None or scope.kind != "webspace" or envelope is None or envelope.effect != "external_write":
+    if envelope is None or envelope.effect != "external_write" or envelope.effective_scope.kind != "webspace":
         raise CallerAccessDenied("infrastructure_cloud_operator_action_required")
-    require_sdk_desktop(scope.id, administer=True)
+    require_sdk_desktop(envelope.effective_scope.id, administer=True)
 
 
 def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
