@@ -26,6 +26,10 @@ class DistributionOperationJournal:
         return self.store.root / "distribution"
 
     @property
+    def operation_directory(self) -> Path:
+        return self.root_path
+
+    @property
     def lock_path(self) -> Path:
         return self.store.lock_path
 
@@ -54,7 +58,7 @@ class DistributionOperationJournal:
         projection.finish_owner_operation(intent, "distribution", value)
 
     def authoritative_operation_summaries(self):
-        for path in self.root_path.glob("*.json"):
+        for path in self.operation_directory.glob("*.json"):
             value = self.get(path.stem)
             yield owner_operation_summary("distribution", value)
 

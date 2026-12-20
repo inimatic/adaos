@@ -3365,53 +3365,105 @@ class ApplicationNavigationProjection:
 
     def rebuild_owner_operations(self, store, family: str, *,
                                  cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
-        """Explicit preparation under the native owner barrier, not a read miss."""
+        """Observe native operation history and commit it against the current owner generation."""
         owner = owner_for_family(store.state_dir, family)
-        started = time.perf_counter()
-        with mutation_lock(owner.lock_path, timeout_s=30.0):
-            locked = time.perf_counter()
+        owner_lock = owner.lock_path
 
-            def check_cancelled():
-                if cancelled():
-                    raise NavigationProjectionUnavailable("rebuild_cancelled")
-            check_cancelled()
-            # An explicit repair of a formerly prepared family fences its
-            # reads until the replacement is committed. Other cuts stay ready.
-            with self._write() as con:
-                con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
-                advance_owner_operation(con, family)
+        def check_cancelled() -> None:
+            if cancelled():
+                raise NavigationProjectionUnavailable("rebuild_cancelled")
+
+        def source_stamp() -> tuple[int, int, int] | None:
+            try:
+                # Native record replacement also changes the directory
+                # observation when it comes from an older writer.
+                directory = owner.operation_directory.stat()
+                return directory.st_ino, directory.st_mtime_ns, directory.st_ctime_ns
+            except FileNotFoundError:
+                return None
+
+        def operation_cut(con: sqlite3.Connection) -> tuple[str | None, int, tuple[int, int, int] | None]:
+            row = con.execute("SELECT generation FROM application_owner_operation_state WHERE family=?",
+                              (family,)).fetchone()
+            return self._state(con)["epoch_id"], int(row["generation"]), source_stamp()
+
+        def collect(expected_source: tuple[int, int, int] | None = None) -> tuple[list[Mapping[str, Any]], bool]:
             records = []
-            source_started = time.perf_counter()
             with closing(owner.authoritative_operation_summaries()) as summaries:
-                for summary in summaries:
+                for index, summary in enumerate(summaries):
                     check_cancelled()
+                    if expected_source is not None and index % 64 == 0 and source_stamp() != expected_source:
+                        return records, True
                     records.append(summary)
-            source_finished = time.perf_counter()
-            with self._write() as con:
-                projection_started = time.perf_counter()
+            return records, False
+
+        started = time.perf_counter()
+        with mutation_lock(owner_lock.with_name(".registry-owner-preparation.lock"), timeout_s=30.0):
+            with mutation_lock(owner_lock, timeout_s=30.0):
+                locked = time.perf_counter()
+                owner_lock_wait = locked - started
                 check_cancelled()
-                con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
-                for summary in records:
+                # This fence belongs only to the family under preparation.
+                with self._write() as con:
+                    con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
+                    advance_owner_operation(con, family)
+                    initial_cut = operation_cut(con)
+            source_started = time.perf_counter()
+            source_error = None
+            try:
+                records, source_changed = collect(initial_cut[2])
+            except Exception as exc:
+                check_cancelled()
+                records, source_changed, source_error = [], False, exc
+            source_elapsed = time.perf_counter() - source_started
+
+            waiting = time.perf_counter()
+            with mutation_lock(owner_lock, timeout_s=30.0):
+                owner_lock_wait += time.perf_counter() - waiting
+                check_cancelled()
+                with self._read() as con:
+                    current_cut = operation_cut(con) if con is not None else None
+                if current_cut is None or current_cut[0] != initial_cut[0]:
+                    return {"status": "deferred", "reason": "owner_operation_epoch_changed"}
+                source_retries = int(source_changed or current_cut != initial_cut)
+                if source_retries:
+                    # The normal scan allows authoring writes. If it crossed
+                    # a native commit, retry under the owner lock for progress
+                    # even when the Application is being updated frequently.
+                    retry_started = time.perf_counter()
+                    records, _ = collect()
+                    source_elapsed += time.perf_counter() - retry_started
+                elif source_error is not None:
+                    raise source_error
+
+                projection_requested = time.perf_counter()
+                with self._write() as con:
+                    projection_started = time.perf_counter()
                     check_cancelled()
-                    apply_owner_operation(con, family, summary)
-                con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
-                con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
-                advance_owner_operation(con, family)
-                projection_finished = time.perf_counter()
-                preparation = {
-                    "schema": "adaos.application.registry_owner_operation_preparation.v1",
-                    "epoch_id": self._state(con)["epoch_id"], "prepared_at": utc_now(),
-                    "operations_examined": len(records),
-                    "phases_ms": {
-                        "owner_lock_wait": round((locked - started) * 1000, 3),
-                        "projection_fence": round((source_started - locked) * 1000, 3),
-                        "native_source": round((source_finished - source_started) * 1000, 3),
-                        "projection_acquire": round((projection_started - source_finished) * 1000, 3),
-                        "projection_rows": round((projection_finished - projection_started) * 1000, 3),
-                    },
-                }
-                self.registry._set_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family, preparation)
-            return {"status": "ready", "operations_examined": len(records)}
+                    if operation_cut(con) != current_cut:
+                        return {"status": "deferred", "reason": "owner_operation_cut_changed"}
+                    con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
+                    for summary in records:
+                        check_cancelled()
+                        apply_owner_operation(con, family, summary)
+                    con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
+                    con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
+                    advance_owner_operation(con, family)
+                    projection_finished = time.perf_counter()
+                    preparation = {
+                        "schema": "adaos.application.registry_owner_operation_preparation.v1",
+                        "epoch_id": current_cut[0], "prepared_at": utc_now(),
+                        "operations_examined": len(records), "source_retries": source_retries,
+                        "phases_ms": {
+                            "owner_lock_wait": round(owner_lock_wait * 1000, 3),
+                            "projection_fence": round((source_started - locked) * 1000, 3),
+                            "native_source": round(source_elapsed * 1000, 3),
+                            "projection_acquire": round((projection_started - projection_requested) * 1000, 3),
+                            "projection_rows": round((projection_finished - projection_started) * 1000, 3),
+                        },
+                    }
+                    self.registry._set_meta(con, _OWNER_OPERATION_PREPARATION_META_PREFIX + family, preparation)
+                return {"status": "ready", "operations_examined": len(records)}
 
     def invalidate_for_repair(self) -> bool:
         """Fence current reads while an explicit legacy repair rewrites rows."""

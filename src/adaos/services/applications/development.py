@@ -127,6 +127,10 @@ class ApplicationDevelopmentCoordinator:
     def lock_path(self) -> Path:
         return self.root / ".mutation.lock"
 
+    @property
+    def operation_directory(self) -> Path:
+        return self.root_path / "operations"
+
     @staticmethod
     def _identity(value: str, field: str) -> str:
         token = str(value or "").strip()
@@ -136,7 +140,7 @@ class ApplicationDevelopmentCoordinator:
 
     def _path(self, operation_id: str) -> Path:
         digest = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
-        return self.root_path / "operations" / f"{digest}.json"
+        return self.operation_directory / f"{digest}.json"
 
     def _idempotency_path(self, idempotency_key: str) -> Path:
         digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
@@ -225,7 +229,7 @@ class ApplicationDevelopmentCoordinator:
                 raise ApplicationDevelopmentError("Application development operation identity mismatch")
             return owner_operation_summary("authoring", value)
 
-        paths = (self.root_path / "operations").glob("*.json")
+        paths = self.operation_directory.glob("*.json")
         batch_size = 16
         batch = tuple(islice(paths, batch_size))
         if len(batch) < batch_size:
@@ -245,7 +249,7 @@ class ApplicationDevelopmentCoordinator:
         current = self._indexed(query, hydrate=True)
         if current is not None:
             return current
-        parent = self.root_path / "operations"
+        parent = self.operation_directory
         values = [self._read(path) for path in parent.glob("*.json")] if parent.is_dir() else []
         values = [item for item in values if query.matches(item)]
         return sorted(values, key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)

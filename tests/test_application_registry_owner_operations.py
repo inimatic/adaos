@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from threading import Event, Lock, current_thread
@@ -324,3 +325,54 @@ def test_cancelled_authoring_preparation_retires_its_bounded_read_batch(prepared
     nav.registry.start_epoch(runtime_instance_id="prepare-next-epoch")
     state = nav.diagnostics()["owner_operations"]["authoring"]
     assert not state["ready"] and "last_preparation" not in state
+
+
+@pytest.mark.parametrize("legacy_writer", (False, True), ids=("current-writer", "legacy-writer"))
+def test_authoring_preparation_rechecks_records_after_a_concurrent_native_write(prepared, monkeypatch, legacy_writer):
+    coordinator, _, store, nav, template, _ = prepared
+    active_owner = ApplicationDevelopmentCoordinator(coordinator.state_dir, require_addressed=True)
+    observed = Event()
+    release_scan = Event()
+    original = ApplicationDevelopmentCoordinator.authoritative_operation_summaries
+    scans = []
+
+    def observe_summaries(owner):
+        records = list(original(owner))
+        scans.append(records)
+        if len(scans) == 1:
+            observed.set()
+            assert release_scan.wait(15)
+        yield from records
+
+    def write_during_scan():
+        if legacy_writer:
+            operation = {**template, "operation_id": "appdevop.legacy-during-scan"}
+            with mutation_lock(active_owner.lock_path):
+                atomic_write_json(active_owner._path(operation["operation_id"]), operation)
+            return operation
+        return active_owner.execute(
+            "update_metadata", "target", actor_ref="user:owner", subnet_ref="subnet:home",
+            capability="applications.develop", expected_revision=1, idempotency_key="metadata-during-scan",
+            intent={}, callback=lambda: {"revision": 2},
+        )
+
+    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "authoritative_operation_summaries", observe_summaries)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        preparation = workers.submit(nav.rebuild_owner_operations, store, "authoring")
+        try:
+            assert observed.wait(5)
+            operation = workers.submit(write_during_scan).result(timeout=4)
+            assert operation["status"] == "succeeded"
+            with pytest.raises(NavigationProjectionUnavailable, match="authoring_operation_profile_unprepared"):
+                _publish(active_owner, "target", "publication-during-scan", queue=True)
+            assert not preparation.done()
+        finally:
+            release_scan.set()
+        assert preparation.result(timeout=10)["operations_examined"] == 4
+
+    observed_ids = {summary["operation_id"] for summary in active_owner.summaries("target")}
+    assert operation["operation_id"] in observed_ids
+    assert len(scans) == 2 and [len(records) for records in scans] == [3, 4]
+    operations = nav.diagnostics()["owner_operations"]
+    assert operations["authoring"]["last_preparation"]["source_retries"] == 1
+    assert operations["authoring"]["ready"] and operations["distribution"]["ready"]

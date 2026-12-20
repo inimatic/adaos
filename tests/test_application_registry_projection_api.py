@@ -49,6 +49,7 @@ def test_application_registry_projection_diagnostics_api_uses_runtime_state(
     assert authoring["ready"]
     assert authoring["last_preparation"]["epoch_id"] == epoch["epoch_id"]
     assert authoring["last_preparation"]["operations_examined"] == 0
+    assert authoring["last_preparation"]["source_retries"] == 0
     assert authoring["last_preparation"]["phases_ms"]["native_source"] >= 0
 
 
