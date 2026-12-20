@@ -10,9 +10,12 @@ from dataclasses import dataclass
 import json
 import sqlite3
 
-from adaos.domain.application_access import ApplicationAccessGrant
+from adaos.domain.application_access import APPLICATION_ACCESS_GRANT_SCHEMA, ApplicationAccessGrant
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_registry_projection import execute_projection_schema
+
+
+_GRANT_SOURCE_VALIDATOR = f"{APPLICATION_ACCESS_GRANT_SCHEMA}/1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +34,27 @@ class AccessGrantReference:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class GrantReferenceSource:
+    reference: AccessGrantReference
+    witness: str
+
+    @classmethod
+    def observe(cls, grant: ApplicationAccessGrant, source_digest: str) -> "GrantReferenceSource":
+        reference = AccessGrantReference.from_grant(grant)
+        return cls(reference, _grant_source_witness(reference, source_digest))
+
+    def matches(self, source_digest: str) -> bool:
+        return self.witness == _grant_source_witness(self.reference, source_digest)
+
+
+def _grant_source_witness(reference: AccessGrantReference, source_digest: str) -> str:
+    return canonical_payload_digest([
+        _GRANT_SOURCE_VALIDATOR, source_digest, reference.grant_id, reference.application_id,
+        reference.subject_ref, reference.revision, reference.record_digest,
+    ])
+
+
 def ensure_grant_schema(con: sqlite3.Connection) -> None:
     execute_projection_schema(con,
         """
@@ -43,6 +67,10 @@ def ensure_grant_schema(con: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS application_access_grant_subject
             ON application_access_grant_ref(application_id,subject_ref,grant_id);
+        CREATE TABLE IF NOT EXISTS application_access_grant_source(
+            grant_id TEXT PRIMARY KEY REFERENCES application_access_grant_ref(grant_id) ON DELETE CASCADE,
+            witness TEXT NOT NULL
+        );
         """
     )
     columns = {row[1] for row in con.execute("PRAGMA table_info(application_navigation_state)")}
@@ -52,8 +80,8 @@ def ensure_grant_schema(con: sqlite3.Connection) -> None:
         )
 
 
-def apply_grant_reference(con: sqlite3.Connection, grant: ApplicationAccessGrant) -> None:
-    value = AccessGrantReference.from_grant(grant)
+def apply_grant_reference(con: sqlite3.Connection, source: GrantReferenceSource) -> None:
+    value = source.reference
     con.execute(
         """INSERT INTO application_access_grant_ref(grant_id,application_id,subject_ref,revision,record_digest)
            VALUES(?,?,?,?,?)
@@ -61,6 +89,21 @@ def apply_grant_reference(con: sqlite3.Connection, grant: ApplicationAccessGrant
              application_id=excluded.application_id, subject_ref=excluded.subject_ref,
              revision=excluded.revision, record_digest=excluded.record_digest""",
         (value.grant_id, value.application_id, value.subject_ref, value.revision, value.record_digest),
+    )
+    con.execute(
+        """INSERT INTO application_access_grant_source(grant_id,witness) VALUES(?,?)
+           ON CONFLICT(grant_id) DO UPDATE SET witness=excluded.witness""",
+        (value.grant_id, source.witness),
+    )
+
+
+def prepared_grant_sources(con: sqlite3.Connection) -> tuple[GrantReferenceSource, ...]:
+    return tuple(
+        GrantReferenceSource(AccessGrantReference(*row[:5]), row[5])
+        for row in con.execute("""
+            SELECT r.grant_id,r.application_id,r.subject_ref,r.revision,r.record_digest,s.witness
+            FROM application_access_grant_source s JOIN application_access_grant_ref r USING(grant_id)
+        """)
     )
 
 

@@ -37,7 +37,7 @@ from .read_observation import observe_read, read_phase
 from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
 
 if TYPE_CHECKING:
-    from .registry_grants import AccessGrantReference
+    from .registry_grants import AccessGrantReference, GrantReferenceSource
     from .registry_owner_operations import OperationSource, PreparedOperationSource
     from .runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot, RuntimePlacementReceipt
 
@@ -262,6 +262,7 @@ def _decode_event_cursor(cursor: str | None) -> int:
 @dataclass(slots=True)
 class NavigationSourceObservation:
     definition_digests: dict[Path, str] = field(default_factory=dict)
+    grant_digests: dict[Path, str] = field(default_factory=dict)
     non_definition_digest: str | None = None
 
 
@@ -391,14 +392,43 @@ class ApplicationStore:
         return dict(sorted(definitions.items())), digests, reused
 
     def read_navigation_installations_and_grants(
-        self,
-    ) -> tuple[tuple[ApplicationInstallation, ...], tuple[ApplicationAccessGrant, ...], dict[Path, str]]:
+        self, *, prepared_grants: Iterable[GrantReferenceSource] = (),
+        observed_grants: Mapping[Path, str] | None = None, check_cancelled: Callable[[], None] = lambda: None,
+    ) -> tuple[tuple[ApplicationInstallation, ...], dict[str, GrantReferenceSource], set[str], dict[Path, str]]:
         """Use the bytes parsed for reconciliation as the same owner witness."""
+        from .registry_grants import GrantReferenceSource
+
         digests: dict[Path, str] = {}
         installations = self._list_current("installations", ApplicationInstallation.from_mapping, source_digests=digests)
-        grants = self._list_current("application_access_grants", ApplicationAccessGrant.from_mapping, source_digests=digests)
-        return (tuple(sorted(installations, key=lambda item: item.application_id)),
-                tuple(sorted(grants, key=lambda item: (item.updated_at, item.grant_id), reverse=True)), digests)
+        prepared = {self._current_path("application_access_grants", source.reference.grant_id): source
+                    for source in prepared_grants}
+        observed = observed_grants or {}
+        grants = {}
+        reused = set()
+        for path in (self.root / "application_access_grants").glob("*/current.json"):
+            check_cancelled()
+            previous = prepared.get(path)
+            digest = observed.get(path)
+            if previous is not None and digest is not None and previous.matches("sha256:" + digest):
+                source = previous
+                reused.add(source.reference.grant_id)
+            else:
+                try:
+                    content = path.read_bytes()
+                except OSError as exc:
+                    raise ApplicationStoreError("cannot read Application grant record") from exc
+                digest = hashlib.sha256(content).hexdigest()
+                if previous is not None and previous.matches("sha256:" + digest):
+                    source = previous
+                    reused.add(source.reference.grant_id)
+                else:
+                    value = ApplicationAccessGrant.from_mapping(_read(path, source=content))
+                    if self._current_path("application_access_grants", value.grant_id) != path:
+                        raise ApplicationStoreError("ApplicationAccessGrant path identity mismatch")
+                    source = GrantReferenceSource.observe(value, "sha256:" + digest)
+            digests[path] = digest
+            grants[source.reference.grant_id] = source
+        return tuple(sorted(installations, key=lambda item: item.application_id)), grants, reused, digests
 
     def navigation_source_digest(
         self, release_refs: Iterable[tuple[str, str]], *,
@@ -410,6 +440,7 @@ class ApplicationStore:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
         channel_root = root / "runtime_channels"
+        grant_root = root / "application_access_grants"
 
         def channel_files() -> frozenset[Path] | None:
             try:
@@ -444,6 +475,7 @@ class ApplicationStore:
                                   for path, ref in releases.items() if ref in release_record_digests})
         contents = []
         observed_definitions = {}
+        observed_grants = {}
         non_definition_contents = []
         try:
             for path in sorted(set(paths) | releases.keys() | known_digests.keys()):
@@ -463,12 +495,15 @@ class ApplicationStore:
                         observed_definitions[path] = digest
                     else:
                         non_definition_contents.append(item)
+                        if path.parent.parent == grant_root and digest is not None:
+                            observed_grants[path] = digest
         except OSError:
             return None
         if channel_files() != channels:
             return None
         if observation is not None:
             observation.definition_digests = observed_definitions
+            observation.grant_digests = observed_grants
             observation.non_definition_digest = hashlib.sha256(
                 json.dumps(non_definition_contents, separators=(",", ":")).encode(),
             ).hexdigest()
@@ -1537,7 +1572,9 @@ class ApplicationStore:
                 # authoritative file commit. A crash cannot leave a stale
                 # prepared allow or a false empty grant set.
                 intent = projection.begin_access_grant(value)
-                atomic_write_json(path, value.to_dict())
+                digest = atomic_write_json(path, value.to_dict(), content_digest=True)
+                if digest is None:
+                    raise ApplicationStoreError("Application grant source digest was not recorded")
                 # One bounded stat can now invalidate authorization input
                 # caches for unprepared compatibility consumers. Prepared
                 # current reads use the addressed intent+reference cut.
@@ -1548,7 +1585,7 @@ class ApplicationStore:
                         "changed_at_ns": time.time_ns(),
                     },
                 )
-                projection.finish_access_grant(intent, value)
+                projection.finish_access_grant(intent, value, digest)
             else:
                 atomic_write_json(path, value.to_dict())
             return value
@@ -2333,9 +2370,14 @@ class ApplicationStore:
         return self._save_revisioned("trial_access_grants", value.grant_id, value, expected_revision=expected_revision, loader=TrialAccessGrant.from_mapping)
 
     def get_application_access_grant(self, grant_id: str) -> ApplicationAccessGrant:
-        path = self.state_dir / "applications" / "application_access_grants" / _key(grant_id) / "current.json"
+        return self._read_application_access_grant(grant_id)
+
+    def _read_application_access_grant(
+        self, grant_id: str, *, source_digests: dict[Path, str] | None = None,
+    ) -> ApplicationAccessGrant:
+        path = self._current_path("application_access_grants", grant_id)
         value = ApplicationAccessGrant.from_mapping(
-            _read(path, missing_message=f"ApplicationAccessGrant not found: {grant_id}"),
+            _read(path, missing_message=f"ApplicationAccessGrant not found: {grant_id}", source_digests=source_digests),
         )
         if value.grant_id != grant_id:
             raise ApplicationStoreError("ApplicationAccessGrant path identity mismatch")

@@ -1,13 +1,16 @@
 """Owner-committed current grant references in the existing APREG profile."""
+from contextlib import closing
 from dataclasses import replace
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import store as store_module
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
@@ -126,6 +129,52 @@ def test_missing_current_grant_differs_from_an_empty_subject_cut(grants):
     assert addressed(grants, "user:unknown") == ()
 
 
+@pytest.mark.parametrize(
+    "previous_cut", ["sealed", "unsealed", "damaged_reference", "explicit_rebuild", "pre_witness"],
+)
+def test_grant_rebuild_reuses_only_verified_current_sources(grants, monkeypatch, previous_cut):
+    store = grants.store
+    nav = grants.nav
+    previous = nav.registry.start_epoch(runtime_instance_id="previous")
+    withdrawn = replace(grants.bob, grant_id="appgrant.withdrawn", subject_ref="user:withdrawn")
+    store.save_application_access_grant(withdrawn, expected_revision=0)
+    nav.rebuild(store)
+    if previous_cut == "damaged_reference":
+        with nav._write() as con:
+            con.execute("UPDATE application_access_grant_ref SET subject_ref=? WHERE grant_id=?",
+                        ("user:invalid", grants.bob.grant_id))
+    if previous_cut != "unsealed":
+        nav.registry.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    if previous_cut == "pre_witness":
+        with closing(sqlite3.connect(nav.registry.db_path)) as con, con:
+            con.execute("DROP TABLE application_access_grant_source")
+    revoked = replace(grants.alice, status="revoked", revision=2)
+    atomic_write_json(store._current_path("application_access_grants", revoked.grant_id), revoked.to_dict())
+    store._current_path("application_access_grants", withdrawn.grant_id).unlink()
+    nav.registry.start_epoch(runtime_instance_id="new")
+
+    validations = []
+    validate = ApplicationAccessGrant.from_mapping
+
+    def observe_validation(cls, payload):
+        validations.append(payload["grant_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(ApplicationAccessGrant, "from_mapping", classmethod(observe_validation))
+    result = nav.rebuild(store, only_if_unprepared=previous_cut != "explicit_rebuild")
+    expected = {revoked.grant_id}
+    if previous_cut != "sealed":
+        expected.add(grants.bob.grant_id)
+    assert set(validations) == expected
+    assert len(validations) == result["grants_validated"] == len(expected)
+    assert result["grants_reused"] == 2 - len(expected)
+    assert addressed(grants, "user:alice") == (revoked,)
+    assert addressed(grants, "user:bob") == (grants.bob,)
+    assert addressed(grants, "user:withdrawn") == addressed(grants, "user:invalid") == ()
+    with nav._read() as con:
+        assert con.execute("SELECT COUNT(*) FROM application_access_grant_source").fetchone()[0] == 2
+
+
 def test_current_application_grant_set_stays_with_its_owner(grants, monkeypatch):
     from test_application_registry_navigation import application
 
@@ -183,10 +232,10 @@ if sys.argv[3] == "after":
     ApplicationNavigationProjection.finish_access_grant = lambda *args: os._exit(37)
 else:
     write = store_module.atomic_write_json
-    def before(path, data):
+    def before(path, data, **kwargs):
         if "application_access_grants" in path.parts and path.name == "current.json":
             os._exit(37)
-        return write(path, data)
+        return write(path, data, **kwargs)
     store_module.atomic_write_json = before
 store.save_application_access_grant(replace(grant,status="revoked",revision=grant.revision+1),
                                     expected_revision=grant.revision)

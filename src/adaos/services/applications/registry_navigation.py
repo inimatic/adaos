@@ -54,7 +54,8 @@ from .release_interface import (
 from .read_observation import observe_read, read_phase
 from .runtime_channel import RuntimeChannelConflict, RuntimeChannelSnapshot
 from .registry_grants import (
-    AccessGrantReference, apply_grant_reference, ensure_grant_schema, grant_references, grant_references_by_application,
+    AccessGrantReference, GrantReferenceSource, apply_grant_reference, ensure_grant_schema,
+    grant_references, grant_references_by_application, prepared_grant_sources,
 )
 from .registry_owner_operations import (
     AUTHORING_UPDATED_INDEX,
@@ -382,6 +383,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
             """SELECT profile_version, non_definition_generation,
                       (SELECT 1 FROM application_operation_source LIMIT 0),
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
+                      (SELECT 1 FROM application_access_grant_source LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
@@ -463,6 +465,7 @@ class ApplicationNavigationProjection:
         reset_owner_operation_epoch(con, preserve_sources=closed_profile)
         if not closed_profile:
             con.execute("DELETE FROM application_operation_source")
+            con.execute("DELETE FROM application_access_grant_source")
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -1511,8 +1514,9 @@ class ApplicationNavigationProjection:
             value.application_id, "grant:" + value.grant_id, access_subject_ref=value.subject_ref,
         )
 
-    def finish_access_grant(self, intent: NavigationIntent, value: ApplicationAccessGrant) -> None:
-        self._finish(intent, lambda con: apply_grant_reference(con, value))
+    def finish_access_grant(self, intent: NavigationIntent, value: ApplicationAccessGrant, source_digest: str) -> None:
+        source = GrantReferenceSource.observe(value, source_digest)
+        self._finish(intent, lambda con: apply_grant_reference(con, source))
 
     def access_grant_references(
         self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
@@ -2896,11 +2900,13 @@ class ApplicationNavigationProjection:
             phase = finish_phase("initial_projection_cut", phase)
             observed_definitions = None
             verified_definitions = None
+            observed_grants = None
             if reusable:
                 observation = NavigationSourceObservation()
                 source_digest = store.navigation_source_digest(witness["release_refs"], observation=observation)
                 if source_digest is not None:
                     observed_definitions = observation.definition_digests
+                    observed_grants = observation.grant_digests
                 phase = finish_phase("source_witness_verification", phase)
                 reuse_mode = None
                 definition_updates = {}
@@ -2950,8 +2956,15 @@ class ApplicationNavigationProjection:
                     return {"status": "ready", "generation": generation + 1, "reused": not definition_updates,
                             "catalog_headers_written": catalog_writes, "definitions_validated": definitions_validated,
                             "definitions_reused": definitions_reused}
+            prepared_grants = ()
+            if reconcile_catalog:
+                with self._read() as con:
+                    if con is not None:
+                        prepared_grants = prepared_grant_sources(con)
             native_sources_started = phase
-            installations, grants, owner_record_digests = store.read_navigation_installations_and_grants()
+            installations, grants, reused_grants, owner_record_digests = store.read_navigation_installations_and_grants(
+                prepared_grants=prepared_grants, observed_grants=observed_grants, check_cancelled=check_cancelled,
+            )
             installation_by_id = {item.application_id: item for item in installations}
             pending_installation_digests = {}
             for app_id, fact in pending_records:
@@ -3059,7 +3072,11 @@ class ApplicationNavigationProjection:
                 con.execute("DELETE FROM application_active_delivery_index")
                 con.execute("DELETE FROM application_selected_placement_index")
                 con.execute("DELETE FROM application_installation_index")
-                con.execute("DELETE FROM application_access_grant_ref")
+                if reconcile_catalog:
+                    con.execute("""DELETE FROM application_access_grant_ref
+                                   WHERE grant_id NOT IN (SELECT value FROM json_each(?))""", (_json(list(grants)),))
+                else:
+                    con.execute("DELETE FROM application_access_grant_ref")
                 con.execute(
                     "DELETE FROM application_component_index WHERE source_kind=?",
                     (APPLICATION_STORE_SOURCE_KIND,),
@@ -3105,9 +3122,10 @@ class ApplicationNavigationProjection:
                     if app_id not in current_ids:
                         validation = self.current_record_validation_source(app_id, ApplicationRecordFact(fact))
                         validation.record(self.registry, con, status="missing")
-                for grant in grants:
-                    check_cancelled()
-                    apply_grant_reference(con, grant)
+                for grant_id, source in grants.items():
+                    if grant_id not in reused_grants:
+                        check_cancelled()
+                        apply_grant_reference(con, source)
                 empty_channels = []
                 for snapshot in snapshots:
                     check_cancelled()
@@ -3156,6 +3174,8 @@ class ApplicationNavigationProjection:
                                  "definitions_checked": len(definitions), "catalog_headers_written": catalog_writes,
                                  "definitions_validated": len(definitions) - len(reused_definitions),
                                  "definitions_reused": len(reused_definitions),
+                                 "grants_validated": len(grants) - len(reused_grants),
+                                 "grants_reused": len(reused_grants),
                                  "reused_release_interfaces": len(reconciled_interfaces),
                                  "phases_ms": phases_ms},
                 )
@@ -3167,6 +3187,8 @@ class ApplicationNavigationProjection:
                 "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
                 "access_grants": len(grants),
+                "grants_validated": len(grants) - len(reused_grants),
+                "grants_reused": len(reused_grants),
                 "catalog_headers_written": catalog_writes,
                 "reused_release_interfaces": len(reconciled_interfaces),
                 "prepared_selected_releases": sum(
@@ -3423,17 +3445,21 @@ class ApplicationNavigationProjection:
                                 apply_operation_summary(con, operation_summary_payload(operation.to_dict()))
                     elif intent.fact.startswith("grant:"):
                         grant_id = intent.fact.removeprefix("grant:")
+                        digests = {}
                         try:
-                            grant = store.get_application_access_grant(grant_id)
+                            grant = store._read_application_access_grant(grant_id, source_digests=digests)
                         except FileNotFoundError:
-                            grant = None
+                            source = None
+                        else:
+                            if grant.application_id != app_id:
+                                raise NavigationProjectionUnavailable("grant_identity_mismatch")
+                            source = GrantReferenceSource.observe(grant, "sha256:" + next(iter(digests.values())))
+
                         def apply(con):
-                            if grant is None:
+                            if source is None:
                                 con.execute("DELETE FROM application_access_grant_ref WHERE grant_id=?", (grant_id,))
                             else:
-                                if grant.application_id != app_id:
-                                    raise NavigationProjectionUnavailable("grant_identity_mismatch")
-                                apply_grant_reference(con, grant)
+                                apply_grant_reference(con, source)
                     elif intent.fact.startswith("release:"):
                         release_digest = intent.fact.removeprefix("release:")
                         if (not release_digest.startswith("sha256:") or len(release_digest) != 71
