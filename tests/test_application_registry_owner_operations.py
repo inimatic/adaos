@@ -209,11 +209,13 @@ def test_native_owner_restart_resolves_the_operation_at_its_commit_boundary(prep
 import os, sys
 from pathlib import Path
 from adaos.services.applications import development, distribution_journal
+from adaos.services.applications import registry_owner_operations
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
 from adaos.services.mutation_lock import mutation_lock
 
 state = Path(sys.argv[1])
-family, phase, operation_id = sys.argv[2:]
+family, phase, operation_id, expected_module = sys.argv[2:]
+assert Path(registry_owner_operations.__file__).resolve() == Path(expected_module)
 if phase == "after":
     ApplicationNavigationProjection.finish_owner_operation = lambda *_: os._exit(73)
 if family == "authoring":
@@ -234,10 +236,12 @@ else:
         owner.save(updated)
 raise AssertionError("Native owner crash point was not reached")
 """
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+    loaded_module = Path(owners.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]),
                PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(store.state_dir), family, "after" if after_effect else "before", before_id],
+        [sys.executable, "-B", "-c", code, str(store.state_dir), family, "after" if after_effect else "before",
+         before_id, str(loaded_module)],
         env=env, capture_output=True, timeout=30,
     )
     assert result.returncode == 73, result.stderr.decode(errors="replace")
