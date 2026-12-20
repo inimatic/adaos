@@ -28,6 +28,7 @@ from .runtime_channel import RuntimeChannelSnapshot
 
 INSTALLED_RECENCY_INDEX = "application_index_installed_recent"
 MARKETPLACE_RECENCY_INDEX = "application_index_marketplace_recent"
+CATALOG_TITLE_INDEX = "application_index_catalog_title"
 # Only absolute dates from definitions contribute to the index. Legacy rows
 # without a date sort last, including compatibility Workspace Projects.
 _DEFINITION_RECENCY = """CASE WHEN json_valid(payload_json) THEN
@@ -207,6 +208,9 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS {MARKETPLACE_RECENCY_INDEX}
             ON application_index(source_kind, {_DEFINITION_RECENCY} DESC, application_id)
             WHERE validation_status='valid' AND {PUBLIC_CATALOG_MEMBERSHIP};
+        CREATE INDEX IF NOT EXISTS {CATALOG_TITLE_INDEX}
+            ON application_index(source_kind, title_folded, application_id)
+            WHERE validation_status='valid';
         """,
     )
 
@@ -433,14 +437,42 @@ def _unclaimed_workspace_project(owner_filters: str) -> str:
 def _installed_catalog_rows(
     con: sqlite3.Connection, *, presentation: Mapping[str, Any],
     clause: str, args: Sequence[Any], unclaimed: str, claim_args: Sequence[Any],
-    limit: int, offset: int,
+    limit: int, offset: int, query: str,
 ) -> list[sqlite3.Row]:
-    by_title = presentation["sort"] == "application"
-    order_by = ("candidate.title_folded, candidate.application_id" if by_title else
-                "candidate.updated_at DESC, candidate.application_id")
-    updated_at = "NULL" if by_title else _DEFINITION_RECENCY
     title = presentation["title"]
-    return con.execute(
+    recent: list[sqlite3.Row] = []
+    updated_at = "NULL"
+    if presentation["sort"] == "application":
+        order_by = "candidate.title_folded, candidate.application_id"
+    elif title or query:
+        # A sparse search must test both kinds of rows. Merge it once.
+        order_by = "candidate.updated_at DESC, candidate.application_id"
+        updated_at = _DEFINITION_RECENCY
+    else:
+        # A dated Application precedes every Workspace Project. Finish a
+        # page from the recency index before looking at the undated tail.
+        dated = f"{clause} AND ({_DEFINITION_RECENCY}) IS NOT NULL AND (?='' OR instr(a.title_folded,?)>0)"
+        recent = con.execute(
+            f"""SELECT a.source_kind,a.application_id,a.payload_json
+                FROM application_index a WHERE {dated}
+                ORDER BY {_DEFINITION_RECENCY} DESC,a.application_id LIMIT ? OFFSET ?""",
+            (*args, title, title, limit, offset),
+        ).fetchall()
+        if len(recent) == limit:
+            return recent
+        if offset > 0 and not recent:
+            dated_count = con.execute(
+                f"SELECT COUNT(*) FROM application_index a WHERE {dated}", (*args, title, title),
+            ).fetchone()[0]
+            offset -= dated_count
+        else:
+            offset = 0
+        if limit > 0:
+            limit -= len(recent)
+        clause += f" AND ({_DEFINITION_RECENCY}) IS NULL"
+        order_by = "candidate.application_id"
+
+    tail = con.execute(
         f"""WITH matches AS (
             SELECT a.source_kind,a.application_id,a.title_folded,{updated_at} AS updated_at
             FROM application_index a WHERE {clause}
@@ -460,6 +492,7 @@ def _installed_catalog_rows(
         ORDER BY {order_by}""",
         (*args, title, title, WORKSPACE_PROJECT_SOURCE_KIND, title, title, *claim_args, limit, offset),
     ).fetchall()
+    return recent + tail
 
 
 def catalog_candidates(
@@ -532,7 +565,7 @@ def catalog_candidates(
         if not installed_only or not include_workspace_compatibility or exact_application_id or exact_project_id:
             raise ValueError("Installed presentation requires the complete installed catalog")
         rows = _installed_catalog_rows(con, presentation=installed_presentation, clause=clause, args=args,
-                                       unclaimed=unclaimed, claim_args=claim_args, limit=limit, offset=offset)
+                                       unclaimed=unclaimed, claim_args=claim_args, limit=limit, offset=offset, query=query)
         record_order = tuple(identity for _, identity, _ in rows)
         application_rows = [(identity, raw) for source, identity, raw in rows if source == APPLICATION_STORE_SOURCE_KIND]
         projects = tuple(json.loads(raw) for source, _, raw in rows if source == WORKSPACE_PROJECT_SOURCE_KIND)

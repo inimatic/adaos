@@ -359,13 +359,13 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
 
 
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
-    from .registry_catalog import INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX
+    from .registry_catalog import CATALOG_TITLE_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX
 
     try:
         row = con.execute(
             """SELECT profile_version FROM application_navigation_state WHERE singleton=1
-               AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?))=3""",
-            (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX),
+               AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
+            (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
         ).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table" in str(exc):

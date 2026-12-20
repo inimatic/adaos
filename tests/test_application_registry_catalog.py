@@ -259,7 +259,7 @@ def test_installed_compatibility_checks_are_addressed_on_a_fresh_projection(tmp_
 
 @pytest.mark.parametrize("installed", (False, True), ids=("marketplace", "installed"))
 def test_catalog_recency_pages_use_the_index_and_keep_definition_order(tmp_path, installed):
-    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND
+    from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, WORKSPACE_PROJECT_SOURCE_KIND
     from adaos.services.applications.registry_catalog import catalog_candidates
 
     with closing(sqlite3.connect(":memory:")) as con:
@@ -283,6 +283,14 @@ def test_catalog_recency_pages_use_the_index_and_keep_definition_order(tmp_path,
                 ORDER BY julianday(json_extract(payload_json,'$.application.updated_at')) DESC, application_id
                 LIMIT ? OFFSET ?""", (limit, offset),
         ))
+        if installed:
+            con.executemany(
+                """INSERT INTO application_index(source_kind,application_id,source_ref,title,payload_json,
+                          kind,visibility,validation_status,description,search_text,payload_digest,updated_at)
+                   VALUES(?,?,?,?,?,'project','private','valid','','','','')""",
+                ((WORKSPACE_PROJECT_SOURCE_KIND, identity, identity, identity, json.dumps({"id": identity}))
+                 for identity in (f"project_{ordinal:04d}" for ordinal in range(2000))),
+            )
         options = {"sort": "updated", "title": ""}
         presentation = {"installed_presentation": options} if installed else {
             "marketplace": {**options, "installed": None}, "include_workspace_compatibility": False,
@@ -305,17 +313,43 @@ def test_catalog_recency_pages_use_the_index_and_keep_definition_order(tmp_path,
         assert progress_ticks < 15, "recency paging should stop at the requested range"
 
 
-def test_prepared_catalog_adds_recency_indexes_without_resetting_its_cut(catalog):
-    from adaos.services.applications.registry_catalog import INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX
+def test_installed_recency_page_crosses_into_the_undated_compatibility_tail(catalog):
+    _, projection, _ = catalog
+    with closing(projection._connect()) as con, con:
+        con.execute("""UPDATE application_index
+                       SET payload_json=json_remove(payload_json,'$.application.updated_at')
+                       WHERE source_kind='application_store' AND application_id='trial_app'""")
+        con.execute("""UPDATE application_index
+                       SET payload_json=json_set(payload_json,'$.application.updated_at','2026-12-20T00:00:00Z')
+                       WHERE source_kind='application_store' AND application_id='alpha'""")
+
+    def page(offset, limit):
+        return projection.navigation.catalog_candidates(
+            installed_only=True, catalog_only=False, available_only=False, include_projects=False,
+            owner_application_id="", query="", offset=offset, limit=limit, local_publisher_ref="subnet:publisher",
+            installed_presentation={"title": "", "sort": "updated"},
+        ).record_order
+
+    assert page(0, 3) == ("alpha", "claimed_legacy", "legacy_a")
+    assert page(1, 3) == ("claimed_legacy", "legacy_a", "legacy_z")
+    assert page(3, 3) == ("legacy_z", "trial_app")
+    assert page(5, 3) == ()
+
+
+def test_prepared_catalog_adds_order_indexes_without_resetting_its_cut(catalog):
+    from adaos.services.applications.registry_catalog import (
+        CATALOG_TITLE_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX,
+    )
+    indexes = {CATALOG_TITLE_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX}
 
     _, projection, _ = catalog
     before = projection.navigation.diagnostics()
     with sqlite3.connect(projection.db_path) as con:
-        for index in (INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX):
+        for index in indexes:
             con.execute(f"DROP INDEX {index}")
     with closing(projection._connect()) as con:
         names = {row[1] for row in con.execute("PRAGMA index_list(application_index)")}
-    assert {INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX} <= names
+    assert indexes <= names
     after = projection.navigation.diagnostics()
     assert after["status"] == "ready"
     assert after["generation"] == before["generation"]
