@@ -1,4 +1,5 @@
 """P0 owner-driven navigation profile: actual file/channel authorities."""
+from contextlib import closing
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -956,6 +957,40 @@ def test_restart_reconciles_known_native_non_definition_changes(registry, monkey
     if change == "grant":
         references = r.nav.access_grant_references(r.app.application_id, "user:fixture")
         assert [ref.grant_id for ref in references] == ["appgrant.restart.fixture"]
+
+
+@pytest.mark.parametrize("graceful", [True, False])
+def test_startup_upgrades_navigation_database_missing_the_source_generation(registry, graceful):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    with r.nav._write() as con:
+        key = registry_navigation._NAVIGATION_WITNESS_META_KEY
+        witness = r.projection._get_meta(con, key)
+        witness.pop("non_definition_generation")
+        witness.pop("access_generation")
+        r.projection._set_meta(con, key, witness)
+    if graceful:
+        r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    # This database has the current profile and indexes but predates the
+    # additive source generation column.
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("ALTER TABLE application_navigation_state DROP COLUMN non_definition_generation")
+
+    restarted = ApplicationRegistryProjection(r.state)
+    restarted.start_epoch(runtime_instance_id="restarted")
+    assert restarted.navigation.interactive_navigation_readiness() == "preparing"
+    prepared = restarted.navigation.rebuild(r.store, only_if_unprepared=True)
+    assert prepared["status"] == "ready"
+    assert bool(prepared.get("reused")) is graceful
+    assert restarted.navigation.lookup("scenario:editor", runtime=True) == (r.app.application_id,)
+    with restarted.navigation._read() as con:
+        witness = restarted._get_meta(con, key)
+        assert witness["non_definition_generation"] == 0
+
+    r.store.save_installation(installation(r.beta), expected_revision=0)
+    with restarted.navigation._read() as con:
+        assert restarted.navigation._state(con)["non_definition_generation"] == 1
 
 
 def test_restart_keeps_source_reuse_for_a_new_unreferenced_release(registry, monkeypatch):

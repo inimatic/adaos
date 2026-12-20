@@ -369,12 +369,15 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
 
     try:
         row = con.execute(
-            """SELECT profile_version FROM application_navigation_state WHERE singleton=1
+            """SELECT profile_version, non_definition_generation
+               FROM application_navigation_state WHERE singleton=1
                AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
             (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
         ).fetchone()
     except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc):
+        # Older databases can have the current profile and indexes while
+        # still requiring the additive source generation migration.
+        if "no such table" in str(exc) or str(exc) == "no such column: non_definition_generation":
             return False
         raise
     return row is not None and row[0] == NAVIGATION_PROFILE_VERSION
