@@ -1896,6 +1896,8 @@ def _indexed_summary_page(
     catalog_headers_only: bool = False,
     catalog_cards_only: bool = False,
     include_home_pin_digest: bool = False,
+    full_models: bool = False,
+    development: Mapping[str, Any] | None = None,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -1928,11 +1930,16 @@ def _indexed_summary_page(
         if page is None:
             return None  # unprepared migration/standalone compatibility only
         try:
-            values = _service().list_summary_models_for_ids(
-                page.application_ids, subscriber_subnet_ref=local_ref,
-                release_summaries=page.release_summaries,
-                **({} if include_operations else {"include_operations": False}),
-            )
+            service = _service()
+            if full_models:
+                values = [service.get_model(application_id, subscriber_subnet_ref=local_ref, _include_relationships=False)
+                          for application_id in page.application_ids]
+            else:
+                values = service.list_summary_models_for_ids(
+                    page.application_ids, subscriber_subnet_ref=local_ref,
+                    release_summaries=page.release_summaries,
+                    **({} if include_operations else {"include_operations": False}),
+                )
         except FileNotFoundError as exc:
             if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
                                                   exact_application_id=address, **card_cut):
@@ -1971,8 +1978,8 @@ def _indexed_summary_page(
             _enrich_application_catalog_icons(models)
             models = [_compact_catalog_output(model) for model in models]
         elif models and enrich:
-            models = _enrich_application_models(models, development={}, webspace_id=webspace_id,
-                                                compact=True, catalog_cards_only=catalog_cards_only, **home_options)
+            models = _enrich_application_models(models, development=development or {}, webspace_id=webspace_id,
+                                                compact=not full_models, catalog_cards_only=catalog_cards_only, **home_options)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
                                           exact_application_id=address, **card_cut):
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
@@ -2468,7 +2475,13 @@ def list_applications(
     if normalized_view not in {"summary", "full"}:
         raise ValueError("view must be summary or full")
     compact = normalized_view == "summary"
-    if compact and not developed_only:
+    normalized_query = str(query or "").strip().casefold()
+    development = (
+        _local_development_index()
+        if include_development and (not compact or developed_only)
+        else {}
+    )
+    if not developed_only and (compact or limit is not None or normalized_query):
         page_limit = max(1, int(limit)) if limit is not None else None
         page_offset = max(0, int(offset))
         if page_offset <= 2**63 - 1:
@@ -2477,14 +2490,10 @@ def list_applications(
                 available_only=available_only, include_projects=include_projects,
                 owner_application_id=owner_application_id, query=query,
                 offset=page_offset, limit=page_limit, webspace_id=webspace_id,
+                full_models=not compact, development=development,
             )
             if indexed is not None:
                 return indexed
-    development = (
-        _local_development_index()
-        if include_development and (not compact or developed_only)
-        else {}
-    )
     if developed_only and not development:
         return []
     development_page = None
@@ -2554,7 +2563,6 @@ def list_applications(
             ),
             reverse=True,
         )
-    normalized_query = str(query or "").strip().casefold()
     if normalized_query:
 
         def matches_query(model: Mapping[str, Any]) -> bool:

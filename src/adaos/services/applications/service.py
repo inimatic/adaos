@@ -3177,6 +3177,7 @@ class ApplicationService:
         summary: bool = False,
         _operation_summaries: Mapping[str, Any] | None = None,
         _release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        _include_relationships: bool = True,
     ) -> dict[str, Any]:
         application = self.store.get_application(application_id)
         try:
@@ -3225,7 +3226,7 @@ class ApplicationService:
             transition_pending=transition_pending,
             **reader_options,
         )
-        if summary:
+        if summary or not _include_relationships:
             return model
         if application.kind == "project":
             owner = self.store.get_application(str(application.owner_application_id))

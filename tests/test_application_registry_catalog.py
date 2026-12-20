@@ -72,6 +72,41 @@ def identities(rows):
     ) for value in rows]
 
 
+def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkeypatch):
+    store, projection, service = catalog
+    cases = (
+        {"limit": 2},
+        {"installed_only": True, "offset": 1, "limit": 2},
+        {"available_only": True, "offset": 1, "limit": 4},
+        {"catalog_only": True, "query": "STRASSE"},
+        {"owner_application_id": "alpha", "limit": 1},
+        {"query": "claimed_legacy"},
+        {"query": "legacy_z"},
+    )
+    ready(projection, 0)
+    previous = [sdk.list_applications(view="full", include_development=False, **case) for case in cases]
+    assert previous[3][0]["application"]["application_id"] == "alpha"
+    assert previous[4][0]["application"]["application_id"] == "managed"
+    assert previous[5][0]["application"]["application_id"] == "beta"
+    assert previous[6][0]["application"]["aggregate_backed"] is False
+    ready(projection, 1)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("full page hydrated the whole catalog"))
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("full page traversed all definitions"))
+    expanded = []
+    original_model = service.get_model
+
+    def observe(application_id, **options):
+        expanded.append(application_id)
+        return original_model(application_id, **options)
+
+    monkeypatch.setattr(service, "get_model", observe)
+    for case, expected in zip(cases, previous):
+        expanded.clear()
+        assert sdk.list_applications(view="full", include_development=False, **case) == expected
+        assert expanded == [row["application"]["application_id"] for row in expected
+                            if row["application"]["aggregate_backed"]]
+
+
 def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_writers(catalog, tmp_path, monkeypatch):
     from adaos.services import application_launcher_events
     from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND
