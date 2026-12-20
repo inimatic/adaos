@@ -1983,11 +1983,13 @@ def _indexed_summary_page(
 
 
 def _current_catalog_changes(*, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
-                             include_workspace_projects: bool = False, catalog_cards_only: bool = False):
+                             include_workspace_projects: bool = False, catalog_cards_only: bool = False,
+                             continuation_title: str = ""):
     """Private current catalog change read for the authorized registry port."""
     return ApplicationRegistryProjection(_state_dir()).navigation.catalog_changes(
         after=after, limit=limit, installed_only=installed_only, catalog_only=catalog_only,
         include_workspace_projects=include_workspace_projects, catalog_cards_only=catalog_cards_only,
+        continuation_title=continuation_title,
     )
 
 

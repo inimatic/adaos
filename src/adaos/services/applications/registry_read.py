@@ -338,6 +338,7 @@ class ApplicationRegistryReadProvider:
     def _filtered_continuation_cut(
         self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
         binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef, catalog_cards_only: bool,
+        title: str,
     ) -> RegistryCut | RegistryPage[dict[str, Any]]:
         if not prior_token or prior_token == current.token:
             return current
@@ -354,7 +355,7 @@ class ApplicationRegistryReadProvider:
         # One matching event invalidates the page. A scope with no matching
         # events can prove continuity over the complete retained interval.
         batch = self._changes(after=previous, actor=actor, scope=scope, limit=1,
-                              catalog_cards_only=catalog_cards_only)
+                              catalog_cards_only=catalog_cards_only, continuation_title=title)
         if batch.status != "ready":
             return self._failure(batch.status, batch.reason_code)
         if batch.changes or batch.next_cut != current:
@@ -536,9 +537,11 @@ class ApplicationRegistryReadProvider:
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
             if cursor and read.mode == "current" and change_collection in _FILTERED_AGGREGATE_COLLECTIONS:
+                presentation = options.get("installed_presentation") or options.get("marketplace") or {}
                 continuation = self._filtered_continuation_cut(
                     prior_content, change_cut, sequence=sequence, epoch=epoch,
                     binding=change_binding, actor=actor, scope=scope, catalog_cards_only=card_continuation,
+                    title=presentation.get("title", "") if card_continuation else "",
                 )
                 if isinstance(continuation, RegistryPage):
                     return continuation
@@ -1062,7 +1065,7 @@ class ApplicationRegistryReadProvider:
         return self._changes(after=after, actor=actor, scope=scope, limit=limit)
 
     def _changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef, limit: int,
-                 catalog_cards_only: bool = False) -> RegistryChangeBatch:
+                 catalog_cards_only: bool = False, continuation_title: str = "") -> RegistryChangeBatch:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
@@ -1095,6 +1098,8 @@ class ApplicationRegistryReadProvider:
                 filters["include_workspace_projects"] = True
             if catalog_cards_only:
                 filters["catalog_cards_only"] = True
+                if continuation_title:
+                    filters["continuation_title"] = continuation_title
             batch = self.read_changes(after=sequence, limit=limit, **filters)
         except NavigationProjectionUnavailable as exc:
             batch, unavailable_reason = None, exc.reason_code

@@ -462,6 +462,92 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         assert denied.status_code == 403 and "changes" not in denied.json()
 
 
+@pytest.mark.parametrize("view", ["installed", "marketplace"])
+def test_paired_title_cursor_observes_entries_and_departures_from_search(reader, authority, monkeypatch, tmp_path, view):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from test_application_registry_navigation import installation, release
+
+    room = "catalog-title-room"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(workspace_index, "workspace_exists", lambda ident: ident == room)
+    for app_id, title in (("focus_a", "Focus A"), ("focus_b", "Focus B"), ("outside", "Other")):
+        value = reader.store.save_application(
+            replace(application(app_id, app_id), display={"title": title}, visibility="public"), expected_revision=0,
+        )
+        published = reader.store.put_release(release(value, app_id))
+        reader.store.set_channel(app_id, "stable", published.release_digest, expected_release_digest=None)
+        reader.store.save_installation(installation(published), expected_revision=0)
+
+    def rename(title):
+        value = reader.store.get_application("outside")
+        reader.store.save_application(
+            replace(value, revision=value.revision + 1, display={"title": title}), expected_revision=value.revision,
+        )
+
+    app = FastAPI()
+    mount_runtime_routers(app)
+    route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
+    headers = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    query = {"view": view, "title": "FOCUS", "sort": "application", "limit": 1}
+    with TestClient(app) as client:
+        first = client.get(route, params=query, headers=headers)
+        assert first.status_code == 200 and first.json()["items"][0]["application"]["application_id"] == "focus_a"
+        next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+        second = client.get(route, params=next_query, headers=headers)
+        assert second.status_code == 200 and second.json()["items"][0]["application"]["application_id"] == "focus_b"
+
+        rename("Still outside the search")
+        retained = client.get(route, params=next_query, headers=headers)
+        assert retained.status_code == 200 and retained.json() == second.json()
+        with reader.projection.navigation._write() as con:
+            legacy = con.execute("""DELETE FROM application_catalog_card_change_title
+                                    WHERE sequence=(SELECT max(sequence) FROM application_catalog_card_change)
+                                    RETURNING *""").fetchone()
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change_title VALUES(?,?,?)", tuple(legacy))
+
+        with reader.projection.navigation._write() as con:
+            con.execute("DROP TABLE application_catalog_card_change_title")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        fresh = client.get(route, params=query, headers=headers)
+        next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
+        rename("Another unrelated title")
+        assert client.get(route, params=next_query, headers=headers).status_code == 200
+
+        rename("Focus newcomer")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        first = client.get(route, params=query, headers=headers)
+        assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+        next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+        rename("Left the search")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+
+        if view == "installed":
+            from adaos.sdk.developer import compositions
+            from test_application_registry_projection import _project, _write_project
+
+            project = _project("outside", "scenario:outside")
+            project["catalog"]["title"] = "Focus compatibility"
+            projects = tmp_path / "compatibility"
+            _write_project(projects, project)
+            reader.projection.refresh_workspace_manifest(projects / "outside" / "project.yaml",
+                parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+            first = client.get(route, params=query, headers=headers)
+            assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+            next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+            installed = reader.store.get_installation("outside")
+            reader.store.save_installation(
+                replace(installed, revision=installed.revision + 1, status="removed"),
+                expected_revision=installed.revision,
+            )
+            assert client.get(route, params=next_query, headers=headers).status_code == 409
+
+
 def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader, authority, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient

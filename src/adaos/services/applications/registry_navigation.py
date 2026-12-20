@@ -373,7 +373,8 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
     try:
         row = con.execute(
             """SELECT profile_version, non_definition_generation,
-                      (SELECT 1 FROM application_owner_operation_source LIMIT 0)
+                      (SELECT 1 FROM application_owner_operation_source LIMIT 0),
+                      (SELECT 1 FROM application_catalog_card_change_title LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
                AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
             (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
@@ -1786,7 +1787,8 @@ class ApplicationNavigationProjection:
             return "compatibility"
 
     def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
-                        include_workspace_projects: bool = False, catalog_cards_only: bool = False):
+                        include_workspace_projects: bool = False, catalog_cards_only: bool = False,
+                        continuation_title: str = ""):
         """One bounded committed aggregate-catalog change slice."""
         from .registry_changes import read_catalog_changes
 
@@ -1801,6 +1803,7 @@ class ApplicationNavigationProjection:
             batch = read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
                 installed_only=installed_only, catalog_only=catalog_only, catalog_cards_only=catalog_cards_only,
+                continuation_title=continuation_title,
             )
             if include_workspace_projects:
                 generation = self.registry._workspace_project_catalog_generation(con)

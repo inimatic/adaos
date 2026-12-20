@@ -13,6 +13,7 @@ PUBLIC_CATALOG_MEMBERSHIP = "(kind='application' AND visibility='public' AND COA
 _INSTALLED_MEMBERSHIP_TABLE = "application_catalog_installed_membership"
 _PUBLIC_MEMBERSHIP_TABLE = "application_catalog_public_membership"
 _CARD_CHANGE_TABLE = "application_catalog_card_change"
+_CARD_CHANGE_TITLE_TABLE = "application_catalog_card_change_title"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,8 @@ class CatalogHeaderWitness:
     revision: int
     installed: bool
     in_public_catalog: bool
+    title_folded: str | None = None
+    legacy_project_id: str | None = None
 
 
 def _ensure_membership_schema(con: sqlite3.Connection, table: str) -> None:
@@ -57,6 +60,10 @@ def _ensure_card_change_schema(con: sqlite3.Connection) -> None:
         after_installed INTEGER NOT NULL CHECK(after_installed IN (0,1)),
         before_public INTEGER NOT NULL CHECK(before_public IN (0,1)),
         after_public INTEGER NOT NULL CHECK(after_public IN (0,1))
+    )""")
+    con.execute(f"""CREATE TABLE IF NOT EXISTS {_CARD_CHANGE_TITLE_TABLE}(
+        sequence INTEGER PRIMARY KEY REFERENCES {_CARD_CHANGE_TABLE}(sequence) ON DELETE CASCADE,
+        before_title TEXT, after_title TEXT
     )""")
 
 
@@ -97,7 +104,8 @@ def reset_change_epoch(con: sqlite3.Connection) -> None:
 
 def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> CatalogHeaderWitness | None:
     row = con.execute(
-        f"""SELECT a.payload_digest,a.definition_revision,(a.installed=1 OR a.local_beta=1),{PUBLIC_CATALOG_MEMBERSHIP}
+        f"""SELECT a.payload_digest,a.definition_revision,(a.installed=1 OR a.local_beta=1),
+                   {PUBLIC_CATALOG_MEMBERSHIP},a.title_folded,a.legacy_project_id
             FROM application_index a WHERE a.source_kind=? AND a.application_id=? AND a.validation_status='valid'""",
         (APPLICATION_STORE_SOURCE_KIND, application_id),
     ).fetchone()
@@ -106,7 +114,7 @@ def catalog_header_witness(con: sqlite3.Connection, application_id: str) -> Cata
     if type(row[1]) is not int or row[1] < 1:
         # An unprepared migration row has no qualified resource revision.
         return None
-    return CatalogHeaderWitness(str(row[0]), row[1], bool(row[2]), bool(row[3]))
+    return CatalogHeaderWitness(str(row[0]), row[1], bool(row[2]), bool(row[3]), row[4], row[5])
 
 
 def append_catalog_change(
@@ -154,18 +162,29 @@ def append_catalog_change(
     card_sequence = int(state["card_change_sequence"]) + 1
     con.execute(f"INSERT INTO {_CARD_CHANGE_TABLE} VALUES(?,?,?,?,?,?,?)",
                 (card_sequence, application_id, revision, *memberships))
+    if affected_views:
+        # A changed Project claim may affect the merged Installed search
+        # independently of the Application title.
+        comparable_titles = (
+            before is None or after is None or before.legacy_project_id == after.legacy_project_id
+        )
+        con.execute(f"INSERT INTO {_CARD_CHANGE_TITLE_TABLE} VALUES(?,?,?)",
+                    (card_sequence, before.title_folded if before and comparable_titles else None,
+                     after.title_folded if after and comparable_titles else None))
     con.execute("UPDATE application_navigation_state SET card_change_sequence=? WHERE singleton=1", (card_sequence,))
     con.execute(f"DELETE FROM {_CARD_CHANGE_TABLE} WHERE sequence<=?", (card_sequence - CHANGE_RETENTION,))
     return tuple(affected_views)
 
 
 def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, current: int, limit: int,
-                         installed_only: bool, catalog_cards_only: bool) -> CatalogChangeSlice:
+                         installed_only: bool, catalog_cards_only: bool,
+                         continuation_title: str = "") -> CatalogChangeSlice:
     prefix: tuple[str, ...]
     if catalog_cards_only:
         membership = "installed" if installed_only else "public"
         table = _CARD_CHANGE_TABLE
-        source = f"FROM {table} AS c WHERE c.sequence>? AND c.sequence<=?"
+        relation = f"FROM {table} AS c"
+        window = "WHERE c.sequence>? AND c.sequence<=?"
         sequence = "c.sequence"
         before_member, after_member = f"c.before_{membership}", f"c.after_{membership}"
         prefix = ()
@@ -173,18 +192,29 @@ def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, cur
         table = _INSTALLED_MEMBERSHIP_TABLE if installed_only else _PUBLIC_MEMBERSHIP_TABLE
         # Traverse the membership's indexed epoch/sequence range and probe
         # each addressed aggregate event from the same transaction.
-        source = f"""FROM {table} AS m
-            CROSS JOIN application_catalog_change AS c ON c.sequence=m.sequence
-            WHERE m.epoch_id=? AND m.sequence>? AND m.sequence<=?"""
+        relation = f"FROM {table} AS m CROSS JOIN application_catalog_change AS c ON c.sequence=m.sequence"
+        window = "WHERE m.epoch_id=? AND m.sequence>? AND m.sequence<=?"
         sequence = "m.sequence"
         before_member, after_member = "m.before_member", "m.after_member"
         prefix = (epoch,)
+    history = f"{relation} {window}"
+    matching = f"{before_member}=1 OR {after_member}=1"
+    filter_values: tuple[str, ...] = ()
+    if continuation_title:
+        relation += f" LEFT JOIN {_CARD_CHANGE_TITLE_TABLE} AS t ON t.sequence=c.sequence"
+        # Older records may lack the title observation. Their membership
+        # change conservatively invalidates a continued search.
+        matching = (f"({before_member}=1 AND (t.before_title IS NULL OR instr(t.before_title,?)>0))"
+                    f" OR ({after_member}=1 AND (t.after_title IS NULL OR instr(t.after_title,?)>0))")
+        if installed_only:
+            matching += f" OR {before_member}!={after_member}"
+        filter_values = (continuation_title, continuation_title)
     try:
         rows = con.execute(
             f"""SELECT {sequence},c.application_id,c.revision,{after_member}
-                {source} AND ({before_member}=1 OR {after_member}=1)
+                {relation} {window} AND ({matching})
                 ORDER BY {sequence} LIMIT ?""",
-            (*prefix, after, current, limit + 1),
+            (*prefix, after, current, *filter_values, limit + 1),
         ).fetchall()
         has_more = len(rows) > limit
         covered_through = int(rows[-1][0]) if has_more else current
@@ -192,10 +222,13 @@ def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, cur
         # evidence, including lookahead. Both sides of the joined range have
         # unique keys, so a missing row cannot be masked by another sequence.
         if covered_through - after != len(rows):
-            covered = con.execute(f"SELECT COUNT(*) {source}", (*prefix, after, covered_through)).fetchone()[0]
+            covered = con.execute(f"SELECT COUNT(*) {history}", (*prefix, after, covered_through)).fetchone()[0]
             if covered != covered_through - after:
                 return CatalogChangeSlice(epoch, after, resync_required=True)
     except sqlite3.OperationalError as exc:
+        if continuation_title and f"no such table: {_CARD_CHANGE_TITLE_TABLE}" in str(exc):
+            return _read_member_changes(con, epoch=epoch, after=after, current=current, limit=limit,
+                                        installed_only=installed_only, catalog_cards_only=True)
         if catalog_cards_only or f"no such table: {table}" not in str(exc):
             raise
         return CatalogChangeSlice(epoch, after, resync_required=True)
@@ -207,9 +240,11 @@ def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, cur
 
 def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: int, limit: int,
                          installed_only: bool = False, catalog_only: bool = False,
-                         catalog_cards_only: bool = False) -> CatalogChangeSlice:
+                         catalog_cards_only: bool = False, continuation_title: str = "") -> CatalogChangeSlice:
     if catalog_cards_only and installed_only == catalog_only:
         raise ValueError("a card journal needs one catalog membership filter")
+    if continuation_title and not catalog_cards_only:
+        raise ValueError("title continuation requires the card journal")
     epoch = str(state["change_epoch_id"] or "")
     current = int(state["card_change_sequence"] if catalog_cards_only else state["change_sequence"])
 
@@ -222,7 +257,8 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
         return CatalogChangeSlice(epoch, current)
     if installed_only or catalog_only:
         return _read_member_changes(con, epoch=epoch, after=after, current=current, limit=limit,
-                                    installed_only=installed_only, catalog_cards_only=catalog_cards_only)
+                                    installed_only=installed_only, catalog_cards_only=catalog_cards_only,
+                                    continuation_title=continuation_title)
     rows = con.execute(
         """SELECT sequence,application_id,kind,revision FROM application_catalog_change
            WHERE sequence>? ORDER BY sequence LIMIT ?""", (after, limit + 1),
