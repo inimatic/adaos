@@ -313,6 +313,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     # component/dependency edges. Authority records are never affected.
     con.execute("DROP TABLE IF EXISTS application_selected_component_index")
     for table, columns in (
+        ("application_navigation_state", (("non_definition_generation", "INTEGER NOT NULL DEFAULT 0"),)),
         ("application_navigation_intent", (("last_attempt_at", "TEXT"),)),
         ("application_release_interface", (
             ("source_mtime_ns", "INTEGER"), ("source_ctime_ns", "INTEGER"),
@@ -418,16 +419,17 @@ class ApplicationNavigationProjection:
                     and witness.get("definition_validator_version") == APPLICATION_SCHEMA
                     and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
                 witness = {}
-            elif witness.get("generation") != previous["generation"]:
-                # The whole-source witness predates an owner commit. The
-                # remaining sources can still be checked independently.
-                placement_generation = witness.get("placement_generation")
-                witness = {key: witness[key] for key in ("non_definition_digest", "release_refs") if key in witness}
-                if type(placement_generation) is int and placement_generation != previous["placement_generation"]:
-                    # The prior digest includes the native channel bytes.
-                    # Reconcile the current sources directly after a placement
-                    # change rather than hash the whole catalog twice.
-                    witness.pop("non_definition_digest", None)
+            else:
+                source_changed = any(
+                    type(witness.get(key)) is int and witness[key] != previous[key]
+                    for key in ("placement_generation", "non_definition_generation", "access_generation")
+                )
+                if source_changed or witness.get("generation") != previous["generation"]:
+                    # Preserve independent definition validation. A known
+                    # native change goes directly to current owner reconciliation.
+                    witness = {key: witness[key] for key in ("non_definition_digest", "release_refs") if key in witness}
+                    if source_changed:
+                        witness.pop("non_definition_digest", None)
             witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1,
                        "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION}
         else:
@@ -515,7 +517,8 @@ class ApplicationNavigationProjection:
         return row
 
     @staticmethod
-    def _advance(con: sqlite3.Connection, fact: str, *, placement_webspace_id: str | None = None) -> None:
+    def _advance(con: sqlite3.Connection, fact: str, *, placement_webspace_id: str | None = None,
+                 committed: bool = False) -> None:
         if placement_webspace_id is not None:
             from .registry_catalog import advance_workspace_placement_cut
 
@@ -532,7 +535,10 @@ class ApplicationNavigationProjection:
             else "access_generation" if fact.startswith("grant:")
             else "generation"
         )
-        con.execute(f"UPDATE application_navigation_state SET {column}={column}+1 WHERE singleton=1")
+        assignment = f"{column}={column}+1"
+        if committed and fact in {"installation", "selection", "channels"}:
+            assignment += ",non_definition_generation=non_definition_generation+1"
+        con.execute(f"UPDATE application_navigation_state SET {assignment} WHERE singleton=1")
 
     @staticmethod
     def _entrypoint_refs(con: sqlite3.Connection, application_id: str) -> set[str]:
@@ -694,7 +700,7 @@ class ApplicationNavigationProjection:
                     )
                 con.execute("DELETE FROM application_navigation_intent WHERE application_id=? AND fact=?",
                             (intent.application_id, intent.fact))
-                self._advance(con, intent.fact, placement_webspace_id=intent.placement_webspace_id)
+                self._advance(con, intent.fact, placement_webspace_id=intent.placement_webspace_id, committed=True)
         except Exception:
             # The caller has already durably committed its domain effect.
             # Never report it as a failed mutation or clear its dirty intent
@@ -3071,6 +3077,8 @@ class ApplicationNavigationProjection:
         self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, {
             "epoch_id": state["epoch_id"], "generation": state["generation"],
             "placement_generation": state["placement_generation"],
+            "non_definition_generation": state["non_definition_generation"],
+            "access_generation": state["access_generation"],
             "definition_validator_version": APPLICATION_SCHEMA,
             "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION,
             "source_digest": source_digest, "non_definition_digest": non_definition_digest,

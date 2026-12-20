@@ -904,6 +904,72 @@ def test_restart_reconciles_a_committed_placement_without_a_second_source_scan(r
     assert {value.webspace_id: value for value in r.nav.selections_for_application(r.app.application_id)} == expected
 
 
+@pytest.mark.parametrize("change", ["installation", "channel", "grant", "older_witness"])
+def test_restart_reconciles_known_native_non_definition_changes(registry, monkeypatch, change):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    if change == "older_witness":
+        # A release before these source generations leaves the original
+        # native verification path available on its first upgrade.
+        with r.nav._write() as con:
+            key = registry_navigation._NAVIGATION_WITNESS_META_KEY
+            data = r.projection._get_meta(con, key)
+            data.pop("non_definition_generation")
+            data.pop("access_generation")
+            r.projection._set_meta(con, key, data)
+
+    if change in {"installation", "older_witness"}:
+        r.store.save_installation(installation(r.beta), expected_revision=0)
+    elif change == "channel":
+        r.store.set_channel(r.app.application_id, "prerelease", r.beta.release_digest, expected_release_digest=None)
+    else:
+        r.store.save_application_access_grant(ApplicationAccessGrant(
+            grant_id="appgrant.restart.fixture", subject_ref="user:fixture", application_id=r.app.application_id,
+            application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+            issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+        ), expected_revision=0)
+
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    source_digest = r.store.navigation_source_digest
+    scans = []
+
+    def observe_sources(*args, **kwargs):
+        scans.append(kwargs.get("definition_digests"))
+        return source_digest(*args, **kwargs)
+
+    monkeypatch.setattr(r.store, "navigation_source_digest", observe_sources)
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(scans) == (2 if change == "older_witness" else 1)
+    assert scans[-1] and result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    with r.nav._read() as con:
+        row = con.execute("""SELECT installed, json_extract(payload_json,'$.channels.prerelease')
+                             FROM application_index WHERE source_kind='application_store' AND application_id=?""",
+                          (r.app.application_id,)).fetchone()
+        if change in {"installation", "older_witness"}:
+            assert row["installed"] == 1
+        elif change == "channel":
+            assert row[1] == r.beta.release_digest
+    if change == "grant":
+        references = r.nav.access_grant_references(r.app.application_id, "user:fixture")
+        assert [ref.grant_id for ref in references] == ["appgrant.restart.fixture"]
+
+
+def test_restart_keeps_source_reuse_for_a_new_unreferenced_release(registry, monkeypatch):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    r.store.put_release(release(r.app, "editor", version="3.0.0"))
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    monkeypatch.setattr(r.store, "read_navigation_installations_and_grants",
+                        lambda: pytest.fail("reconciled unrelated owners for a release outside the navigation sources"))
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["reused"] is True
+
+
 def test_full_rebuild_keeps_empty_channel_revisions_and_pending_fence(registry):
     r = registry
     former = r.store.save_application(application("former", "former_screen"), expected_revision=0)
