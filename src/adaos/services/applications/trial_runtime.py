@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from functools import lru_cache
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -48,20 +51,19 @@ _READY_MANAGER_REVALIDATE_SECONDS = max(
 
 def _runtime_tree_signature(source: Path, manifest_path: Path) -> tuple[tuple[str, int, int, int], ...]:
     rows: list[tuple[str, int, int, int]] = []
-    paths = [manifest_path, *source.rglob("*")]
-    for path in paths:
+    for path in chain((manifest_path,), source.rglob("*")):
         try:
-            if not path.is_file():
-                continue
-            stat = path.stat()
+            observed = path.stat()
         except OSError:
+            continue
+        if not stat.S_ISREG(observed.st_mode):
             continue
         rows.append(
             (
                 str(path.relative_to(source)) if path.is_relative_to(source) else str(path),
-                int(stat.st_size),
-                int(stat.st_mtime_ns),
-                int(stat.st_ctime_ns),
+                int(observed.st_size),
+                int(observed.st_mtime_ns),
+                int(observed.st_ctime_ns),
             )
         )
     rows.sort(key=lambda item: item[0])
@@ -70,6 +72,31 @@ def _runtime_tree_signature(source: Path, manifest_path: Path) -> tuple[tuple[st
 
 class TrialRuntimeUnavailable(ValueError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _TrialReleaseObservation:
+    project_id: str
+    version: str
+    release_digest: str | None
+    components: tuple[ArtifactPackageRef, ...]
+
+
+def _decode_trial_release(source: bytes) -> _TrialReleaseObservation:
+    release = ProjectRelease.from_mapping(json.loads(source.decode("utf-8")))
+    return _TrialReleaseObservation(release.project_id, release.version, release.release_digest, release.components)
+
+
+_decode_identical_trial_release = lru_cache(maxsize=16)(_decode_trial_release)
+
+
+def _observe_trial_release(path: Path) -> _TrialReleaseObservation:
+    # Admission always reads the native manifest. Only the immutable view
+    # of identical bytes is reusable, independently of the Trial's lifetime.
+    source = path.read_bytes()
+    if len(source) <= 1024 * 1024:
+        return _decode_identical_trial_release(source)
+    return _decode_trial_release(source)
 
 
 _REVIEWED_BETA = ContextVar("reviewed_beta", default=None)
@@ -213,12 +240,13 @@ class NativeTrialRuntime:
         packages = tuple(ArtifactPackageRef.from_mapping(item) for item in record.get("package_refs", ()))
         if not packages:
             raise TrialRuntimeUnavailable("Trial has no packages")
-        if {item.key: item for item in packages} != lock.packages:
+        packages_by_key = {item.key: item for item in packages}
+        if len(packages_by_key) != len(packages) or packages_by_key != lock.packages:
             raise TrialRuntimeUnavailable("Trial package references differ from WorkspaceLock")
         release_path = root / ".adaos/releases" / f"{release_digest.split(':')[-1]}.json"
         with read_phase("trial_release_manifest"):
-            release = ProjectRelease.from_mapping(json.loads(release_path.read_text(encoding="utf-8")))
-        if release.release_digest != release_digest or any(item not in packages for item in release.components):
+            release = _observe_trial_release(release_path)
+        if release.release_digest != release_digest or any(packages_by_key.get(item.key) != item for item in release.components):
             raise TrialRuntimeUnavailable("Trial release differs from its locked packages")
         return cls(owner, candidate_id, release_digest, root, packages,
                    project_id=release.project_id, recovery_only=for_data_recovery,

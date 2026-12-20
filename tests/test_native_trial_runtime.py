@@ -335,6 +335,7 @@ def test_native_trial_checks_the_recorded_workspace_against_the_current_canonica
 
 def test_native_trial_checks_current_release_manifest_once(activation_record, monkeypatch):
     from adaos.domain.artifact_release import ArtifactReleaseContractError, ProjectRelease
+    from adaos.services.applications import trial_runtime
     from adaos.services.artifact_pipeline.storage import atomic_write_json
 
     _, release, _ = activation_record
@@ -346,15 +347,27 @@ def test_native_trial_checks_current_release_manifest_once(activation_record, mo
         sealed.append(value.release_digest)
         return original_seal(value)
 
+    trial_runtime._decode_identical_trial_release.cache_clear()
     monkeypatch.setattr(ProjectRelease, "seal", observe_seal)
     owner = get_ctx()
     runtime = NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest)
-    assert sealed == [release.release_digest]
-
     path = runtime.root / ".adaos/releases" / f"{release.release_digest.split(':')[-1]}.json"
+    native_read = Path.read_bytes
+    reads = []
+
+    def observe_read(record):
+        if record == path:
+            reads.append(record)
+        return native_read(record)
+
+    monkeypatch.setattr(Path, "read_bytes", observe_read)
+    assert NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest) == runtime
+    assert sealed == [release.release_digest]
+    assert reads == [path]
     atomic_write_json(path, {**document, "version": "0.2.0"})
     with pytest.raises(ArtifactReleaseContractError, match="does not match ProjectRelease content"):
         NativeTrialRuntime.resolve(owner, "candidate-example", release.release_digest)
+    assert reads == [path, path]
 
 
 def test_native_trial_rejects_an_activation_changed_during_admission(activation_record, monkeypatch):
