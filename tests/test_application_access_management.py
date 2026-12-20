@@ -389,6 +389,29 @@ def test_access_surface_uses_latest_release_without_installation_or_channel(
     assert surface["installation"] is None
 
 
+def test_permission_usage_counts_active_grants_and_denies_at_the_exact_release(tmp_path):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    _, management, release = _services(tmp_path)
+    grant = ApplicationAccessGrant(
+        grant_id="grant:current", subject_ref="user:one", application_id=release.application_id,
+        application_roles=("viewer",), permission_ceiling=("workspace.read",), explicit_denies=(),
+        constraints={}, issuer_ref="user:owner", reviewed_permission_profile_digest=release.permission_profile.digest,
+    )
+    denied = replace(grant, grant_id="grant:denied", subject_ref="user:two",
+                     permission_ceiling=(), explicit_denies=("workspace.read",))
+    revoked = replace(grant, grant_id="grant:revoked", subject_ref="user:three", status="revoked")
+    unrelated = replace(grant, grant_id="grant:other", application_id="another")
+    usage = {row["permission_id"]: row for row in management._permission_usage(
+        [grant, denied, revoked, unrelated],
+    )}
+    read = usage["workspace.read"]
+    assert read["application_count"] == 1
+    assert read["active_grant_count"] == 1 and read["explicit_deny_count"] == 1
+    assert read["applications"][0]["access_enabled"] is False
+    assert usage["background.run"]["applications"][0]["requirement"] == "optional"
+
+
 @pytest.mark.parametrize("activity_limit", [1, 50, 200])
 def test_access_surface_observes_audit_once_without_changing_privacy(
     tmp_path: Path, monkeypatch, activity_limit: int,

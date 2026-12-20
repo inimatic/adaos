@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
 import logging
@@ -1573,7 +1574,12 @@ class ApplicationAccessManagementService:
 
     def _permission_usage(self, grants: Sequence[Any]) -> list[dict[str, Any]]:
         """Project current Application permission declarations by permission id."""
-        active_grants = [item for item in grants if item.status == "active"]
+        permissions_by_application: dict[str, Counter[str]] = defaultdict(Counter)
+        denies_by_application: dict[str, Counter[str]] = defaultdict(Counter)
+        for grant in grants:
+            if grant.status == "active":
+                permissions_by_application[grant.application_id].update(set(grant.permission_ceiling))
+                denies_by_application[grant.application_id].update(set(grant.explicit_denies))
         by_permission: dict[str, dict[str, Any]] = {}
         for application in self.store.list_applications():
             channels = (
@@ -1589,7 +1595,7 @@ class ApplicationAccessManagementService:
             if not release_digest:
                 continue
             try:
-                release = self.store.get_release(
+                release = self.store.get_release_access_declarations(
                     application.application_id, release_digest
                 )
             except FileNotFoundError:
@@ -1604,11 +1610,8 @@ class ApplicationAccessManagementService:
                     for item in release.permission_profile.optional
                 ),
             ]
-            application_grants = [
-                item
-                for item in active_grants
-                if item.application_id == application.application_id
-            ]
+            permission_counts = permissions_by_application.get(application.application_id, {})
+            deny_counts = denies_by_application.get(application.application_id, {})
             for declaration in declarations:
                 permission_id = str(declaration.get("id") or "")
                 if not permission_id:
@@ -1623,13 +1626,8 @@ class ApplicationAccessManagementService:
                         "applications": [],
                     },
                 )
-                grant_count = sum(
-                    permission_id in item.permission_ceiling
-                    for item in application_grants
-                )
-                deny_count = sum(
-                    permission_id in item.explicit_denies for item in application_grants
-                )
+                grant_count = permission_counts.get(permission_id, 0)
+                deny_count = deny_counts.get(permission_id, 0)
                 entry["application_count"] += 1
                 entry["active_grant_count"] += grant_count
                 entry["explicit_deny_count"] += deny_count
