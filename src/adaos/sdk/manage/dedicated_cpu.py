@@ -268,10 +268,13 @@ def workload(cloud_node_id: str, *, files: tuple[str, ...] = ()) -> dict:
     if (not isinstance(result, dict) or result.get("node_id") != member
             or any(result.get(key) != value for key, value in requested.items())):
         raise RuntimeError("dedicated_workload_receipt_mismatch")
-    return result
+    return {**result, "incarnation": node.get("incarnation")}
 
 
-def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
+def stop_when_idle(cloud_node_id: str, *, settled_batch: str, expected_incarnation: int | None = None) -> dict:
+    """Stop the instance that served a settled batch when it is still current."""
+    if expected_incarnation is not None and (type(expected_incarnation) is not int or expected_incarnation < 1):
+        raise ValueError("Invalid Dedicated workload incarnation")
     ctx = require_ctx()
     access.require("workspace.write")
     require_skill_capability(ctx, "execution.dedicated.stop_idle")
@@ -287,5 +290,7 @@ def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
     node = snapshot.get("node") or {}
     if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready":
         return {"ok": True, "node": node}
+    if expected_incarnation is not None and node.get("incarnation") != expected_incarnation:
+        return {"ok": True, "node": node, "stale_batch": True}
     operation = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-idle:{ctx.config.subnet_id}:{cloud_node_id}:{settled_batch}"))
     return _client(ctx).request("POST", _ROUTE, json={"action": "stop", "operation_id": operation, **_reviewed_node(node)}, timeout=8)

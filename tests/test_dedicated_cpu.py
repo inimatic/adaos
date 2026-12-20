@@ -33,9 +33,8 @@ def test_dedicated_development_workload_and_stop_require_exact_owner(dedicated_c
     ctx, _ = dedicated_context
     checks = []
     monkeypatch.setattr(dedicated_cpu, "require_sdk_desktop", lambda desktop, **kw: checks.append((desktop, kw)))
-    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": {
-        "cloud_node_id": "cloud", "phase": "ready", "connected": True, "member_id": "member",
-    }})
+    node = {"cloud_node_id": "cloud", "phase": "ready", "connected": True, "member_id": "member", "incarnation": 1}
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": node})
     link = SimpleNamespace(
         application_execution_link_ref=lambda member, **kw: "exact-link",
         rpc_call_sync=lambda member, *, params, **kw: {"node_id": member, **params},
@@ -53,11 +52,15 @@ def test_dedicated_development_workload_and_stop_require_exact_owner(dedicated_c
     ):
         result = dedicated_cpu.workload("cloud", files=("worker.py",))
         expected = hashlib.sha256(b"worker.py\0" + hashlib.sha256(b"pass\n").digest()).hexdigest()
-        assert result == {"node_id": "member", "component_ref": "skill:meeting", "package_digest": "sha256:" + expected}
-        assert dedicated_cpu.stop_when_idle("cloud", settled_batch="previous") == {"ok": True}
-        assert dedicated_cpu.stop_when_idle("cloud", settled_batch="previous") == {"ok": True}
-    assert checks == [("alpha", {"administer": True})] * 3
+        assert result == {"node_id": "member", "component_ref": "skill:meeting", "package_digest": "sha256:" + expected,
+                          "incarnation": 1}
+        for _ in range(2):
+            assert dedicated_cpu.stop_when_idle("cloud", settled_batch="previous", expected_incarnation=1) == {"ok": True}
+        node["incarnation"] = 2
+        assert dedicated_cpu.stop_when_idle("cloud", settled_batch="previous", expected_incarnation=1)["stale_batch"]
+    assert checks == [("alpha", {"administer": True})] * 4
     assert len(calls) == 2 and calls[0] == calls[1] and calls[0]["action"] == "stop"
+    assert calls[0]["expected_incarnation"] == 1
 
 
 @pytest.mark.parametrize("case", ["stable", "foreign_skill", "read", "unadmitted", "wrong_source", "fileless", "denied"])
