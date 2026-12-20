@@ -458,16 +458,16 @@ class ApplicationRuntimeChannel:
             paths = root.glob("*.sqlite3")
         else:
             paths = (root / f"{key}.sqlite3" for key in sorted(record_keys))
+        read_channel = ("""SELECT document, EXISTS(SELECT 1 FROM sqlite_master
+                              WHERE type='table' AND name='transitions') FROM channel WHERE id=1"""
+                        if include_pending or pending_application_ids is not None
+                        else "SELECT document, 0 FROM channel WHERE id=1")
         for path in paths:
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as connection:
                     connection.execute("BEGIN")
-                    if record_keys is None and not connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
-                    ).fetchone():
-                        continue
                     try:
-                        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+                        row = connection.execute(read_channel).fetchone()
                     except sqlite3.OperationalError as exc:
                         if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
                                 and not connection.execute(
@@ -492,9 +492,7 @@ class ApplicationRuntimeChannel:
                     if channel_snapshots is not None:
                         channel_snapshots[identity] = snapshot
                     identities.add(identity)
-                    if (include_pending or pending_application_ids is not None) and connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
-                    ).fetchone():
+                    if row[1]:
                         pending_records = cls._pending_transitions(connection)
                         if pending_records and pending_application_ids is not None:
                             # A retirement/restoration without a target still

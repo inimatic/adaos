@@ -904,6 +904,34 @@ def test_restart_reconciles_a_committed_placement_without_a_second_source_scan(r
     assert {value.webspace_id: value for value in r.nav.selections_for_application(r.app.application_id)} == expected
 
 
+def test_full_rebuild_keeps_empty_channel_revisions_and_pending_fence(registry):
+    r = registry
+    former = r.store.save_application(application("former", "former_screen"), expected_revision=0)
+    prior_release = release(former, "former_screen")
+    r.store.put_release(prior_release)
+    prior_placement = selection(prior_release)
+    r.store.save_runtime_selection(prior_placement, expected_revision=0)
+    channel = ApplicationRuntimeChannel(r.state, former.application_id)
+    channel.retire()
+    retired = channel.read_snapshot()
+    identity = r.store._selection_identity(prior_placement.webspace_id, former.application_id)
+    store_module.atomic_write_json(r.store._current_path("runtime_selections", identity), prior_placement.to_dict())
+    with sqlite3.connect(channel.path) as con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending-retirement"}),))
+
+    result = r.nav.rebuild(r.store)
+    assert result["pending_runtime_fences"] == 1
+    assert prior_placement not in r.store.list_runtime_selections()
+    with r.nav._read() as con:
+        entry = con.execute("""SELECT edition_revision,placements_revision,payload_json,transition_pending
+                               FROM application_selected_edition_index WHERE application_id=?""",
+                            (former.application_id,)).fetchone()
+        assert tuple(entry) == (retired.edition_revision, retired.placements_revision, None, 1)
+        assert not con.execute("SELECT 1 FROM application_selected_placement_index WHERE application_id=?",
+                               (former.application_id,)).fetchone()
+
+
 @pytest.mark.parametrize("new_file", ["another.sqlite3", "journal"], ids=["new-channel", "new-sidecar"])
 def test_navigation_source_digest_rejects_a_moving_channel_directory(registry, monkeypatch, new_file):
     r = registry

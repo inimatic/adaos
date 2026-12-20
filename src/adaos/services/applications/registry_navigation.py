@@ -87,6 +87,11 @@ _CARD_CATALOG_INTENTS = """ AND NOT EXISTS (
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
 _OWNER_OPERATION_PREPARATION_META_PREFIX = "application_navigation.owner_operations_preparation.v1:"
+_UPSERT_SELECTED_EDITION = """INSERT INTO application_selected_edition_index(
+    application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
+    ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
+    placements_revision=excluded.placements_revision,payload_json=excluded.payload_json,
+    transition_pending=excluded.transition_pending"""
 _WRITE_TIMEOUT_SEC = 1.0
 _READ_TIMEOUT_SEC = 0.25
 _LOOKUP_COUNTS: Counter[tuple[str, str, str]] = Counter()
@@ -1243,11 +1248,7 @@ class ApplicationNavigationProjection:
                     (application_id,))
         self._replace_delivery_edges(con, "selected", application_id, None)
         self._reconcile_placement_rows(con, snapshot)
-        con.execute("""INSERT INTO application_selected_edition_index(
-            application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
-            ON CONFLICT(application_id) DO UPDATE SET edition_revision=excluded.edition_revision,
-            placements_revision=excluded.placements_revision,payload_json=excluded.payload_json,
-            transition_pending=excluded.transition_pending""",
+        con.execute(_UPSERT_SELECTED_EDITION,
             (application_id, snapshot.edition_revision, snapshot.placements_revision,
              _json(edition.to_dict()) if edition is not None else None, int(transition_pending)))
         if update_catalog:
@@ -2932,10 +2933,18 @@ class ApplicationNavigationProjection:
                 for grant in grants:
                     check_cancelled()
                     apply_grant_reference(con, grant)
+                empty_channels = []
                 for snapshot in snapshots:
                     check_cancelled()
-                    self._apply_selection(con, snapshot, None, update_catalog=False,
-                                          transition_pending=snapshot.application_id in pending_runtime_fences)
+                    pending = snapshot.application_id in pending_runtime_fences
+                    if snapshot.selected_edition is None:
+                        # The rebuild has already cleared the derived tables.
+                        # An empty channel contributes only its revisions and fence.
+                        empty_channels.append((snapshot.application_id, snapshot.edition_revision,
+                                               snapshot.placements_revision, None, int(pending)))
+                    else:
+                        self._apply_selection(con, snapshot, None, update_catalog=False, transition_pending=pending)
+                con.executemany(_UPSERT_SELECTED_EDITION, empty_channels)
                 catalog_writes = 0
                 for app_id, payload in definitions.items():
                     check_cancelled()
