@@ -4,7 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import sqlite3
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .registry_owner_operations import PreparedOperationSource
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,27 +84,48 @@ def ensure_operations_schema(con: sqlite3.Connection) -> None:
         ON application_operation_index(application_id,status,created_at DESC,operation_id DESC)""")
     con.execute("""CREATE INDEX IF NOT EXISTS application_operation_by_status_action
         ON application_operation_index(status,action,created_at DESC,operation_id DESC)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS application_operation_source(
+        operation_id TEXT PRIMARY KEY REFERENCES application_operation_index(operation_id) ON DELETE CASCADE,
+        witness TEXT NOT NULL
+    )""")
 
 
-def apply_operation_record(con: sqlite3.Connection, summary: Mapping[str, Any]) -> None:
+def prepared_application_operation_sources(con: sqlite3.Connection) -> dict[str, PreparedOperationSource]:
+    from .registry_owner_operations import PreparedOperationSource, _projected_fields
+
+    rows = con.execute("""SELECT o.operation_id,o.application_id,o.action,o.release_digest,o.status,
+        o.created_at,o.revision,o.payload_json,s.witness FROM application_operation_index o
+        JOIN application_operation_source s USING(operation_id)""")
+    return {row[0]: PreparedOperationSource(row[0], _projected_fields(row[:-1]), row[-1]) for row in rows}
+
+
+def apply_operation_record(con: sqlite3.Connection, summary: Mapping[str, Any], *,
+                           source_digest: bytes | None = None) -> None:
     action, release = summary.get("action"), summary.get("release_digest")
-    con.execute("""INSERT INTO application_operation_index(
+    values = (summary["operation_id"], summary["application_id"],
+              action if isinstance(action, str) else None, release if isinstance(release, str) else None,
+              summary["status"], summary["created_at"], int(summary["revision"]),
+              json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    applied = con.execute("""INSERT INTO application_operation_index(
         operation_id,application_id,action,release_digest,status,created_at,revision,payload_json
         ) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(operation_id) DO UPDATE SET
             application_id=excluded.application_id,action=excluded.action,
             release_digest=excluded.release_digest,status=excluded.status,created_at=excluded.created_at,
             revision=excluded.revision,payload_json=excluded.payload_json
-        WHERE excluded.revision>=application_operation_index.revision""",
-        (summary["operation_id"], summary["application_id"],
-         action if isinstance(action, str) else None, release if isinstance(release, str) else None,
-         summary["status"], summary["created_at"], int(summary["revision"]),
-         json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
+        WHERE excluded.revision>=application_operation_index.revision""", values)
+    if source_digest is not None and applied.rowcount:
+        from .registry_owner_operations import _projected_fields, _source_witness
+
+        witness = _source_witness(source_digest, _projected_fields(values))
+        con.execute("""INSERT INTO application_operation_source VALUES(?,?)
+            ON CONFLICT(operation_id) DO UPDATE SET witness=excluded.witness""", (summary["operation_id"], witness))
 
 
-def apply_operation_summary(con: sqlite3.Connection, summary: Mapping[str, Any]) -> None:
+def apply_operation_summary(con: sqlite3.Connection, summary: Mapping[str, Any], *,
+                            source_digest: bytes | None = None) -> None:
     """Keep the native latest-operation ordering and revision semantics."""
-    apply_operation_record(con, summary)
+    apply_operation_record(con, summary, source_digest=source_digest)
     apply_latest_operation_summary(con, summary)
 
 

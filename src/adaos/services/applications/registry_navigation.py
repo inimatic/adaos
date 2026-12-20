@@ -365,6 +365,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
         )
         if migrated.rowcount:
             reset_owner_operation_epoch(con)
+            con.execute("DELETE FROM application_operation_source")
 
 
 def navigation_schema_current(con: sqlite3.Connection) -> bool:
@@ -373,6 +374,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
     try:
         row = con.execute(
             """SELECT profile_version, non_definition_generation,
+                      (SELECT 1 FROM application_operation_source LIMIT 0),
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
@@ -453,6 +455,8 @@ class ApplicationNavigationProjection:
             (epoch_id,),
         )
         reset_owner_operation_epoch(con, preserve_sources=closed_profile)
+        if not closed_profile:
+            con.execute("DELETE FROM application_operation_source")
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -1581,11 +1585,13 @@ class ApplicationNavigationProjection:
             cut = (self._component_generation(state, placements), state["epoch_id"]) if state["epoch_id"] else None
             return launch_profile(con, webspace_id, scenario_id, identity, surfaces), cut
 
-    def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation) -> None:
+    def finish_operation(self, intent: NavigationIntent, value: ApplicationOperation, *,
+                         source_bytes_digest: str | None = None) -> None:
         from .registry_operations import apply_operation_summary, operation_summary_payload
 
         summary = operation_summary_payload(value.to_dict())
-        self._finish(intent, lambda con: apply_operation_summary(con, summary))
+        source_digest = bytes.fromhex(source_bytes_digest.removeprefix("sha256:")) if source_bytes_digest else None
+        self._finish(intent, lambda con: apply_operation_summary(con, summary, source_digest=source_digest))
 
     @observe_read("application_registry.operation_candidates")
     def operation_candidates(self, application_ids: Sequence[str] | None):
@@ -3491,13 +3497,20 @@ class ApplicationNavigationProjection:
                 return "pending"
             return "ready"
 
-    def rebuild_operations(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+    def rebuild_operations(self, store, *, reuse_sources: bool = False,
+                           cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Separate explicit recovery of latest status, never scan history on a page."""
-        from .registry_operations import apply_operation_record, apply_latest_operation_summary, pending_operation_references
+        from .registry_operations import (
+            apply_operation_record, pending_operation_references, prepared_application_operation_sources,
+        )
 
         with mutation_lock(store.lock_path, timeout_s=30.0):
-            with self._read() as con:
-                interrupted = pending_operation_references(con) if con is not None else ()
+            with self._write() as con:
+                # Read the cut after preparing any additive schema changes.
+                state = self._state(con)
+                cut = (state["epoch_id"], state["operation_generation"])
+                interrupted = pending_operation_references(con)
+                prepared = prepared_application_operation_sources(con) if reuse_sources else {}
             unavailable = []
             for intent in interrupted:
                 if cancelled():
@@ -3511,42 +3524,51 @@ class ApplicationNavigationProjection:
                 if operation.application_id != intent.application_id:
                     raise NavigationProjectionUnavailable("operation_identity_mismatch")
                 store._settle_committed_operation_receipts_unlocked(operation)
-            latest: dict[str, dict[str, Any]] = {}
             records = []
-            examined = 0
-            for value in store.authoritative_operation_summaries():
-                if cancelled():
-                    raise NavigationProjectionUnavailable("rebuild_cancelled")
-                examined += 1
-                records.append(value)
-                prior = latest.get(value["application_id"])
-                if prior is None or (value["created_at"], value["operation_id"]) > (prior["created_at"], prior["operation_id"]):
-                    latest[value["application_id"]] = value
+            reused = []
+            with closing(store.observe_navigation_operation_sources(prepared)) as sources:
+                for source in sources:
+                    if cancelled():
+                        raise NavigationProjectionUnavailable("rebuild_cancelled")
+                    if source.summary is None:
+                        reused.append(source.operation_id)
+                    else:
+                        records.append((source.summary, source.source_digest))
             with self._write() as con:
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
+                state = self._state(con)
+                if cut != (state["epoch_id"], state["operation_generation"]):
+                    raise NavigationProjectionUnavailable("operation_rebuild_cut_changed")
                 con.execute("DELETE FROM application_latest_operation_index")
-                if unavailable:
+                if reused or unavailable:
                     # Preserve the last observation only as a fence under the
-                    # unresolved intent. Other Application scopes can prepare.
+                    # unresolved intent. Byte-verified rows are also retained.
                     con.execute("""DELETE FROM application_operation_index
-                        WHERE operation_id NOT IN (SELECT value FROM json_each(?))""", (_json(unavailable),))
+                        WHERE operation_id NOT IN (SELECT value FROM json_each(?))""", (_json(reused + unavailable),))
                 else:
                     con.execute("DELETE FROM application_operation_index")
-                for value in records:
+                for summary, source_digest in records:
                     if cancelled():
                         raise NavigationProjectionUnavailable("rebuild_cancelled")
-                    apply_operation_record(con, value)
-                for value in latest.values():
-                    apply_latest_operation_summary(con, value)
+                    apply_operation_record(con, summary, source_digest=source_digest)
+                con.execute("""INSERT INTO application_latest_operation_index
+                    SELECT application_id,operation_id,created_at,revision,payload_json FROM (
+                        SELECT application_id,operation_id,created_at,revision,payload_json,
+                               row_number() OVER (PARTITION BY application_id ORDER BY created_at DESC,operation_id DESC) AS rank
+                        FROM application_operation_index
+                        WHERE operation_id NOT IN (SELECT value FROM json_each(?))
+                    ) WHERE rank=1""", (_json(unavailable),))
                 con.execute("""DELETE FROM application_navigation_intent WHERE fact LIKE 'operation:%'
                     AND substr(fact,11) NOT IN (SELECT value FROM json_each(?))""", (_json(unavailable),))
                 con.execute(
                     """UPDATE application_navigation_state SET operations_ready=1,
                        operation_generation=operation_generation+1 WHERE singleton=1"""
                 )
-            return {"status": "ready", "operations_examined": examined, "latest_operations": len(latest),
-                    "operations_unavailable": len(unavailable)}
+                latest_count = con.execute("SELECT COUNT(*) FROM application_latest_operation_index").fetchone()[0]
+            return {"status": "ready", "operations_examined": len(records) + len(reused),
+                    "latest_operations": latest_count, "operations_unavailable": len(unavailable),
+                    "operations_reused": len(reused), "operations_validated": len(records)}
 
     def unprepared_owner_operation_families(self) -> tuple[str, ...]:
         with self._read() as con:

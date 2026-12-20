@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import time
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, TypeVar
 
 from adaos.domain.application import (
     Application,
@@ -38,6 +38,7 @@ from .registry_source_validation import ApplicationRecordFact, NativeSourceValid
 
 if TYPE_CHECKING:
     from .registry_grants import AccessGrantReference
+    from .registry_owner_operations import OperationSource, PreparedOperationSource
     from .runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot, RuntimePlacementReceipt
 
 
@@ -2019,14 +2020,22 @@ class ApplicationStore:
                 value = stat_bound_projection(path, self.root / 'operation-summary-cache' / f'{path.parent.name}.release-v2.json', project)
             yield value
 
-    def authoritative_operation_summaries(self):
-        """Explicit recovery input; validate current records, not read caches."""
+    def observe_navigation_operation_sources(
+        self, prepared: Mapping[str, PreparedOperationSource],
+    ) -> Iterator[OperationSource]:
+        """Read exact native operation records and validate changed sources."""
         from .registry_operations import operation_summary_payload
-        for path in (self.root / "operations").glob("*/current.json"):
-            value = ApplicationOperation.from_mapping(_read(path))
+        from .registry_owner_operations import observe_operation_source
+
+        def validate(path: Path, content: bytes) -> dict[str, Any]:
+            value = ApplicationOperation.from_mapping(json.loads(content.decode("utf-8")))
             if path.parent.name != _key(value.operation_id):
                 raise ApplicationStoreError("ApplicationOperation path identity mismatch")
-            yield operation_summary_payload(value.to_dict())
+            return operation_summary_payload(value.to_dict())
+
+        by_path = {_key(operation_id): source for operation_id, source in prepared.items()}
+        for path in (self.root / "operations").glob("*/current.json"):
+            yield observe_operation_source(path, by_path.get(path.parent.name), validate)
 
     def latest_operation_summaries(
         self, application_id: str | None = None, *, application_ids: Iterable[str] | None = None,
@@ -2246,9 +2255,9 @@ class ApplicationStore:
             projection = self._navigation_projection()
             intent = projection.begin_operation(value)
             atomic_write_json(index_path, {**index, "pending": True})
-            atomic_write_json(path, value.to_dict())
+            source_digest = atomic_write_json(path, value.to_dict(), content_digest=True)
             self._settle_committed_operation_receipts_unlocked(value)
-            projection.finish_operation(intent, value)
+            projection.finish_operation(intent, value, source_bytes_digest=source_digest)
             return value
 
     def save_operation(self, value: ApplicationOperation, *, expected_revision: int) -> ApplicationOperation:
@@ -2268,9 +2277,9 @@ class ApplicationStore:
             if current is not None:
                 self._settle_committed_operation_receipts_unlocked(current)
             intent = projection.begin_operation(value)
-            atomic_write_json(path, value.to_dict())
+            source_digest = atomic_write_json(path, value.to_dict(), content_digest=True)
             self._settle_committed_operation_receipts_unlocked(value)
-            projection.finish_operation(intent, value)
+            projection.finish_operation(intent, value, source_bytes_digest=source_digest)
             return value
 
     def get_grant(self, grant_id: str) -> TrialAccessGrant:

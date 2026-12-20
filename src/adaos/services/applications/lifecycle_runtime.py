@@ -312,11 +312,11 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
             # Complete the independent operation owner phase before
             # spending another reconciliation tick on unrelated work.
             # Each method retains its own authority lock/transaction.
-            result = {**result, "operations": projection.rebuild_operations(store, cancelled=cancelled)}
+            result = {**result, "operations": projection.rebuild_operations(store, reuse_sources=True, cancelled=cancelled)}
             result["owner_operations"] = prepare_owner_profiles()
         return result
     if work == "operations_unprepared":
-        result = projection.rebuild_operations(store, cancelled=cancelled)
+        result = projection.rebuild_operations(store, reuse_sources=True, cancelled=cancelled)
         return {**result, "owner_operations": prepare_owner_profiles()}
     if work == "owner_operations_unprepared":
         # Still rotate any interrupted exact obligations even if another

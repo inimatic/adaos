@@ -11,9 +11,10 @@ import pytest
 from adaos.domain.application import ApplicationOperation
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
-from adaos.services.applications import registry_operations, store as application_store
+from adaos.services.applications import registry_operations, registry_owner_operations, store as application_store
 from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
 from adaos.services.mutation_lock import mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from test_application_registry_navigation import application
 
@@ -69,7 +70,7 @@ def test_committed_operation_status_remains_observable_when_index_apply_fails(op
     failed = replace(current, revision=2, status="failed", recovery_reason="Needs exact diagnosis")
     with monkeypatch.context() as patch:
         patch.setattr(registry_operations, "apply_operation_summary",
-                      lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
+                      lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
         assert store.save_operation(failed, expected_revision=1) == failed
     monkeypatch.setattr(store, "_operation_summaries", lambda: pytest.fail("pending operation fallback scanned history"))
     observed = store.latest_operation_summaries("sample")[0]
@@ -97,6 +98,50 @@ def test_before_effect_operation_intent_is_not_an_accepted_operation(operations)
     assert projection.recover_pending(store, older_than_seconds=0)["recovered"] == 1
     assert store.latest_operation_summaries("sample")[0]["operation_id"] == current.operation_id
     assert projection.diagnostics()["pending_intents"] == 0
+
+
+@pytest.mark.parametrize("restart", ["sealed", "open", "validator-changed", "explicit", "damaged-summary"])
+def test_restart_validates_only_changed_application_operation_sources(operations, restart, monkeypatch):
+    store, nav, old, current = operations
+    original = nav.registry.start_epoch(runtime_instance_id="before-operation-source-reuse")
+    nav.rebuild(store)
+    assert nav.rebuild_operations(store)["operations_validated"] == 3
+    if restart != "open":
+        nav.registry.seal_epoch(original["epoch_id"], verify_snapshot=False)
+    if restart == "validator-changed":
+        monkeypatch.setattr(registry_owner_operations, "_OWNER_SOURCE_VALIDATOR", b"verified-application-operation-test-v2")
+    if restart == "damaged-summary":
+        with sqlite3.connect(nav.registry.db_path) as con:
+            con.execute("UPDATE application_operation_index SET status='failed' WHERE operation_id=?",
+                        (old.operation_id,))
+
+    committed = replace(current, revision=2, status="succeeded")
+    atomic_write_json(store._current_path("operations", committed.operation_id), committed.to_dict())
+    nav.registry.start_epoch(runtime_instance_id="after-operation-source-reuse")
+    nav.rebuild(store, only_if_unprepared=True)
+    result = nav.rebuild_operations(store, reuse_sources=restart != "explicit")
+    assert result["operations_examined"] == 3
+    reused = {"sealed": 2, "damaged-summary": 1}.get(restart, 0)
+    assert result["operations_reused"] == reused
+    assert result["operations_validated"] == 3 - reused
+    assert store.latest_application_operation("sample", require_addressed=True) == committed
+    assert store.list_operations("sample", statuses=("planned",), require_addressed=True) == (old,)
+
+
+def test_operation_preparation_cannot_publish_across_a_new_epoch(operations, monkeypatch):
+    store, nav, _, _ = operations
+    source_observations = store.observe_navigation_operation_sources
+
+    def restart_while_reading(prepared):
+        for index, value in enumerate(source_observations(prepared)):
+            if index == 0:
+                nav.registry.start_epoch(runtime_instance_id="during-operation-preparation")
+            yield value
+
+    monkeypatch.setattr(store, "observe_navigation_operation_sources", restart_while_reading)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_rebuild_cut_changed"):
+        nav.rebuild_operations(store, reuse_sources=True)
+    assert nav.work_state() == "unprepared"
 
 
 @pytest.mark.parametrize("create", [False, True])
@@ -243,7 +288,7 @@ def test_exact_release_latest_is_not_the_unrelated_newer_application_operation(o
     moved = replace(current, revision=2, plan=new_plan, plan_digest=canonical_payload_digest(new_plan))
     with monkeypatch.context() as patch:
         patch.setattr(registry_operations, "apply_operation_summary",
-                      lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
+                      lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
         store.save_operation(moved, expected_revision=1)
     assert store.latest_application_operation("sample", action=action, release_digest=digest, require_addressed=True) == old
     assert projection.recover_pending(store, older_than_seconds=0)["recovered"] == 1
@@ -344,7 +389,7 @@ def test_prepared_filtered_records_and_latest_per_application_expand_only_matche
     changed = replace(b, revision=3, status="unknown")
     with monkeypatch.context() as patch:
         patch.setattr(registry_operations, "apply_operation_summary",
-                      lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
+                      lambda *args, **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("projection failed")))
         store.save_operation(changed, expected_revision=2)
     assert store.list_operations(statuses={"unknown"}, latest_only=True) == (c, changed)
     assert store.list_operations("sample", statuses={"failed"}) == ()

@@ -1982,7 +1982,7 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     assert prepared["status"] == "ready" and prepared["operations"]["status"] == "ready"
     assert projection.navigation.work_state() == "ready"
     monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("ready reconciliation scanned definitions"))
-    monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries", lambda *_: pytest.fail("ready reconciliation scanned operations"))
+    monkeypatch.setattr(ApplicationStore, "observe_navigation_operation_sources", lambda *_: pytest.fail("ready reconciliation scanned operations"))
     assert reconcile_navigation_projection(owner) == {"status": "ready"}
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
     assert reconcile_navigation_projection(owner) == {"status": "deferred"}
@@ -2206,8 +2206,8 @@ def test_startup_prepares_interactive_navigation_before_operation_history(tmp_pa
     projection.start_epoch(runtime_instance_id="starting")
     owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
-    monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries",
-                        lambda *_: pytest.fail("first-paint preparation scanned operation history"))
+    monkeypatch.setattr(ApplicationStore, "observe_navigation_operation_sources",
+                        lambda *_, **__: pytest.fail("first-paint preparation scanned operation history"))
 
     assert prepare_navigation_projection(owner)["status"] == "ready"
     assert projection.navigation.interactive_navigation_readiness() == "ready"
