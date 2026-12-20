@@ -366,7 +366,9 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
     from fastapi.testclient import TestClient
     from adaos.apps.api import desktop_application_registry as api
     from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
     from adaos.sdk.developer import compositions
+    from adaos.services.applications.registry_changes import CatalogHeaderWitness, append_catalog_change
     from adaos.services.workspaces import index
     from test_application_registry_projection import _project, _write_project
 
@@ -398,6 +400,26 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         reader.store.save_application(replace(outside, revision=2, display={"title": "Updated elsewhere"}), expected_revision=1)
         retained = client.get(route, headers=paired, params=continuation)
         assert retained.status_code == 200 and retained.json() == original_page.json()
+
+        # A burst of commits outside Installed still has continuous journal
+        # evidence, even when it exceeds one change response's row limit.
+        with reader.projection.navigation._write() as con:
+            sequence = con.execute("SELECT card_change_sequence FROM application_navigation_state").fetchone()[0]
+            before = CatalogHeaderWitness("before", 2, False, False)
+            for revision in range(3, 4 + MAX_REGISTRY_CHANGE_BATCH_ITEMS):
+                after = CatalogHeaderWitness(str(revision), revision, False, False)
+                append_catalog_change(con, "beta", before, after)
+                before = after
+        retained = client.get(route, headers=paired, params=continuation)
+        assert retained.status_code == 200 and retained.json() == original_page.json()
+
+        with reader.projection.navigation._write() as con:
+            lost = con.execute("DELETE FROM application_catalog_card_change WHERE sequence=? RETURNING *",
+                               (sequence + 1,)).fetchone()
+        assert client.get(route, headers=paired, params=continuation).status_code == 409
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change VALUES(?,?,?,?,?,?,?)", tuple(lost))
+
         empty = client.post(route + "/changes", headers=paired, json={"after": observation})
         assert empty.status_code == 200 and empty.json()["changes"] == []
         assert empty.json()["next_cut"] != observation

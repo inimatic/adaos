@@ -349,12 +349,11 @@ class ApplicationRegistryReadProvider:
             return self._failure("resync_required", "registry_cut_changed")
         except (OSError, RuntimeError):
             return self._failure("unavailable", "registry_cursor_unavailable")
-        distance = sequence - start
-        if not 1 <= distance <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        if start >= sequence:
             return self._failure("resync_required", "registry_cut_changed")
-        # Prove continuity over the intervening owner commits. An empty scoped
-        # slice certifies the same snapshot at the new global sequence.
-        batch = self._changes(after=previous, actor=actor, scope=scope, limit=distance,
+        # One matching event invalidates the page. A scope with no matching
+        # events can prove continuity over the complete retained interval.
+        batch = self._changes(after=previous, actor=actor, scope=scope, limit=1,
                               catalog_cards_only=catalog_cards_only)
         if batch.status != "ready":
             return self._failure(batch.status, batch.reason_code)
