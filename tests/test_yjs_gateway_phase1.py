@@ -2595,7 +2595,8 @@ def test_get_room_uses_workspace_current_overlay_before_home(monkeypatch, select
 @pytest.mark.parametrize("case", [
     "home_edit", "previous_home_checkpoint", "newer_home", "newer_navigation", "placement_changed",
     "restart_old_checkpoint", "restart_empty_checkpoint", "restart_staged_checkpoint", "restart_newer_navigation",
-    "restart_unprepared_registry", "restart_native_checkpoint", "failed_before_projection", "previous_navigation_finalizing",
+    "restart_unprepared_registry", "restart_waits_for_registry", "restart_waits_for_missing_edition",
+    "restart_native_checkpoint", "failed_before_projection", "previous_navigation_finalizing",
     "restart_native_bound_current", "restart_native_bound_stale", "restart_native_bound_new_release",
     "restart_native_bound_newer_open", "restart_native_bound_newer_home", "restart_native_bound_writer_busy",
 ])
@@ -2616,6 +2617,8 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
     current_checkpoint = case in {"restart_native_bound_current", "restart_native_bound_writer_busy"}
     checkpoint_race = case in {"restart_native_bound_newer_open", "restart_native_bound_newer_home"}
     native_checkpoint = case == "restart_native_checkpoint" or bound_checkpoint
+    wait_for_registry = case in {"restart_waits_for_registry", "restart_waits_for_missing_edition"}
+    missing_edition = case == "restart_waits_for_missing_edition"
     if bound_checkpoint:
         old_scenario = new_scenario
     previous_failed = case == "failed_before_projection"
@@ -2739,7 +2742,7 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
             )
         with ydoc.begin_transaction() as txn:
             ydoc.get_map("ui").set(txn, "current_scenario", new_scenario)
-            if case not in {"restart_empty_checkpoint", "restart_unprepared_registry"}:
+            if not wait_for_registry and case not in {"restart_empty_checkpoint", "restart_unprepared_registry"}:
                 ydoc.get_map("runtime").set(txn, "materialization", checkpoint)
             if case == "restart_staged_checkpoint":
                 # The appended document already contains the new branches.
@@ -2772,7 +2775,7 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
     monkeypatch.setattr(gateway_module, "get_scheduler", lambda: SimpleNamespace(ensure_every=lambda **_: asyncio.sleep(0)))
     monkeypatch.setattr(gateway_module, "attach_room_observers", lambda *_: None)
     monkeypatch.setattr(runtime.WebspaceScenarioRuntime, "resolve_materialized_payload_async", resolve)
-    def verify_release(workspace_id, scenario_id, expectation, authority_digest):
+    def verify_release(workspace_id, scenario_id, expectation, authority_digest, **_options):
         assert (workspace_id, scenario_id) == (webspace, new_scenario)
         assert expectation.matches(identity["application_id"], identity["application_release_digest"])
         assert authority_digest == identity["runtime_authority_digest"]
@@ -2799,6 +2802,37 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
     monkeypatch.setattr(server, "start_room", lambda _: asyncio.sleep(0))
 
     async def open_room():
+        if wait_for_registry:
+            loop = asyncio.get_running_loop()
+            observed_unprepared = asyncio.Event()
+            release_preparation = asyncio.Event()
+            navigation_preparation = asyncio.create_task(release_preparation.wait())
+            observations = []
+
+            def read_identity(**_kwargs):
+                observations.append(navigation_preparation.done())
+                loop.call_soon_threadsafe(observed_unprepared.set)
+                return identity if observations[-1] and not missing_edition else None
+
+            monkeypatch.setattr(runtime, "_scenario_switch_materialization_identity", read_identity)
+            attachment = asyncio.create_task(server.get_room(webspace, navigation_preparation=navigation_preparation))
+            try:
+                await asyncio.wait_for(observed_unprepared.wait(), timeout=5.0)
+                assert observations == [False]
+                assert webspace not in server.rooms and not attachment.done()
+                assert not actual_resolution
+            finally:
+                release_preparation.set()
+                await navigation_preparation
+            if missing_edition:
+                with pytest.raises(gateway_module.BrowserControlBusy, match="workspace_selection_projection_pending"):
+                    await attachment
+                assert observations == [False, True]
+                assert webspace not in server.rooms
+                assert convergence.snapshot(webspace).get("generation") is None
+                return
+            room = await attachment
+            assert observations == [False, True]
         if native_checkpoint:
             from adaos.services.yjs.store import evict_ystore_for_webspace, get_ystore_for_webspace, ystore_write_metadata
 
@@ -2863,7 +2897,7 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
                     room = await server.get_room(webspace)
                 finally:
                     external_writer.rollback()
-        else:
+        elif not wait_for_registry:
             room = await server.get_room(webspace)
         try:
             assert gateway_module._room_current_scenario(room.ydoc) == new_scenario
@@ -2906,7 +2940,9 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
                 await evict_ystore_for_webspace(webspace, store=store, persist_snapshot=False, compact_runtime=False)
 
     asyncio.run(open_room())
-    assert actual_resolution == ([] if current_checkpoint or checkpoint_race or case == "restart_unprepared_registry" else [identity])
+    assert actual_resolution == (
+        [] if current_checkpoint or checkpoint_race or missing_edition or case == "restart_unprepared_registry" else [identity]
+    )
     assert runtime.describe_webspace_rebuild_state(webspace).get("materialization") == old_materialization
 
 
