@@ -7,11 +7,12 @@ nor selects an edition; it addresses the owner's current receipt by Candidate.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from .registry_owner_operations import (
-    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+    OperationSource, OwnerOperationQuery, PreparedOperationSource, observe_operation_source,
+    owner_operation_summary, read_owner_operation_records, read_owner_operations,
 )
 from .store import ApplicationStore, _read
 
@@ -61,6 +62,16 @@ class DistributionOperationJournal:
         for path in self.operation_directory.glob("*.json"):
             value = self.get(path.stem)
             yield owner_operation_summary("distribution", value)
+
+    def observe_operation_sources(self, prepared: Mapping[str, PreparedOperationSource]) -> Iterator[OperationSource]:
+        def summarize(path: Path, source: bytes) -> dict[str, Any]:
+            summary = owner_operation_summary("distribution", _read(path, source=source))
+            if self.path(summary["operation_id"]) != path:
+                raise ValueError("distribution operation identity mismatch")
+            return summary
+
+        for path in self.operation_directory.glob("*.json"):
+            yield observe_operation_source(path, prepared.get(path.stem), summarize)
 
     def summaries(self, application_id: str, *, require_addressed: bool = False) -> list[dict[str, Any]]:
         query = OwnerOperationQuery(application_ids=(application_id,))

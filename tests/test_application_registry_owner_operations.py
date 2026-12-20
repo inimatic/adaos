@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+import sqlite3
 from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 
@@ -67,7 +68,7 @@ def test_exact_native_profiles_without_source_inventory_or_private_copies(prepar
         return original(operation_id)
     monkeypatch.setattr(coordinator, "get", exact)
     monkeypatch.setattr(coordinator, "_legacy_summaries", lambda: pytest.fail("legacy summary scan"))
-    monkeypatch.setattr(coordinator, "authoritative_operation_summaries", lambda: pytest.fail("authoring inventory scan"))
+    monkeypatch.setattr(coordinator, "observe_operation_sources", lambda *_: pytest.fail("authoring inventory scan"))
     monkeypatch.setattr(distribution, "authoritative_operation_summaries", lambda: pytest.fail("distribution inventory scan"))
     monkeypatch.setattr(distribution, "get", lambda *_: pytest.fail("nonpending distribution hydrated"))
 
@@ -293,13 +294,13 @@ def test_cancelled_authoring_preparation_retires_its_bounded_read_batch(prepared
     lock = Lock()
     original = coordinator._read
 
-    def cancel_after_read(path):
+    def cancel_after_read(path, *, source=None):
         reader = current_thread().name
         with lock:
             observed.append(reader)
             active.add(reader)
         try:
-            return original(path)
+            return original(path, source=source)
         finally:
             cancelled.set()
             with lock:
@@ -333,11 +334,11 @@ def test_authoring_preparation_rechecks_records_after_a_concurrent_native_write(
     active_owner = ApplicationDevelopmentCoordinator(coordinator.state_dir, require_addressed=True)
     observed = Event()
     release_scan = Event()
-    original = ApplicationDevelopmentCoordinator.authoritative_operation_summaries
+    original = ApplicationDevelopmentCoordinator.observe_operation_sources
     scans = []
 
-    def observe_summaries(owner):
-        records = list(original(owner))
+    def observe_sources(owner, prepared):
+        records = list(original(owner, prepared))
         scans.append(records)
         if len(scans) == 1:
             observed.set()
@@ -356,9 +357,9 @@ def test_authoring_preparation_rechecks_records_after_a_concurrent_native_write(
             intent={}, callback=lambda: {"revision": 2},
         )
 
-    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "authoritative_operation_summaries", observe_summaries)
+    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "observe_operation_sources", observe_sources)
     with ThreadPoolExecutor(max_workers=2) as workers:
-        preparation = workers.submit(nav.rebuild_owner_operations, store, "authoring")
+        preparation = workers.submit(nav.rebuild_owner_operations, store, "authoring", reuse_sources=True)
         try:
             assert observed.wait(5)
             operation = workers.submit(write_during_scan).result(timeout=4)
@@ -376,3 +377,62 @@ def test_authoring_preparation_rechecks_records_after_a_concurrent_native_write(
     operations = nav.diagnostics()["owner_operations"]
     assert operations["authoring"]["last_preparation"]["source_retries"] == 1
     assert operations["authoring"]["ready"] and operations["distribution"]["ready"]
+
+
+@pytest.mark.parametrize("restart", ["sealed", "open", "validator-changed"])
+def test_restart_validates_changed_owner_records_at_their_native_addresses(prepared, restart, monkeypatch):
+    coordinator, distribution, store, nav, operation, queued = prepared
+    previous = nav.registry.start_epoch(runtime_instance_id="previous")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    for family in owners.OWNER_OPERATION_FAMILIES:
+        nav.rebuild_owner_operations(store, family)
+    if restart != "open":
+        nav.registry.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    if restart == "validator-changed":
+        monkeypatch.setattr(owners, "_OWNER_SOURCE_VALIDATOR", b"verified-test-validator-v2")
+
+    revised = {**operation, "status": "failed", "revision": operation["revision"] + 1}
+    atomic_write_json(coordinator._path(operation["operation_id"]), revised)
+    coordinator._path(queued["operation_id"]).unlink()
+    remote = distribution.get("candidate-1")
+    atomic_write_json(distribution.path("candidate-1"), {**remote, "status": "failed"})
+
+    nav.registry.start_epoch(runtime_instance_id="restarted")
+    nav.rebuild(store, only_if_unprepared=True)
+    for family in owners.OWNER_OPERATION_FAMILIES:
+        nav.rebuild_owner_operations(store, family, reuse_sources=True)
+        result = nav.diagnostics()["owner_operations"][family]["last_preparation"]
+        assert result["operations_examined"] == 2
+        assert result["operations_validated"] == (1 if restart == "sealed" else 2)
+        assert result["operations_reused"] == (1 if restart == "sealed" else 0)
+    assert coordinator.list("target") == [revised]
+    assert distribution.summaries("target", require_addressed=True)[0]["status"] == "failed"
+    assert len(coordinator.summaries("unrelated")) == 1
+    assert len(distribution.summaries("unrelated", require_addressed=True)) == 1
+
+
+def test_owner_operation_source_migration_precedes_preparation(prepared):
+    _, _, store, nav, _, _ = prepared
+    # Existing profile 22 databases can have all required indexes before the
+    # source witness was introduced.
+    with closing(sqlite3.connect(nav.registry.db_path)) as con, con:
+        con.execute("DROP TABLE application_owner_operation_source")
+    nav.registry.start_epoch(runtime_instance_id="upgraded")
+    assert nav.rebuild_owner_operations(store, "authoring", reuse_sources=True)["operations_examined"] == 3
+    result = nav.diagnostics()["owner_operations"]["authoring"]["last_preparation"]
+    assert result["operations_validated"] == 3
+    assert result["operations_reused"] == 0
+
+
+def test_owner_operation_source_witness_checks_the_indexed_fields(prepared):
+    coordinator, _, store, nav, operation, _ = prepared
+    with nav._write() as con:
+        con.execute("""UPDATE application_owner_operation_index SET status='failed'
+                      WHERE family='authoring' AND operation_id=?""", (operation["operation_id"],))
+
+    nav.rebuild_owner_operations(store, "authoring", reuse_sources=True)
+    result = nav.diagnostics()["owner_operations"]["authoring"]["last_preparation"]
+    assert result["operations_validated"] == 1
+    assert result["operations_reused"] == 2
+    assert coordinator.list("target", statuses=("succeeded",)) == [operation]

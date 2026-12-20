@@ -146,14 +146,16 @@ def application_release_record_path(state_dir: Path, application_id: str, releas
 
 def _read(
     path: Path, *, source_digests: dict[Path, str] | None = None, missing_message: str | None = None,
+    source: bytes | None = None,
 ) -> dict[str, Any]:
     try:
-        if source_digests is None:
+        if source is None and source_digests is None:
             payload = json.loads(path.read_text(encoding="utf-8"))
         else:
-            data = path.read_bytes()
+            data = path.read_bytes() if source is None else source
             payload = json.loads(data.decode("utf-8"))
-            source_digests[path] = hashlib.sha256(data).hexdigest()
+            if source_digests is not None:
+                source_digests[path] = hashlib.sha256(data).hexdigest()
     except (OSError, json.JSONDecodeError) as exc:
         if missing_message is not None and isinstance(exc, OSError):
             if isinstance(exc, FileNotFoundError) or not path.is_file():

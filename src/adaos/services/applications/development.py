@@ -9,13 +9,14 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from .publication_attempts import PublicationReviewRequired, reviewed_publication, observed_recovered_adoption
 from .registry_owner_operations import (
-    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+    OperationSource, OwnerOperationQuery, PreparedOperationSource, observe_operation_source,
+    owner_operation_summary, read_owner_operation_records, read_owner_operations,
 )
 
 
@@ -200,9 +201,9 @@ class ApplicationDevelopmentCoordinator:
             _PUBLICATION_PROGRESS.reset(token)
 
     @staticmethod
-    def _read(path: Path) -> dict[str, Any]:
+    def _read(path: Path, *, source: bytes | None = None) -> dict[str, Any]:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8") if source is None else source.decode("utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ApplicationDevelopmentError("Application development operation is unreadable") from exc
         if not isinstance(payload, dict) or payload.get("schema") != "adaos.application.development_operation.v1":
@@ -222,24 +223,29 @@ class ApplicationDevelopmentCoordinator:
         return read_owner_operations(self.state_dir, "authoring", self, query, hydrate=hydrate,
                                      require_addressed=self.require_addressed)
 
-    def authoritative_operation_summaries(self):
-        def verify(path: Path) -> dict[str, Any]:
-            value = self._read(path)
+    def observe_operation_sources(self, prepared: Mapping[str, PreparedOperationSource]) -> Iterator[OperationSource]:
+        def summarize(path: Path, source: bytes) -> dict[str, Any]:
+            value = self._read(path, source=source)
             if path != self._path(value["operation_id"]):
                 raise ApplicationDevelopmentError("Application development operation identity mismatch")
             return owner_operation_summary("authoring", value)
+
+        prepared_paths = {self._path(operation_id): witness for operation_id, witness in prepared.items()}
+
+        def observe(path: Path) -> OperationSource:
+            return observe_operation_source(path, prepared_paths.get(path), summarize)
 
         paths = self.operation_directory.glob("*.json")
         batch_size = 16
         batch = tuple(islice(paths, batch_size))
         if len(batch) < batch_size:
-            yield from map(verify, batch)
+            yield from map(observe, batch)
             return
-        # Preparation holds the native authoring lock. Overlap file reads
-        # within a small batch and let shutdown retire those readers first.
+        # Bound outstanding source reads so cancellation retires one small
+        # batch before releasing the preparation scope.
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="application-authoring-recovery") as readers:
             while batch:
-                yield from readers.map(verify, batch)
+                yield from readers.map(observe, batch)
                 batch = tuple(islice(paths, batch_size))
 
     def list(self, application_id: str | None = None, *, actions: tuple[str, ...] | None = None,

@@ -59,7 +59,9 @@ from .registry_grants import (
 from .registry_owner_operations import (
     AUTHORING_UPDATED_INDEX,
     OWNER_OPERATION_FAMILIES,
+    OperationSource,
     OwnerOperationQuery,
+    PreparedOperationSource,
     advance_owner_operation,
     apply_owner_operation,
     authoring_development_states,
@@ -69,6 +71,7 @@ from .registry_owner_operations import (
     owner_operation_family,
     owner_operation_ready,
     owner_operation_summary,
+    prepared_operation_sources,
     reset_owner_operation_epoch,
 )
 from .registry_source_validation import CURRENT_VALIDATION_REPORT_JOIN, ApplicationRecordFact, NativeSourceValidation
@@ -369,14 +372,15 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
 
     try:
         row = con.execute(
-            """SELECT profile_version, non_definition_generation
+            """SELECT profile_version, non_definition_generation,
+                      (SELECT 1 FROM application_owner_operation_source LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
                AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
             (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
         ).fetchone()
     except sqlite3.OperationalError as exc:
         # Older databases can have the current profile and indexes while
-        # still requiring the additive source generation migration.
+        # still requiring an additive source migration.
         if "no such table" in str(exc) or str(exc) == "no such column: non_definition_generation":
             return False
         raise
@@ -416,8 +420,9 @@ class ApplicationNavigationProjection:
     def start_epoch(self, con: sqlite3.Connection, epoch_id: str, *, closed_epoch_id: str | None) -> None:
         previous = self._state(con)
         witness = self.registry._get_meta(con, _NAVIGATION_WITNESS_META_KEY)
-        if (closed_epoch_id and previous["epoch_id"] == closed_epoch_id
-                and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION):
+        closed_profile = (closed_epoch_id is not None and previous["epoch_id"] == closed_epoch_id
+                          and previous["ready"] == 1 and previous["profile_version"] == NAVIGATION_PROFILE_VERSION)
+        if closed_profile:
             if not (isinstance(witness, dict) and witness.get("epoch_id") == closed_epoch_id
                     and witness.get("definition_validator_version") == APPLICATION_SCHEMA
                     and witness.get("compiler_version") == RELEASE_INTERFACE_COMPILER_VERSION):
@@ -445,7 +450,7 @@ class ApplicationNavigationProjection:
                    access_generation=access_generation+1 WHERE singleton=1""",
             (epoch_id,),
         )
-        reset_owner_operation_epoch(con)
+        reset_owner_operation_epoch(con, preserve_sources=closed_profile)
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -3420,6 +3425,7 @@ class ApplicationNavigationProjection:
             return tuple(family for family in OWNER_OPERATION_FAMILIES if not owner_operation_ready(con, family))
 
     def rebuild_owner_operations(self, store, family: str, *,
+                                 reuse_sources: bool = False,
                                  cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Observe native operation history and commit it against the current owner generation."""
         owner = owner_for_family(store.state_dir, family)
@@ -3443,14 +3449,17 @@ class ApplicationNavigationProjection:
                               (family,)).fetchone()
             return self._state(con)["epoch_id"], int(row["generation"]), source_stamp()
 
-        def collect(expected_source: tuple[int, int, int] | None = None) -> tuple[list[Mapping[str, Any]], bool]:
-            records = []
-            with closing(owner.authoritative_operation_summaries()) as summaries:
-                for index, summary in enumerate(summaries):
+        def collect(
+            prepared: Mapping[str, PreparedOperationSource],
+            expected_source: tuple[int, int, int] | None = None,
+        ) -> tuple[list[OperationSource], bool]:
+            records: list[OperationSource] = []
+            with closing(owner.observe_operation_sources(prepared)) as observations:
+                for index, observation in enumerate(observations):
                     check_cancelled()
                     if expected_source is not None and index % 64 == 0 and source_stamp() != expected_source:
                         return records, True
-                    records.append(summary)
+                    records.append(observation)
             return records, False
 
         started = time.perf_counter()
@@ -3464,10 +3473,11 @@ class ApplicationNavigationProjection:
                     con.execute("UPDATE application_owner_operation_state SET ready=0 WHERE family=?", (family,))
                     advance_owner_operation(con, family)
                     initial_cut = operation_cut(con)
+                    prepared = prepared_operation_sources(con, family) if reuse_sources else {}
             source_started = time.perf_counter()
             source_error = None
             try:
-                records, source_changed = collect(initial_cut[2])
+                records, source_changed = collect(prepared, initial_cut[2])
             except Exception as exc:
                 check_cancelled()
                 records, source_changed, source_error = [], False, exc
@@ -3487,7 +3497,7 @@ class ApplicationNavigationProjection:
                     # a native commit, retry under the owner lock for progress
                     # even when the Application is being updated frequently.
                     retry_started = time.perf_counter()
-                    records, _ = collect()
+                    records, _ = collect(prepared)
                     source_elapsed += time.perf_counter() - retry_started
                 elif source_error is not None:
                     raise source_error
@@ -3498,10 +3508,18 @@ class ApplicationNavigationProjection:
                     check_cancelled()
                     if operation_cut(con) != current_cut:
                         return {"status": "deferred", "reason": "owner_operation_cut_changed"}
-                    con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
-                    for summary in records:
+                    if prepared:
+                        operation_ids = _json([record.operation_id for record in records])
+                        con.execute("""DELETE FROM application_owner_operation_index WHERE family=?
+                                      AND operation_id NOT IN (SELECT value FROM json_each(?))""", (family, operation_ids))
+                    else:
+                        con.execute("DELETE FROM application_owner_operation_index WHERE family=?", (family,))
+                    validated = 0
+                    for record in records:
                         check_cancelled()
-                        apply_owner_operation(con, family, summary)
+                        if record.summary is not None:
+                            apply_owner_operation(con, family, record.summary, source_digest=record.source_digest)
+                            validated += 1
                     con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE ?", (family + ":%",))
                     con.execute("UPDATE application_owner_operation_state SET ready=1 WHERE family=?", (family,))
                     advance_owner_operation(con, family)
@@ -3510,6 +3528,7 @@ class ApplicationNavigationProjection:
                         "schema": "adaos.application.registry_owner_operation_preparation.v1",
                         "epoch_id": current_cut[0], "prepared_at": utc_now(),
                         "operations_examined": len(records), "source_retries": source_retries,
+                        "operations_validated": validated, "operations_reused": len(records) - validated,
                         "phases_ms": {
                             "owner_lock_wait": round(owner_lock_wait * 1000, 3),
                             "projection_fence": round((source_started - locked) * 1000, 3),

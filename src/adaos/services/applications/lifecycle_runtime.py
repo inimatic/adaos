@@ -290,7 +290,7 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
             if cancelled():
                 break
             try:
-                results[family] = projection.rebuild_owner_operations(store, family, cancelled=cancelled)
+                results[family] = projection.rebuild_owner_operations(store, family, reuse_sources=True, cancelled=cancelled)
             except Exception as exc:
                 # One damaged native journal must not make the other owner
                 # unavailable or disable independent runtime recovery.
