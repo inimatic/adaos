@@ -573,6 +573,7 @@ class ApplicationNavigationProjection:
         delivery_refs: set[str] | None = None,
         access_subject_ref: str | None = None,
         placement_refs: set[str] | None = None,
+        external_definition: bool = False,
     ) -> NavigationIntent:
         intent = NavigationIntent(application_id, fact, uuid.uuid4().hex)
         with self._write() as con:
@@ -588,6 +589,8 @@ class ApplicationNavigationProjection:
             # The old and proposed relevant reverse edges are dirty. A
             # different Application's unrelated entrypoints remain readable.
             affected: list[tuple[str, str]] = []
+            if external_definition:
+                affected.append(("external_definition", application_id))
             if access_subject_ref is not None:
                 affected.append(("access_grant_subject", access_subject_ref))
             if placement_refs is not None:
@@ -733,7 +736,8 @@ class ApplicationNavigationProjection:
             publish_application_catalog_changed(self.registry.state_dir, catalog_views)
         return True
 
-    def begin_definition(self, application_id: str, value: Application | None) -> NavigationIntent:
+    def begin_definition(self, application_id: str, value: Application | None, *,
+                         external_observation: bool = False) -> NavigationIntent:
         refs = _definition_refs(value)
         return self._begin(
             application_id, "definition", definition_refs=refs, runtime_refs=refs,
@@ -741,6 +745,7 @@ class ApplicationNavigationProjection:
                 (value.legacy_project_id, value.owner_application_id, value.publisher_ref)
                 if value else (None, None, None)
             ),
+            external_definition=external_observation,
         )
 
     def _apply_definition(self, con: sqlite3.Connection, application_id: str,
@@ -3130,12 +3135,16 @@ class ApplicationNavigationProjection:
                 return {"examined": 0, "recovered": 0, "pending": 0}
             epoch_id = state["epoch_id"]
             pending = tuple((NavigationIntent(row["application_id"], row["fact"], row["token"], row["placement_webspace_id"]),
-                             row["queue_age_ms"]) for row in con.execute(
+                             row["queue_age_ms"], row["external_definition"]) for row in con.execute(
                 """SELECT i.application_id,i.fact,i.token,(
                        SELECT MIN(d.presentation_ref) FROM application_navigation_dirty_ref d
                        WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='placement_only'
                        HAVING COUNT(*)=1
-                   ) AS placement_webspace_id, (julianday(?) - julianday(i.started_at))*86400000 AS queue_age_ms
+                   ) AS placement_webspace_id, (julianday(?) - julianday(i.started_at))*86400000 AS queue_age_ms,
+                   CASE WHEN i.fact='definition' THEN EXISTS(
+                       SELECT 1 FROM application_navigation_dirty_ref d
+                       WHERE d.application_id=i.application_id AND d.fact=i.fact AND d.view='external_definition'
+                   ) ELSE 0 END AS external_definition
                    FROM application_navigation_intent i
                    WHERE i.started_at<=? AND (i.last_attempt_at IS NULL OR i.last_attempt_at<=?)
                    ORDER BY COALESCE(i.last_attempt_at,i.started_at),i.application_id,i.fact LIMIT ?""",
@@ -3146,7 +3155,7 @@ class ApplicationNavigationProjection:
         deferred_reasons: Counter[str] = Counter()
         max_queue_wait_ms = 0.0
         examined = recovered = 0
-        for intent, queue_age_ms in pending:
+        for intent, queue_age_ms, external_definition in pending:
             if cancelled():
                 break
             examined += 1
@@ -3195,6 +3204,17 @@ class ApplicationNavigationProjection:
                             self.record_rejected_source(validation, digest)
                         if source_status in ("invalid", "unavailable"):
                             raise NavigationProjectionUnavailable(source["reason"])
+                        if external_definition:
+                            from .registry_catalog import _existing
+                            from .registry_definition_watch import definition_source_digest, external_definition_matches
+
+                            with self._read() as con:
+                                previous = (_existing(con, app_id) or {}).get("application") if con is not None else None
+                            if not isinstance(value, Application) or not external_definition_matches(store, previous, value):
+                                self.record_rejected_source(validation, digest)
+                                raise NavigationProjectionUnavailable("external_definition_requires_owner_repair")
+                            if definition_source_digest(validation.path) != digest:
+                                raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
                         descriptor = self.prepare_release_reference(app_id, value.installed_release_digest) if (
                             isinstance(value, ApplicationInstallation) and value.status != "removed") else None
 

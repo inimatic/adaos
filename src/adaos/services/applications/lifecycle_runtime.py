@@ -340,12 +340,15 @@ async def _reconcile(owner):
     from adaos.services.project_deployment.catalog_observation import reconcile_deployment_catalog_observation
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
     from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
+    from .registry_definition_watch import DefinitionSourceWatch
 
     recovered_requests = False
     navigation_stop = Event()
     loop = asyncio.get_running_loop()
     wakeup = MaterializationWakeup(Path(owner.paths.state_dir()))
     dispatch = MaterializationDispatch()
+    definition_sources = DefinitionSourceWatch()
+    application_store = ApplicationStore(Path(owner.paths.state_dir()))
     wakeup.register()
     try:
         while True:
@@ -355,6 +358,10 @@ async def _reconcile(owner):
                 # A derived registry must not disable the independent
                 # lifecycle recovery rail when it needs reconstruction.
                 _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(definition_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application definition source reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:

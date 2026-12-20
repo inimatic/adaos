@@ -715,6 +715,33 @@ class ApplicationStore:
         return any(item.legacy_project_id == value.legacy_project_id and item.application_id != value.application_id
                    for item in self.list_applications())
 
+    def _validate_application_relationships(self, value: Application) -> None:
+        if value.kind == "project":
+            try:
+                owner = self.get_application(str(value.owner_application_id))
+            except FileNotFoundError as exc:
+                raise ApplicationStoreError(
+                    "managed Project owner Application is not registered"
+                ) from exc
+            if owner.kind != "application":
+                raise ApplicationStoreError(
+                    "managed Project owner must be an ordinary Application"
+                )
+            if owner.publisher_ref != value.publisher_ref:
+                raise ApplicationStoreError(
+                    "managed Project and owner must have the same publisher"
+                )
+            if owner.lifecycle != "active":
+                raise ApplicationStoreError(
+                    "managed Project owner Application must be active"
+                )
+        elif value.lifecycle != "active" and self.list_managed_applications(
+            value.application_id, authority_only=True
+        ):
+            raise ApplicationStoreError(
+                "Application with managed Projects cannot be retired or archived"
+            )
+
     def save_application(self, value: Application, *, expected_revision: int) -> Application:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             try:
@@ -735,31 +762,7 @@ class ApplicationStore:
                 raise ApplicationStoreError(
                     "Application kind and owner relationship are immutable"
                 )
-            if value.kind == "project":
-                try:
-                    owner = self.get_application(str(value.owner_application_id))
-                except FileNotFoundError as exc:
-                    raise ApplicationStoreError(
-                        "managed Project owner Application is not registered"
-                    ) from exc
-                if owner.kind != "application":
-                    raise ApplicationStoreError(
-                        "managed Project owner must be an ordinary Application"
-                    )
-                if owner.publisher_ref != value.publisher_ref:
-                    raise ApplicationStoreError(
-                        "managed Project and owner must have the same publisher"
-                    )
-                if owner.lifecycle != "active":
-                    raise ApplicationStoreError(
-                        "managed Project owner Application must be active"
-                    )
-            elif value.lifecycle != "active" and self.list_managed_applications(
-                value.application_id, authority_only=True
-            ):
-                raise ApplicationStoreError(
-                    "Application with managed Projects cannot be retired or archived"
-                )
+            self._validate_application_relationships(value)
             if self._project_already_mapped(value):
                 raise ApplicationStoreError("legacy Project is already mapped to another Application")
             self._persist_definition(value)

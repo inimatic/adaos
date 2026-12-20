@@ -1983,6 +1983,93 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     assert reconcile_navigation_projection(owner) == {"status": "deferred"}
 
 
+def test_definition_watch_reconciles_one_external_record_and_fences_invalid_replay(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_definition_watch import DefinitionSourceWatch
+
+    r = registry
+    for identity in ("outside_a", "zz_unrelated"):
+        r.store.save_application(application(identity, identity), expected_revision=0)
+    sample = r.store.get_application("sample")
+    path = r.store._current_path("definitions", sample.application_id)
+    observe = r.store.observe_current_record
+    parsed = []
+
+    def observe_one(application_id, *args):
+        parsed.append(application_id)
+        return observe(application_id, *args)
+
+    monkeypatch.setattr(r.store, "observe_current_record", observe_one)
+    monkeypatch.setattr(r.store, "read_navigation_definitions", lambda **_: pytest.fail("definition inventory traversed"))
+    watch = DefinitionSourceWatch()
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    assert watch.observe(r.store, limit=1)["examined"] == 0
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert watch.observe(r.store, limit=1)["source_reads"] == 1
+    assert watch.after_application_id == "outside_a" and parsed == []
+
+    def external(value):
+        store_module.atomic_write_json(path, value.to_dict())
+
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    edited = replace(sample, revision=2, entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "scenario:external_screen"},
+    ))
+    external(edited)
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    result = watch.observe(r.store, limit=1)
+    assert result == {"examined": 1, "source_reads": 1, "reconciled": 1, "quarantined": 0, "deferred": 0}
+    assert parsed == ["sample"]
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("sample", 2)]
+
+    external(replace(edited, legacy_project_id="moved"))
+    result = DefinitionSourceWatch().observe(r.store, budget_s=2)
+    assert result["quarantined"] == 1
+    assert r.nav.lookup("scenario:outside_a", runtime=False) == ("outside_a",)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        r.nav.lookup("scenario:external_screen", runtime=False)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    validation = r.nav.current_record_validation_source("sample", ApplicationRecordFact.DEFINITION)
+    rejected = r.nav.observe_source_validation(validation, None)
+    assert rejected["validation_status"] == "invalid" and rejected["last_known_good_binding"]["revision"] == 2
+
+    path.unlink()
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    external(replace(edited, revision=3, display={"title": "Recovered"}))
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
+    changed = r.nav.catalog_changes(after=changes.next_sequence, limit=100)
+    assert [(change.application_id, change.revision) for change in changed.changes] == [("sample", 3)]
+
+    replaced = replace(edited, revision=4, display={"title": "Superseded"})
+    latest = replace(edited, revision=5, display={"title": "Settled"})
+    external(replaced)
+    original_begin = ApplicationNavigationProjection.begin_definition
+
+    def replace_before_apply(navigation, application_id, value, **options):
+        begun = original_begin(navigation, application_id, value, **options)
+        if options.get("external_observation"):
+            external(latest)
+        return begun
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "begin_definition", replace_before_apply)
+    assert DefinitionSourceWatch().observe(r.store, budget_s=2)["deferred"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        r.nav.lookup("scenario:external_screen", runtime=False)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    settled = r.nav.catalog_changes(after=changed.next_sequence, limit=100)
+    assert [(change.application_id, change.revision) for change in settled.changes] == [("sample", 5)]
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "begin_definition", original_begin)
+    managed = replace(application("watch_managed"), kind="project", owner_application_id="sample")
+    r.store.save_application(managed, expected_revision=0)
+    external(replace(latest, revision=6, lifecycle="retired"))
+    assert DefinitionSourceWatch().observe(r.store, budget_s=2)["quarantined"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+
+
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.applications.lifecycle_runtime import reconcile_navigation_projection
