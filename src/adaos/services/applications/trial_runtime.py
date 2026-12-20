@@ -197,7 +197,7 @@ class NativeTrialRuntime:
         identity = record.get("candidate_ref") or {}
         binding = record.get("runtime_binding") or {}
         with read_phase("trial_workspace_root"):
-            root = trial_workspace_root(Path(owner.paths.workspace_dir()), candidate_id).resolve()
+            root = trial_workspace_root(Path(owner.paths.workspace_dir()), candidate_id)
             if (identity.get("candidate_id") != candidate_id or identity.get("release_digest") != release_digest
                     or binding.get("authority") != "immutable_candidate"
                     or binding.get("kind") != "isolated_trial_workspace"
