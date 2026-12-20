@@ -7,7 +7,9 @@ from typing import Any
 
 from adaos.domain.execution import ExecutionAttempt, ExecutionSpec
 from adaos.domain.ownership import OwnershipIsolationError, validate_owner_ref
+from adaos.sdk.data.preview_binding import _preview_data_root_path
 from adaos.services.execution.local import LocalProcessExecutor
+from adaos.services.execution.node_resources import cpu_capacity, gpu_observations
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.policy.invocation import current_accepted_executor_facts, current_envelope
 from adaos.services.policy.skill_capabilities import require_skill_capability
@@ -42,12 +44,19 @@ class ExecutionService:
             raise OwnershipIsolationError("execution SDK requires an active skill context")
         return validate_owner_ref(f"skill:{name}"), current
 
-    def _provider(self) -> Any:
+    def _data_root(self, current: Any) -> Path:
+        return _preview_data_root_path() or resolve_skill_data_root(self._ctx, current)
+
+    def _provider(self, *, delegated_roots: tuple[Path, ...] = ()) -> Any:
         provider = getattr(self._ctx, "execution_provider", None)
+        if isinstance(provider, LocalProcessExecutor) and provider.bind_skill_data:
+            _, current = self._current()
+            data_root = self._data_root(current)
+            return provider.for_owner_data(data_root, allowed_roots=(Path(current.path), data_root, *delegated_roots))
         if provider is not None:
             return provider
         _, current = self._current()
-        data_root = resolve_skill_data_root(self._ctx, current)
+        data_root = self._data_root(current)
         return LocalProcessExecutor(
             state_root=data_root / "providers",
             allowed_roots=(Path(current.path), data_root),
@@ -61,7 +70,7 @@ class ExecutionService:
                 f"execution spec belongs to {spec.owner_ref!r}, not current owner {owner_ref!r}"
             )
         data_owner_ref = validate_owner_ref(spec.data_owner_ref or owner_ref)
-        data_root = resolve_skill_data_root(self._ctx, current)
+        data_root = self._data_root(current)
         skill_root = Path(current.path).expanduser().resolve()
         data_owner_name = str(getattr(current, "name", "") or "").strip()
         if data_owner_ref != owner_ref:
@@ -95,7 +104,8 @@ class ExecutionService:
             "ADAOS_SKILL_ROOT": str(skill_root),
             "ADAOS_SKILL_MODE": "runtime",
         }
-        attempt = self._provider().submit(
+        delegated_roots = (skill_root, data_root) if data_owner_ref != owner_ref else ()
+        attempt = self._provider(delegated_roots=delegated_roots).submit(
             spec,
             idempotency_key=idempotency_key,
             runtime_environment=runtime_environment,
@@ -121,6 +131,39 @@ class ExecutionService:
 
         self._current()
         return self._provider().capabilities.to_dict()
+
+    def local_capacity(self) -> dict[str, int | float]:
+        self._current()
+        return cpu_capacity()
+
+    def observations(self, attempt_ids: tuple[str, ...]) -> dict[str, Any]:
+        owner_ref, _ = self._current()
+        if len(attempt_ids) > 32:
+            raise ValueError("execution observations accept at most 32 attempt ids")
+        provider = self._provider()
+        attempts = []
+        for attempt_id in dict.fromkeys(attempt_ids):
+            try:
+                attempt = provider.reconcile(attempt_id, owner_ref=owner_ref)
+            except FileNotFoundError:
+                attempts.append({"attempt_id": attempt_id, "status": "unknown"})
+                continue
+            sample = attempt.resource_observations[-1] if attempt.resource_observations else {}
+            attempts.append({
+                "attempt_id": attempt.attempt_id, "job_id": attempt.run_id,
+                "provider_id": attempt.provider_id, "status": attempt.status,
+                "started_at": attempt.started_at, "heartbeat_at": attempt.last_heartbeat_at,
+                "cpu_seconds": sample.get("cpu_seconds"), "rss_bytes": sample.get("rss_bytes"),
+                "accelerator_ids": (
+                    list(attempt.accelerator_allocation.accelerator_ids) if attempt.accelerator_allocation else []
+                ),
+            })
+        config = getattr(self._ctx, "config", None)
+        return {"nodes": [{
+            "node_id": getattr(config, "node_id", None) or "local",
+            "local": True, "provider_id": provider.provider_id,
+            "cpu": self.local_capacity(), "accelerators": gpu_observations(), "attempts": attempts,
+        }]}
 
     def reconcile(self, attempt_id: str) -> ExecutionAttempt:
         owner_ref, _ = self._current()

@@ -1510,13 +1510,20 @@ class ImportlibSkillsLoader(SkillsLoaderPort):
         if not isinstance(payload, dict):
             return
         declaration_name = str(skill_name or payload.get("name") or "").strip()
+        try:
+            ctx = get_ctx()
+        except RuntimeError:
+            ctx = None
+        dev_skills_dir = getattr(getattr(ctx, "paths", None), "dev_skills_dir", None)
+        source_scoped = callable(dev_skills_dir) and resolved.is_relative_to(Path(dev_skills_dir()).resolve())
         entries = payload.get("data_projections") or []
         try:
-            projections = get_ctx().projections
+            projections = getattr(ctx, "projections", None)
             replace_skill_manifest = getattr(projections, "replace_skill_manifest", None)
             if declaration_name and callable(replace_skill_manifest):
-                replace_skill_manifest(declaration_name, payload)
-            elif isinstance(entries, list) and entries:
+                options = {"source_path": resolved.parent} if source_scoped else {}
+                replace_skill_manifest(declaration_name, payload, **options)
+            elif not source_scoped and isinstance(entries, list) and entries:
                 load_manifest = getattr(projections, "load_manifest", None)
                 if callable(load_manifest):
                     load_manifest(payload)
@@ -1532,6 +1539,7 @@ class ImportlibSkillsLoader(SkillsLoaderPort):
                     declaration_name,
                     payload,
                     artifact_root=manifest_path.parent,
+                    source_scoped=source_scoped,
                 )
             except Exception:
                 _LOG.debug("failed to cache skill runtime declarations path=%s", manifest_path, exc_info=True)

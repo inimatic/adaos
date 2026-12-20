@@ -1043,10 +1043,12 @@ def open_trial_placement(candidate_id: str, *, webspace_id: str, scenario_id: st
     import requests
 
     from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
-    from adaos.services.applications.runtime_selection import selected_trial
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
 
-    runtime = selected_trial(_ctx(), webspace_id, "scenario", scenario_id)
-    if runtime is None or runtime.candidate_id != candidate_id:
+    release = addressed_scenario_release_observation(_ctx(), webspace_id, scenario_id, observe_admission=True)
+    if (release is None or release.release.accepted_candidate_id != candidate_id
+            or release.admission_fact is None or trial_launcher_blocker(release.admission_fact)):
         raise ValueError("Trial placement is not the selected Application release")
     base = resolve_control_base_url(prefer_local=True)
     with requests.Session() as session:
@@ -1054,6 +1056,8 @@ def open_trial_placement(candidate_id: str, *, webspace_id: str, scenario_id: st
         response = session.post(f"{base.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}/scenario",
             headers={"X-AdaOS-Token": resolve_control_token(base_url=base)},
             json={"scenario_id": scenario_id, "set_home": False,
+                  "expected_application_id": release.authority.application_id,
+                  "expected_release_digest": release.authority.release_digest,
                   "request_source": "builder.trial.placement", "wait_for_rebuild": False}, timeout=30)
         response.raise_for_status()
         return response.json()

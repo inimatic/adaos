@@ -1195,6 +1195,7 @@ class WorkspaceCatalogObservation:
     manifests: tuple[WebspaceManifest, ...]
     # Only an unrestricted owner catalog reads its global legacy version.
     owner_version: int | None = None
+    preview_purposes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1242,14 +1243,12 @@ def _catalog_rows_in_cut(con, columns: str, workspace_ids: tuple[str, ...] | Non
     return rows
 
 
-def _discoverable_catalog_rows(con, rows: Iterable[WebspaceManifest]) -> tuple[WebspaceManifest, ...]:
+def _catalog_preview_purposes(con, manifests: tuple[WebspaceManifest, ...]) -> dict[str, str]:
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry
 
-    manifests = _dedupe_manifest_rows(rows)
-    previews = WebspaceRelationshipRegistry.preview_targets_in_cut(
+    return WebspaceRelationshipRegistry.preview_purposes_in_cut(
         con, tuple(row.workspace_id for row in manifests if row.is_dev),
     )
-    return tuple(row for row in manifests if not row.is_dev or row.workspace_id in previews)
 
 
 def observe_catalog(workspace_ids: tuple[str, ...] | None = None, *, discoverable: bool = False,
@@ -1267,14 +1266,14 @@ def observe_catalog(workspace_ids: tuple[str, ...] | None = None, *, discoverabl
     with get_ctx().sql.connect(read_only=True) as con:
         con.execute("BEGIN")
         rows = _catalog_rows_in_cut(con, _ROW_SELECT, ids)
-        manifests = (_row_from_db(row, apply_defaults=False) for row in rows)
-        observed = (_discoverable_catalog_rows(con, manifests) if discoverable
-                    else tuple(_dedupe_manifest_rows(manifests)))
+        manifests = tuple(_dedupe_manifest_rows(_row_from_db(row, apply_defaults=False) for row in rows))
+        purposes = _catalog_preview_purposes(con, manifests) if discoverable else {}
+        observed = tuple(row for row in manifests if not row.is_dev or row.workspace_id in purposes) if discoverable else manifests
         version = None
         if owner_version and ids is None:
             row = con.execute("SELECT version FROM workspace_catalog_state WHERE singleton=1").fetchone()
             version = int(row[0] if row else 0)
-    return WorkspaceCatalogObservation(observed, version)
+    return WorkspaceCatalogObservation(observed, version, purposes)
 
 
 def observe_catalog_manifests(workspace_ids: tuple[str, ...] | None = None) -> List[WebspaceManifest]:
@@ -1306,10 +1305,11 @@ def observe_catalog_descriptors(workspace_ids: tuple[str, ...] | None, *,
                  "NULL AS selection_revision",
             ids, max_records=max_records,
         )
-        manifests = _discoverable_catalog_rows(con, (_row_from_db(row, apply_defaults=False) for row in rows))
+        manifests = tuple(_dedupe_manifest_rows(_row_from_db(row, apply_defaults=False) for row in rows))
+        previews = _catalog_preview_purposes(con, manifests)
         descriptors = tuple(WorkspaceDescriptor(row.workspace_id, row.title, row.created_at,
                             row.effective_kind, row.effective_home_scenario, row.effective_source_mode)
-                            for row in manifests)
+                            for row in manifests if not row.is_dev or row.workspace_id in previews)
     return tuple(sorted(descriptors, key=lambda row: row.id))
 
 

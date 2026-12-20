@@ -26,7 +26,7 @@ from adaos.services.skill.activation import (
     subscription_event_admission,
     subscription_strategy_for_policy,
 )
-from adaos.services.skill.declarations import runtime_stream_receiver_patterns
+from adaos.services.skill.declarations import runtime_skill_declarations_snapshot, runtime_stream_receiver_patterns
 
 # публичные реестры (стабильные имена)
 subscriptions: List[Tuple[str, Callable]] = []
@@ -1043,7 +1043,7 @@ async def register_subscriptions(
     skill_topic_handlers: Dict[str, Dict[str, str]] = {}
     skill_summaries: Dict[str, list[tuple[str, str]]] = {}
     activation_policy_by_skill: Dict[str, Any] = {}
-    receiver_patterns_by_skill: Dict[str, tuple[str, ...]] = {}
+    receiver_patterns_by_source: Dict[tuple[str, Path | None], tuple[str, ...]] = {}
 
     for topic, fn in _target_subscription_entries(target_skills):
         skill_name = _infer_skill_name(fn)
@@ -1058,12 +1058,16 @@ async def register_subscriptions(
                     skill_name,
                 )
             activation_policy = activation_policy_by_skill.get(skill_name)
-            if skill_name not in receiver_patterns_by_skill:
-                receiver_patterns_by_skill[skill_name] = await asyncio.to_thread(
-                    _load_subscription_stream_receiver_patterns,
-                    skill_name,
-                )
-            receiver_patterns = receiver_patterns_by_skill.get(skill_name) or ()
+            source = _loaded_skill_root(fn, skill_name)
+            source_key = skill_name, source
+            if source_key not in receiver_patterns_by_source:
+                declaration = runtime_skill_declarations_snapshot(skill_name, artifact_root=source) if source else {}
+                if declaration and _stream_receiver_admission_enabled():
+                    patterns = tuple(declaration.get("receiver_patterns") or ())
+                else:
+                    patterns = await asyncio.to_thread(_load_subscription_stream_receiver_patterns, skill_name)
+                receiver_patterns_by_source[source_key] = patterns
+            receiver_patterns = receiver_patterns_by_source[source_key]
         explicit_receiver_patterns = tuple(getattr(fn, "_adaos_receiver_patterns", ()) or ())
         if explicit_receiver_patterns:
             receiver_patterns = tuple(dict.fromkeys((*receiver_patterns, *explicit_receiver_patterns)))

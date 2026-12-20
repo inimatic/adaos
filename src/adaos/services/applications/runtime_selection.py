@@ -856,13 +856,15 @@ def observed_scenario_open_authority(
 def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, scenario_id: str,
                                            *, workspace_is_dev: bool | None = None,
                                            observe_admission: bool = False,
+                                           open_destination: bool = True,
                                            discovery_cut_sink: list[tuple[int, str | None]] | None = None,
                                            ) -> RuntimeAuthorityObservation | None:
     """Read the current selected release witness; do not warm or attach a runtime.
 
     Explicit Open follows the admitted Application channel even before its
     first placement here. An implicit installed Stable is not the Open
-    destination when the existing Trial channel will attach this desktop.
+    destination when the existing Trial channel will attach this desktop. A
+    passive room rebuild observes the current materialization owner instead.
     An unprepared projection is not permission for compatibility discovery.
     """
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
@@ -886,9 +888,10 @@ def addressed_scenario_release_observation(ctx: AgentContext, webspace_id: str, 
         if not observations:
             raise TrialRuntimeUnavailable("Application component projection is not prepared")
         cut = observations[0]
-        with read_phase("open_destination"):
-            authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
-                indexed_application_ids=cut.runtime_entrypoint_ids, authority_observation=authority_observations)
+        if open_destination:
+            with read_phase("open_destination"):
+                authority = observed_scenario_open_authority(ctx, webspace_id, scenario_id, authority,
+                    indexed_application_ids=cut.runtime_entrypoint_ids, authority_observation=authority_observations)
         result = None
         if authority is not None:
             if len(authority_observations) != 1 or authority_observations[0].authority != authority:

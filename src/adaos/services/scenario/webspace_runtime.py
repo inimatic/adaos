@@ -57,6 +57,7 @@ from adaos.services.browser_assets import (
 )
 from adaos.services.yjs.webspace import default_webspace_id
 from adaos.services.workspaces import index as workspace_index
+from adaos.services.workspaces.relations import BUILDER_SELF_HOST, relation_purpose_for_scenario
 from adaos.services.yjs.scenario_projection import effective_branch
 from adaos.services.yjs.store import get_ystore_for_webspace, ystore_write_metadata, ystore_write_metadata_sync
 from adaos.services.yjs.bootstrap import ensure_webspace_seeded_from_scenario
@@ -1178,8 +1179,7 @@ class WebUIRegistryEntry:
 class WebspaceInfo:
     """
     Lightweight snapshot of a webspace entry used by higher-level services
-    and SDK helpers. ``is_dev`` is derived from the display name and can be
-    used to filter workspace vs dev spaces.
+    and SDK helpers. The catalog also identifies registered Builder previews.
     """
 
     id: str
@@ -1202,6 +1202,7 @@ class WebspaceInfo:
     degraded: bool = False
     validation_reason: str | None = None
     recommended_action: str | None = None
+    preview_purpose: str | None = None
 
 
 @dataclass(slots=True)
@@ -5812,6 +5813,7 @@ def _verify_expected_scenario_release(
     component_cut: tuple[int, str] | None = None,
     verified_component_cut: list[tuple[int, str]] | None = None,
     workspace_is_dev: bool | None = None,
+    open_destination: bool = True,
 ) -> bool | RuntimeAuthorityObservation:
     from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.runtime_selection import (
@@ -5837,6 +5839,7 @@ def _verify_expected_scenario_release(
                 return current
         observed = addressed_scenario_release_observation(
             ctx, webspace_id, scenario_id, observe_admission=True, **workspace_classification,
+            **({} if open_destination else {"open_destination": False}),
         )
         if observed is None or not expectation.matches(observed.authority.application_id, observed.authority.release_digest):
             return False
@@ -6821,6 +6824,10 @@ class WebspaceScenarioRuntime:
                     continue
                 kind, separator, component_id = primary_ref.partition(":")
                 if separator and kind == "scenario" and component_id:
+                    if space == "dev" and source_priority != 1 and not (
+                        component_id == "applications" or relation_purpose_for_scenario(component_id) == BUILDER_SELF_HOST
+                    ):
+                        continue
                     icon = str(project.get("icon") or "").strip()
                     rank = (
                         source_priority,
@@ -6832,7 +6839,7 @@ class WebspaceScenarioRuntime:
                         application_by_scenario[component_id] = (rank, project)
 
             children_by_id = {child.name: child for child in children}
-            scenario_ids = sorted(application_by_scenario if current_cut is not None
+            scenario_ids = sorted(application_by_scenario if current_cut is not None or space == "dev"
                                   else set(children_by_id) | immutable_scenarios)
             for scenario_id in scenario_ids:
                 if scenario_id == "web_desktop":
@@ -6842,7 +6849,7 @@ class WebspaceScenarioRuntime:
                     continue
                 project = selected_project[1]
                 manifest: Mapping[str, Any] = {}
-                if scenario_id not in immutable_scenarios:
+                if scenario_id not in immutable_scenarios or selected_project[0][0] == 1:
                     manifest_options = {}
                     if current_cut is not None:
                         # Preserve the workspace-child requirement of the
@@ -6852,7 +6859,11 @@ class WebspaceScenarioRuntime:
                         if (scenario_id in {".", ".."} or Path(scenario_id).name != scenario_id
                                 or "/" in scenario_id or "\\" in scenario_id):
                             continue
-                        candidate = root / scenario_id
+                        candidate = (
+                            scenarios_loader.scenario_root_for_space(scenario_id, "dev")
+                            if space == "dev" and selected_project[0][0] == 1
+                            else root / scenario_id
+                        )
                         observe_dependency(candidate)
                         if not candidate.is_dir():
                             continue
@@ -8228,6 +8239,7 @@ def _webspace_info_from_row(
     local_display: Mapping[str, Any] | None = None,
     current_scenario: Any = _HOME_SCENARIO_REF_UNSET,
     validate: bool = True,
+    preview_purpose: str | None = None,
 ) -> WebspaceInfo:
     resolved_display = dict(local_display) if isinstance(local_display, Mapping) else _local_node_display()
     if current_scenario is _HOME_SCENARIO_REF_UNSET:
@@ -8263,6 +8275,7 @@ def _webspace_info_from_row(
         degraded=bool(validation.get("degraded")),
         validation_reason=str(validation.get("validation_reason") or "").strip() or None,
         recommended_action=str(validation.get("recommended_action") or "").strip() or None,
+        preview_purpose=preview_purpose,
     )
 
 
@@ -8972,7 +8985,10 @@ class WebspaceService:
         observed = workspace_index.observe_catalog(workspace_ids, discoverable=True,
                                                     owner_version=include_owner_version)
         local_display = _local_node_display()
-        return ([_webspace_info_from_row(row, local_display=local_display, validate=False)
+        return ([_webspace_info_from_row(
+                    row, local_display=local_display, validate=False,
+                    preview_purpose=observed.preview_purposes.get(row.workspace_id),
+                 )
                  for row in observed.manifests], observed.owner_version)
 
     async def _sync_listing(self, webspace_id: str | None = None) -> None:

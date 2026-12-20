@@ -98,12 +98,13 @@ def attach_scenario_runtime(
         return False
     home_ref = getattr(workspace, "home_scenario_ref_overlay", {})
     if (scenario_id == "web_desktop"
+            and (home_navigation or release_expectation is None)
             and getattr(workspace, "effective_home_scenario", None) == "web_desktop"
             and ((isinstance(home_ref, dict) and home_ref.get("application_id") == "core:desktop")
                  or (home_navigation and not home_ref))):
         # Older manifests name the built-in Home by scenario ID alone. The
-        # compatibility rule applies to Home navigation. Existing placements
-        # still undergo normal scenario admission.
+        # compatibility rule applies to a Home or unbound navigation. An
+        # explicit release-bound Open may select the authorized Application.
         return False
     state = Path(ctx.paths.state_dir())
     store = ApplicationStore(state)

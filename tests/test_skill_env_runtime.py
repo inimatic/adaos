@@ -715,13 +715,13 @@ def test_mount_dev_runtime_reuses_matching_active_slot_without_lifecycle(
 
     mgr = SkillManager(git=SimpleNamespace(), paths=SimpleNamespace(), caps=_Caps())
     mgr.ctx = SimpleNamespace(paths=SimpleNamespace(dev_skills_dir=lambda: dev_root))
-    loaded: list[tuple[str, Path]] = []
+    loaded: list[tuple[str, Path, bool]] = []
     monkeypatch.setattr(mgr, "_runtime_env_dev", lambda _name: env)
     monkeypatch.setattr(mgr, "_ensure_core_compatible", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         mgr,
         "_load_runtime_declarations",
-        lambda name, _manifest, *, artifact_root: loaded.append((name, artifact_root)),
+        lambda name, _manifest, *, artifact_root, dev: loaded.append((name, artifact_root, dev)),
     )
     monkeypatch.setattr(
         mgr,
@@ -748,7 +748,7 @@ def test_mount_dev_runtime_reuses_matching_active_slot_without_lifecycle(
     assert mgr.admit_dev_runtime(skill_name) == "A"
     assert loaded == []
     assert mgr.mount_dev_runtime(skill_name) == "A"
-    assert loaded == [(skill_name, slot_source)]
+    assert loaded == [(skill_name, slot_source, True)]
 
 
 def test_internal_data_is_shared_inside_runtime_bucket() -> None:

@@ -2260,6 +2260,7 @@ class MemberLinkClient:
             "distributed.topology.transfer",
             "distributed.service.invoke",
             "distributed.service.observe_executor",
+            "execution.dedicated.workload",
             MEMBER_DISPATCH_CHECK_METHOD,
             MEMBER_EXECUTION_METHOD,
             MEMBER_OUTCOME_METHOD,
@@ -2318,6 +2319,14 @@ class MemberLinkClient:
                 )
                 if not self._current_executor_link(link):
                     raise PermissionError("executor_observation_link_changed")
+            elif method == "execution.dedicated.workload":
+                from adaos.services.execution.dedicated_workload import workload_offer
+
+                if not self._current_executor_link(executor_link_witness):
+                    raise PermissionError("dedicated_workload_link_unavailable")
+                result = await asyncio.to_thread(workload_offer, dict(params))
+                if not self._current_executor_link(executor_link_witness):
+                    raise PermissionError("dedicated_workload_link_changed")
             else:
                 result = await asyncio.to_thread(
                     self._run_rpc,
@@ -2409,7 +2418,7 @@ class MemberLinkClient:
         params = (msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
         rpc_name = str(params.get("tool") or msg.get("method") or "unknown")
         witness_args = ({"executor_link_witness": (self._hub_node_id, self._hello_ack_at, self._connected_at)}
-                        if msg.get("method") in ("distributed.service.observe_executor", MEMBER_DISPATCH_CHECK_METHOD,
+                        if msg.get("method") in ("distributed.service.observe_executor", "execution.dedicated.workload", MEMBER_DISPATCH_CHECK_METHOD,
                                                  MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD)
                         else {})
         task = asyncio.create_task(

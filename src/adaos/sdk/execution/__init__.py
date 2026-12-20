@@ -123,6 +123,21 @@ def capabilities() -> dict[str, Any]:
     return ExecutionService(ctx).capabilities()
 
 
+def local_capacity() -> dict[str, int | float]:
+    """Read CPU core count, CPU load and available memory on the current node."""
+    return ExecutionService(_admitted()).local_capacity()
+
+
+def observations(attempt_ids: Sequence[str] = ()) -> dict[str, Any]:
+    """Inspect up to 32 owned attempts and resource samples grouped by node.
+
+    Each node reports CPU and optional GPU telemetry. Accelerator observations
+    describe the host. An attempt's accelerator_ids indicate actual allocation.
+    A null accelerator list means GPU telemetry is unavailable on that node.
+    """
+    return ExecutionService(_admitted()).observations(tuple(attempt_ids))
+
+
 def reconcile(attempt_id: str) -> ExecutionAttempt:
     ctx = _admitted()
     return ExecutionService(ctx).reconcile(attempt_id)
@@ -147,6 +162,8 @@ __all__ = [
     "PreemptionPolicy",
     "cancel",
     "capabilities",
+    "local_capacity",
+    "observations",
     "python_spec",
     "reconcile",
     "spec",

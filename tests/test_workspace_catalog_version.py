@@ -11,6 +11,7 @@ from adaos.sdk.io.context import io_meta
 from adaos.services.workspaces import index as workspace_index
 from adaos.services.workspaces.relations import (
     BUILDER_PROJECT_PREVIEW,
+    BUILDER_SELF_HOST,
     WebspaceRelationshipRegistry,
 )
 
@@ -368,6 +369,30 @@ def test_explicit_workspace_kind_is_not_overridden_by_legacy_suffix(monkeypatch,
     )
     assert explicit.effective_kind == "workspace"
     assert workspace_index.get_workspace_kind("named-dev") == "workspace"
+
+
+def test_builder_child_keeps_its_catalog_group_when_host_opens_an_application(monkeypatch, tmp_path):
+    sql = _Sql(tmp_path / "catalog.db")
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    monkeypatch.setenv("ADAOS_BUILDER_SCENARIO_IDS", "builder")
+    registry = WebspaceRelationshipRegistry(sql)
+    workspace_index.ensure_workspace("host")
+    registry.ensure("host", purpose=BUILDER_SELF_HOST, scenario_id="builder")
+    workspace_index.ensure_workspace("host-dev")
+    workspace_index.set_workspace_manifest("host-dev", home_scenario="builder")
+    registry.ensure("host-dev", purpose=BUILDER_PROJECT_PREVIEW, scenario_id="notes")
+    workspace_index.ensure_workspace("host-dev-dev")
+
+    registry.ensure("host", purpose=BUILDER_PROJECT_PREVIEW, scenario_id="notes")
+    catalog = workspace_index.observe_catalog(("host-dev", "host-dev-dev"), discoverable=True)
+    assert catalog.preview_purposes == {
+        "host-dev": BUILDER_PROJECT_PREVIEW,
+        "host-dev-dev": BUILDER_SELF_HOST,
+    }
+    scoped_catalog = workspace_index.observe_catalog(("host-dev-dev",), discoverable=True)
+    assert scoped_catalog.preview_purposes == {"host-dev-dev": BUILDER_SELF_HOST}
+    assert registry.get_incoming("host-dev-dev").purpose == BUILDER_PROJECT_PREVIEW
 
 
 def test_workspace_delete_removes_explicit_preview_relations(monkeypatch, tmp_path: Path) -> None:

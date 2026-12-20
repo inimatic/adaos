@@ -1639,15 +1639,30 @@ def test_realtime_sidecar_relay_cancellation_retrieves_child_tasks() -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("paired", [False, True])
 def test_realtime_sidecar_route_proxy_relays_subnet_member_path(
     monkeypatch: pytest.MonkeyPatch,
+    paired: bool,
 ) -> None:
+    from adaos.services.access_links import MEMBER_LINK_BEARER_PREFIX
+    from adaos.services.bootstrap_runtime.route_http_auth import (
+        ROUTED_MEMBER_CREDENTIAL_HEADER,
+        local_member_link_headers,
+    )
+
     runtime_port = _free_port()
     ws_proxy_port = _free_port()
     monkeypatch.setenv("ADAOS_REALTIME_ENABLE", "1")
     monkeypatch.setenv("ADAOS_RUNTIME_PORT", str(runtime_port))
     monkeypatch.setenv("ADAOS_REALTIME_ROUTE_WS_PORT", str(ws_proxy_port))
     monkeypatch.setenv("ADAOS_REALTIME_ROUTE_YWS_PORT", str(_free_port()))
+    monkeypatch.setenv("ADAOS_TOKEN", "test-owner")
+    headers = local_member_link_headers({
+        ROUTED_MEMBER_CREDENTIAL_HEADER: MEMBER_LINK_BEARER_PREFIX + "a" * 43,
+        "x-adaos-route-authenticated": "1",
+        "x-adaos-route-principal": "verified",
+    }, token_local="test-owner") if paired else {}
+    member_path = "/ws/subnet" if paired else "/ws/subnet?token=dev"
 
     async def _run() -> None:
         websockets = pytest.importorskip("websockets")
@@ -1660,6 +1675,9 @@ def test_realtime_sidecar_route_proxy_relays_subnet_member_path(
             upstream_paths.append(
                 str(getattr(websocket, "path", None) or getattr(request, "path", None) or _path or "")
             )
+            if paired:
+                for name, value in headers.items():
+                    assert request.headers[name] == value
             hello = json.loads(await websocket.recv())
             received.append(hello)
             await websocket.send(json.dumps({"t": "hello.ack", "ok": True}))
@@ -1677,8 +1695,16 @@ def test_realtime_sidecar_route_proxy_relays_subnet_member_path(
         server = RealtimeSidecarServer(host="127.0.0.1", port=0)
         await server.start()
         try:
+            if paired:
+                invalid = {**headers, "X-AdaOS-Token": "wrong-owner"}
+                async with websockets.connect(f"ws://127.0.0.1:{ws_proxy_port}{member_path}",
+                                              additional_headers=invalid) as refused:
+                    with pytest.raises(websockets.exceptions.ConnectionClosedError) as rejected:
+                        await refused.recv()
+                    assert rejected.value.rcvd.code == 1008
             async with websockets.connect(
-                f"ws://127.0.0.1:{ws_proxy_port}/ws/subnet?token=dev",
+                f"ws://127.0.0.1:{ws_proxy_port}{member_path}",
+                additional_headers=headers,
                 max_size=None,
             ) as client:
                 await client.send(json.dumps({"t": "hello", "node_id": "member-1"}))
@@ -1688,7 +1714,7 @@ def test_realtime_sidecar_route_proxy_relays_subnet_member_path(
                 }
                 await client.send("member-ping")
                 assert await asyncio.wait_for(client.recv(), timeout=1.0) == "upstream:member-ping"
-            assert upstream_paths == ["/ws/subnet?token=dev"]
+            assert upstream_paths == [member_path]
             assert received[0]["t"] == "hello"
             assert received[1:] == ["member-ping"]
         finally:

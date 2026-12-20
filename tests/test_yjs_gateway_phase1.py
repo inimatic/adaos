@@ -2772,10 +2772,11 @@ def test_passive_room_qualifies_the_workspace_application_origin(monkeypatch, ca
     monkeypatch.setattr(gateway_module, "get_scheduler", lambda: SimpleNamespace(ensure_every=lambda **_: asyncio.sleep(0)))
     monkeypatch.setattr(gateway_module, "attach_room_observers", lambda *_: None)
     monkeypatch.setattr(runtime.WebspaceScenarioRuntime, "resolve_materialized_payload_async", resolve)
-    def verify_release(workspace_id, scenario_id, expectation, authority_digest):
+    def verify_release(workspace_id, scenario_id, expectation, authority_digest, *, open_destination=False):
         assert (workspace_id, scenario_id) == (webspace, new_scenario)
         assert expectation.matches(identity["application_id"], identity["application_release_digest"])
         assert authority_digest == identity["runtime_authority_digest"]
+        assert not open_destination
         return case != "placement_changed"
 
     if not native_checkpoint:
