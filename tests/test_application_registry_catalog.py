@@ -174,6 +174,40 @@ def test_catalog_wake_checkpoint_coalesces_only_the_affected_membership(catalog,
     assert navigation.catalog_wake_checkpoint(compatibility) == (public, ("installed", "marketplace"))
 
 
+@pytest.mark.parametrize("filters", [
+    {},
+    {"catalog_only": True},
+    {"installed_only": True},
+    {"available_only": True, "query": "legacy", "offset": 1},
+    {"owner_application_id": "alpha"},
+])
+def test_complete_sdk_summary_reuses_the_same_prepared_pages(catalog, monkeypatch, filters):
+    _, projection, service = catalog
+    ready(projection, 0)
+    expected = sdk.list_applications(view="summary", **filters)
+    ready(projection, 1)
+    monkeypatch.setattr(sdk, "_MAX_INDEXED_SUMMARY_BATCH", 2)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("native catalog inventory was read"))
+    assert sdk.list_applications(view="summary", **filters) == expected
+
+
+def test_complete_sdk_summary_withholds_pages_from_a_changed_cut(catalog, monkeypatch):
+    store, _, _ = catalog
+    monkeypatch.setattr(sdk, "_MAX_INDEXED_SUMMARY_BATCH", 2)
+    original = sdk._indexed_summary_page
+
+    def update_after_first_page(**options):
+        page = original(**options)
+        if options["offset"] == 0:
+            alpha = store.get_application("alpha")
+            store.save_application(replace(alpha, revision=2, display={"title": "Changed catalog"}), expected_revision=1)
+        return page
+
+    monkeypatch.setattr(sdk, "_indexed_summary_page", update_after_first_page)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_changed_during_read"):
+        sdk.list_applications(view="summary")
+
+
 def _development_membership(monkeypatch, application_ids):
     development = {
         identity: {"exists": True, "updated_at": f"2026-12-15T00:00:{ordinal:02d}+00:00"}

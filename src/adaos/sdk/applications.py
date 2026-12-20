@@ -2424,6 +2424,31 @@ def _enrich_application_models(
     return enriched
 
 
+_MAX_INDEXED_SUMMARY_BATCH = 5000
+
+
+def _indexed_summary_items(*, offset: int, limit: int | None, **options) -> list[dict[str, Any]] | None:
+    """Keep the SDK list on one prepared membership cut across internal pages."""
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    models: list[dict[str, Any]] = []
+    cut = None
+    while True:
+        page_size = min(_MAX_INDEXED_SUMMARY_BATCH, limit - len(models)) if limit is not None else _MAX_INDEXED_SUMMARY_BATCH
+        page = _indexed_summary_page(offset=offset + len(models), limit=page_size, **options)
+        if page is None:
+            if cut is None:
+                return None
+            raise NavigationProjectionUnavailable("catalog_changed_during_read")
+        observed_cut = (page.epoch_id, page.generation)
+        if cut is not None and observed_cut != cut:
+            raise NavigationProjectionUnavailable("catalog_changed_during_read")
+        models.extend(page.models)
+        if len(page.models) < page_size or limit is not None and len(models) >= limit:
+            return models
+        cut = observed_cut
+
+
 def list_applications(
     *,
     installed_only: bool = False,
@@ -2443,18 +2468,18 @@ def list_applications(
     if normalized_view not in {"summary", "full"}:
         raise ValueError("view must be summary or full")
     compact = normalized_view == "summary"
-    if compact and not developed_only and limit is not None:
-        page_limit = max(1, int(limit))
+    if compact and not developed_only:
+        page_limit = max(1, int(limit)) if limit is not None else None
         page_offset = max(0, int(offset))
-        if page_limit <= 5000 and page_offset <= 2**63 - 1:
-            indexed = _indexed_summary_page(
+        if page_offset <= 2**63 - 1:
+            indexed = _indexed_summary_items(
                 installed_only=installed_only, catalog_only=catalog_only,
                 available_only=available_only, include_projects=include_projects,
                 owner_application_id=owner_application_id, query=query,
                 offset=page_offset, limit=page_limit, webspace_id=webspace_id,
             )
             if indexed is not None:
-                return list(indexed.models)
+                return indexed
     development = (
         _local_development_index()
         if include_development and (not compact or developed_only)
