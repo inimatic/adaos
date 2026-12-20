@@ -123,7 +123,12 @@ def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_write
         after=before.card_change_sequence, limit=10, installed_only=True,
         include_workspace_projects=True, catalog_cards_only=True,
     )
-    assert changes.changes == () and changes.workspace_project_generation == current.workspace_project_generation
+    manifest_digest = next(row["manifest_digest"] for row in projection.list_workspace_projects() if row["id"] == "legacy_a")
+    assert [(event.resource_kind, event.application_id, event.kind, event.revision) for event in changes.changes] == [
+        ("project", "legacy_a", "upsert", manifest_digest),
+    ]
+    assert changes.workspace_project_generation == current.workspace_project_generation
+    assert changes.workspace_project_journal_generation == before.workspace_project_journal_generation
 
     with closing(projection._connect()) as con, con:
         # A previous Core can still move the source revision without
@@ -132,6 +137,7 @@ def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_write
         projection._set_meta(con, f"project_source_generation:{WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND}", source + 1)
     legacy_generation = installed().workspace_project_generation
     assert legacy_generation > current.workspace_project_generation
+    assert installed().workspace_project_journal_generation == legacy_generation
     projection.refresh_workspace_manifest(manifest, **options)
     assert installed().workspace_project_generation == legacy_generation
     assert published == [("installed",)]

@@ -53,6 +53,7 @@ class CatalogCandidates:
     record_order: tuple[str, ...] = ()
     workspace_project_generation: int | None = None
     card_change_sequence: int = 0
+    workspace_project_journal_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,7 @@ class CatalogSummaryPage:
     workspace_project_generation: int | None = None
     home_pin_digest: str | None = None
     card_change_sequence: int = 0
+    workspace_project_journal_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -952,21 +954,50 @@ def project_launcher_witness(con: sqlite3.Connection, source_kind: str, *,
     ))
 
 
-def installed_project_membership_changed(con: sqlite3.Connection, *,
-                                         before: tuple[tuple[str, str], ...],
-                                         after: tuple[tuple[str, str], ...]) -> bool:
-    """Only an unclaimed visible Project can change Installed compatibility."""
+def installed_project_changes(con: sqlite3.Connection, *,
+                              before: tuple[tuple[str, str], ...],
+                              after: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str | None], ...]:
+    """Return the exact changed and departed unclaimed Projects."""
     if before == after:
-        return False
+        return ()
     affected = sorted({identity for identity, _ in set(before).symmetric_difference(after)})
     unclaimed = _unclaimed_workspace_project(
         f"{_VALID_APPLICATION_ROW} AND {_INSTALLED_CATALOG_MEMBER}",
     )
-    return con.execute(
+    rows = con.execute(
         f"""WITH changed(application_id) AS (SELECT value FROM json_each(?))
-            SELECT 1 FROM changed w WHERE {unclaimed} LIMIT 1""",
-        (json.dumps(affected), APPLICATION_STORE_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND),
-    ).fetchone() is not None
+            SELECT w.application_id,
+                   CASE WHEN p.application_id IS NOT NULL
+                   THEN COALESCE(json_extract(p.payload_json,'$.manifest_digest'),'legacy-unversioned') END
+            FROM changed w LEFT JOIN application_index p
+              ON p.source_kind=? AND p.application_id=w.application_id
+                 AND p.validation_status='valid' AND p.visibility!='hidden'
+            WHERE {unclaimed} ORDER BY w.application_id""",
+        (json.dumps(affected), WORKSPACE_PROJECT_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND),
+    )
+    return tuple((row[0], row[1]) for row in rows)
+
+
+def installed_project_claim_changes(con: sqlite3.Connection, application_id: str, *,
+                                    before: str | None, after: str | None) -> tuple[tuple[str, str | None], ...]:
+    """Observe the compatibility rows newly covered or exposed by one Application."""
+    previous = {application_id, before} if before is not None else set()
+    current = {application_id, after} if after is not None else set()
+    affected = sorted(previous ^ current)
+    if not affected:
+        return ()
+    unclaimed = _unclaimed_workspace_project(
+        f"{_VALID_APPLICATION_ROW} AND {_INSTALLED_CATALOG_MEMBER} AND a.application_id!=?",
+    )
+    rows = con.execute(
+        f"""SELECT w.application_id,COALESCE(json_extract(w.payload_json,'$.manifest_digest'),'legacy-unversioned')
+            FROM application_index w WHERE w.source_kind=? AND w.validation_status='valid' AND w.visibility!='hidden'
+            AND w.application_id IN (SELECT value FROM json_each(?))
+            AND {unclaimed} ORDER BY w.application_id""",
+        (WORKSPACE_PROJECT_SOURCE_KIND, json.dumps(affected),
+         APPLICATION_STORE_SOURCE_KIND, application_id, APPLICATION_STORE_SOURCE_KIND, application_id),
+    )
+    return tuple((identity, None if identity in current else digest) for identity, digest in rows)
 
 
 def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int,

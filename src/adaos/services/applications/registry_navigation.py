@@ -374,7 +374,8 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
         row = con.execute(
             """SELECT profile_version, non_definition_generation,
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
-                      (SELECT 1 FROM application_catalog_card_change_title LIMIT 0)
+                      (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
+                      (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
                AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
             (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
@@ -683,8 +684,8 @@ class ApplicationNavigationProjection:
             with self._write() as con:
                 if not self._owns_intent(con, intent):
                     return False
-                from .registry_catalog import advance_desktop_cut, application_launcher_witness
-                from .registry_changes import append_catalog_change, catalog_header_witness
+                from .registry_catalog import advance_desktop_cut, application_launcher_witness, installed_project_claim_changes
+                from .registry_changes import append_catalog_change, append_project_catalog_changes, catalog_header_witness
 
                 launcher_fact = (not intent.fact.startswith(("operation:", "grant:"))
                                  and owner_operation_family(intent.fact) is None)
@@ -695,9 +696,18 @@ class ApplicationNavigationProjection:
                 if shared_launcher_fact and application_launcher_witness(con, intent.application_id) != launcher_before:
                     advance_desktop_cut(con)
                 if launcher_fact:
-                    catalog_views = append_catalog_change(con, intent.application_id, catalog_before,
-                                                          catalog_header_witness(con, intent.application_id),
+                    catalog_after = catalog_header_witness(con, intent.application_id)
+                    catalog_views = append_catalog_change(con, intent.application_id, catalog_before, catalog_after,
                                                           placement_only=intent.placement_webspace_id is not None)
+                    if "installed" in catalog_views:
+                        previous_claim = ((catalog_before.legacy_project_id or intent.application_id)
+                                          if catalog_before is not None and catalog_before.installed else None)
+                        current_claim = ((catalog_after.legacy_project_id or intent.application_id)
+                                         if catalog_after is not None and catalog_after.installed else None)
+                        if previous_claim != current_claim:
+                            append_project_catalog_changes(con, installed_project_claim_changes(
+                                con, intent.application_id, before=previous_claim, after=current_claim,
+                            ))
                 if intent.fact in _CATALOG_FACTS:
                     # Preserve a monotonic address even when an owner change
                     # returns the header payload to its former value.
@@ -1706,15 +1716,16 @@ class ApplicationNavigationProjection:
                 with _LOOKUP_LOCK:
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "indexed_records")] += len(summaries)
                     _LOOKUP_COUNTS[(str(self.registry.db_path), "release_summary_batch", "exact_fallback_records")] += len(result.release_refs) - len(summaries)
-                workspace_generation = (
-                    self.registry._workspace_project_catalog_generation(con)
-                    if request["installed_only"] and include_compatibility else None
+                workspace_generation, project_journal_generation = (
+                    self.registry._workspace_project_catalog_cut(con)
+                    if request["installed_only"] and include_compatibility else (None, None)
                 )
                 outcome = "indexed"
                 return replace(result, release_summaries=summaries, epoch_id=epoch_id,
                                change_epoch_id=str(state["change_epoch_id"] or ""),
                                change_sequence=int(state["change_sequence"]), workspace_project_generation=workspace_generation,
-                               card_change_sequence=int(state["card_change_sequence"]))
+                               card_change_sequence=int(state["card_change_sequence"]),
+                               workspace_project_journal_generation=project_journal_generation)
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise NavigationProjectionUnavailable("registry_catalog_read_failed") from exc
         finally:
@@ -1803,11 +1814,12 @@ class ApplicationNavigationProjection:
             batch = read_catalog_changes(
                 con, state, after=after, limit=max(1, min(int(limit), MAX_REGISTRY_CHANGE_BATCH_ITEMS)),
                 installed_only=installed_only, catalog_only=catalog_only, catalog_cards_only=catalog_cards_only,
-                continuation_title=continuation_title,
+                continuation_title=continuation_title, include_workspace_projects=include_workspace_projects,
             )
             if include_workspace_projects:
-                generation = self.registry._workspace_project_catalog_generation(con)
-                return replace(batch, workspace_project_generation=generation)
+                generation, journal_generation = self.registry._workspace_project_catalog_cut(con)
+                return replace(batch, workspace_project_generation=generation,
+                               workspace_project_journal_generation=journal_generation)
             return batch
 
     @staticmethod

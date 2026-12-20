@@ -694,30 +694,38 @@ class ApplicationRegistryProjection:
             raise ApplicationRegistryProjectionError("Invalid Project source generation")
         return value
 
-    def _workspace_project_catalog_generation(
+    def _workspace_project_catalog_cut(
         self, con: sqlite3.Connection, *, source_generation: int | None = None,
-    ) -> int:
+    ) -> tuple[int, int]:
         if source_generation is None:
             source_generation = self._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
         cut = self._get_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY)
         if isinstance(cut, dict) and cut.get("source_generation") == source_generation:
             generation = cut.get("catalog_generation")
             if type(generation) is int and 0 <= generation <= source_generation:
-                return generation
+                journal_generation = cut.get("journal_generation")
+                if type(journal_generation) is not int or not 0 <= journal_generation <= generation:
+                    journal_generation = generation
+                return generation, journal_generation
         # A previous writer only advances the source generation. In that case
         # the previous catalog cut cannot certify the current compatibility view.
-        return source_generation
+        return source_generation, source_generation
 
     def _advance_project_source_generation(
         self, con: sqlite3.Connection, source_kind: str, *, catalog_changed: bool = True,
+        catalog_change_journaled: bool = False,
     ) -> None:
         current = self._project_source_generation(con, source_kind)
         next_generation = current + 1
         if source_kind == WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND:
-            catalog_generation = (next_generation if catalog_changed else
-                                  self._workspace_project_catalog_generation(con, source_generation=current))
+            catalog_generation, journal_generation = self._workspace_project_catalog_cut(con, source_generation=current)
+            if catalog_changed:
+                catalog_generation = next_generation
+                if not catalog_change_journaled:
+                    journal_generation = next_generation
             self._set_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY, {
                 "source_generation": next_generation, "catalog_generation": catalog_generation,
+                "journal_generation": journal_generation,
             })
         self._set_meta(con, f"project_source_generation:{source_kind}", next_generation)
 
@@ -1860,7 +1868,8 @@ class ApplicationRegistryProjection:
                 "error": None,
             }
             with self._connect() as con:
-                from .applications.registry_catalog import installed_project_membership_changed, project_launcher_witness
+                from .applications.registry_catalog import installed_project_changes, project_launcher_witness
+                from .applications.registry_changes import append_project_catalog_changes
 
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
@@ -1919,20 +1928,21 @@ class ApplicationRegistryProjection:
                 catalog_changed = (
                     previous is None or previous["payload_digest"] != payload_digest or bool(previous_aliases)
                 )
-                installed_catalog_changed = False
+                installed_changes = ()
                 if for_workspace:
                     current_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
-                    installed_catalog_changed = installed_project_membership_changed(
+                    installed_changes = installed_project_changes(
                         con, before=previous_projects, after=current_projects,
                     )
                     catalog_changed = catalog_changed or previous_projects != current_projects
                 self._advance_project_source_generation(
-                    con, manifest_source_kind, catalog_changed=installed_catalog_changed if for_workspace else catalog_changed,
+                    con, manifest_source_kind, catalog_changed=bool(installed_changes) if for_workspace else catalog_changed,
+                    catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
                 )
                 if catalog_changed:
                     self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
-        return payload, installed_catalog_changed if for_workspace else catalog_changed
+        return payload, bool(installed_changes) if for_workspace else catalog_changed
 
     def remove_development_project(self, project_id: str) -> None:
         token = str(project_id or "").strip()
@@ -3226,8 +3236,9 @@ class ApplicationRegistryProjection:
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
                     from .applications.registry_catalog import (
-                        index_catalog_search, installed_project_membership_changed, project_launcher_witness,
+                        index_catalog_search, installed_project_changes, project_launcher_witness,
                     )
+                    from .applications.registry_changes import append_project_catalog_changes
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3302,14 +3313,15 @@ class ApplicationRegistryProjection:
                     index_catalog_search(self, con, source_kind=application_source_kind)
                     current_projects = project_launcher_witness(con, application_source_kind)
                     catalog_changed = previous_projects != current_projects
-                    installed_catalog_changed = False
+                    installed_changes = ()
                     if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
-                        installed_catalog_changed = installed_project_membership_changed(
+                        installed_changes = installed_project_changes(
                             con, before=previous_projects, after=current_projects,
                         )
-                        payload = {**payload, "installed_catalog_changed": installed_catalog_changed}
+                        payload = {**payload, "installed_catalog_changed": bool(installed_changes)}
                     self._advance_project_source_generation(
-                        con, manifest_source_kind, catalog_changed=installed_catalog_changed,
+                        con, manifest_source_kind, catalog_changed=bool(installed_changes),
+                        catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
                     )
                     if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)

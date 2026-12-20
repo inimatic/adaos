@@ -1978,7 +1978,8 @@ def _indexed_summary_page(
             return CatalogSummaryPage(tuple(models), page.epoch_id, page.generation,
                                       page.change_epoch_id, page.change_sequence,
                                       workspace_project_generation=page.workspace_project_generation,
-                                      home_pin_digest=pin_digest, card_change_sequence=page.card_change_sequence)
+                                      home_pin_digest=pin_digest, card_change_sequence=page.card_change_sequence,
+                                      workspace_project_journal_generation=page.workspace_project_journal_generation)
     raise NavigationProjectionUnavailable("catalog_changed_during_read")
 
 

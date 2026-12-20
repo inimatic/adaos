@@ -368,6 +368,7 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
     from adaos.apps.api.router_registry import mount_runtime_routers
     from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
     from adaos.sdk.developer import compositions
+    from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND
     from adaos.services.applications.registry_changes import CatalogHeaderWitness, append_catalog_change
     from adaos.services.workspaces import index
     from test_application_registry_projection import _project, _write_project
@@ -444,8 +445,12 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         rejected = client.get(route, headers=paired, params=continuation)
         assert rejected.status_code == 409
         assert rejected.json()["detail"]["reason_code"] == "registry_workspace_project_cut_changed"
-        stale_observation = client.post(route + "/changes", headers=paired, json={"after": empty.json()["next_cut"]})
-        assert stale_observation.status_code == 409 and stale_observation.json()["detail"]["status"] == "resync_required"
+        project_change = client.post(route + "/changes", headers=paired, json={"after": empty.json()["next_cut"]})
+        assert project_change.status_code == 200
+        workspace_projects = {row["id"]: row for row in reader.projection.list_workspace_projects()}
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in project_change.json()["changes"]] == [
+            ("project:legacy_a", "upsert", workspace_projects["legacy_a"]["manifest_digest"]),
+        ]
         fresh = client.get(route, headers=paired, params={**query, "observe_changes": True})
         assert fresh.status_code == 200 and fresh.json()["items"][0]["application"]["application_id"] == "legacy_a"
         next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
@@ -457,8 +462,44 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         batch = client.post(route + "/changes", headers=paired, json={"after": fresh.json()["observation_cut"]})
         assert batch.status_code == 200
         assert [(change["resource_ref"], change["revision"]) for change in batch.json()["changes"]] == [("application:alpha", 2)]
+
+        beta = reader.store.get_installation("beta")
+        installed_beta = reader.store.save_installation(
+            replace(beta, revision=beta.revision + 1, status="active"), expected_revision=beta.revision,
+        )
+        beta_event = client.post(route + "/changes", headers=paired,
+                                 json={"after": batch.json()["next_cut"], "limit": 1})
+        assert beta_event.status_code == 200 and beta_event.json()["has_more"]
+        assert [change["resource_ref"] for change in beta_event.json()["changes"]] == ["application:beta"]
+        claimed = client.post(route + "/changes", headers=paired, json={"after": beta_event.json()["next_cut"]})
+        assert claimed.status_code == 200 and not claimed.json()["has_more"]
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in claimed.json()["changes"]] == [
+            ("project:claimed_legacy", "remove", None),
+        ]
+
+        reader.store.save_installation(replace(installed_beta, revision=installed_beta.revision + 1, status="removed"),
+                                       expected_revision=installed_beta.revision)
+        exposed = client.post(route + "/changes", headers=paired, json={"after": claimed.json()["next_cut"]})
+        assert exposed.status_code == 200
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in exposed.json()["changes"]] == [
+            ("application:beta", "remove", 2),
+            ("project:claimed_legacy", "upsert", workspace_projects["claimed_legacy"]["manifest_digest"]),
+        ]
+        with reader.projection.navigation._write() as con:
+            missing = con.execute("""DELETE FROM application_catalog_card_change_project
+                                      WHERE sequence=(SELECT max(sequence) FROM application_catalog_card_change)
+                                      RETURNING *""").fetchone()
+        gap = client.post(route + "/changes", headers=paired, json={"after": claimed.json()["next_cut"]})
+        assert gap.status_code == 409 and gap.json()["detail"]["reason_code"] == "registry_change_gap"
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change_project VALUES(?,?)", tuple(missing))
+            generation = reader.projection._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+            reader.projection._set_meta(con, f"project_source_generation:{WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND}", generation + 1)
+        old_writer = client.post(route + "/changes", headers=paired, json={"after": exposed.json()["next_cut"]})
+        assert old_writer.status_code == 409 and old_writer.json()["detail"]["reason_code"] == "registry_change_epoch_changed"
+
         authority.access.revoke_session("session-" + owner.id, actor=owner)
-        denied = client.post(route + "/changes", headers=paired, json={"after": batch.json()["next_cut"]})
+        denied = client.post(route + "/changes", headers=paired, json={"after": exposed.json()["next_cut"]})
         assert denied.status_code == 403 and "changes" not in denied.json()
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import sqlite3
+from typing import Literal
 import uuid
 
 from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND
@@ -14,6 +15,7 @@ _INSTALLED_MEMBERSHIP_TABLE = "application_catalog_installed_membership"
 _PUBLIC_MEMBERSHIP_TABLE = "application_catalog_public_membership"
 _CARD_CHANGE_TABLE = "application_catalog_card_change"
 _CARD_CHANGE_TITLE_TABLE = "application_catalog_card_change_title"
+_CARD_CHANGE_PROJECT_TABLE = "application_catalog_card_change_project"
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,7 +23,8 @@ class CatalogChange:
     sequence: int
     application_id: str
     kind: str
-    revision: int
+    revision: int | str | None
+    resource_kind: Literal["application", "project"] = "application"
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +35,7 @@ class CatalogChangeSlice:
     has_more: bool = False
     resync_required: bool = False
     workspace_project_generation: int | None = None
+    workspace_project_journal_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +68,10 @@ def _ensure_card_change_schema(con: sqlite3.Connection) -> None:
     con.execute(f"""CREATE TABLE IF NOT EXISTS {_CARD_CHANGE_TITLE_TABLE}(
         sequence INTEGER PRIMARY KEY REFERENCES {_CARD_CHANGE_TABLE}(sequence) ON DELETE CASCADE,
         before_title TEXT, after_title TEXT
+    )""")
+    con.execute(f"""CREATE TABLE IF NOT EXISTS {_CARD_CHANGE_PROJECT_TABLE}(
+        sequence INTEGER PRIMARY KEY REFERENCES {_CARD_CHANGE_TABLE}(sequence) ON DELETE CASCADE,
+        manifest_digest TEXT
     )""")
 
 
@@ -176,9 +184,31 @@ def append_catalog_change(
     return tuple(affected_views)
 
 
+def append_project_catalog_changes(con: sqlite3.Connection, changes: tuple[tuple[str, str | None], ...]) -> bool:
+    """Commit local compatibility invalidations in the ordered card journal."""
+    if not changes:
+        return False
+    state = con.execute("""SELECT card_change_sequence FROM application_navigation_state
+                           WHERE singleton=1 AND ready=1 AND change_epoch_id IS NOT NULL""").fetchone()
+    if state is None:
+        return False
+    current = int(state[0])
+    next_sequence = current + len(changes)
+    retained = tuple(enumerate(changes[-CHANGE_RETENTION:], max(current, next_sequence - CHANGE_RETENTION) + 1))
+    # A revision of zero is a Project marker. Legacy readers see no
+    # Application membership and still have their Project generation fence.
+    con.executemany(f"INSERT INTO {_CARD_CHANGE_TABLE} VALUES(?,?,0,0,0,0,0)",
+                    ((sequence, project_id) for sequence, (project_id, _) in retained))
+    con.executemany(f"INSERT INTO {_CARD_CHANGE_PROJECT_TABLE} VALUES(?,?)",
+                    ((sequence, manifest_digest) for sequence, (_, manifest_digest) in retained))
+    con.execute("UPDATE application_navigation_state SET card_change_sequence=? WHERE singleton=1", (next_sequence,))
+    con.execute(f"DELETE FROM {_CARD_CHANGE_TABLE} WHERE sequence<=?", (next_sequence - CHANGE_RETENTION,))
+    return True
+
+
 def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, current: int, limit: int,
                          installed_only: bool, catalog_cards_only: bool,
-                         continuation_title: str = "") -> CatalogChangeSlice:
+                         continuation_title: str = "", include_workspace_projects: bool = False) -> CatalogChangeSlice:
     prefix: tuple[str, ...]
     if catalog_cards_only:
         membership = "installed" if installed_only else "public"
@@ -209,9 +239,14 @@ def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, cur
         if installed_only:
             matching += f" OR {before_member}!={after_member}"
         filter_values = (continuation_title, continuation_title)
+    project_columns = ""
+    if include_workspace_projects:
+        relation += f" LEFT JOIN {_CARD_CHANGE_PROJECT_TABLE} AS p ON p.sequence=c.sequence AND c.revision=0"
+        matching += " OR c.revision=0"
+        project_columns = ",p.sequence,p.manifest_digest"
     try:
         rows = con.execute(
-            f"""SELECT {sequence},c.application_id,c.revision,{after_member}
+            f"""SELECT {sequence},c.application_id,c.revision,{after_member}{project_columns}
                 {relation} {window} AND ({matching})
                 ORDER BY {sequence} LIMIT ?""",
             (*prefix, after, current, *filter_values, limit + 1),
@@ -228,23 +263,37 @@ def _read_member_changes(con: sqlite3.Connection, *, epoch: str, after: int, cur
     except sqlite3.OperationalError as exc:
         if continuation_title and f"no such table: {_CARD_CHANGE_TITLE_TABLE}" in str(exc):
             return _read_member_changes(con, epoch=epoch, after=after, current=current, limit=limit,
-                                        installed_only=installed_only, catalog_cards_only=True)
+                                        installed_only=installed_only, catalog_cards_only=True,
+                                        include_workspace_projects=include_workspace_projects)
+        if include_workspace_projects and f"no such table: {_CARD_CHANGE_PROJECT_TABLE}" in str(exc):
+            return CatalogChangeSlice(epoch, after, resync_required=True)
         if catalog_cards_only or f"no such table: {table}" not in str(exc):
             raise
         return CatalogChangeSlice(epoch, after, resync_required=True)
-    changes = tuple(CatalogChange(int(number), application_id, "upsert" if member else "remove", int(revision))
-                    for number, application_id, revision, member in rows[:limit])
+    changes = []
+    for number, resource_id, revision, member, *project in rows:
+        if include_workspace_projects and revision == 0:
+            proof_sequence, manifest_digest = project
+            if proof_sequence != number:
+                return CatalogChangeSlice(epoch, after, resync_required=True)
+            changes.append(CatalogChange(number, resource_id, "upsert" if manifest_digest else "remove",
+                                         manifest_digest, "project"))
+        else:
+            changes.append(CatalogChange(number, resource_id, "upsert" if member else "remove", int(revision)))
     next_sequence = covered_through - 1 if has_more else current
-    return CatalogChangeSlice(epoch, next_sequence, changes, has_more)
+    return CatalogChangeSlice(epoch, next_sequence, tuple(changes[:limit]), has_more)
 
 
 def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: int, limit: int,
                          installed_only: bool = False, catalog_only: bool = False,
-                         catalog_cards_only: bool = False, continuation_title: str = "") -> CatalogChangeSlice:
+                         catalog_cards_only: bool = False, continuation_title: str = "",
+                         include_workspace_projects: bool = False) -> CatalogChangeSlice:
     if catalog_cards_only and installed_only == catalog_only:
         raise ValueError("a card journal needs one catalog membership filter")
     if continuation_title and not catalog_cards_only:
         raise ValueError("title continuation requires the card journal")
+    if include_workspace_projects and not (catalog_cards_only and installed_only):
+        raise ValueError("Workspace Projects require the Installed card journal")
     epoch = str(state["change_epoch_id"] or "")
     current = int(state["card_change_sequence"] if catalog_cards_only else state["change_sequence"])
 
@@ -258,7 +307,7 @@ def read_catalog_changes(con: sqlite3.Connection, state: sqlite3.Row, *, after: 
     if installed_only or catalog_only:
         return _read_member_changes(con, epoch=epoch, after=after, current=current, limit=limit,
                                     installed_only=installed_only, catalog_cards_only=catalog_cards_only,
-                                    continuation_title=continuation_title)
+                                    continuation_title=continuation_title, include_workspace_projects=include_workspace_projects)
     rows = con.execute(
         """SELECT sequence,application_id,kind,revision FROM application_catalog_change
            WHERE sequence>? ORDER BY sequence LIMIT ?""", (after, limit + 1),

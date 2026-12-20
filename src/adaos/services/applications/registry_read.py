@@ -518,9 +518,12 @@ class ApplicationRegistryReadProvider:
                     if browser_collection is not None:
                         if page.home_pin_digest is None:
                             return self._failure("unavailable", "workspace_home_pins_unavailable")
+                        project_journal = page.workspace_project_journal_generation
+                        if installed_continuation and project_journal is None:
+                            return self._failure("unavailable", "workspace_project_catalog_unprepared")
                         observation_binding = self._change_binding(actor, scope, policy.visibility_ref, browser_collection)
                         observation_epoch = self._browser_observation_epoch(epoch,
-                            page.workspace_project_generation if installed_continuation else None, page.home_pin_digest)
+                            project_journal if installed_continuation else None, page.home_pin_digest)
                         observation_cut = self._change_cut(sequence=sequence, epoch=observation_epoch, binding=observation_binding)
                     else:
                         # The public membership feed remains available to
@@ -1119,11 +1122,11 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
         journal_epoch = self._card_catalog_epoch(batch.epoch_id) if catalog_cards_only else batch.epoch_id
         epoch = journal_epoch
-        if includes_workspace and batch.workspace_project_generation is None:
+        if includes_workspace and batch.workspace_project_journal_generation is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
         if home_pin_digest is not None:
             epoch = self._browser_observation_epoch(epoch,
-                batch.workspace_project_generation if includes_workspace else None, home_pin_digest)
+                batch.workspace_project_journal_generation if includes_workspace else None, home_pin_digest)
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                      field_mask="aggregate-membership", content_digest=epoch)
@@ -1140,6 +1143,6 @@ class ApplicationRegistryReadProvider:
         event_profile = {"collection": membership_collection} if membership_filter is not None else {}
         changes = tuple(RegistryChange(
             event_ref=canonical_payload_digest({"epoch": journal_epoch, "sequence": item.sequence, **event_profile}),
-            resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,
+            resource_ref=f"{item.resource_kind}:{item.application_id}", kind=item.kind, revision=item.revision,
         ) for item in batch.changes)
         return RegistryChangeBatch("ready", after=after, next_cut=next_cut, changes=changes, has_more=batch.has_more)
