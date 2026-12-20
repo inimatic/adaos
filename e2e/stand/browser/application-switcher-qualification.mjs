@@ -9,7 +9,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { chromium } from './node_modules/playwright/index.mjs'
 import { observeSwitchProviderWire } from './application-switch-provider-wire.mjs'
-import { installSwitchInputObservation, switchPresentationQualification } from './browser-data-readiness.mjs'
+import { installSwitchInputObservation, switchPresentationQualification, warmUsefulDataQualification } from './browser-data-readiness.mjs'
 
 const api = process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
 const client = process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
@@ -26,6 +26,13 @@ const qualifyPresentation = process.env.ADAOS_E2E_QUALIFY_PRESENTATION === '1'
 const traceExactProviderWire = process.env.ADAOS_E2E_TRACE_EXACT_PROVIDER_WIRE === '1'
 const transportRepublishProbe = process.env.ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE === '1'
 const coldLauncherProbe = process.env.ADAOS_E2E_COLD_LAUNCHER_PROBE === '1'
+const latencyLimit = process.env.ADAOS_E2E_MAX_WARM_USEFUL_DATA_P95_MS
+const maxWarmUsefulDataP95Ms = latencyLimit ? Number(latencyLimit) : null
+if (maxWarmUsefulDataP95Ms !== null) {
+  assert.ok(Number.isFinite(maxWarmUsefulDataP95Ms) && maxWarmUsefulDataP95Ms > 0 &&
+    requireBoundRuntime && qualifyPresentation && !coldLauncherProbe,
+    'Warm latency qualification requires a positive limit and bound current-data observations')
+}
 const viewport = compact ? {width:390,height:844} : {width:1440,height:900}
 const localHost = value => ['localhost','127.0.0.1','[::1]'].includes(new URL(value).hostname)
 assert.ok(localHost(api) && localHost(client), 'this profile is local-only')
@@ -793,6 +800,17 @@ try {
     report.failure={type:'PresentationQualificationIncomplete',
       message:`Only ${report.presentationQualification.currentDataReady}/${report.expectedMeasuredSamples} measured presentations had current data`}
     console.error(report.failure.type, report.failure.message)
+  }
+  if (maxWarmUsefulDataP95Ms !== null) {
+    const gate = warmUsefulDataQualification(report.samples, report.expectedMeasuredSamples, maxWarmUsefulDataP95Ms)
+    report.warmUsefulDataQualification = gate
+    if (report.ok && !gate.passed) {
+      report.ok = false
+      report.failure = {type: 'WarmUsefulDataQualificationFailed',
+        message: gate.p95Ms === null ? `Only ${gate.timed}/${gate.expected} switches had trusted current-data timing`
+          : `Current-data p95 ${gate.p95Ms.toFixed(3)} ms exceeded ${gate.thresholdMs} ms`}
+      console.error(report.failure.type, report.failure.message)
+    }
   }
   report.finishedAt=new Date().toISOString()
   await checkpoint()

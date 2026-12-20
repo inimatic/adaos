@@ -34,3 +34,16 @@ export function switchPresentationQualification(samples, expected, requested) {
       measured.every(row => row.ready && row.presentation?.final?.state === 'current_data_ready'),
   }
 }
+
+export function warmUsefulDataQualification(samples, expected, thresholdMs) {
+  const measured = samples.filter(row => !row.warmup)
+  const times = measured
+    .filter(row => row.ready && row.presentation?.final?.state === 'current_data_ready')
+    .map(row => row.browserInputTiming?.currentDataReadyMs)
+    .filter(value => Number.isFinite(value) && value >= 0)
+  const complete = expected > 0 && measured.length === expected && times.length === expected
+  times.sort((left, right) => left - right)
+  const p95Ms = complete ? times[Math.ceil(times.length * .95) - 1] : null
+  return {thresholdMs, expected, measured: measured.length, timed: times.length, p95Ms,
+    passed: complete && p95Ms <= thresholdMs}
+}

@@ -13,6 +13,7 @@ from functools import partial
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -74,6 +75,8 @@ def main() -> int:
                         help="Verify a transport-only repair after the warmup, before measured switches")
     parser.add_argument("--qualify-presentation", action="store_true",
                         help="Require every measured target to render with current declared data")
+    parser.add_argument("--max-warm-useful-data-p95-ms", type=float,
+                        help="Fail if trusted browser input to exact current data exceeds the warm p95 limit")
     parser.add_argument("--trace-exact-provider-wire", action="store_true",
                         help="Retain redacted issue/tool HTTP outcomes and timings for the exact target scenarios")
     parser.add_argument("--cold-launcher-probe", action="store_true",
@@ -81,6 +84,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.require_bound_runtime:
         args.require_runtime_authority = True
+    latency_limit = args.max_warm_useful_data_p95_ms
+    if latency_limit is not None and (not math.isfinite(latency_limit) or latency_limit <= 0
+            or not args.require_bound_runtime or not args.qualify_presentation
+            or args.cold_launcher_probe or args.prepare_only):
+        parser.error("warm latency qualification requires a positive limit, --require-bound-runtime and --qualify-presentation")
     if urlparse(args.hub).hostname not in {"localhost", "127.0.0.1", "::1"}:
         parser.error("this qualification profile is local-only")
     if not args.webspace.startswith("desktop-codex-"):
@@ -189,6 +197,7 @@ def main() -> int:
                "ADAOS_E2E_COMPACT": "1" if args.compact else "0",
                "ADAOS_E2E_REQUIRE_BOUND_RUNTIME": "1" if args.require_bound_runtime else "0",
                "ADAOS_E2E_QUALIFY_PRESENTATION": "1" if args.qualify_presentation else "0",
+               "ADAOS_E2E_MAX_WARM_USEFUL_DATA_P95_MS": "" if latency_limit is None else str(latency_limit),
                "ADAOS_E2E_TRACE_EXACT_PROVIDER_WIRE": "1" if args.trace_exact_provider_wire else "0",
                "ADAOS_E2E_TRANSPORT_REPUBLISH_PROBE": "1" if args.transport_republish_probe else "0",
                "ADAOS_E2E_COLD_LAUNCHER_PROBE": "1" if args.cold_launcher_probe else "0"}
@@ -196,6 +205,10 @@ def main() -> int:
             result = subprocess.run(["node", str(ROOT / "e2e/stand/browser/application-switcher-qualification.mjs")],
                                     cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
         report["browser_exit_code"] = result.returncode
+        browser_receipt = output / "results.json"
+        if latency_limit is not None and browser_receipt.is_file():
+            observed = json.loads(browser_receipt.read_text(encoding="utf-8"))
+            report["warm_useful_data_qualification"] = observed.get("warmUsefulDataQualification")
         report["ok"] = result.returncode == 0
         return result.returncode
 
