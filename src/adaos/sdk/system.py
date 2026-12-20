@@ -66,11 +66,6 @@ _RELIABILITY_CACHE_TTL_S = 300.0
 _RELIABILITY_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
 _RELIABILITY_CACHE_LOCK = threading.Lock()
 _RELIABILITY_BUILD_LOCKS: dict[str, threading.Lock] = {}
-_APPLICATION_SUMMARY_CACHE_TTL_S = 300.0
-_APPLICATION_SUMMARY_CACHE: dict[
-    tuple[str, int, int], tuple[float, list[dict[str, Any]]]
-] = {}
-_APPLICATION_SUMMARY_CACHE_LOCK = threading.Lock()
 _DEVELOPMENT_DELIVERY_CACHE_TTL_S = 300.0
 _DEVELOPMENT_DELIVERY_CACHE: tuple[float, int, dict[str, Any]] | None = None
 _DEVELOPMENT_DELIVERY_CACHE_LOCK = threading.Lock()
@@ -797,61 +792,28 @@ def _installed_application_summaries(*, webspace_id: str | None, limit: int) -> 
     from adaos.sdk import applications
 
     bounded_limit = max(1, min(int(limit), 200))
-    # Dashboard and selected-node cards consume the same projection. Building
-    # it walks every Application/release document and used to repeat a 1-6s
-    # filesystem/YAML scan under GIL pressure. Cache only this read model
-    # (never an access decision), and single-flight its cold build.
-    key = (
-        str(webspace_id or "").strip(),
-        bounded_limit,
-        id(applications.list_applications),
-    )
-    now = time.monotonic()
-    with _APPLICATION_SUMMARY_CACHE_LOCK:
-        cached = _APPLICATION_SUMMARY_CACHE.get(key)
-        if cached is not None and now - cached[0] <= _APPLICATION_SUMMARY_CACHE_TTL_S:
-            return copy.deepcopy(cached[1])
-        try:
-            models = applications.list_system_application_summaries(
-                webspace_id=webspace_id,
-                limit=bounded_limit,
-            )
-        except Exception:
-            return []
-        items: list[dict[str, Any]] = []
-        for model in models[:bounded_limit]:
-            application = _mapping(model.get("application"))
-            display = _mapping(application.get("display"))
-            summary = _mapping(model.get("installation_summary"))
-            items.append(
-                {
-                    "id": str(application.get("application_id") or ""),
-                    "title": str(
-                        display.get("title")
-                        or application.get("application_id")
-                        or "Application"
-                    ),
-                    "version": summary.get("effective_version")
-                    or model.get("effective_version"),
-                    "channel": summary.get("effective_channel")
-                    or model.get("effective_channel"),
-                    "status": summary.get("status")
-                    or ("active" if model.get("installed") else "unknown"),
-                    "update_state": model.get("update_state")
-                    or summary.get("update_state"),
-                    "has_update": bool(
-                        model.get("has_update") or summary.get("has_update")
-                    ),
-                }
-            )
-        _APPLICATION_SUMMARY_CACHE[key] = (time.monotonic(), items)
-        while len(_APPLICATION_SUMMARY_CACHE) > 16:
-            oldest = min(
-                _APPLICATION_SUMMARY_CACHE,
-                key=lambda item: _APPLICATION_SUMMARY_CACHE[item][0],
-            )
-            _APPLICATION_SUMMARY_CACHE.pop(oldest, None)
-        return copy.deepcopy(items)
+    try:
+        models = applications.list_system_application_summaries(
+            webspace_id=webspace_id,
+            limit=bounded_limit,
+        )
+    except Exception:
+        return []
+    items: list[dict[str, Any]] = []
+    for model in models[:bounded_limit]:
+        application = _mapping(model.get("application"))
+        display = _mapping(application.get("display"))
+        summary = _mapping(model.get("installation_summary"))
+        items.append({
+            "id": str(application.get("application_id") or ""),
+            "title": str(display.get("title") or application.get("application_id") or "Application"),
+            "version": summary.get("effective_version") or model.get("effective_version"),
+            "channel": summary.get("effective_channel") or model.get("effective_channel"),
+            "status": summary.get("status") or ("active" if model.get("installed") else "unknown"),
+            "update_state": model.get("update_state") or summary.get("update_state"),
+            "has_update": bool(model.get("has_update") or summary.get("has_update")),
+        })
+    return items
 
 
 def _installed_skill_projection(*, limit: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:

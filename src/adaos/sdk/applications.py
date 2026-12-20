@@ -1891,6 +1891,8 @@ def _indexed_summary_page(
     installed_presentation: Mapping[str, Any] | None = None,
     candidate_ids: tuple[str, ...] | None = None,
     enrich: bool = True,
+    observe_home: bool = True,
+    include_operations: bool = True,
     catalog_headers_only: bool = False,
     catalog_cards_only: bool = False,
     include_home_pin_digest: bool = False,
@@ -1929,6 +1931,7 @@ def _indexed_summary_page(
             values = _service().list_summary_models_for_ids(
                 page.application_ids, subscriber_subnet_ref=local_ref,
                 release_summaries=page.release_summaries,
+                **({} if include_operations else {"include_operations": False}),
             )
         except FileNotFoundError as exc:
             if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
@@ -1939,7 +1942,7 @@ def _indexed_summary_page(
             publishers = PublisherDirectory(require_ctx("sdk.applications"))
         except SdkRuntimeNotInitialized:
             publishers = None
-        models = [_application_read_model(value, publishers=publishers, observe_home=True) for value in values]
+        models = [_application_read_model(value, publishers=publishers, observe_home=observe_home) for value in values]
         if page.workspace_projects:
             local_publisher = None
             if page.local_publisher_definition is not None:
@@ -2850,14 +2853,24 @@ def list_system_application_summaries(
     """
 
     maximum = max(1, min(int(limit), 200))
-    models = _service().list_models(
-        installed_only=True,
-        subscriber_subnet_ref=_local_subnet_ref(),
-        summary=True,
+    page = _indexed_summary_page(
+        installed_only=True, catalog_only=False, available_only=False, include_projects=True,
+        owner_application_id=None, query=None, offset=0, limit=maximum,
+        include_workspace_compatibility=False, enrich=False, observe_home=False, include_operations=False,
     )
+    if page is None:
+        if _application_registry_profile_required():
+            from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+            raise NavigationProjectionUnavailable("catalog_projection_unprepared")
+        legacy = _service().list_models(
+            installed_only=True, subscriber_subnet_ref=_local_subnet_ref(), summary=True,
+        )
+        models = [_application_read_model(raw) for raw in legacy[:maximum]]
+    else:
+        models = page.models
     result: list[dict[str, Any]] = []
-    for raw in models[:maximum]:
-        model = _application_read_model(raw)
+    for model in models:
         application = (
             dict(model.get("application") or {})
             if isinstance(model.get("application"), Mapping)

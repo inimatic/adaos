@@ -452,6 +452,45 @@ def test_selected_unplaced_beta_stays_in_catalog_and_sdk_model_without_host_auth
     assert sdk._active_release_for_webspace(management, webspace_id="desktop") == {}
 
 
+def test_system_reads_only_current_bounded_installed_aggregate_models(catalog, monkeypatch):
+    store, projection, service = catalog
+    ready(projection, False)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: False)
+    previous = sdk.list_system_application_summaries(webspace_id="desktop", limit=20)
+    assert [row["application"]["application_id"] for row in previous] == ["alpha", "trial_app"]
+
+    ready(projection, True)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("System enumerated all native Applications"))
+    monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", lambda **_: pytest.fail("System enumerated all channels"))
+    monkeypatch.setattr(store, "latest_operation_summaries", lambda **_: pytest.fail("System read operation history"))
+    get_model = service.get_model
+    hydrated = []
+
+    def observe_model(application_id, **kwargs):
+        hydrated.append(application_id)
+        return get_model(application_id, **kwargs)
+
+    monkeypatch.setattr(service, "get_model", observe_model)
+    assert sdk.list_system_application_summaries(webspace_id="desktop", limit=20) == previous
+    hydrated.clear()
+    assert sdk.list_system_application_summaries(webspace_id="desktop", limit=1) == previous[:1]
+    assert hydrated == ["alpha"]
+    original = store.get_application("alpha")
+    changed = replace(original, revision=original.revision + 1, display={"title": "A current title"})
+    store.save_application(changed, expected_revision=original.revision)
+    rows = sdk.list_system_application_summaries(webspace_id="desktop", limit=1)
+    assert rows[0]["application"]["display"]["title"] == "A current title"
+    active = store.get_installation("alpha")
+    store.save_installation(replace(active, revision=active.revision + 1, status="removed"),
+                            expected_revision=active.revision)
+    assert sdk.list_system_application_summaries(webspace_id="desktop", limit=1) == previous[1:]
+
+    ready(projection, False)
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_unprepared"):
+        sdk.list_system_application_summaries(webspace_id="desktop", limit=20)
+
+
 def test_catalog_models_reuse_the_native_pending_cut(catalog, monkeypatch):
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict
     from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition, TransitionStep

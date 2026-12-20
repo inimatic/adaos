@@ -3252,19 +3252,19 @@ class ApplicationService:
     def list_summary_models_for_ids(
         self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
         release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        include_operations: bool = True,
     ) -> list[dict[str, Any]]:
         """Hydrate only the catalog page selected before model expansion.
 
-        The latest-operation observation is scoped to these identities and
-        read once for this page, never repeated per Application. The startup
-        compatibility profile can still need its explicit historical rebuild.
+        When requested, the latest-operation observation is scoped to these
+        identities and read once for the page. A startup compatibility
+        store may still use the existing journal fallback.
         """
         if not application_ids:
             return []
-        wanted = frozenset(application_ids)
         operations = {
-            item["application_id"]: item for item in self.store.latest_operation_summaries(application_ids=wanted)
-        }
+            item["application_id"]: item for item in self.store.latest_operation_summaries(application_ids=frozenset(application_ids))
+        } if include_operations else {}
         return [
             self.get_model(
                 application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=True,
