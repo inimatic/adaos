@@ -799,7 +799,7 @@ class ApplicationNavigationProjection:
         """Publish an already observed native creation in one projection transaction."""
         from adaos.services.application_launcher_events import publish_application_catalog_changed
         from .registry_catalog import _existing
-        from .registry_definition_watch import definition_source_digest
+        from .registry_definition_watch import native_record_digest
 
         application_id = value.application_id
         source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
@@ -816,7 +816,7 @@ class ApplicationNavigationProjection:
             if con.execute("""SELECT 1 FROM application_navigation_intent
                 WHERE application_id=? AND fact='definition'""", (application_id,)).fetchone():
                 return "deferred"
-            if definition_source_digest(source.path) != source_bytes_digest:
+            if native_record_digest(source.path) != source_bytes_digest:
                 return "deferred"
             views = self._apply_addressed_fact(con, application_id, "definition", apply)
             self._advance(con, "definition", committed=True)
@@ -826,7 +826,7 @@ class ApplicationNavigationProjection:
 
     def _recover_installation_definition(self, con: sqlite3.Connection, application_id: str) -> dict | None:
         """Settle a new definition at the installation address in the same cut."""
-        from .registry_definition_watch import definition_source_digest, read_discovered_definition
+        from .registry_definition_watch import native_record_digest, read_discovered_definition
         from .store import ApplicationStore, ApplicationStoreError
 
         source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
@@ -843,7 +843,7 @@ class ApplicationNavigationProjection:
             store._validate_application_relationships(value)
         except (OSError, ApplicationStoreError, KeyError, TypeError, ValueError):
             return None
-        if definition_source_digest(source.path) != digest:
+        if native_record_digest(source.path) != digest:
             raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
         definition = value.to_dict()
         self._apply_definition(con, application_id, definition, source_bytes_digest=digest, update_catalog=False)
@@ -1450,6 +1450,65 @@ class ApplicationNavigationProjection:
                 self._put_interface(con, descriptor)
             self._apply_installation(con, value, source_bytes_digest=source_bytes_digest)
         return self._finish(intent, apply)
+
+    def apply_observed_installation(
+        self, value: ApplicationInstallation, source_bytes_digest: str,
+        verified_release: tuple[ApplicationRelease, str] | None, *, epoch_id: str | None,
+    ) -> str:
+        """Publish one already committed native installation under the owner's lock."""
+        from adaos.services.application_launcher_events import publish_application_catalog_changed
+        from .registry_catalog import _existing
+        from .registry_definition_watch import native_record_digest
+
+        application_id = value.application_id
+        validation = self.current_record_validation_source(application_id, ApplicationRecordFact.INSTALLATION)
+        release_fact = "release:" + value.installed_release_digest
+        with self._write() as con:
+            state = self._current_state(con)
+            if state is None or state["epoch_id"] != epoch_id or con.execute("""
+                SELECT 1 FROM application_navigation_intent WHERE application_id=?
+                AND fact IN ('definition','installation',?) LIMIT 1
+            """, (application_id, release_fact)).fetchone():
+                return "deferred"
+            previous = con.execute("SELECT revision FROM application_installation_index WHERE application_id=?",
+                                   (application_id,)).fetchone()
+            prior = validation.read(con)
+            binding = prior["binding"] if prior is not None else None
+            if prior is not None and prior["validation_status"] == "valid" and (
+                prior["validator_version"] == validation.validator_version and prior["checked_digest"] == source_bytes_digest
+            ):
+                return "unchanged"
+            if previous is not None and value.revision <= previous["revision"]:
+                if value.revision != previous["revision"]:
+                    return "rejected"
+                if binding is not None and binding.get("revision") == value.revision:
+                    same_record = binding["source_record_digest"] == canonical_payload_digest(value.to_dict())
+                else:
+                    same_record = (_existing(con, application_id) or {}).get("installation") == value.to_dict()
+                if not same_record:
+                    return "rejected"
+
+            descriptor = None
+            if verified_release is not None:
+                release, release_source_digest = verified_release
+                release_source = self.release_validation_source(application_id, value.installed_release_digest)
+                if native_record_digest(release_source.path) != release_source_digest:
+                    return "deferred"
+                if self._reconciled_release_interface(con, release, release_source_digest) is None:
+                    descriptor = prepare_release_interface(release)
+            if native_record_digest(validation.path) != source_bytes_digest:
+                return "deferred"
+
+            def apply(con):
+                if descriptor is not None:
+                    self._apply_release(con, descriptor, release, release_source_digest)
+                self._apply_installation(con, value, source_bytes_digest=source_bytes_digest)
+
+            catalog_views = self._apply_addressed_fact(con, application_id, "installation", apply)
+            self._advance(con, "installation", committed=True)
+        if catalog_views:
+            publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        return "reconciled"
 
     def begin_channels(self, application_id: str) -> NavigationIntent:
         return self._begin(application_id, "channels")
@@ -2842,7 +2901,7 @@ class ApplicationNavigationProjection:
         projected while the authority snapshot was gathered.
         """
         from .registry_catalog import _existing
-        from .registry_definition_watch import definition_source_digest, external_definition_matches
+        from .registry_definition_watch import external_definition_matches, native_record_digest
         from .store import NavigationSourceObservation
 
         def check_cancelled() -> None:
@@ -2966,15 +3025,19 @@ class ApplicationNavigationProjection:
                 prepared_grants=prepared_grants, observed_grants=observed_grants, check_cancelled=check_cancelled,
             )
             installation_by_id = {item.application_id: item for item in installations}
-            pending_installation_digests = {}
+            installation_source_digests = {
+                app_id: "sha256:" + owner_record_digests[self.current_record_validation_source(
+                    app_id, ApplicationRecordFact.INSTALLATION,
+                ).path] for app_id in installation_by_id
+            }
             for app_id, fact in pending_records:
                 if fact != "installation" or app_id not in installation_by_id:
                     continue
                 validation = self.current_record_validation_source(app_id, ApplicationRecordFact.INSTALLATION)
                 source, observed = store.observe_current_record(app_id, ApplicationRecordFact.INSTALLATION, validation)
-                if observed != installation_by_id[app_id]:
+                if (observed != installation_by_id[app_id]
+                        or source["content_digest"] != installation_source_digests[app_id]):
                     raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
-                pending_installation_digests[app_id] = source["content_digest"]
             phase = finish_phase("installation_and_grant_reads", phase)
             channel_sets = store.list_channel_sets()
             check_cancelled()
@@ -3053,7 +3116,7 @@ class ApplicationNavigationProjection:
                 check_cancelled()
                 path = self.current_record_validation_source(app_id, ApplicationRecordFact.DEFINITION).path
                 expected = definition_digests.get(path)
-                if expected is None or definition_source_digest(path) != "sha256:" + expected:
+                if expected is None or native_record_digest(path) != "sha256:" + expected:
                     raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
             phase = finish_phase("source_digest_verification", phase)
             phases_ms["native_sources"] = round((phase - native_sources_started) * 1000, 3)
@@ -3116,7 +3179,7 @@ class ApplicationNavigationProjection:
                 for installation in installations:
                     check_cancelled()
                     self._apply_installation(con, installation, update_catalog=False,
-                                             source_bytes_digest=pending_installation_digests.get(installation.application_id))
+                                             source_bytes_digest=installation_source_digests[installation.application_id])
                 for app_id, fact in pending_records:
                     current_ids = definitions if fact == "definition" else installation_by_id
                     if app_id not in current_ids:
@@ -3340,14 +3403,14 @@ class ApplicationNavigationProjection:
                             raise NavigationProjectionUnavailable(source["reason"])
                         if external_definition:
                             from .registry_catalog import _existing
-                            from .registry_definition_watch import definition_source_digest, external_definition_matches
+                            from .registry_definition_watch import external_definition_matches, native_record_digest
 
                             with self._read() as con:
                                 previous = (_existing(con, app_id) or {}).get("application") if con is not None else None
                             if not isinstance(value, Application) or not external_definition_matches(store, previous, value):
                                 self.record_rejected_source(validation, digest)
                                 raise NavigationProjectionUnavailable("external_definition_requires_owner_repair")
-                            if definition_source_digest(validation.path) != digest:
+                            if native_record_digest(validation.path) != digest:
                                 raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
                         descriptor = self.prepare_release_reference(app_id, value.installed_release_digest) if (
                             isinstance(value, ApplicationInstallation) and value.status != "removed") else None

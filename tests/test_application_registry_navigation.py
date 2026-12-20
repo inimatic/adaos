@@ -2242,7 +2242,7 @@ def test_new_definition_waits_for_current_bytes_and_a_complete_transaction(regis
     path = r.store._current_path("definitions", proposed.application_id)
     store_module.atomic_write_json(path, proposed.to_dict())
     checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
-    original_digest = watcher.definition_source_digest
+    original_digest = watcher.native_record_digest
 
     def replace_before_publication(source_path):
         assert source_path == path
@@ -2250,7 +2250,7 @@ def test_new_definition_waits_for_current_bytes_and_a_complete_transaction(regis
         return original_digest(source_path)
 
     with closing(watcher.DefinitionSourceWatch()) as watch, monkeypatch.context() as patch:
-        patch.setattr(watcher, "definition_source_digest", replace_before_publication)
+        patch.setattr(watcher, "native_record_digest", replace_before_publication)
         assert watch.discover(r.store, budget_s=2)["deferred"] == 1
     assert r.nav.lookup("scenario:first_screen", runtime=False) == ()
     assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
@@ -2333,7 +2333,7 @@ def test_installation_retries_when_new_definition_bytes_change_before_projection
     store_module.atomic_write_json(path, native.to_dict())
     r.store.put_release(value)
     checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
-    digest_at = registry_definition_watch.definition_source_digest
+    digest_at = registry_definition_watch.native_record_digest
 
     def replace_before_commit(source_path):
         assert source_path == path
@@ -2341,7 +2341,7 @@ def test_installation_retries_when_new_definition_bytes_change_before_projection
         return digest_at(source_path)
 
     with monkeypatch.context() as held:
-        held.setattr(registry_definition_watch, "definition_source_digest", replace_before_commit)
+        held.setattr(registry_definition_watch, "native_record_digest", replace_before_commit)
         assert r.store.save_installation(installation(value), expected_revision=0).installed_release_digest == value.release_digest
 
     assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
@@ -2354,6 +2354,95 @@ def test_installation_retries_when_new_definition_bytes_change_before_projection
     assert r.nav.lookup("scenario:current_screen", runtime=False) == (native.application_id,)
     changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
     assert [(change.application_id, change.kind) for change in changes.changes] == [(native.application_id, "upsert")]
+
+
+def test_installation_watch_reconciles_exact_local_writes_and_release_without_inventory(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import InstallationSourceWatch
+
+    r = registry
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    neighbor_release = r.store.put_release(release(neighbor, "neighbor_screen"))
+    other = r.store.save_installation(installation(neighbor_release), expected_revision=0)
+    r.nav.rebuild(r.store)
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(r.store, "list_installations", lambda: pytest.fail("installation inventory traversed"))
+    monkeypatch.setattr(r.store, "list_releases", lambda *args: pytest.fail("release history traversed"))
+    app_id = r.app.application_id
+    refs = frozenset({"scenario:editor"})
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    path = r.store._current_path("installations", app_id)
+
+    def observe():
+        with closing(InstallationSourceWatch()) as watch:
+            response = watch.observe(r.store, limit=2, budget_s=2)
+        assert response["examined"] <= 2 and response["source_reads"] <= 2 and response["reconciled"] == 1
+
+    initial = installation(r.beta)
+    store_module.atomic_write_json(path, initial.to_dict())
+    assert r.store.addressed_component_installations(refs) == ()
+    observe()
+    assert r.store.addressed_component_installations(refs) == (initial,)
+
+    updated_release = release(r.app, "editor", version="9.0.0", supporting=("skill:second",))
+    store_module.atomic_write_json(r.store._release_path(app_id, updated_release.release_digest),
+                                   updated_release.to_dict())
+    assert r.nav.release_interface(app_id, updated_release.release_digest) is None
+    updated = installation(updated_release, revision=2)
+    store_module.atomic_write_json(path, updated.to_dict())
+    observe()
+    assert r.store.addressed_component_installations(refs) == (updated,)
+    assert r.nav.release_interface(app_id, updated.installed_release_digest, current_source=True)
+
+    removed = replace(updated, status="removed", revision=3)
+    store_module.atomic_write_json(path, removed.to_dict())
+    observe()
+    assert r.store.addressed_component_installations(refs) == ()
+    assert r.store.addressed_component_installations(frozenset({"scenario:neighbor_screen"})) == (other,)
+    assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [
+        (app_id, "upsert"), (app_id, "upsert"), (app_id, "upsert"),
+    ]
+
+
+def test_installation_watch_rejects_replayed_revision_and_rechecks_native_bytes(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_definition_watch
+    from adaos.services.applications.registry_installation_watch import InstallationSourceWatch
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    installed = r.store.save_installation(installation(r.beta), expected_revision=0)
+    path = r.store._current_path("installations", r.app.application_id)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    references = frozenset({"scenario:editor"})
+
+    def observe():
+        with closing(InstallationSourceWatch()) as watch:
+            return watch.observe(r.store, budget_s=2)
+
+    store_module.atomic_write_json(path, replace(installed, status="removed").to_dict())
+    assert observe()["rejected"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="installed_component_source_changed"):
+        r.store.addressed_component_installations(references)
+    assert r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True).changes == ()
+
+    store_module.atomic_write_json(path, replace(installed, status="removed", revision=2).to_dict())
+    latest = replace(installed, revision=3)
+    read_digest = registry_definition_watch.native_record_digest
+
+    def write_during_publication(target):
+        if target == path:
+            store_module.atomic_write_json(path, latest.to_dict())
+        return read_digest(target)
+
+    with monkeypatch.context() as held:
+        held.setattr(registry_definition_watch, "native_record_digest", write_during_publication)
+        assert observe()["deferred"] == 1
+    assert r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True).changes == ()
+    assert observe()["reconciled"] == 1
+    assert r.store.addressed_component_installations(references) == (latest,)
 
 
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):

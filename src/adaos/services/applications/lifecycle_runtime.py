@@ -341,6 +341,7 @@ async def _reconcile(owner):
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
     from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
     from .registry_definition_watch import DefinitionSourceWatch
+    from .registry_installation_watch import InstallationSourceWatch
 
     recovered_requests = False
     navigation_stop = Event()
@@ -348,6 +349,7 @@ async def _reconcile(owner):
     wakeup = MaterializationWakeup(Path(owner.paths.state_dir()))
     dispatch = MaterializationDispatch()
     definition_sources = DefinitionSourceWatch()
+    installation_sources = InstallationSourceWatch()
     application_store = ApplicationStore(Path(owner.paths.state_dir()))
     wakeup.register()
     try:
@@ -363,6 +365,10 @@ async def _reconcile(owner):
                 await asyncio.to_thread(definition_sources.discover, application_store, cancelled=navigation_stop.is_set)
             except Exception:
                 _LOG.warning("Application definition source reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(installation_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application installation source reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:
@@ -406,6 +412,7 @@ async def _reconcile(owner):
         wakeup.close()
         navigation_stop.set()
         definition_sources.close()
+        installation_sources.close()
 
 
 async def _observe(owner):

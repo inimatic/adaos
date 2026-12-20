@@ -399,7 +399,13 @@ class ApplicationStore:
         from .registry_grants import GrantReferenceSource
 
         digests: dict[Path, str] = {}
-        installations = self._list_current("installations", ApplicationInstallation.from_mapping, source_digests=digests)
+        installations = []
+        for path in (self.root / "installations").glob("*/current.json"):
+            check_cancelled()
+            value = ApplicationInstallation.from_mapping(_read(path, source_digests=digests))
+            if application_installation_record_path(self.state_dir, value.application_id) != path:
+                raise ApplicationStoreError("ApplicationInstallation path identity mismatch")
+            installations.append(value)
         prepared = {self._current_path("application_access_grants", source.reference.grant_id): source
                     for source in prepared_grants}
         observed = observed_grants or {}
@@ -1012,14 +1018,14 @@ class ApplicationStore:
                     navigation.record_rejected_source(validation, source.get("content_digest"))
                 return {"status": "rejected", "reason": source["reason"]}
             if isinstance(value, Application):
-                from .registry_definition_watch import definition_source_digest, external_definition_matches
+                from .registry_definition_watch import external_definition_matches, native_record_digest
 
                 external, previous = navigation.pending_external_definition(application_id)
                 if external and not external_definition_matches(self, previous, value):
                     navigation.record_rejected_source(validation, source["content_digest"])
                     return {"status": "rejected", "reason": "external_definition_requires_owner_repair"}
                 intent = navigation.begin_definition(application_id, value, external_observation=external)
-                if external and definition_source_digest(validation.path) != source["content_digest"]:
+                if external and native_record_digest(validation.path) != source["content_digest"]:
                     return {"status": "rejected", "reason": "external_definition_changed_during_recovery"}
                 changed = navigation.finish_definition(intent, value, source["content_digest"])
             else:

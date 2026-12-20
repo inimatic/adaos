@@ -31,7 +31,7 @@ _IDENTITY_FIELDS = ("application_id", "legacy_project_id", "publisher_ref", "kin
 _DEFINITION_RECORD_KEY = re.compile(r"[0-9a-f]{64}")
 
 
-def definition_source_digest(path: Path) -> str | None:
+def native_record_digest(path: Path) -> str | None:
     try:
         return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
@@ -81,7 +81,7 @@ def _reconcile_definition(store: ApplicationStore, navigation: ApplicationNaviga
             intent = navigation.begin_definition(application_id, value if accepted else None, external_observation=True)
             if accepted:
                 # The filesystem writer may bypass the mutation lock.
-                if definition_source_digest(validation.path) != digest:
+                if native_record_digest(validation.path) != digest:
                     return "deferred"
                 return "reconciled" if navigation.finish_definition(intent, value, digest) else "deferred"
             if source["status"] != "unavailable":
@@ -91,7 +91,7 @@ def _reconcile_definition(store: ApplicationStore, navigation: ApplicationNaviga
         return "deferred"
 
 
-def _definition_directory_entries(directory: Path) -> Generator[Path | None, None, None]:
+def native_record_directory_entries(directory: Path) -> Generator[Path | None, None, None]:
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -103,16 +103,22 @@ def _definition_directory_entries(directory: Path) -> Generator[Path | None, Non
         return
 
 
-def read_discovered_definition(store: ApplicationStore, path: Path) -> tuple[Application, str]:
-    from .store import ApplicationStoreError, application_definition_record_path
+def read_native_record_bytes(path: Path) -> bytes:
+    from .store import ApplicationStoreError
 
     for candidate, expected_kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
         info = candidate.lstat()
         if not expected_kind(info.st_mode) or (
             getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
         ):
-            raise ApplicationStoreError("Application definition is not a native file")
-    content = path.read_bytes()
+            raise ApplicationStoreError("Application record is not a native file")
+    return path.read_bytes()
+
+
+def read_discovered_definition(store: ApplicationStore, path: Path) -> tuple[Application, str]:
+    from .store import ApplicationStoreError, application_definition_record_path
+
+    content = read_native_record_bytes(path)
     value = Application.from_mapping(json.loads(content.decode("utf-8")))
     if application_definition_record_path(store.state_dir, value.application_id) != path:
         raise ApplicationStoreError("Application definition path identity mismatch")
@@ -187,7 +193,7 @@ class DefinitionSourceWatch:
                     return counts
                 if not self._discovery_pending:
                     if self._discovery_scan is None:
-                        self._discovery_scan = _definition_directory_entries(directory)
+                        self._discovery_scan = native_record_directory_entries(directory)
                     paths = []
                     for _ in range(max(1, min(256, entry_limit))):
                         if cancelled() or counts["examined"] and time.monotonic() - started >= budget_s:
@@ -271,7 +277,7 @@ class DefinitionSourceWatch:
                 continue
             source = navigation.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
             counts["source_reads"] += 1
-            current_digest = definition_source_digest(source.path)
+            current_digest = native_record_digest(source.path)
             if current_digest != observed_digest and not cancelled():
                 outcome = _reconcile_definition(store, navigation, application_id)
                 if outcome != "unchanged":
