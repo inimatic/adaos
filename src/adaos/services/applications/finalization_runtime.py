@@ -97,6 +97,8 @@ def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = Non
         pending = operations.store.list_operations(statuses={'applying', 'reconciling', 'unknown'},
             actions={'promote_stable'}, require_addressed=require_addressed)
     except NavigationProjectionUnavailable as exc:
+        if not require_addressed:
+            raise
         _LOG.info('Application finalization observation deferred reason=%s', exc.reason_code)
         return results
     observed = now or datetime.now(timezone.utc)
