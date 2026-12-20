@@ -83,6 +83,9 @@ _DECISION_INPUT_CACHE_STATS = {
     "signature_invalidation_total": 0,
     "release_invalidation_total": 0,
     "grant_collection_invalidation_total": 0,
+    "grant_content_invalidation_total": 0,
+    "role_invalidation_total": 0,
+    "deny_invalidation_total": 0,
     "source_retry_total": 0,
     "source_unstable_total": 0,
     "eviction_total": 0,
@@ -100,6 +103,7 @@ def decision_input_cache_diagnostics_snapshot() -> dict[str, Any]:
             "scope": "process",
             "capacity": _DECISION_INPUT_CACHE_MAX,
             "size": len(_DECISION_INPUT_CACHE),
+            "live_policy_inputs": ["membership", "session", "approval"],
             **_DECISION_INPUT_CACHE_STATS,
         }
 
@@ -128,6 +132,18 @@ def _read_access_declarations(store: Any, application_id: str, release_digest: s
     if callable(read):
         return read(application_id, release_digest, verify_release_record=True)
     return store.get_release(application_id, release_digest)
+
+
+def _policy_inputs_changed(previous_release: Any, previous_grants: tuple[Any, ...],
+                           release: Any, grants: tuple[Any, ...]) -> tuple[bool, bool, bool]:
+    previous = {grant.grant_id: grant for grant in previous_grants if isinstance(grant, ApplicationAccessGrant)}
+    current = {grant.grant_id: grant for grant in grants if isinstance(grant, ApplicationAccessGrant)}
+    former_roles = {grant_id: frozenset(grant.application_roles) for grant_id, grant in previous.items() if grant.application_roles}
+    current_roles = {grant_id: frozenset(grant.application_roles) for grant_id, grant in current.items() if grant.application_roles}
+    former_denies = {grant_id: frozenset(grant.explicit_denies) for grant_id, grant in previous.items() if grant.explicit_denies}
+    current_denies = {grant_id: frozenset(grant.explicit_denies) for grant_id, grant in current.items() if grant.explicit_denies}
+    role_declarations_changed = getattr(previous_release, "application_roles", ()) != getattr(release, "application_roles", ())
+    return previous != current, role_declarations_changed or former_roles != current_roles, former_denies != current_denies
 
 
 def _decision_inputs(
@@ -196,8 +212,17 @@ def _decision_inputs(
             with _DECISION_INPUT_CACHE_LOCK:
                 _DECISION_INPUT_CACHE_STATS["source_unstable_total"] += 1
             raise ApplicationAccessError("application_access_inputs_changed")
+    changes = _policy_inputs_changed(cached[1], cached[2], release, grants) if cached is not None else None
     with _DECISION_INPUT_CACHE_LOCK:
-        if len(_DECISION_INPUT_CACHE) >= _DECISION_INPUT_CACHE_MAX:
+        latest = _DECISION_INPUT_CACHE.get(key)
+        if latest is not None and latest is not cached:
+            return release, grants
+        if changes is not None and latest is cached:
+            grant_changed, roles_changed, denies_changed = changes
+            _DECISION_INPUT_CACHE_STATS["grant_content_invalidation_total"] += grant_changed
+            _DECISION_INPUT_CACHE_STATS["role_invalidation_total"] += roles_changed
+            _DECISION_INPUT_CACHE_STATS["deny_invalidation_total"] += denies_changed
+        if latest is None and len(_DECISION_INPUT_CACHE) >= _DECISION_INPUT_CACHE_MAX:
             _DECISION_INPUT_CACHE.pop(next(iter(_DECISION_INPUT_CACHE)))
             _DECISION_INPUT_CACHE_STATS["eviction_total"] += 1
         _DECISION_INPUT_CACHE[key] = (stable_signature, release, grants)

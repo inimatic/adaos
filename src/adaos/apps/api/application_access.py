@@ -186,11 +186,15 @@ class ApplicationAccessInputCacheDiagnostics(BaseModel):
     scope: Literal["process"]
     capacity: int = Field(ge=1)
     size: int = Field(ge=0)
+    live_policy_inputs: list[Literal["membership", "session", "approval"]]
     hit_total: int = Field(ge=0)
     miss_total: int = Field(ge=0)
     signature_invalidation_total: int = Field(ge=0)
     release_invalidation_total: int = Field(ge=0)
     grant_collection_invalidation_total: int = Field(ge=0)
+    grant_content_invalidation_total: int = Field(ge=0)
+    role_invalidation_total: int = Field(ge=0)
+    deny_invalidation_total: int = Field(ge=0)
     source_retry_total: int = Field(ge=0)
     source_unstable_total: int = Field(ge=0)
     eviction_total: int = Field(ge=0)

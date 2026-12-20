@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from adaos.apps.api import application_access as application_access_api
 from adaos.apps.api.auth import require_token
+from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.applications import access
 
 
@@ -19,6 +21,9 @@ _CACHE_STAT_KEYS = (
     "signature_invalidation_total",
     "release_invalidation_total",
     "grant_collection_invalidation_total",
+    "grant_content_invalidation_total",
+    "role_invalidation_total",
+    "deny_invalidation_total",
     "source_retry_total",
     "source_unstable_total",
     "eviction_total",
@@ -85,11 +90,15 @@ def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
         "scope": "process",
         "capacity": 256,
         "size": 1,
+        "live_policy_inputs": ["membership", "session", "approval"],
         "hit_total": 1,
         "miss_total": 2,
         "signature_invalidation_total": 1,
         "release_invalidation_total": 0,
         "grant_collection_invalidation_total": 1,
+        "grant_content_invalidation_total": 0,
+        "role_invalidation_total": 0,
+        "deny_invalidation_total": 0,
         "source_retry_total": 0,
         "source_unstable_total": 0,
         "eviction_total": 0,
@@ -98,6 +107,32 @@ def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
     }
     assert store.release_reads == 2
     assert store.grant_reads == 2
+
+
+def test_decision_input_cache_distinguishes_changed_grants_roles_and_denies(tmp_path: Path, monkeypatch) -> None:
+    _reset_cache(monkeypatch)
+    store = _CompatibilityStore(tmp_path)
+    observed = ApplicationAccessGrant(
+        grant_id="grant:current", subject_ref="user:1", application_id="demo",
+        application_roles=("viewer",), permission_ceiling=("workspace.read",), explicit_denies=(),
+        constraints={}, issuer_ref="user:owner", reviewed_permission_profile_digest="sha256:" + "1" * 64,
+    )
+    monkeypatch.setattr(store, "list_application_access_grants", lambda *_args, **_kwargs: (observed,))
+    request = (store, "demo", "release-v1", "user:1")
+    access._decision_inputs(*request)
+    observed = replace(observed, revision=2, application_roles=("editor",))
+    store.marker_path.write_text("changed role", encoding="utf-8")
+    access._decision_inputs(*request)
+    observed = replace(observed, revision=3, explicit_denies=("workspace.write",))
+    store.marker_path.write_text("new explicit deny", encoding="utf-8")
+    access._decision_inputs(*request)
+    store.marker_path.write_text("unrelated grant updated", encoding="utf-8")
+    access._decision_inputs(*request)
+    snapshot = access.decision_input_cache_diagnostics_snapshot()
+    assert snapshot["grant_collection_invalidation_total"] == 3
+    assert snapshot["grant_content_invalidation_total"] == 2
+    assert snapshot["role_invalidation_total"] == snapshot["deny_invalidation_total"] == 1
+    assert snapshot["live_policy_inputs"] == ["membership", "session", "approval"]
 
 
 def test_decision_input_cache_reports_release_signature_invalidation(
@@ -206,11 +241,15 @@ def test_decision_input_cache_diagnostics_endpoint_returns_snapshot(monkeypatch)
         "scope": "process",
         "capacity": 256,
         "size": 1,
+        "live_policy_inputs": ["membership", "session", "approval"],
         "hit_total": 2,
         "miss_total": 3,
         "signature_invalidation_total": 1,
         "release_invalidation_total": 1,
         "grant_collection_invalidation_total": 0,
+        "grant_content_invalidation_total": 1,
+        "role_invalidation_total": 1,
+        "deny_invalidation_total": 0,
         "source_retry_total": 0,
         "source_unstable_total": 0,
         "eviction_total": 0,
