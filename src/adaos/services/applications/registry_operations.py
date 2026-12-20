@@ -12,11 +12,8 @@ class PendingOperationReference:
     application_id: str
     operation_id: str
     intent_token: str
-    indexed_created_at: str | None
-
-    @property
-    def previously_indexed(self) -> bool:
-        return self.indexed_created_at is not None
+    previously_indexed: bool
+    indexed_created_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +152,7 @@ def pending_operation_references(
     con: sqlite3.Connection, application_ids: Sequence[str] | None = None,
 ) -> tuple[PendingOperationReference, ...]:
     scope = "" if application_ids is None else " AND i.application_id IN (" + ",".join("?" for _ in application_ids) + ")"
-    return tuple(PendingOperationReference(*row) for row in con.execute(
+    return tuple(PendingOperationReference(row[0], row[1], row[2], row[3] is not None, row[3]) for row in con.execute(
         """SELECT i.application_id,substr(i.fact,11),i.token,(
             SELECT o.created_at FROM application_operation_index o
             WHERE o.application_id=i.application_id AND o.operation_id=substr(i.fact,11))
