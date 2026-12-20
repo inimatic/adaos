@@ -356,6 +356,21 @@ class ExternalChangeMonitorStore:
         self.observations_dir = self.root / "observations"
         self.event_sink = event_sink
 
+    @classmethod
+    def for_node(
+        cls, state_dir: Path, *, event_sink: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> "ExternalChangeMonitorStore":
+        return cls(Path(state_dir) / "capability-binding-state" / "external-dependencies", event_sink=event_sink)
+
+    def get_exact(self, observation_digest: str) -> ExternalDependencyObservation:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", observation_digest):
+            raise EvidenceFreshnessError("invalid external observation digest")
+        path = self.observations_dir / f"{observation_digest.removeprefix('sha256:')}.json"
+        value = ExternalDependencyObservation.from_mapping(json.loads(path.read_bytes()))
+        if value.digest != observation_digest:
+            raise EvidenceFreshnessError("external observation address does not match the record")
+        return value
+
     def observe(
         self,
         *,

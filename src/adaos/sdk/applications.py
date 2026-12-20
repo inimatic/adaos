@@ -338,6 +338,7 @@ class ApplicationPackageImpactEnvelope(TypedDict, total=False):
 
 CBSDependencyKind = Literal[
     "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
+    "provider_observation",
 ]
 
 

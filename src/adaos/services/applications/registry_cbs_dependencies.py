@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.mutation_lock import MutationLockTimeout
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
 
 
@@ -20,7 +21,9 @@ _MEMBER_RELATIONS = {
     "evidence_assessment": ("evidence", "assessment_digest"),
 }
 _CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
-CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS)
+_PROVIDER_OBSERVATION = "provider_observation"
+_DEPENDENCY_PROFILE_VERSION = 2
+CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -64,8 +67,18 @@ def _member_address(member: Mapping[str, Any]) -> tuple[str, str, str] | None:
 
 def _member_revisions(state_dir: Path, member: Mapping[str, Any]) -> dict[str, list[str]]:
     revisions = _read_committed_contracts(state_dir, member)
-    return revisions | {kind: [item[address] for item in member[relation]]
-                        for kind, (relation, address) in _MEMBER_RELATIONS.items()}
+    revisions = revisions | {kind: [item[address] for item in member[relation]]
+                             for kind, (relation, address) in _MEMBER_RELATIONS.items()}
+    # Observations can advance independently of the committed binding revision.
+    # Keep the stable instance address so the next observation can find its consumers.
+    revisions[_PROVIDER_OBSERVATION] = [
+        _provider_dependency_digest(item["ref"]) for item in member["binding_instances"]
+    ]
+    return revisions
+
+
+def _provider_dependency_digest(dependency_ref: str) -> str:
+    return canonical_payload_digest({"binding_instance_ref": dependency_ref})
 
 
 def _indexed_scope(workspace_dir: Path, *, canonical_project_slots: bool = True) -> str:
@@ -126,7 +139,12 @@ def publish_committed_cbs_dependencies(
     with navigation._write() as con:
         con.execute("""CREATE TABLE IF NOT EXISTS application_cbs_dependency_cut(
             scope TEXT PRIMARY KEY, resolution_ref TEXT NOT NULL, resolution_digest TEXT NOT NULL,
-            source_bytes_digest TEXT NOT NULL, lock_digest TEXT NOT NULL, lock_bytes_digest TEXT NOT NULL) WITHOUT ROWID""")
+            source_bytes_digest TEXT NOT NULL, lock_digest TEXT NOT NULL, lock_bytes_digest TEXT NOT NULL,
+            dependency_profile_version INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID""")
+        columns = {row[1] for row in con.execute("PRAGMA table_info(application_cbs_dependency_cut)")}
+        if "dependency_profile_version" not in columns:
+            con.execute("""ALTER TABLE application_cbs_dependency_cut
+                           ADD COLUMN dependency_profile_version INTEGER NOT NULL DEFAULT 0""")
         con.execute("""CREATE TABLE IF NOT EXISTS application_cbs_dependency_edge(
             scope TEXT NOT NULL, kind TEXT NOT NULL, dependency_digest TEXT NOT NULL,
             application_id TEXT NOT NULL, release_digest TEXT NOT NULL, admission_digest TEXT NOT NULL,
@@ -134,15 +152,17 @@ def publish_committed_cbs_dependencies(
             PRIMARY KEY(scope,kind,dependency_digest,application_id)) WITHOUT ROWID""")
         con.execute("""CREATE INDEX IF NOT EXISTS application_cbs_dependency_member
             ON application_cbs_dependency_edge(scope,application_id)""")
-        former = con.execute("""SELECT resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest
+        former = con.execute("""SELECT resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
+                                        dependency_profile_version
                                  FROM application_cbs_dependency_cut WHERE scope=?""", (scope,)).fetchone()
+        prepared = former is not None and former["dependency_profile_version"] == _DEPENDENCY_PROFILE_VERSION
         members = resolution_set["members"]
-        if changed_application_ref is not None and former is not None and tuple(former) == (
+        if changed_application_ref is not None and prepared and tuple(former)[:5] == (
                 *current, source_bytes_digest, lock_digest, lock_bytes_digest):
             return
         previous_slots = {slot.slot_id: slot for slot in previous_lock.slots} if previous_lock is not None else {}
         if (changed_application_ref is not None and changed_project_id is not None
-                and former is not None and previous_lock is not None
+                and prepared and previous_lock is not None
                 and {key: value for key, value in previous_slots.items() if key != changed_project_id}
                 == {key: value for key, value in slots.items() if key != changed_project_id}
                 and tuple(former)[:2] == _resolution_set(previous_lock)
@@ -163,33 +183,73 @@ def publish_committed_cbs_dependencies(
                 for kind, revisions in _member_revisions(state_dir, member).items():
                     rows.extend((scope, kind, digest, *address, slot_current) for digest in sorted(set(revisions)))
         con.executemany("INSERT INTO application_cbs_dependency_edge VALUES(?,?,?,?,?,?,?)", rows)
-        con.execute("""INSERT INTO application_cbs_dependency_cut VALUES(?,?,?,?,?,?)
+        con.execute("""INSERT INTO application_cbs_dependency_cut(
+                           scope,resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
+                           dependency_profile_version
+                       ) VALUES(?,?,?,?,?,?,?)
                        ON CONFLICT(scope) DO UPDATE SET resolution_ref=excluded.resolution_ref,
                        resolution_digest=excluded.resolution_digest,source_bytes_digest=excluded.source_bytes_digest,
-                       lock_digest=excluded.lock_digest,lock_bytes_digest=excluded.lock_bytes_digest""",
-                    (scope, *current, source_bytes_digest, lock_digest, lock_bytes_digest))
+                       lock_digest=excluded.lock_digest,lock_bytes_digest=excluded.lock_bytes_digest,
+                       dependency_profile_version=excluded.dependency_profile_version""",
+                    (scope, *current, source_bytes_digest, lock_digest, lock_bytes_digest, _DEPENDENCY_PROFILE_VERSION))
         con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (legacy_scope,))
         con.execute("DELETE FROM application_cbs_dependency_cut WHERE scope=?", (legacy_scope,))
 
 
-def rebuild_current_cbs_dependencies(state_dir: Path, workspace_dir: Path) -> dict[str, Any]:
+def rebuild_current_cbs_dependencies(
+    state_dir: Path, workspace_dir: Path, *, only_if_unprepared: bool = False,
+) -> dict[str, Any]:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from .cbs_activation import read_committed_cbs_resolution_set
 
     root = workspace_dir / ".adaos"
     lock_path = root / "workspace.lock.json"
     if not lock_path.exists():
         return {"status": "not_required"}
-    with mutation_lock(root / ".workspace-writer.lock"):
-        lock = _decode_workspace_lock(_read_workspace_lock_bytes(lock_path))
-        address = _resolution_set(lock)
-        if lock is None or address is None:
-            return {"status": "not_required"}
-        record, source = read_committed_cbs_resolution_set(state_dir, *address)
-        publish_committed_cbs_dependencies(
-            state_dir, workspace_dir, previous_lock=None, lock=lock, resolution_set=record,
-            source_bytes_digest=sha256_digest(source), changed_application_ref=None,
-        )
+    try:
+        with mutation_lock(root / ".workspace-writer.lock", timeout_s=0.25 if only_if_unprepared else 30.0):
+            lock_source = _read_workspace_lock_bytes(lock_path)
+            lock = _decode_workspace_lock(lock_source)
+            address = _resolution_set(lock)
+            if lock_source is None or lock is None or address is None:
+                return {"status": "not_required"}
+            if only_if_unprepared:
+                navigation = ApplicationRegistryProjection(state_dir).navigation
+                with navigation._read() as con:
+                    prior = _current_dependency_cut(
+                        con, _indexed_scope(workspace_dir), lock_source, require_provider_profile=True,
+                    )
+                if prior is not None:
+                    return {"status": "ready", "resolution_set_digest": address[1], "reused": True}
+            record, source = read_committed_cbs_resolution_set(state_dir, *address)
+            publish_committed_cbs_dependencies(
+                state_dir, workspace_dir, previous_lock=None, lock=lock, resolution_set=record,
+                source_bytes_digest=sha256_digest(source), changed_application_ref=None,
+            )
+    except MutationLockTimeout:
+        if only_if_unprepared:
+            return {"status": "deferred", "reason": "cbs_workspace_owner_busy"}
+        raise
     return {"status": "ready", "resolution_set_digest": address[1], "members": len(record["members"])}
+
+
+def _current_dependency_cut(
+    con: sqlite3.Connection | None, scope: str, lock_source: bytes, *, require_provider_profile: bool,
+) -> sqlite3.Row | None:
+    if con is None or not con.execute("""SELECT 1 FROM sqlite_schema
+                   WHERE type='table' AND name='application_cbs_dependency_cut'""").fetchone():
+        return None
+    profile = ""
+    key = (scope, sha256_digest(lock_source))
+    if require_provider_profile:
+        columns = {row[1] for row in con.execute("PRAGMA table_info(application_cbs_dependency_cut)")}
+        if "dependency_profile_version" not in columns:
+            return None
+        profile = " AND dependency_profile_version=?"
+        key += (_DEPENDENCY_PROFILE_VERSION,)
+    return con.execute("""SELECT resolution_digest,source_bytes_digest,lock_digest
+                          FROM application_cbs_dependency_cut WHERE scope=? AND lock_bytes_digest=?""" + profile,
+                       key).fetchone()
 
 
 def _resolution_bytes_match(state_dir: Path, cut: sqlite3.Row) -> bool:
@@ -214,13 +274,8 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     pending = False
     rows = ()
     with navigation._read() as con:
-        if con is None or not con.execute("""SELECT 1 FROM sqlite_schema
-                       WHERE type='table' AND name='application_cbs_dependency_cut'""").fetchone():
-            return None
-        cut = con.execute("""SELECT resolution_digest,source_bytes_digest,lock_digest
-                             FROM application_cbs_dependency_cut WHERE scope=? AND lock_bytes_digest=?""",
-                          (scope, sha256_digest(lock_source))).fetchone()
-        if cut is None:
+        cut = _current_dependency_cut(con, scope, lock_source, require_provider_profile=kind == _PROVIDER_OBSERVATION)
+        if con is None or cut is None:
             return None
         state = navigation._current_state(con)
         if state is not None:
@@ -293,10 +348,20 @@ def _read_legacy_members(state_dir: Path, workspace_dir: Path, lock_source: byte
 def observe_installed_cbs_impact(
     state_dir: Path, workspace_dir: Path, kind: str, digest: str, *, offset: int, limit: int,
 ) -> tuple[str | None, InstalledApplicationImpactPage | None]:
+    if kind == _PROVIDER_OBSERVATION:
+        from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
+
+        try:
+            observation = ExternalChangeMonitorStore.for_node(state_dir).get_exact(digest)
+        except (OSError, TypeError, ValueError) as exc:
+            raise NavigationProjectionUnavailable("cbs_provider_observation_unavailable") from exc
+        digest = _provider_dependency_digest(observation.dependency_ref)
     path = workspace_dir / ".adaos" / "workspace.lock.json"
     lock_source = _read_workspace_lock_bytes(path)
     prepared = _read_indexed_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if prepared is None:
+        if kind == _PROVIDER_OBSERVATION:
+            return None, None
         prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if _read_workspace_lock_bytes(path) != lock_source:
         raise NavigationProjectionUnavailable("cbs_workspace_lock_changed_during_read")

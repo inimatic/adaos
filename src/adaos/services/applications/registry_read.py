@@ -158,7 +158,8 @@ def cbs_dependency_impact_read_profile() -> dict[str, Any]:
         collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
         covers=("committed_native_cbs_members", "capability_contracts", "state_contracts", "binding_definitions",
-                "binding_instance_revisions", "state_space_revisions", "evidence_assessments"),
+                "binding_instance_revisions", "state_space_revisions", "evidence_assessments",
+                "provider_observations_of_committed_binding_instances"),
         excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),
         supports_at_least=False,
     )

@@ -786,6 +786,8 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.cbs_activation import read_committed_cbs_resolution_set
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
     from test_application_registry_navigation import application, installation
 
     plan, packages = _release(tmp_path)
@@ -824,6 +826,40 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
     )
     assert [row["application_id"] for row in before.applications] == [app.application_id]
+    monitor = ExternalChangeMonitorStore.for_node(state)
+    instance_ref = previous.cbs["binding_instances"][0]["ref"]
+    lock_at_activation = (workspace / ".adaos/workspace.lock.json").read_bytes()
+
+    def observe_provider(ref, version, *, minutes=0):
+        return monitor.observe(
+            dependency_ref=ref, observed_at=(FIXED_NOW + timedelta(minutes=minutes)).isoformat(),
+            observed_version=version, trust_domain="local",
+            source={"kind": "provider", "ref": "fixture:local-binding"}, provenance={"observer": "node:fixture"},
+        )
+
+    first = observe_provider(instance_ref, "1")
+    latest = observe_provider(instance_ref, "2", minutes=1)
+    unrelated = observe_provider("binding-instance:unrelated", "1")
+    assert latest.digest != first.digest
+    assert (workspace / ".adaos/workspace.lock.json").read_bytes() == lock_at_activation
+    monkeypatch.setattr(ExternalChangeMonitorStore, "history", lambda *_: pytest.fail("provider history traversed"))
+
+    def provider_page(value):
+        return registry_cbs_dependencies.observe_installed_cbs_impact(
+            state, workspace, "provider_observation", value.digest, offset=0, limit=2,
+        )
+
+    with monkeypatch.context() as current:
+        current.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
+                        lambda *_args, **_kwargs: pytest.fail("provider queried the compatibility inventory"))
+        for observed in (first, latest):
+            provider_cut, provider_results = provider_page(observed)
+            assert provider_cut == previous.to_dict()["lock_digest"]
+            assert provider_results.applications == before.applications
+        assert provider_page(unrelated)[1].applications == ()
+        with pytest.raises(NavigationProjectionUnavailable, match="cbs_provider_observation_unavailable"):
+            provider_page(SimpleNamespace(digest=sha256_digest(b"absent observation")))
+
     if application_id != project_id:
         navigation = ApplicationRegistryProjection(state).navigation
         scope = registry_cbs_dependencies._indexed_scope(workspace)
@@ -840,7 +876,14 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
             )
         assert legacy_basis == previous.to_dict()["lock_digest"]
         assert legacy_impacts.applications == before.applications
-        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state, workspace)["status"] == "ready"
+        assert provider_page(latest) == (None, None)
+        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(
+            state, workspace, only_if_unprepared=True,
+        )["status"] == "ready"
+        assert provider_page(latest)[1].applications == before.applications
+        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(
+            state, workspace, only_if_unprepared=True,
+        )["reused"] is True
 
     proof = owner.retire_workspace_slot(application_id=application_id, project_id=project_id,
         release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
@@ -859,6 +902,7 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
             state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
         )
     assert basis == proof["workspace_lock_digest"] and impacts.applications == ()
+    assert provider_page(latest)[1].applications == ()
 
 
 def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(tmp_path, monkeypatch):

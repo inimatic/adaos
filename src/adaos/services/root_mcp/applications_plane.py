@@ -268,8 +268,8 @@ def _cbs_dependency_impact_tool(metadata: Mapping[str, Any]) -> RootMcpToolContr
         id="applications.list_cbs_dependency_impact", title="Find installed Applications with a committed CBS dependency revision",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
         summary=("Page installed releases whose committed Workspace resolution references an exact capability contract, "
-                 "state contract, binding definition or instance, state space, or evidence assessment. Returns the "
-                 "release, installation and admission identities."),
+                 "state contract, binding definition or instance, state space, or evidence assessment. A provider observation "
+                 "finds installed consumers of its committed BindingInstance. Returns release, installation and admission identities."),
         input_schema=schema_object(properties={
             **identity, "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
             "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}, "read": _registry_read_schema(),

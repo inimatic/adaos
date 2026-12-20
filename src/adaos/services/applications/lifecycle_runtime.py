@@ -340,10 +340,12 @@ async def _reconcile(owner):
     from adaos.services.project_deployment.catalog_observation import reconcile_deployment_catalog_observation
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
     from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
+    from .registry_cbs_dependencies import rebuild_current_cbs_dependencies
     from .registry_definition_watch import DefinitionSourceWatch
     from .registry_installation_watch import InstallationSourceWatch
 
     recovered_requests = False
+    recovered_cbs_dependencies = False
     navigation_stop = Event()
     loop = asyncio.get_running_loop()
     wakeup = MaterializationWakeup(Path(owner.paths.state_dir()))
@@ -355,11 +357,22 @@ async def _reconcile(owner):
     try:
         while True:
             try:
-                await asyncio.to_thread(reconcile_navigation_projection, owner, cancelled=navigation_stop.is_set)
+                navigation = await asyncio.to_thread(reconcile_navigation_projection, owner, cancelled=navigation_stop.is_set)
             except Exception:
                 # A derived registry must not disable the independent
                 # lifecycle recovery rail when it needs reconstruction.
                 _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
+            else:
+                if (navigation["status"] == "ready" and not recovered_cbs_dependencies
+                        and not navigation_stop.is_set()):
+                    try:
+                        cbs = await asyncio.to_thread(
+                            rebuild_current_cbs_dependencies, application_store.state_dir, Path(owner.paths.workspace_dir()),
+                            only_if_unprepared=True,
+                        )
+                        recovered_cbs_dependencies = cbs["status"] in {"ready", "not_required"}
+                    except Exception:
+                        _LOG.warning("Current CBS dependency projection deferred", exc_info=True)
             try:
                 await asyncio.to_thread(definition_sources.observe, application_store, cancelled=navigation_stop.is_set)
                 await asyncio.to_thread(definition_sources.discover, application_store, cancelled=navigation_stop.is_set)
