@@ -815,6 +815,31 @@ class ApplicationNavigationProjection:
             publish_application_catalog_changed(self.registry.state_dir, views)
         return "reconciled"
 
+    def _recover_installation_definition(self, con: sqlite3.Connection, application_id: str) -> dict | None:
+        """Settle a new definition at the installation address in the same cut."""
+        from .registry_definition_watch import definition_source_digest, read_discovered_definition
+        from .store import ApplicationStore, ApplicationStoreError
+
+        source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
+        if self._current_state(con) is None or source.read(con) is not None or con.execute(
+            "SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='definition'",
+            (application_id,),
+        ).fetchone():
+            return None
+        store = ApplicationStore(self.registry.state_dir)
+        try:
+            value, digest = read_discovered_definition(store, source.path)
+            if self._definition_relation_ids(con, value.legacy_project_id, None):
+                return None
+            store._validate_application_relationships(value)
+        except (OSError, ApplicationStoreError, KeyError, TypeError, ValueError):
+            return None
+        if definition_source_digest(source.path) != digest:
+            raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
+        definition = value.to_dict()
+        self._apply_definition(con, application_id, definition, source_bytes_digest=digest, update_catalog=False)
+        return definition
+
     def begin_release(self, descriptor: Mapping[str, Any]) -> NavigationIntent:
         return self._begin(str(descriptor["application_id"]), "release:" + str(descriptor["release_digest"]),
                            runtime_refs=_interface_refs(descriptor), selected_components=_component_refs(descriptor),
@@ -1405,7 +1430,9 @@ class ApplicationNavigationProjection:
         if update_catalog:
             from .registry_catalog import update_catalog_fact
 
-            update_catalog_fact(self.registry, con, value.application_id, "installation", payload)
+            update_catalog_fact(self.registry, con, value.application_id, "installation", payload,
+                recover_definition=(lambda: self._recover_installation_definition(con, value.application_id))
+                if value.status != "removed" else None)
 
     def finish_installation(self, intent: NavigationIntent, value: ApplicationInstallation,
                             descriptor: Mapping[str, Any] | None = None, source_bytes_digest: str | None = None) -> bool:
@@ -2172,24 +2199,25 @@ class ApplicationNavigationProjection:
         with self._read() as con:
             if self._current_state(con) is None:
                 return None
-            if legacy_project_id is not None:
-                where = "legacy_project_id=?"
-                value = legacy_project_id
-                view = "legacy_project"
-            else:
-                where = "kind='project' AND owner_application_id=?"
-                value = owner_application_id
-                view = "managed_owner"
-            if con.execute(
-                """SELECT 1 FROM application_navigation_dirty_ref
-                   WHERE view=? AND presentation_ref=? LIMIT 1""", (view, value),
-            ).fetchone():
-                raise NavigationProjectionUnavailable("addressed_projection_pending")
-            return tuple(row[0] for row in con.execute(
-                f"""SELECT application_id FROM application_index WHERE source_kind=? AND {where}
-                    AND validation_status='valid' ORDER BY application_id""",
-                (APPLICATION_STORE_SOURCE_KIND, value),
-            ))
+            return self._definition_relation_ids(con, legacy_project_id, owner_application_id)
+
+    @staticmethod
+    def _definition_relation_ids(con: sqlite3.Connection, legacy_project_id: str | None,
+                                 owner_application_id: str | None) -> tuple[str, ...]:
+        if legacy_project_id is not None:
+            where, value, view = "legacy_project_id=?", legacy_project_id, "legacy_project"
+        else:
+            where, value, view = "kind='project' AND owner_application_id=?", owner_application_id, "managed_owner"
+        if con.execute(
+            """SELECT 1 FROM application_navigation_dirty_ref
+               WHERE view=? AND presentation_ref=? LIMIT 1""", (view, value),
+        ).fetchone():
+            raise NavigationProjectionUnavailable("addressed_projection_pending")
+        return tuple(row[0] for row in con.execute(
+            f"""SELECT application_id FROM application_index WHERE source_kind=? AND {where}
+                AND validation_status='valid' ORDER BY application_id""",
+            (APPLICATION_STORE_SOURCE_KIND, value),
+        ))
 
     def public_publisher_catalog(self, publisher_ref: str) -> tuple[tuple[str, int], ...]:
         """Membership and definition revisions for one publisher's signed export."""

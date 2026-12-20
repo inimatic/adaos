@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import sqlite3
-from typing import AbstractSet, Any, Mapping, Sequence
+from typing import AbstractSet, Any, Callable, Mapping, Sequence
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import (
@@ -352,7 +352,8 @@ def update_catalog_definition(registry, con: sqlite3.Connection, application_id:
                                 channels=previous.get("channels"), verify_existing=verify_existing)
 
 
-def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any) -> None:
+def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any, *,
+                        recover_definition: Callable[[], Mapping[str, Any] | None] | None = None) -> None:
     previous = _existing(con, application_id)
     if previous is None:
         # Older authority state has not been prepared yet. The explicit
@@ -360,11 +361,14 @@ def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, 
         # current profile a nonempty fact without its definition is instead
         # a dirty obligation, not a successfully observed absent Application.
         state = con.execute("SELECT ready FROM application_navigation_state WHERE singleton=1").fetchone()
-        if value and state is not None and state[0] == 1:
+        if not value or state is None or state[0] != 1:
+            return
+        definition = recover_definition() if recover_definition is not None else None
+        if definition is None:
             from .registry_navigation import NavigationProjectionUnavailable
 
             raise NavigationProjectionUnavailable("catalog_definition_unresolved")
-        return
+        previous = {"application": definition}
     previous[fact] = value
     write_catalog_header(registry, con, previous["application"], installation=previous.get("installation"),
                          selections=previous.get("runtime_selections") or (),

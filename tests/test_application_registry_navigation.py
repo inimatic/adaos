@@ -2174,6 +2174,84 @@ def test_new_definition_waits_for_current_bytes_and_a_complete_transaction(regis
     assert [(change.application_id, change.revision) for change in changes.changes] == [("external_app", 2)]
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_installation_observes_its_new_native_definition_before_catalog_publication(registry, monkeypatch, interrupted):
+    r = registry
+    native = application("external_app", "external_screen")
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    candidate = installation(value)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("scanned native definitions"))
+
+    with monkeypatch.context() as held:
+        if interrupted:
+            held.setattr(ApplicationNavigationProjection, "finish_installation", lambda *_: False)
+        assert r.store.save_installation(candidate, expected_revision=0) == candidate
+
+    if interrupted:
+        assert r.nav.diagnostics()["pending_intents"] == 1
+        assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    assert r.nav.diagnostics()["pending_intents"] == 0
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == (native.application_id,)
+    installed = r.nav.installed_component_candidates(frozenset({"scenario:external_screen"}))
+    assert [(ref, item.application_id, item.release_digest) for ref, item in installed] == [
+        ("scenario:external_screen", native.application_id, value.release_digest),
+    ]
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [(native.application_id, "upsert")]
+
+
+def test_installation_defers_a_native_definition_that_reuses_another_projects_identity(registry):
+    r = registry
+    native = replace(application("external_app", "external_screen"), legacy_project_id=r.app.legacy_project_id)
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    r.store.save_installation(installation(value), expected_revision=0)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:editor", runtime=False) == (r.app.application_id,)
+
+
+def test_installation_retries_when_new_definition_bytes_change_before_projection_commit(registry, monkeypatch):
+    from adaos.services.applications import registry_definition_watch
+
+    r = registry
+    native = application("external_app", "external_screen")
+    current = replace(application("external_app", "current_screen"), revision=2)
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    digest_at = registry_definition_watch.definition_source_digest
+
+    def replace_before_commit(source_path):
+        assert source_path == path
+        store_module.atomic_write_json(path, current.to_dict())
+        return digest_at(source_path)
+
+    with monkeypatch.context() as held:
+        held.setattr(registry_definition_watch, "definition_source_digest", replace_before_commit)
+        assert r.store.save_installation(installation(value), expected_revision=0).installed_release_digest == value.release_digest
+
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:editor", runtime=False) == (r.app.application_id,)
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == (native.application_id,)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [(native.application_id, "upsert")]
+
+
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.applications.lifecycle_runtime import reconcile_navigation_projection

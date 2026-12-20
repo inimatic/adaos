@@ -103,23 +103,30 @@ def _definition_directory_entries(directory: Path) -> Generator[Path | None, Non
         return
 
 
+def read_discovered_definition(store: ApplicationStore, path: Path) -> tuple[Application, str]:
+    from .store import ApplicationStoreError, application_definition_record_path
+
+    for candidate, expected_kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
+        info = candidate.lstat()
+        if not expected_kind(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ApplicationStoreError("Application definition is not a native file")
+    content = path.read_bytes()
+    value = Application.from_mapping(json.loads(content.decode("utf-8")))
+    if application_definition_record_path(store.state_dir, value.application_id) != path:
+        raise ApplicationStoreError("Application definition path identity mismatch")
+    return value, "sha256:" + hashlib.sha256(content).hexdigest()
+
+
 def _discover_definition(store: ApplicationStore, navigation: ApplicationNavigationProjection, path: Path,
                          epoch_id: str | None, cancelled: Callable[[], bool]) -> str:
     from .registry_navigation import NavigationProjectionUnavailable
-    from .store import ApplicationStoreError, application_definition_record_path
+    from .store import ApplicationStoreError
 
     try:
         with mutation_lock(store.lock_path, timeout_s=0.0):
-            for candidate, expected_kind in ((path.parent, stat.S_ISDIR), (path, stat.S_ISREG)):
-                info = candidate.lstat()
-                if not expected_kind(info.st_mode) or (
-                    getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                ):
-                    return "rejected"
-            content = path.read_bytes()
-            value = Application.from_mapping(json.loads(content.decode("utf-8")))
-            if application_definition_record_path(store.state_dir, value.application_id) != path:
-                return "rejected"
+            value, digest = read_discovered_definition(store, path)
             candidates = navigation.definition_ids(legacy_project_id=value.legacy_project_id)
             if candidates is None:
                 return "deferred"
@@ -130,7 +137,6 @@ def _discover_definition(store: ApplicationStore, navigation: ApplicationNavigat
             store._validate_application_relationships(value)
             if cancelled():
                 return "deferred"
-            digest = "sha256:" + hashlib.sha256(content).hexdigest()
             return navigation.apply_discovered_definition(value, digest, epoch_id=epoch_id)
     except FileNotFoundError:
         return "absent"
