@@ -2869,13 +2869,13 @@ class ApplicationService:
             "data_outcome": data_policy,
         }
 
-    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None):
+    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None, channels=None):
         from .lifecycle import observe_effective_runtime_admission
 
         try:
             return observe_effective_runtime_admission(
                 self.store.state_dir, application_id, selected, installation, store=self.store,
-                transition_pending=transition_pending,
+                transition_pending=transition_pending, workspace_channels=channels,
             )
         except (OSError, ValueError, RuntimeError):
             return {"admission": "unavailable", "reason": "InvalidAdmissionMetadata",
@@ -2903,10 +2903,22 @@ class ApplicationService:
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
         )
-        effective = self.effective_release(
+        effective = self._effective_release_from_state(
             application.application_id,
+            channels=channels,
+            subscription=subscription,
             subscriber_subnet_ref=subscriber_subnet_ref,
+            include_release=False,
         )
+        releases: dict[str, ApplicationRelease] = {}
+
+        def read_release(digest: str) -> ApplicationRelease:
+            if digest not in releases:
+                releases[digest] = self.store.get_release(application.application_id, digest)
+            return releases[digest]
+
+        if effective_digest := effective.get("release_digest"):
+            effective["release"] = read_release(effective_digest).to_dict()
         update_offer = self._update_offer(application.application_id, channels=channels,
             subscription=subscription, installation=installation, subscriber_subnet_ref=subscriber_subnet_ref, effective=effective)
         update_available = update_offer["available"]
@@ -2915,9 +2927,7 @@ class ApplicationService:
             if not digest:
                 return None
             try:
-                return self.store.get_release(
-                    application.application_id, digest
-                ).to_dict()
+                return read_release(digest).to_dict()
             except FileNotFoundError:
                 return None
 
@@ -2952,7 +2962,7 @@ class ApplicationService:
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
             "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
-                                                        transition_pending=transition_pending),
+                                                        transition_pending=transition_pending, channels=channels),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,
@@ -3097,7 +3107,7 @@ class ApplicationService:
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
             "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
-                                                        transition_pending=transition_pending),
+                                                        transition_pending=transition_pending, channels=channels),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,

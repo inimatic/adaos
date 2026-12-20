@@ -107,6 +107,29 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
                             if row["application"]["aggregate_backed"]]
 
 
+def test_full_model_reuses_its_native_channel_subscription_and_exact_release(catalog, monkeypatch):
+    store, _, service = catalog
+    installed = store.get_installation("alpha")
+    observed = {"get_channels": [], "get_subscription": [], "get_release": []}
+
+    def track(method, original):
+        def read(*address):
+            observed[method].append(address)
+            return original(*address)
+        return read
+
+    for method in observed:
+        monkeypatch.setattr(store, method, track(method, getattr(store, method)))
+    model = service.get_model("alpha", _include_relationships=False)
+    assert model["effective_release"]["release"] == model["marketplace_release"] == model["installed_release"]
+    assert model["effective_release"]["release"] is not model["installed_release"]
+    assert observed == {
+        "get_channels": [("alpha",)],
+        "get_subscription": [("alpha",)],
+        "get_release": [("alpha", installed.installed_release_digest)],
+    }
+
+
 def test_automatic_update_intake_keeps_native_installation_guards_without_operation_history(catalog, monkeypatch):
     from adaos.services.applications.auto_update import ApplicationAutoUpdateService
 

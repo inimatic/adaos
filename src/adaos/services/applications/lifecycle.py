@@ -92,10 +92,12 @@ _INSTALLATION_UNOBSERVED = object()
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                               store=None, transition_pending: bool | None = None,
                               installation: Any = _INSTALLATION_UNOBSERVED,
-                              workspace_kind: str | None = None) -> dict[str, Any]:
+                              workspace_kind: str | None = None,
+                              workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     """One cheap admission projection shared by inventory, detail and clock observer."""
     fact = _observe_selected_runtime_admission(state, selected, now=now, store=store,
-                                               installation=installation, workspace_kind=workspace_kind)
+                                               installation=installation, workspace_kind=workspace_kind,
+                                               workspace_channels=workspace_channels)
     if selected is not None and (transition_pending if transition_pending is not None
                                  else bool(ApplicationRuntimeChannel(state, selected.application_id).pending_transitions())):
         fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
@@ -110,16 +112,17 @@ def _workspace_admission(kind: str) -> dict[str, Any]:
 
 def observe_effective_runtime_admission(state: Path, application_id: str, edition: Any, installation: Any = None,
                                         *, now: datetime | None = None, store=None, baseline_kind: str | None = None,
-                                        transition_pending: bool | None = None) -> dict[str, Any]:
+                                        transition_pending: bool | None = None,
+                                        workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Observe selection or the installed baseline without fabricating a placement."""
     if edition is not None:
         return observe_runtime_admission(state, edition, now=now, store=store,
                                          transition_pending=transition_pending, installation=installation,
-                                         workspace_kind=baseline_kind)
+                                         workspace_kind=baseline_kind, workspace_channels=workspace_channels)
     baseline_active = installation is not None and installation.status == "active"
     if baseline_active:
         kind = baseline_kind or workspace_release_kind(store or ApplicationStore(state), application_id,
-                                                       installation.installed_release_digest)
+                                                       installation.installed_release_digest, channels=workspace_channels)
         fact = _workspace_admission(kind)
     else:
         fact = _observe_selected_runtime_admission(state, None, now=now, store=store)
@@ -144,7 +147,8 @@ def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
 
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                                         store=None, installation: Any = _INSTALLATION_UNOBSERVED,
-                                        workspace_kind: str | None = None) -> dict[str, Any]:
+                                        workspace_kind: str | None = None,
+                                        workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
     if selected is None:
         return {"admission": "not_selected", "reason": "NoSelectedRuntime", "expires_at": None,
@@ -161,7 +165,8 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
             return {"admission": "unavailable", "reason": "SelectedInstallationChanged",
                     "expires_at": None, "remaining_seconds": None, "admission_kind": None,
                     "trial_expires_at": None}
-        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest)
+        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest,
+                                                        channels=workspace_channels)
         return _workspace_admission(kind)
     from .local_beta_admission import read_local_beta_admission
     candidate_id = selected.runtime_root_ref.removeprefix("trial:")
