@@ -273,6 +273,32 @@ def test_previously_committed_pending_operation_source_cannot_be_reported_absent
     assert projection.recover_pending(store, older_than_seconds=0)["pending"] == 1
 
 
+def test_restart_keeps_an_unavailable_committed_operation_at_its_address(operations):
+    store, nav, old, current = operations
+    neighboring = store.latest_application_operation("other", require_addressed=True)
+    nav.begin_operation(replace(old, revision=2))
+    path = store._current_path("operations", old.operation_id)
+    retained = path.read_bytes()
+    path.unlink()
+
+    nav.registry.start_epoch(runtime_instance_id="missing-current-application-operation")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+
+    assert nav.diagnostics()["pending_intents"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_source_unavailable"):
+        store.latest_application_operation("sample", require_addressed=True)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_source_unavailable"):
+        store.latest_operation_summaries("sample", require_addressed=True)
+    assert store.latest_application_operation("other", require_addressed=True) == neighboring
+
+    path.write_bytes(retained)
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert store.latest_application_operation("sample", require_addressed=True) == current
+    assert store.latest_operation_summaries("sample", require_addressed=True)[0]["operation_id"] == current.operation_id
+    assert nav.diagnostics()["pending_intents"] == 0
+
+
 def test_unprepared_latest_operation_is_not_authoritative_absence(operations, monkeypatch):
     store, projection, _, current = operations
     with projection._write() as con:

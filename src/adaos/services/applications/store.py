@@ -2033,6 +2033,7 @@ class ApplicationStore:
         require_addressed: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Current per-Application status without copying historical execution plans."""
+        from .registry_navigation import NavigationProjectionUnavailable
         from .registry_operations import operation_summary_payload
 
         if application_id is not None and application_ids is not None:
@@ -2055,7 +2056,6 @@ class ApplicationStore:
                 latest[value['application_id']] = value
         if indexed is None:
             if require_addressed:
-                from .registry_navigation import NavigationProjectionUnavailable
                 raise NavigationProjectionUnavailable("operation_profile_unprepared")
             for value in self._operation_summaries():
                 observe(value)
@@ -2065,14 +2065,14 @@ class ApplicationStore:
             # A pending projection must not hide a durably committed
             # operation or report a stale running status after worker exit.
             # Read only its exact owner record, not all historical plans.
-            for app_id, operation_id in indexed.pending:
+            for reference in indexed.pending:
                 try:
-                    operation = self.get_operation(operation_id)
-                except FileNotFoundError:
-                    if (latest.get(app_id) or {}).get("operation_id") == operation_id:
-                        raise ApplicationStoreError("latest ApplicationOperation source unavailable")
+                    operation = self.get_operation(reference.operation_id)
+                except FileNotFoundError as exc:
+                    if reference.previously_indexed:
+                        raise NavigationProjectionUnavailable("operation_source_unavailable") from exc
                     continue  # before-effect intent has no new operation
-                if operation.application_id != app_id:
+                if operation.application_id != reference.application_id:
                     raise ApplicationStoreError("ApplicationOperation identity mismatch")
                 observe(operation_summary_payload(operation.to_dict()))
         return tuple({k:v for k,v in value.items() if k != 'action'}

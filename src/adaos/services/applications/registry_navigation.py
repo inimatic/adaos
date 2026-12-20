@@ -3463,20 +3463,22 @@ class ApplicationNavigationProjection:
 
     def rebuild_operations(self, store, *, cancelled: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """Separate explicit recovery of latest status, never scan history on a page."""
-        from .registry_operations import apply_operation_record, apply_latest_operation_summary
+        from .registry_operations import apply_operation_record, apply_latest_operation_summary, pending_operation_references
 
         with mutation_lock(store.lock_path, timeout_s=30.0):
             with self._read() as con:
-                interrupted = tuple(con.execute("""SELECT application_id,substr(fact,11) AS operation_id
-                    FROM application_navigation_intent WHERE fact LIKE 'operation:%'""")) if con is not None else ()
+                interrupted = pending_operation_references(con) if con is not None else ()
+            unavailable = []
             for intent in interrupted:
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
                 try:
-                    operation = store.get_operation(intent["operation_id"])
+                    operation = store.get_operation(intent.operation_id)
                 except FileNotFoundError:
+                    if intent.previously_indexed:
+                        unavailable.append(intent.operation_id)
                     continue
-                if operation.application_id != intent["application_id"]:
+                if operation.application_id != intent.application_id:
                     raise NavigationProjectionUnavailable("operation_identity_mismatch")
                 store._settle_committed_operation_receipts_unlocked(operation)
             latest: dict[str, dict[str, Any]] = {}
@@ -3494,19 +3496,27 @@ class ApplicationNavigationProjection:
                 if cancelled():
                     raise NavigationProjectionUnavailable("rebuild_cancelled")
                 con.execute("DELETE FROM application_latest_operation_index")
-                con.execute("DELETE FROM application_operation_index")
+                if unavailable:
+                    # Preserve the last observation only as a fence under the
+                    # unresolved intent. Other Application scopes can prepare.
+                    con.execute("""DELETE FROM application_operation_index
+                        WHERE operation_id NOT IN (SELECT value FROM json_each(?))""", (_json(unavailable),))
+                else:
+                    con.execute("DELETE FROM application_operation_index")
                 for value in records:
                     if cancelled():
                         raise NavigationProjectionUnavailable("rebuild_cancelled")
                     apply_operation_record(con, value)
                 for value in latest.values():
                     apply_latest_operation_summary(con, value)
-                con.execute("DELETE FROM application_navigation_intent WHERE fact LIKE 'operation:%'")
+                con.execute("""DELETE FROM application_navigation_intent WHERE fact LIKE 'operation:%'
+                    AND substr(fact,11) NOT IN (SELECT value FROM json_each(?))""", (_json(unavailable),))
                 con.execute(
                     """UPDATE application_navigation_state SET operations_ready=1,
                        operation_generation=operation_generation+1 WHERE singleton=1"""
                 )
-            return {"status": "ready", "operations_examined": examined, "latest_operations": len(latest)}
+            return {"status": "ready", "operations_examined": examined, "latest_operations": len(latest),
+                    "operations_unavailable": len(unavailable)}
 
     def unprepared_owner_operation_families(self) -> tuple[str, ...]:
         with self._read() as con:

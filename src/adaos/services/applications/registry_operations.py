@@ -8,17 +8,17 @@ from typing import Any, Mapping, Sequence
 
 
 @dataclass(frozen=True, slots=True)
-class OperationCandidates:
-    summaries: tuple[dict[str, Any], ...]
-    pending: tuple[tuple[str, str], ...]
-
-
-@dataclass(frozen=True, slots=True)
 class PendingOperationReference:
     application_id: str
     operation_id: str
     intent_token: str
     previously_indexed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OperationCandidates:
+    summaries: tuple[dict[str, Any], ...]
+    pending: tuple[PendingOperationReference, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,7 +133,7 @@ def operation_candidates(
 ) -> OperationCandidates:
     """Indexed latest records plus exact owner refs whose projection is pending."""
     summaries: list[dict[str, Any]] = []
-    pending: list[tuple[str, str]] = []
+    pending: list[PendingOperationReference] = []
     batches = [None] if application_ids is None else [
         application_ids[start:start + 500] for start in range(0, len(application_ids), 500)
     ]
@@ -143,11 +143,21 @@ def operation_candidates(
         summaries.extend(json.loads(row[0]) for row in con.execute(
             "SELECT payload_json FROM application_latest_operation_index WHERE 1=1" + condition, args,
         ))
-        pending.extend((row[0], row[1].removeprefix("operation:")) for row in con.execute(
-            """SELECT application_id,fact FROM application_navigation_intent
-               WHERE fact LIKE 'operation:%'""" + condition, args,
-        ))
+        pending.extend(pending_operation_references(con, batch))
     return OperationCandidates(tuple(summaries), tuple(pending))
+
+
+def pending_operation_references(
+    con: sqlite3.Connection, application_ids: Sequence[str] | None = None,
+) -> tuple[PendingOperationReference, ...]:
+    scope = "" if application_ids is None else " AND i.application_id IN (" + ",".join("?" for _ in application_ids) + ")"
+    return tuple(PendingOperationReference(row[0], row[1], row[2], bool(row[3])) for row in con.execute(
+        """SELECT i.application_id,substr(i.fact,11),i.token,EXISTS(
+            SELECT 1 FROM application_operation_index o
+            WHERE o.application_id=i.application_id AND o.operation_id=substr(i.fact,11))
+            FROM application_navigation_intent i WHERE i.fact LIKE 'operation:%'"""
+        + scope + " ORDER BY i.application_id,i.fact", tuple(application_ids or ()),
+    ))
 
 
 def operation_record_candidates(
@@ -192,13 +202,5 @@ def operation_record_candidates(
         if latest_only:
             query += " LIMIT 1"
     summaries = tuple(json.loads(row[0]) for row in con.execute(query, arguments))
-    pending_scope = " AND i.application_id=?" if application_id is not None else ""
-    pending = tuple(PendingOperationReference(
-        item[0], item[1].removeprefix("operation:"), item[2], bool(item[3]),
-    ) for item in con.execute("""SELECT i.application_id,i.fact,i.token,EXISTS(
-        SELECT 1 FROM application_operation_index o
-        WHERE o.application_id=i.application_id AND o.operation_id=substr(i.fact,11))
-        FROM application_navigation_intent i
-        WHERE i.fact LIKE 'operation:%'""" + pending_scope + " ORDER BY i.application_id,i.fact",
-        (application_id,) if application_id is not None else ()))
+    pending = pending_operation_references(con, (application_id,) if application_id is not None else None)
     return OperationRecordCandidates(summaries, pending, indexed_total=indexed_total)
