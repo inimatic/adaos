@@ -48,6 +48,37 @@ class CatalogHeaderWitness:
     legacy_project_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CatalogWakeCheckpoint:
+    epoch_id: str
+    sequence: int
+    project_journal_generation: int
+
+
+def catalog_wake_views(
+    con: sqlite3.Connection, after: CatalogWakeCheckpoint | None, current: CatalogWakeCheckpoint,
+) -> tuple[str, ...]:
+    """Choose scoped wake hints from the committed card journal."""
+    if after is None or after.epoch_id != current.epoch_id or after.sequence > current.sequence:
+        return ("installed", "marketplace")
+    installed = after.project_journal_generation != current.project_journal_generation
+    length = current.sequence - after.sequence
+    if not length:
+        return ("installed",) if installed else ()
+    if length > CHANGE_RETENTION:
+        return ("installed", "marketplace")
+    count, installed_event, public_event = con.execute(
+        f"""SELECT COUNT(*),MAX(before_installed=1 OR after_installed=1 OR revision=0),
+                   MAX(before_public=1 OR after_public=1)
+            FROM {_CARD_CHANGE_TABLE} WHERE sequence>? AND sequence<=?""",
+        (after.sequence, current.sequence),
+    ).fetchone()
+    if count != length:
+        return ("installed", "marketplace")
+    return tuple(view for view, needed in (("installed", installed or installed_event),
+                                           ("marketplace", public_event)) if needed)
+
+
 def _ensure_membership_schema(con: sqlite3.Connection, table: str) -> None:
     con.execute(f"""CREATE TABLE IF NOT EXISTS {table}(
         epoch_id TEXT NOT NULL, sequence INTEGER NOT NULL,

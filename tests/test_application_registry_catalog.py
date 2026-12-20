@@ -143,6 +143,37 @@ def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_write
     assert published == [("installed",)]
 
 
+def test_catalog_wake_checkpoint_coalesces_only_the_affected_membership(catalog, tmp_path):
+    store, projection, _ = catalog
+    navigation = projection.navigation
+    initial, views = navigation.catalog_wake_checkpoint(None)
+    assert views == ("installed", "marketplace")
+    assert navigation.catalog_wake_checkpoint(initial) == (initial, ())
+
+    beta = store.get_application("beta")
+    store.save_application(replace(beta, revision=2, display={"title": "Private edit"}), expected_revision=1)
+    private, views = navigation.catalog_wake_checkpoint(initial)
+    assert private.sequence > initial.sequence and views == ()
+
+    project = _project("legacy_a", "scenario:legacy_a")
+    project["catalog"]["title"] = "Changed local Project"
+    projects = tmp_path / "projects"
+    _write_project(projects, project)
+    projection.refresh_workspace_manifest(projects / "legacy_a" / "project.yaml",
+        parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+    compatibility, views = navigation.catalog_wake_checkpoint(private)
+    assert compatibility.sequence == private.sequence + 1 and views == ("installed",)
+    assert navigation.catalog_wake_checkpoint(compatibility) == (compatibility, ())
+
+    alpha = store.get_application("alpha")
+    store.save_application(replace(alpha, revision=2, display={"title": "Public edit"}), expected_revision=1)
+    public, views = navigation.catalog_wake_checkpoint(compatibility)
+    assert public.sequence == compatibility.sequence + 1 and views == ("installed", "marketplace")
+    with navigation._write() as con:
+        con.execute("DELETE FROM application_catalog_card_change WHERE sequence=?", (public.sequence,))
+    assert navigation.catalog_wake_checkpoint(compatibility) == (public, ("installed", "marketplace"))
+
+
 def _development_membership(monkeypatch, application_ids):
     development = {
         identity: {"exists": True, "updated_at": f"2026-12-15T00:00:{ordinal:02d}+00:00"}

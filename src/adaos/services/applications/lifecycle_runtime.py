@@ -433,10 +433,13 @@ async def _observe(owner):
 
 
 async def _run(owner, key: str):
+    from adaos.services.application_launcher_events import observe_application_catalog_events
+
     try:
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(_observe(owner), name="application-lifecycle-observation")
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
+            tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
     finally:
         _TASKS.pop(key, None)
 

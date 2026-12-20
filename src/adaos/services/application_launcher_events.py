@@ -1,5 +1,6 @@
 """Local invalidation signals for Desktop Application observations."""
 
+import asyncio
 from collections.abc import Iterable
 from contextvars import Context
 import logging
@@ -17,6 +18,8 @@ APPLICATION_CATALOG_CHANGED_TOPICS = {
     "marketplace": "core.application.catalog.marketplace.changed",
 }
 _log = logging.getLogger(__name__)
+_CATALOG_RECHECK_SECONDS = 1.0
+_catalog_wakes: dict[Path, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
 
 
 def publish_application_launcher_access_changed(subject_ref: str) -> None:
@@ -65,12 +68,62 @@ def publish_application_access_changed(state_dir: Path, application_id: str) -> 
 
 def publish_application_catalog_changed(state_dir: Path, views: Iterable[str]) -> None:
     """Wake Desktop readers after the corresponding owner commit."""
+    wake = _catalog_wakes.get(Path(state_dir).absolute())
+    if wake is not None:
+        loop, event = wake
+        try:
+            loop.call_soon_threadsafe(event.set)
+            return
+        except RuntimeError:
+            pass
     try:
         ctx = get_ctx()
         owner = getattr(ctx, "authority_context", None) or ctx
         if Path(owner.paths.state_dir()).resolve() != state_dir.resolve():
             return
-        for view in views:
-            Context().run(emit, owner.bus, APPLICATION_CATALOG_CHANGED_TOPICS[view], {}, "applications.registry")
+        _emit_catalog_wakes(owner, views)
     except Exception:
         _log.debug("Could not notify Desktop of a committed catalog change", exc_info=True)
+
+
+def _emit_catalog_wakes(owner, views: Iterable[str]) -> None:
+    for view in views:
+        Context().run(emit, owner.bus, APPLICATION_CATALOG_CHANGED_TOPICS[view], {}, "applications.registry")
+
+
+async def observe_application_catalog_events(owner) -> None:
+    """Relay committed catalog changes from Core and other local writers."""
+    from .application_registry_projection import ApplicationRegistryProjection
+    from .applications.registry_navigation import NavigationProjectionUnavailable
+    from .runtime_identity import runtime_shared_state_write_authorized
+
+    state_dir = Path(owner.paths.state_dir()).absolute()
+    navigation = ApplicationRegistryProjection(state_dir).navigation
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    wake = loop, event
+    _catalog_wakes[state_dir] = wake
+    previous = None
+    try:
+        while True:
+            event.clear()
+            delay = _CATALOG_RECHECK_SECONDS
+            if runtime_shared_state_write_authorized():
+                try:
+                    observation = await asyncio.to_thread(navigation.catalog_wake_checkpoint, previous)
+                    if observation is not None:
+                        current, views = observation
+                        _emit_catalog_wakes(owner, views)
+                        previous = current
+                except NavigationProjectionUnavailable:
+                    _log.debug("Application catalog wake deferred", exc_info=True)
+                except Exception:
+                    _log.warning("Application catalog wake could not be published", exc_info=True)
+                    delay = 15.0
+            try:
+                await asyncio.wait_for(event.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+    finally:
+        if _catalog_wakes.get(state_dir) is wake:
+            _catalog_wakes.pop(state_dir, None)

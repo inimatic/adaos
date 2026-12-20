@@ -1802,6 +1802,17 @@ class ApplicationNavigationProjection:
                 return "preparing"
             return "compatibility"
 
+    def catalog_wake_checkpoint(self, after):
+        from .registry_changes import CatalogWakeCheckpoint, catalog_wake_views
+
+        with self._read() as con:
+            state = self._current_state(con)
+            if state is None or not state["change_epoch_id"]:
+                return None
+            _, project_generation = self.registry._workspace_project_catalog_cut(con)
+            current = CatalogWakeCheckpoint(state["change_epoch_id"], state["card_change_sequence"], project_generation)
+            return current, catalog_wake_views(con, after, current)
+
     def catalog_changes(self, *, after: int, limit: int, installed_only: bool = False, catalog_only: bool = False,
                         include_workspace_projects: bool = False, catalog_cards_only: bool = False,
                         continuation_title: str = ""):
