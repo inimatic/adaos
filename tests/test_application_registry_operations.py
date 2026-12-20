@@ -1,13 +1,19 @@
 from dataclasses import replace
+import json
+import os
+from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
 from adaos.domain.application import ApplicationOperation
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
-from adaos.services.applications import registry_operations
-from adaos.services.applications.store import ApplicationStore
+from adaos.services.applications import registry_operations, store as application_store
+from adaos.services.applications.store import ApplicationStore, ApplicationStoreError
+from adaos.services.mutation_lock import mutation_lock
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from test_application_registry_navigation import application
 
@@ -91,6 +97,134 @@ def test_before_effect_operation_intent_is_not_an_accepted_operation(operations)
     assert projection.recover_pending(store, older_than_seconds=0)["recovered"] == 1
     assert store.latest_operation_summaries("sample")[0]["operation_id"] == current.operation_id
     assert projection.diagnostics()["pending_intents"] == 0
+
+
+@pytest.mark.parametrize("create", [False, True])
+@pytest.mark.parametrize("phase", ["before", "native_committed", "event_committed"])
+def test_native_operation_exit_recovers_only_committed_progress(operations, create, phase):
+    store, nav, _, current = operations
+    previous_other = store.latest_application_operation("other", require_addressed=True)
+    proposed = operation("proposed", day=4) if create else replace(current, revision=2, status="failed")
+    registry = nav.registry
+    registry.start_epoch(runtime_instance_id="before-application-operation-writer-exit")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    _, checkpoint = store.list_operation_events(application_id="sample")
+
+    code = r"""
+import json, os, sys
+from pathlib import Path
+from adaos.domain.application import ApplicationOperation
+from adaos.services.applications import store as native
+
+state, expected_module, mode, when = sys.argv[1:]
+assert Path(native.__file__).resolve() == Path(expected_module)
+owner = native.ApplicationStore(Path(state))
+proposed = ApplicationOperation.from_mapping(json.loads(sys.stdin.buffer.read()))
+current_path = owner._current_path("operations", proposed.operation_id)
+atomic_write_json = native.atomic_write_json
+
+def crash_at_commit(path, *args, **kwargs):
+    if path == current_path:
+        if when == "before":
+            os._exit(73)
+        if when == "native_committed":
+            atomic_write_json(path, *args, **kwargs)
+            os._exit(73)
+    elif when == "event_committed" and path.parent.name == "operation_events" and path.stem.isdigit():
+        atomic_write_json(path, *args, **kwargs)
+        os._exit(73)
+    return atomic_write_json(path, *args, **kwargs)
+
+native.atomic_write_json = crash_at_commit
+if mode == "create":
+    owner.put_operation(proposed)
+else:
+    owner.save_operation(proposed, expected_revision=proposed.revision - 1)
+raise AssertionError("ApplicationOperation commit was not reached")
+"""
+    loaded_module = Path(application_store.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]), PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(store.state_dir), str(loaded_module),
+         "create" if create else "update", phase],
+        input=json.dumps(proposed.to_dict()).encode(), env=env, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert nav.diagnostics()["pending_intents"] == 1
+    assert registry.snapshot_trust_state(for_startup=True)["trusted_snapshot"] is False
+    after_effect = phase != "before"
+    expected = proposed if after_effect else current
+    assert store.latest_application_operation("sample", require_addressed=True) == expected
+
+    if create and after_effect:
+        collision = replace(operation("collision", app_id="other"), idempotency_key=proposed.idempotency_key)
+        with pytest.raises(ApplicationStoreError, match="idempotency key already names another"):
+            store.put_operation(collision)
+    if phase == "event_committed":
+        # A different writer can finish first without skipping the interrupted journal tail.
+        previous_other = store.save_operation(replace(previous_other, revision=2, status="succeeded"),
+                                              expected_revision=1)
+
+    registry.start_epoch(runtime_instance_id="after-application-operation-writer-exit")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    assert nav.diagnostics()["pending_intents"] == 0
+    assert store.latest_application_operation("sample", require_addressed=True) == expected
+    assert store.latest_application_operation("other", require_addressed=True) == previous_other
+    resumed, _ = store.list_operation_events(application_id="sample", cursor=checkpoint)
+    assert [(event["operation_id"], event["operation_revision"]) for event in resumed] == (
+        [(proposed.operation_id, proposed.revision)] if after_effect else []
+    )
+
+    if not after_effect:
+        retry = replace(proposed, updated_at="2040-01-02T00:00:00+00:00")
+        recovered = store.put_operation(retry) if create else store.save_operation(retry, expected_revision=1)
+        assert recovered == retry
+        resumed, _ = store.list_operation_events(application_id="sample", cursor=checkpoint)
+        assert [event["operation"] for event in resumed] == [retry.to_dict()]
+    elif create:
+        assert store.put_operation(proposed) == proposed
+        assert store.list_operation_events(application_id="sample", cursor=checkpoint)[0] == resumed
+
+
+def test_live_recovery_restores_the_exact_committed_operation_event(operations, monkeypatch):
+    store, nav, _, current = operations
+    proposed = replace(current, revision=2, status="failed")
+    _, checkpoint = store.list_operation_events(application_id="sample")
+    settle = store._settle_committed_operation_receipts_unlocked
+
+    def interrupted(value):
+        if value == proposed:
+            raise OSError("Application event write interrupted")
+        settle(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_settle_committed_operation_receipts_unlocked", interrupted)
+        with pytest.raises(OSError, match="Application event write interrupted"):
+            store.save_operation(proposed, expected_revision=1)
+    assert store.latest_application_operation("sample", require_addressed=True) == proposed
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    resumed, cursor = store.list_operation_events(application_id="sample", cursor=checkpoint)
+    assert [event["operation"] for event in resumed] == [proposed.to_dict()]
+    assert nav.recover_pending(store, older_than_seconds=0)["examined"] == 0
+    assert store.list_operation_events(application_id="sample", cursor=cursor)[0] == ()
+
+
+def test_writer_can_correct_a_legacy_progress_event_that_never_committed(operations):
+    store, _, _, current = operations
+    uncommitted = replace(current, revision=2, status="failed")
+    with mutation_lock(store.lock_path):
+        old_event = store._append_operation_payload_event_unlocked(uncommitted.to_dict())
+    _, checkpoint = store.list_operation_events(application_id="sample")
+
+    committed = replace(current, revision=2, status="succeeded")
+    assert store.save_operation(committed, expected_revision=1) == committed
+    resumed, _ = store.list_operation_events(application_id="sample", cursor=checkpoint)
+    (event,) = resumed
+    assert event["event_id"] != old_event["event_id"]
+    assert event["operation"] == committed.to_dict()
+    assert store.latest_application_operation("sample", require_addressed=True) == committed
 
 
 def test_exact_release_latest_is_not_the_unrelated_newer_application_operation(operations, monkeypatch):

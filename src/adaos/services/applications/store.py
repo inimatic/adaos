@@ -2078,8 +2078,14 @@ class ApplicationStore:
         return tuple({k:v for k,v in value.items() if k != 'action'}
             for value in sorted(latest.values(), key=lambda item: (item['created_at'], item['operation_id']), reverse=True))
 
-    def _append_operation_event_unlocked(self, value: ApplicationOperation) -> dict[str, Any]:
-        return self._append_operation_payload_event_unlocked(value.to_dict())
+    def _settle_committed_operation_receipts_unlocked(self, value: ApplicationOperation) -> None:
+        self._append_operation_payload_event_unlocked(value.to_dict(), committed_operation=True)
+        index_path = self._records_dir / "idempotency" / f"{_key(value.idempotency_key)}.json"
+        if index_path.is_file():
+            index = _read(index_path)
+            if index.get("pending") is True and index.get("operation_id") == value.operation_id:
+                del index["pending"]
+                atomic_write_json(index_path, index)
 
     def record_development_progress(self, operation: Mapping[str, Any]) -> dict[str, Any]:
         from .development_journal import development_progress
@@ -2112,29 +2118,53 @@ class ApplicationStore:
             self._append_operation_payload_event_unlocked(value)
             atomic_write_json(cursor, value)
 
-    def _append_operation_payload_event_unlocked(self, value: Mapping[str, Any]) -> dict[str, Any]:
+    def _checkpoint_operation_event_unlocked(self, event: Mapping[str, Any]) -> None:
+        identity = _key(f"{event['operation_id']}:{event['operation_revision']}")
+        sequence = event["sequence"]
+        atomic_write_json(self._records_dir / "operation_event_index" / f"{identity}.json",
+                          {"schema": "adaos.application.operation_event_index.v1", "sequence": sequence})
+        atomic_write_json(self._records_dir / "operation_events" / "sequence.json",
+                          {"schema": "adaos.application.operation_event_sequence.v1", "sequence": sequence})
+
+    def _append_operation_payload_event_unlocked(self, value: Mapping[str, Any], *,
+                                                 committed_operation: bool = False) -> dict[str, Any]:
         identity = _key(f"{value['operation_id']}:{value['revision']}")
-        index_path = self.root / "operation_event_index" / f"{identity}.json"
+        events = self._records_dir / "operation_events"
+        index_path = self._records_dir / "operation_event_index" / f"{identity}.json"
+        event_identity = identity
         if index_path.is_file():
-            sequence = int(_read(index_path)["sequence"])
-            existing = _read(self.root / "operation_events" / f"{sequence:020d}.json")
+            retained_sequence = int(_read(index_path)["sequence"])
+            existing = _read(events / f"{retained_sequence:020d}.json")
             retained = existing.get("operation") or {}
             if (value.get("schema") == "adaos.application.development_operation.v1"
                     and retained.get("schema") == value["schema"] and value.get("operation_digest")
                     and retained.get("operation_digest") == value["operation_digest"]):
                 # The exact owner record may acquire new optional projection fields after an upgrade.
                 return existing
-            if existing.get('operation') != dict(value):
+            if retained == value:
+                return existing
+            if (not committed_operation or retained.get("schema") != value.get("schema")
+                    or retained.get("operation_id") != value["operation_id"]
+                    or retained.get("revision") != value["revision"]):
                 raise ApplicationStoreError('Application journal revision names different progress')
-            return existing
-        sequence_path = self.root / "operation_events" / "sequence.json"
+            # Older writers could publish before committing the owner record.
+            # Keep their issued cursor and publish the exact committed revision.
+            event_identity = _key(f"{identity}:{canonical_payload_digest(value)}")
+        sequence_path = events / "sequence.json"
         sequence = int(_read(sequence_path).get("sequence") or 0) + 1 if sequence_path.is_file() else 1
-        while (self.root / "operation_events" / f"{sequence:020d}.json").exists():
+        while (path := events / f"{sequence:020d}.json").is_file():
+            # A writer can exit after the immutable event and before its checkpoint.
+            event = _read(path)
+            if event.get("sequence") != sequence or event.get("schema") != "adaos.application.operation_event.v1":
+                raise ApplicationStoreError("Application operation event sequence conflict")
+            self._checkpoint_operation_event_unlocked(event)
+            if event.get("operation") == value:
+                return event
             sequence += 1
         event = {
             "schema": "adaos.application.operation_event.v1",
             "sequence": sequence,
-            "event_id": f"appopevent.{identity}",
+            "event_id": f"appopevent.{event_identity}",
             "application_id": value['application_id'],
             "operation_id": value['operation_id'],
             "operation_revision": value['revision'],
@@ -2142,12 +2172,11 @@ class ApplicationStore:
             "occurred_at": value['updated_at'],
             "operation": dict(value),
         }
-        event_path = self.root / "operation_events" / f"{sequence:020d}.json"
+        event_path = events / f"{sequence:020d}.json"
         if event_path.exists():
             raise ApplicationStoreError("Application operation event sequence conflict")
         atomic_write_json(event_path, event)
-        atomic_write_json(index_path, {"schema": "adaos.application.operation_event_index.v1", "sequence": sequence})
-        atomic_write_json(sequence_path, {"schema": "adaos.application.operation_event_sequence.v1", "sequence": sequence})
+        self._checkpoint_operation_event_unlocked(event)
         return event
 
     def list_operation_events(
@@ -2187,20 +2216,31 @@ class ApplicationStore:
         with mutation_lock(self.lock_path, timeout_s=30.0):
             if index_path.is_file():
                 index = _read(index_path)
-                existing = self.get_operation(str(index.get("operation_id") or ""))
-                if existing.plan_digest != value.plan_digest or existing.application_id != value.application_id:
-                    raise ApplicationStoreError("idempotency key already names another Application plan")
-                return existing
+                try:
+                    existing = self.get_operation(str(index.get("operation_id") or ""))
+                except FileNotFoundError:
+                    if index.get("pending") is not True:
+                        raise
+                else:
+                    if existing.plan_digest != value.plan_digest or existing.application_id != value.application_id:
+                        raise ApplicationStoreError("idempotency key already names another Application plan")
+                    if index.get("pending") is True:
+                        self._settle_committed_operation_receipts_unlocked(existing)
+                    return existing
+            index = {"schema": "adaos.application.idempotency.v1", "idempotency_key": value.idempotency_key,
+                     "operation_id": value.operation_id, "plan_digest": value.plan_digest}
             if path.is_file():
                 existing = self.get_operation(value.operation_id)
                 if existing != value:
                     raise ApplicationStoreError("ApplicationOperation identity conflict")
+                self._settle_committed_operation_receipts_unlocked(existing)
+                atomic_write_json(index_path, index)
                 return existing
             projection = self._navigation_projection()
             intent = projection.begin_operation(value)
-            self._append_operation_event_unlocked(value)
+            atomic_write_json(index_path, {**index, "pending": True})
             atomic_write_json(path, value.to_dict())
-            atomic_write_json(index_path, {"schema": "adaos.application.idempotency.v1", "idempotency_key": value.idempotency_key, "operation_id": value.operation_id, "plan_digest": value.plan_digest})
+            self._settle_committed_operation_receipts_unlocked(value)
             projection.finish_operation(intent, value)
             return value
 
@@ -2218,9 +2258,11 @@ class ApplicationStore:
             ):
                 raise ApplicationStoreError("ApplicationOperation identity and creation time are immutable")
             projection = self._navigation_projection()
+            if current is not None:
+                self._settle_committed_operation_receipts_unlocked(current)
             intent = projection.begin_operation(value)
-            self._append_operation_event_unlocked(value)
             atomic_write_json(path, value.to_dict())
+            self._settle_committed_operation_receipts_unlocked(value)
             projection.finish_operation(intent, value)
             return value
 

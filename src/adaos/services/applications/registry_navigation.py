@@ -3334,6 +3334,10 @@ class ApplicationNavigationProjection:
                             operation = store.get_operation(operation_id)
                         except FileNotFoundError:
                             operation = None
+                        if operation is not None:
+                            if operation.application_id != app_id:
+                                raise NavigationProjectionUnavailable("operation_identity_mismatch")
+                            store._settle_committed_operation_receipts_unlocked(operation)
                         def apply(con):
                             if operation is None:
                                 row = con.execute("""SELECT 1 FROM application_operation_index
@@ -3344,8 +3348,6 @@ class ApplicationNavigationProjection:
                                 if row is not None:
                                     raise NavigationProjectionUnavailable("operation_source_missing")
                             else:
-                                if operation.application_id != app_id:
-                                    raise NavigationProjectionUnavailable("operation_identity_mismatch")
                                 apply_operation_summary(con, operation_summary_payload(operation.to_dict()))
                     elif intent.fact.startswith("grant:"):
                         grant_id = intent.fact.removeprefix("grant:")
@@ -3464,6 +3466,19 @@ class ApplicationNavigationProjection:
         from .registry_operations import apply_operation_record, apply_latest_operation_summary
 
         with mutation_lock(store.lock_path, timeout_s=30.0):
+            with self._read() as con:
+                interrupted = tuple(con.execute("""SELECT application_id,substr(fact,11) AS operation_id
+                    FROM application_navigation_intent WHERE fact LIKE 'operation:%'""")) if con is not None else ()
+            for intent in interrupted:
+                if cancelled():
+                    raise NavigationProjectionUnavailable("rebuild_cancelled")
+                try:
+                    operation = store.get_operation(intent["operation_id"])
+                except FileNotFoundError:
+                    continue
+                if operation.application_id != intent["application_id"]:
+                    raise NavigationProjectionUnavailable("operation_identity_mismatch")
+                store._settle_committed_operation_receipts_unlocked(operation)
             latest: dict[str, dict[str, Any]] = {}
             records = []
             examined = 0
