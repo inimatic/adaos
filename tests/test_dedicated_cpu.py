@@ -98,3 +98,51 @@ def test_dedicated_power_action_rejects_a_tab_for_a_retired_member(dedicated_con
     monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": {"member_id": "new-member"}})
     result = dedicated_cpu.change("stop", expected_member_id="previous-member")
     assert result == {"ok": False, "error": "cloud_node_state_conflict"}
+
+
+def test_dedicated_power_request_fences_the_provider_incarnation(dedicated_context, monkeypatch):
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "stop"})
+    node = {"cloud_node_id": "cloud", "member_id": "member", "incarnation": 2, "phase": "ready"}
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": node})
+    calls = []
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(request=lambda *args, **kwargs:
+                        calls.append(kwargs["json"]) or {"ok": True}))
+    assert not dedicated_cpu.change("stop", expected_incarnation=1)["ok"]
+    assert not calls
+    assert dedicated_cpu.change("stop", expected_incarnation=2)["ok"]
+    assert {key: value for key, value in calls[0].items() if key.startswith("expected_")} == {
+        "expected_cloud_node_id": "cloud", "expected_member_id": "member", "expected_incarnation": 2,
+    }
+
+
+def test_profile_erase_waits_for_terminal_departure_receipt(dedicated_context, monkeypatch):
+    from adaos.services import access_links, node_departure
+
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "delete"})
+    monkeypatch.setattr(dedicated_cpu, "use_ctx", lambda ctx: nullcontext())
+    node = {"cloud_node_id": "cloud", "member_id": "member", "incarnation": 2, "phase": "retiring",
+            "operation_id": "reviewed-delete", "profile_saved": True}
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": node})
+    monkeypatch.setattr(access_links, "member_departure", lambda _: None)
+    events = []
+
+    def depart(member, *, operation_id, subnet_id):
+        events.append("departed")
+        assert operation_id == node["operation_id"]
+        return {"node_id": member, "subnet_id": subnet_id, "departure_operation_id": operation_id}
+
+    monkeypatch.setattr(access_links, "delete_member_link", depart)
+    monkeypatch.setattr(node_departure, "report_deleted_node_to_root", lambda *args, **kwargs:
+                        events.append("root-unconfirmed") or {"status": "not_registered_with_root"})
+    calls = []
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(request=lambda *args, **kwargs:
+                        calls.append(kwargs["json"]) or {"ok": True}))
+    assert dedicated_cpu.change("delete", expected_incarnation=2)["error"] == "cloud_member_departure_unconfirmed"
+    assert not calls and events == ["departed", "root-unconfirmed"]
+    monkeypatch.setattr(node_departure, "report_deleted_node_to_root", lambda *args, **kwargs:
+                        events.append("root-confirmed") or {"status": "confirmed"})
+    assert dedicated_cpu.change("delete", expected_incarnation=2)["ok"]
+    assert events[-2:] == ["departed", "root-confirmed"]
+    assert calls[0]["action"] == "erase" and calls[0]["expected_incarnation"] == 2

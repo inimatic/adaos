@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 from threading import Lock
+from time import monotonic, sleep
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from adaos.sdk import access
 from adaos.sdk.core._ctx import require_ctx
+from adaos.services.agent_context import use_ctx
 from adaos.services.desktop_access import require_sdk_desktop
 from adaos.services.join_codes import create as create_join_code
 from adaos.services.policy.caller import CallerAccessDenied, current_caller_scope
@@ -92,9 +94,39 @@ def _require_desktop_admin(ctx: Any) -> None:
     require_sdk_desktop(scope.id, administer=True, capability="desktop.settings.write")
 
 
+def _reviewed_node(node: dict) -> dict:
+    keys = ("cloud_node_id", "member_id", "incarnation")
+    return {f"expected_{key}": node[key] for key in keys if node.get(key) is not None}
+
+
+def _erase_retired_profile(ctx: Any, node: dict) -> dict:
+    from adaos.services.access_links import delete_member_link, member_departure
+    from adaos.services.node_departure import report_deleted_node_to_root
+
+    member = node["member_id"]
+    operation = node["operation_id"]
+    subnet = str(ctx.config.subnet_id)
+    owner = getattr(ctx, "authority_context", None) or ctx
+    with use_ctx(owner):
+        departure = member_departure(member) or delete_member_link(member, operation_id=operation, subnet_id=subnet)
+        if departure.get("node_id") != member or departure.get("subnet_id") != subnet:
+            raise RootHttpError("The terminal membership record changed", status_code=409, error_code="cloud_node_state_conflict")
+        try:
+            confirmation = report_deleted_node_to_root(departure, role="member")
+        except RuntimeError as error:
+            raise RootHttpError("Member departure remains unconfirmed", status_code=503,
+                                error_code="cloud_member_departure_unconfirmed") from error
+        if confirmation.get("status") != "confirmed":
+            raise RootHttpError("Member departure remains unconfirmed", status_code=503,
+                                error_code="cloud_member_departure_unconfirmed")
+    erase_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-profile-erase:{subnet}:{operation}"))
+    return _client(ctx).request("POST", _ROUTE, json={"action": "erase", "operation_id": erase_id,
+                                                      **_reviewed_node(node)}, timeout=10)
+
+
 def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None,
-           offer_id: str | None = None) -> dict:
-    """Submit a reviewed create, start, or drain-and-stop intent."""
+           expected_incarnation: int | None = None, offer_id: str | None = None) -> dict:
+    """Submit a reviewed operation on the displayed Dedicated node incarnation."""
     ctx = require_ctx()
     _require_desktop_admin(ctx)
     request = access.invocation() or {}
@@ -107,11 +139,19 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
         snapshot = _status(ctx)
         node = snapshot.get("node") or {}
         operation = snapshot.get("operation") or {}
+        if ((expected_member_id and expected_member_id != node.get("member_id"))
+                or expected_incarnation is not None and (type(expected_incarnation) is not int
+                                                        or expected_incarnation != node.get("incarnation"))):
+            return {"ok": False, "error": "cloud_node_state_conflict"}
+        if action == "delete" and node.get("phase") == "retiring" and not operation:
+            return _erase_retired_profile(ctx, node)
         if operation_id in (node.get("operation_id"), operation.get("operation_id")):
             return {**snapshot, "operation_id": operation_id}
-        if operation or (expected_member_id and expected_member_id != node.get("member_id")):
+        if operation:
             return {"ok": False, "error": "cloud_node_state_conflict"}
         body = {"action": action, "operation_id": operation_id}
+        if action != "create":
+            body.update(_reviewed_node(node))
         if action in {"create", "start"}:
             if not snapshot.get("controller_online"):
                 return {"ok": False, "error": "cloud_controller_unavailable"}
@@ -144,7 +184,18 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
             body["pairing"] = {"registration_url": root_url, "registration_code": str(admission["code"]).replace("-", ""),
                                "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code.replace("-", ""),
                                "member_id": member_id}
-        return client.request("POST", _ROUTE, json=body, timeout=10)
+        accepted = client.request("POST", _ROUTE, json=body, timeout=10)
+        if action != "delete" or not node.get("profile_saved") or not accepted.get("ok"):
+            return accepted
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            checked = _status(ctx).get("node") or {}
+            if _reviewed_node(checked) != _reviewed_node(node):
+                break
+            if checked.get("phase") == "retiring" and checked.get("operation_id") == operation_id:
+                return _erase_retired_profile(ctx, checked)
+            sleep(0.5)
+        return accepted
     except RootHttpError as error:
         return {"ok": False, "error": error.error_code or "cloud_operation_unconfirmed", "operation_id": operation_id}
 
@@ -237,4 +288,4 @@ def stop_when_idle(cloud_node_id: str, *, settled_batch: str) -> dict:
     if node.get("cloud_node_id") != cloud_node_id or node.get("phase") != "ready":
         return {"ok": True, "node": node}
     operation = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-idle:{ctx.config.subnet_id}:{cloud_node_id}:{settled_batch}"))
-    return _client(ctx).request("POST", _ROUTE, json={"action": "stop", "operation_id": operation}, timeout=8)
+    return _client(ctx).request("POST", _ROUTE, json={"action": "stop", "operation_id": operation, **_reviewed_node(node)}, timeout=8)
