@@ -21,7 +21,7 @@ from adaos.domain.artifact_release import (
     ArtifactPackageRef, ArtifactSourceRef, ProjectCompositionLock,
     ProjectMemberLock, ProjectRelease, ResolvedDependency,
 )
-from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, ApplicationRegistryProjection
 from adaos.services.applications import registry_navigation, runtime_selection, store as store_module
 from adaos.services.applications.registry_source_validation import ApplicationRecordFact
 from adaos.services.applications.registry_navigation import (
@@ -1788,6 +1788,84 @@ raise AssertionError("crash point not reached")
     digest = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
     binding = r.nav.observe_source_validation(validation, digest)["last_known_good_binding"]
     assert binding["status"] == "current" and binding["revision"] == (2 if after_effect else 1)
+
+
+@pytest.mark.parametrize("fact", ["release", "channels"])
+@pytest.mark.parametrize("after_effect", [False, True], ids=("before-commit", "after-commit"))
+@pytest.mark.parametrize("restart", [False, True], ids=("addressed-replay", "new-epoch"))
+def test_native_release_and_channel_writer_exit_settles_original_address(registry, fact, after_effect, restart):
+    r = registry
+    current = r.store.set_channel("sample", "stable", r.beta.release_digest, expected_release_digest=None)
+    sibling = r.store.save_application(application("sibling", "sibling_screen"), expected_revision=0)
+    sibling_release = r.store.put_release(release(sibling, "sibling_screen"))
+    sibling_cut = r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True)
+    original_selection = r.nav.selections_for_webspace("desktop")
+    candidate = release(r.app, "candidate_screen", version="1.1.0")
+    payload = r.state / "child-release.json"
+    payload.write_text(json.dumps(candidate.to_dict()), encoding="utf-8")
+    if fact == "channels":
+        r.store.put_release(candidate)
+
+    program = """
+from pathlib import Path
+import json, os, sys
+from adaos.domain.application import ApplicationRelease
+from adaos.services.applications import store as native
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+state, expected_module, fact, phase = sys.argv[1:]
+assert Path(native.__file__).resolve() == Path(expected_module)
+state = Path(state)
+store = native.ApplicationStore(state)
+value = ApplicationRelease.from_mapping(json.loads((state/'child-release.json').read_text(encoding='utf-8')))
+if phase == 'after':
+    def exit_after(*_args, **_kwargs):
+        os._exit(73)
+    target = 'finish_release' if fact == 'release' else 'finish_channels'
+    setattr(ApplicationNavigationProjection, target, exit_after)
+else:
+    address = (store._release_path('sample', value.release_digest) if fact == 'release'
+               else store._channel_path('sample'))
+    original = native.atomic_write_json
+    def exit_before(path, *args, **kwargs):
+        if path == address:
+            os._exit(73)
+        return original(path, *args, **kwargs)
+    native.atomic_write_json = exit_before
+if fact == 'release':
+    store.put_release(value)
+else:
+    previous = store.get_channels('sample')['channels']['stable']
+    store.set_channel('sample', 'stable', value.release_digest, expected_release_digest=previous)
+raise AssertionError('the interruption point was not reached')
+"""
+    module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(module.parents[3]), PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run([sys.executable, "-B", "-c", program, str(r.state), str(module), fact,
+                             "after" if after_effect else "before"], env=env, capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True) == sibling_cut
+
+    if restart:
+        r.projection.start_epoch(runtime_instance_id="native-catalog-recovery")
+        assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    else:
+        assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    expected_release = candidate if after_effect or fact == "channels" else None
+    observed_release = r.nav.release_interface("sample", candidate.release_digest, current_source=True, require_ready=True)
+    assert observed_release == (prepare_release_interface(expected_release) if expected_release else None)
+    expected_channel = candidate.release_digest if fact == "channels" and after_effect else r.beta.release_digest
+    assert r.store.get_channels("sample")["channels"]["stable"] == expected_channel
+    assert r.store.get_channels("sample")["revision"] == current["revision"] + int(fact == "channels" and after_effect)
+    with r.nav._read() as con:
+        projected = con.execute("""SELECT stable_release_digest FROM application_index
+            WHERE application_id='sample' AND source_kind=?""", (APPLICATION_STORE_SOURCE_KIND,)).fetchone()
+    assert projected is not None and projected[0] == expected_channel
+    assert r.nav.selections_for_webspace("desktop") == original_selection
+    assert r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True) == sibling_cut
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 0, "recovered": 0, "pending": 0}
 
 
 def test_delayed_older_channel_projection_cannot_overwrite_newer_commit(registry, monkeypatch):
