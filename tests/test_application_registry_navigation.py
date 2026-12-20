@@ -1700,8 +1700,10 @@ from dataclasses import replace
 from pathlib import Path
 import os, sys
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+from adaos.services.applications import registry_navigation
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
 
+assert Path(registry_navigation.__file__).resolve() == Path(sys.argv[3])
 channel = ApplicationRuntimeChannel(Path(sys.argv[1]), "sample")
 prior = channel.read_snapshot()
 if sys.argv[2] == "after":
@@ -1712,10 +1714,11 @@ channel.select(replace(prior.placements[0], webspace_id="neighbor"), expected_re
                join_existing=True, expected_edition_revision=prior.edition_revision)
 raise AssertionError("crash point not reached")
 """
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+    loaded_module = Path(registry_navigation.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]),
                PYTHONDONTWRITEBYTECODE="1")
     child = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before"],
+        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before", str(loaded_module)],
         env=env, capture_output=True, timeout=30,
     )
     assert child.returncode == 73, child.stderr.decode(errors="replace")
@@ -1751,6 +1754,7 @@ import os, sys
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications import store as module
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+assert Path(module.__file__).resolve() == Path(sys.argv[3])
 s = ApplicationStore(Path(sys.argv[1]))
 a = s.get_application("sample")
 if sys.argv[2] == "after":
@@ -1762,10 +1766,11 @@ s.save_application(replace(a, revision=2, entrypoints=(
 )), expected_revision=1)
 raise AssertionError("crash point not reached")
 """
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+    loaded_module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]),
                PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before"],
+        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before", str(loaded_module)],
         env=env, capture_output=True, timeout=30,
     )
     assert result.returncode == 73, result.stderr.decode(errors="replace")

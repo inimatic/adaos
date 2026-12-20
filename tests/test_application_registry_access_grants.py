@@ -1,5 +1,6 @@
 """Owner-committed current grant references in the existing APREG profile."""
 from dataclasses import replace
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications import store as store_module
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.store import ApplicationStoreError
 from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -174,6 +176,7 @@ import os, sys
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications import store as store_module
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+assert Path(store_module.__file__).resolve() == Path(sys.argv[4])
 store = ApplicationStore(Path(sys.argv[1]))
 grant = store.get_application_access_grant(sys.argv[2])
 if sys.argv[3] == "after":
@@ -188,11 +191,13 @@ else:
 store.save_application_access_grant(replace(grant,status="revoked",revision=grant.revision+1),
                                     expected_revision=grant.revision)
 """
+    loaded_module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]), PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-c", code, str(grants.store.state_dir), grants.alice.grant_id,
-         "after" if after_effect else "before"], check=False, timeout=30,
+        [sys.executable, "-B", "-c", code, str(grants.store.state_dir), grants.alice.grant_id,
+         "after" if after_effect else "before", str(loaded_module)], env=env, capture_output=True, timeout=30,
     )
-    assert result.returncode == 37
+    assert result.returncode == 37, result.stderr.decode(errors="replace")
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
         addressed(grants, "user:alice")
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
