@@ -416,7 +416,13 @@ class ApplicationNavigationProjection:
             elif witness.get("generation") != previous["generation"]:
                 # The whole-source witness predates an owner commit. The
                 # remaining sources can still be checked independently.
+                placement_generation = witness.get("placement_generation")
                 witness = {key: witness[key] for key in ("non_definition_digest", "release_refs") if key in witness}
+                if type(placement_generation) is int and placement_generation != previous["placement_generation"]:
+                    # The prior digest includes the native channel bytes.
+                    # Reconcile the current sources directly after a placement
+                    # change rather than hash the whole catalog twice.
+                    witness.pop("non_definition_digest", None)
             witness = {**witness, "epoch_id": epoch_id, "generation": previous["generation"] + 1,
                        "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION}
         else:
@@ -3026,6 +3032,7 @@ class ApplicationNavigationProjection:
         state = self._state(con)
         self.registry._set_meta(con, _NAVIGATION_WITNESS_META_KEY, {
             "epoch_id": state["epoch_id"], "generation": state["generation"],
+            "placement_generation": state["placement_generation"],
             "definition_validator_version": APPLICATION_SCHEMA,
             "compiler_version": RELEASE_INTERFACE_COMPILER_VERSION,
             "source_digest": source_digest, "non_definition_digest": non_definition_digest,

@@ -881,6 +881,49 @@ def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(reg
     assert receipt["phases_ms"]["source_witness_verification"] >= 0
 
 
+def test_restart_reconciles_a_committed_placement_without_a_second_source_scan(registry, monkeypatch):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    r.store.save_runtime_selection(selection(r.beta, room="another-desktop"), expected_revision=0)
+    expected = {value.webspace_id: value for value in r.store.read_application_runtime_channel(r.app.application_id).placements}
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+
+    source_digest = r.store.navigation_source_digest
+    scans = []
+
+    def observe_sources(*args, **kwargs):
+        scans.append(kwargs.get("definition_digests"))
+        return source_digest(*args, **kwargs)
+
+    monkeypatch.setattr(r.store, "navigation_source_digest", observe_sources)
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(scans) == 1 and scans[0]
+    assert result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    assert {value.webspace_id: value for value in r.nav.selections_for_application(r.app.application_id)} == expected
+
+
+@pytest.mark.parametrize("new_file", ["another.sqlite3", "journal"], ids=["new-channel", "new-sidecar"])
+def test_navigation_source_digest_rejects_a_moving_channel_directory(registry, monkeypatch, new_file):
+    r = registry
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    if new_file == "journal":
+        changed_path = channel.path.with_suffix(".sqlite3-journal")
+    else:
+        changed_path = channel.path.parent / new_file
+    native_open = Path.open
+
+    def open_with_directory_change(path, *args, **kwargs):
+        if path == channel.path and not changed_path.exists():
+            changed_path.write_bytes(b"new channel directory member")
+        return native_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_with_directory_change)
+    assert r.store.navigation_source_digest(((r.app.application_id, r.beta.release_digest),)) is None
+    assert changed_path.is_file()
+
+
 def test_catalog_card_checkpoint_schema_upgrades_an_existing_navigation_projection(registry):
     r = registry
     native_channel = r.store.read_application_runtime_channel(r.app.application_id)

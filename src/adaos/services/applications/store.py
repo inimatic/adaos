@@ -406,6 +406,24 @@ class ApplicationStore:
     ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
+        channel_root = root / "runtime_channels"
+
+        def channel_files() -> frozenset[Path] | None:
+            try:
+                with os.scandir(channel_root) as entries:
+                    names = {os.path.normcase(entry.name): entry.name for entry in entries}
+            except FileNotFoundError:
+                return frozenset()
+            except OSError:
+                return None
+            native = [name for name in names if name.endswith(".sqlite3")]
+            if any(name + suffix in names for name in native for suffix in ("-wal", "-journal")):
+                return None
+            return frozenset(channel_root / names[name] for name in native)
+
+        channels = channel_files()
+        if channels is None:
+            return None
         collections = ("runtime_selections",)
         if owner_record_digests is None:
             collections = ("installations", "application_access_grants", *collections)
@@ -415,11 +433,7 @@ class ApplicationStore:
                  for path in (root / collection).glob("*/current.json")]
         paths.extend(definition_paths)
         paths.extend((root / "channels").glob("*.json"))
-        channels = tuple((root / "runtime_channels").glob("*.sqlite3"))
         paths.extend(channels)
-        sidecars = tuple(path.with_name(path.name + suffix) for path in channels for suffix in ("-wal", "-journal"))
-        if any(path.exists() for path in sidecars):
-            return None
         releases = {self._release_path(app_id, digest): (app_id, digest) for app_id, digest in release_refs}
         known_digests = {**(definition_digests or {}), **(owner_record_digests or {})}
         if release_record_digests:
@@ -448,7 +462,7 @@ class ApplicationStore:
                         non_definition_contents.append(item)
         except OSError:
             return None
-        if any(path.exists() for path in sidecars):
+        if channel_files() != channels:
             return None
         if observation is not None:
             observation.definition_digests = observed_definitions
