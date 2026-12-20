@@ -1,7 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from threading import Event, Lock, current_thread
 from types import SimpleNamespace
 
@@ -182,6 +185,83 @@ def test_postcommit_pending_status_recovery_uses_native_lock(prepared, monkeypat
     assert paths[0] == coordinator.lock_path
     assert nav.diagnostics()["pending_intents"] == 0
     assert nav.authoring_development_states("subnet:home", "target") == pending_development
+
+
+@pytest.mark.parametrize("family", ["authoring", "distribution"])
+@pytest.mark.parametrize("after_effect", [False, True])
+def test_native_owner_restart_resolves_the_operation_at_its_commit_boundary(prepared, family, after_effect, monkeypatch):
+    authoring, distribution, store, nav, _, queued = prepared
+    before_id = queued["operation_id"] if family == "authoring" else "candidate-1"
+    owner = authoring if family == "authoring" else distribution
+    previous = owner.get(before_id)
+    neighboring = {
+        "authoring": authoring.summaries("unrelated"),
+        "distribution": distribution.summaries("unrelated"),
+    }
+    projection = nav.registry
+    projection.start_epoch(runtime_instance_id="before-native-operation-crash")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    for kind in neighboring:
+        assert nav.rebuild_owner_operations(store, kind)["status"] == "ready"
+
+    code = r"""
+import os, sys
+from pathlib import Path
+from adaos.services.applications import development, distribution_journal
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+from adaos.services.mutation_lock import mutation_lock
+
+state = Path(sys.argv[1])
+family, phase, operation_id = sys.argv[2:]
+if phase == "after":
+    ApplicationNavigationProjection.finish_owner_operation = lambda *_: os._exit(73)
+if family == "authoring":
+    owner = development.ApplicationDevelopmentCoordinator(state)
+    current = owner.get(operation_id)
+    updated = dict(current, status="failed", revision=current["revision"] + 1, updated_at="2040-01-01T00:00:00Z")
+    if phase == "before":
+        development.atomic_write_json = lambda *_: os._exit(73)
+    with mutation_lock(owner.lock_path):
+        owner._persist(owner._path(operation_id), updated)
+else:
+    owner = distribution_journal.DistributionOperationJournal(state)
+    current = owner.get(operation_id)
+    updated = dict(current, publications={"stable": {"status": "completed"}}, updated_at="2040-01-01T00:00:00Z")
+    if phase == "before":
+        distribution_journal.atomic_write_json = lambda *_: os._exit(73)
+    with mutation_lock(owner.lock_path):
+        owner.save(updated)
+raise AssertionError("Native owner crash point was not reached")
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+               PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(store.state_dir), family, "after" if after_effect else "before", before_id],
+        env=env, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert nav.diagnostics()["pending_by_family"] == {family: 1}
+    assert projection.snapshot_trust_state(for_startup=True)["trusted_snapshot"] is False
+    durable = owner.get(before_id)
+    assert durable["updated_at"] == ("2040-01-01T00:00:00Z" if after_effect else previous["updated_at"])
+    if not after_effect:
+        assert durable == previous
+
+    projection.start_epoch(runtime_instance_id="after-native-operation-crash")
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    for kind in neighboring:
+        assert nav.rebuild_owner_operations(store, kind, reuse_sources=True)["status"] == "ready"
+    assert nav.diagnostics()["pending_intents"] == 0
+    monkeypatch.setattr(authoring, "_legacy_summaries", lambda: pytest.fail("authoring inventory traversed"))
+    monkeypatch.setattr(distribution, "authoritative_operation_summaries", lambda: pytest.fail("distribution inventory traversed"))
+    indexed = next(item for item in owner.summaries("target") if item["operation_id"] == before_id)
+    expected = owners.owner_operation_summary(family, durable)
+    assert indexed == (authoring._public_summary(expected) if family == "authoring" else expected)
+    assert authoring.summaries("unrelated") == neighboring["authoring"]
+    assert distribution.summaries("unrelated", require_addressed=True) == neighboring["distribution"]
+    assert nav.recover_pending(store, older_than_seconds=0)["examined"] == 0
 
 
 def test_absence_and_changed_membership_are_not_invented(prepared, monkeypatch):
