@@ -1835,6 +1835,35 @@ class ApplicationStore:
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
+    def observe_installed_runtime_channels(
+        self, installation_ids: Iterable[str], *, include_pending: bool = False,
+        pending_application_ids: set[str] | None = None,
+    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
+        """Read exact installation and active-edition channels for the installed catalog."""
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .runtime_channel import runtime_channel_record_key
+
+        navigation = self._navigation_projection()
+        installed = frozenset(installation_ids)
+        for _attempt in range(2):
+            try:
+                cut = navigation.lifecycle_runtime_cut(())
+            except NavigationProjectionUnavailable:
+                break
+            if cut is None:
+                break
+            identities = installed.union(cut.channel_application_ids)
+            records = {runtime_channel_record_key(identity) for identity in identities}
+            observed = self.runtime_channel_catalog_snapshot(include_pending=include_pending,
+                pending_application_ids=pending_application_ids, channel_record_keys=records)
+            try:
+                if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
+                    return observed
+            except NavigationProjectionUnavailable:
+                break
+        return self.runtime_channel_catalog_snapshot(include_pending=include_pending,
+                                                       pending_application_ids=pending_application_ids)
+
     def list_selected_runtime_editions(self) -> tuple[SelectedRuntimeEdition, ...]:
         """Maintenance observation of one logical edition per native channel."""
         snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False)

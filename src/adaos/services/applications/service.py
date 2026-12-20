@@ -3304,9 +3304,14 @@ class ApplicationService:
         read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
         pending_application_ids = (set() if callable(getattr(self.store, "observe_application_runtime_channel", None))
                                    else None)
+        channel_options = ({"pending_application_ids": pending_application_ids}
+                           if pending_application_ids is not None else {})
         if callable(read_channels):
-            snapshots, _ = read_channels(include_pending=False,
-                **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}))
+            read_installed_channels = getattr(self.store, "observe_installed_runtime_channels", None)
+            if installed_only and callable(read_installed_channels):
+                snapshots, _ = read_installed_channels(installations, include_pending=False, **channel_options)
+            else:
+                snapshots, _ = read_channels(include_pending=False, **channel_options)
             channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
         else:
             legacy: dict[str, list[RuntimeSelection]] = {}

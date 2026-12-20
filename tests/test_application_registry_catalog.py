@@ -146,6 +146,43 @@ def test_automatic_update_intake_keeps_native_installation_guards_without_operat
     assert result["skipped"] == [{"application_id": "alpha", "reason": "uncertain_operation_present"}]
 
 
+def test_installed_models_address_native_channels_and_include_a_concurrent_trial(catalog, monkeypatch):
+    from adaos.services.applications.runtime_channel import runtime_channel_record_key
+
+    store, projection, service = catalog
+    scopes = []
+    original = store.runtime_channel_catalog_snapshot
+
+    def observe(**options):
+        scopes.append(options.get("channel_record_keys"))
+        return original(**options)
+
+    monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", observe)
+    prepared = service.list_models(installed_only=True, include_operations=False)
+    assert scopes == [{runtime_channel_record_key(identity) for identity in ("alpha", "trial_app")}]
+
+    ready(projection, 0)
+    scopes.clear()
+    assert service.list_models(installed_only=True, include_operations=False) == prepared
+    assert scopes == [None]
+    ready(projection, 1)
+
+    incoming = store.save_application(application("incoming", "incoming_screen"), expected_revision=0)
+    value = store.put_release(release(incoming, "incoming_screen"))
+    scopes.clear()
+
+    def observe_during_commit(**options):
+        if not scopes and options.get("channel_record_keys") is not None:
+            store.save_runtime_selection(selection(value, room="incoming_trial"), expected_revision=0)
+        return observe(**options)
+
+    monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", observe_during_commit)
+    models = service.list_models(installed_only=True, include_operations=False)
+    assert [row["application"]["application_id"] for row in models] == ["alpha", "incoming", "trial_app"]
+    original_scope = {runtime_channel_record_key(identity) for identity in ("alpha", "trial_app")}
+    assert scopes == [original_scope, original_scope | {runtime_channel_record_key("incoming")}]
+
+
 def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_writers(catalog, tmp_path, monkeypatch):
     from adaos.services import application_launcher_events
     from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND
