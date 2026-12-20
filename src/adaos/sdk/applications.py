@@ -2497,14 +2497,14 @@ def list_applications(
     if developed_only and not development:
         return []
     development_page = None
-    if compact and developed_only:
+    if developed_only:
         # Current Development operations identify the candidates before any
         # Application model is built. Keep the existing filters, update order
         # and page bounds after this addressed membership read.
         development_page = _indexed_summary_page(
             installed_only=installed_only, catalog_only=False, available_only=False,
             include_projects=True, owner_application_id=None, query=None, offset=0,
-            limit=len(development), candidate_ids=tuple(development), enrich=False,
+            limit=len(development), candidate_ids=tuple(development), enrich=False, full_models=not compact,
         )
     models = (list(development_page.models) if development_page is not None
               else _application_models(installed_only=installed_only, summary=compact))

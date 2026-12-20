@@ -259,12 +259,13 @@ def _development_membership(monkeypatch, application_ids):
 
 
 @pytest.mark.parametrize("options", ({}, {"installed_only": True}, {"include_projects": True, "offset": 1, "limit": 2}))
-def test_development_catalog_addresses_only_its_current_applications(catalog, monkeypatch, options):
+@pytest.mark.parametrize("view", ("summary", "full"))
+def test_development_catalog_addresses_only_its_current_applications(catalog, monkeypatch, options, view):
     store, projection, service = catalog
     _development_membership(monkeypatch, ("alpha", "legacy_a", "claimed_legacy", "trial_app", "managed"))
-    request = {"view": "summary", "developed_only": True, **options}
+    request = {"view": view, "developed_only": True, **options}
     ready(projection, False)
-    expected = identities(sdk.list_applications(**request))
+    expected = sdk.list_applications(**request)
     assert expected
     ready(projection, True)
     monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("development read enumerated the catalog"))
@@ -276,7 +277,7 @@ def test_development_catalog_addresses_only_its_current_applications(catalog, mo
         return read(identity)
 
     monkeypatch.setattr(store, "get_application", observe)
-    assert identities(sdk.list_applications(**request)) == expected
+    assert sdk.list_applications(**request) == expected
     assert set(definition_ids) == ({"alpha", "trial_app"} if options.get("installed_only")
                                    else {"alpha", "trial_app", "managed"})
 
