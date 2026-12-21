@@ -6432,10 +6432,15 @@ class SupervisorManager:
         )
 
     def _runtime_state_payload(self, *, runtime_api_timeout: float = 0.75) -> dict[str, Any]:
+        from adaos.services.runtime_boot_progress import read_active_runtime_preparation
+
         payload = self._status_service.runtime_state_payload(
             self,
             self._status_operations(),
             runtime_api_timeout=runtime_api_timeout,
+        )
+        payload["runtime_preparation"] = read_active_runtime_preparation(
+            _supervisor_state_dir().parent, payload, include_history=True,
         )
         payload["storage_owner"] = self._storage_owner.status()
         return payload
@@ -7348,6 +7353,8 @@ class SupervisorManager:
                     "listener_running": False,
                     "runtime_api_ready": False,
                     "runtime_state": "stopping" if self._stopping else "stopped",
+                    "runtime_boot_progress": None,
+                    "runtime_preparation": None,
                     "runtime_self_heal": self._runtime_self_heal_status_payload(),
                 },
             )
@@ -7485,12 +7492,17 @@ class SupervisorManager:
                     "authority_state": authority_state, "serving_state": serving_state,
                 })
         current_time = time.time() if now is None else float(now)
-        from adaos.services.runtime_boot_progress import read_runtime_boot_progress
+        from adaos.services.runtime_boot_progress import read_active_runtime_preparation, read_runtime_boot_progress
 
+        state_dir = _supervisor_state_dir().parent
         progress = read_runtime_boot_progress(
-            _supervisor_state_dir().parent, instance=self._managed_runtime_instance_id,
-            start_at=self._last_start_at,
+            state_dir, instance=self._managed_runtime_instance_id, start_at=self._last_start_at,
         ) if self._managed_runtime_boot_pending else None
+        preparation = read_active_runtime_preparation(state_dir, {
+            "runtime_instance_id": self._managed_runtime_instance_id, "transition_role": self._managed_transition_role,
+            "managed_pid": proc.pid, "last_start_at": self._last_start_at,
+            "managed_alive": True, "desired_running": self._desired_running, "stopping": self._stopping,
+        }, include_history=True)
         evaluation = self._recovery_policy.evaluate(
             RuntimeRecoveryFacts(
                 process_running=bool(proc is not None and proc.poll() is None),
@@ -7548,6 +7560,7 @@ class SupervisorManager:
                 "runtime_authority_state": authority_state,
                 "runtime_health_confirmation": api_confirmation,
                 "runtime_boot_progress": progress,
+                "runtime_preparation": preparation,
                 "managed_executable": managed_executable,
                 "managed_cwd": managed_cwd,
                 "expected_managed_executable": expected_executable,
@@ -8294,6 +8307,7 @@ class SupervisorManager:
     async def restart_runtime(
         self, *, reason: str = "supervisor.restart", expected_runtime_instance_id: str | None = None,
     ) -> dict[str, Any]:
+        started = time.perf_counter()
         decision = await self._transition_continuity_guard_decision_async(operation="restart")
         if decision is not None:
             self._raise_restart_continuity_block(decision)
@@ -8335,12 +8349,20 @@ class SupervisorManager:
                 self._persist_runtime_state()
                 return self._runtime_state_payload()
             self._process_supervisor.request_running()
+            retiring = time.perf_counter()
+            previous_instance = self._managed_runtime_instance_id
             await self._terminate_proc_locked(proc=self._proc, graceful=True, reason=reason, lifecycle_scope="runtime_retire")
+            retired = time.perf_counter()
             self._last_stop_reason = str(reason or "supervisor.restart")
             if self.uses_checkout:
                 await self._spawn_runtime_locked(reason=reason, prepared_checkout=prepared_checkout)
             else:
                 await self._spawn_runtime_locked(reason=reason)
+            _LOG.info(
+                "runtime restart phases previous_instance=%s instance=%s prepare_ms=%.3f retire_ms=%.3f spawn_ms=%.3f",
+                previous_instance, self._managed_runtime_instance_id, (retiring - started) * 1000,
+                (retired - retiring) * 1000, (time.perf_counter() - retired) * 1000,
+            )
             self._restart_count += 1
             self._persist_runtime_state()
             return self._runtime_state_payload()

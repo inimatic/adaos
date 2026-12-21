@@ -3155,6 +3155,7 @@ class ApplicationNavigationProjection:
         fails on its lock. The generation CAS excludes mutations started or
         projected while the authority snapshot was gathered.
         """
+        from adaos.services.runtime_boot_progress import observe_application_registry_preparation
         from .registry_catalog import _existing
         from .registry_definition_watch import external_definition_matches, native_record_digest
         from .store import NavigationSourceObservation
@@ -3171,7 +3172,8 @@ class ApplicationNavigationProjection:
             return now
 
         phase = time.perf_counter()
-        with mutation_lock(store.lock_path, timeout_s=owner_lock_timeout_s):
+        with (mutation_lock(store.lock_path, timeout_s=owner_lock_timeout_s),
+              observe_application_registry_preparation(self.registry.state_dir)):
             phase = finish_phase("owner_lock_wait", phase)
             check_cancelled()
             with self._write() as con:

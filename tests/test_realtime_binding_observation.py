@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import time
 
@@ -7,7 +8,12 @@ import pytest
 
 from adaos.services.realtime_runtime_binding import read_active_binding, read_runtime_binding_observation
 from adaos.services import realtime_sidecar as sidecar
-from adaos.services.runtime_boot_progress import publish_runtime_boot_phase, read_runtime_boot_progress
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+from adaos.services.applications.store import ApplicationStore
+from adaos.services.runtime_boot_progress import (
+    publish_runtime_boot_phase, read_active_runtime_preparation, read_runtime_boot_progress,
+)
 
 
 def _write(path, data):
@@ -97,4 +103,53 @@ def test_boot_progress_is_bound_to_one_process_generation(tmp_path, monkeypatch)
     assert read_runtime_boot_progress(state, instance="rt-current", start_at=started)["phase"] == "entrypoint"
     assert read_runtime_boot_progress(state, instance="rt-previous", start_at=started) is None
     publish_runtime_boot_phase("api_start")
-    assert read_runtime_boot_progress(state, instance="rt-current", start_at=started)["phase"] == "api_start"
+    progress = read_runtime_boot_progress(state, instance="rt-current", start_at=started, pid=os.getpid(),
+                                          include_history=True)
+    assert progress["phase"] == "api_start"
+    assert started <= progress["phases"]["entrypoint"] <= progress["phases"]["api_start"]
+    assert read_runtime_boot_progress(state, instance="rt-current", start_at=started, pid=os.getpid() + 1) is None
+
+
+@pytest.mark.parametrize("outcome", ["ready", "cancelled"])
+def test_native_registry_rebuild_reports_separate_preparation(tmp_path, monkeypatch, outcome):
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-current")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+    state = tmp_path / "state"
+    runtime = {"runtime_instance_id": "rt-current", "transition_role": "active", "managed_pid": os.getpid(),
+               "last_start_at": time.time(), "managed_alive": True, "desired_running": True, "runtime_api_ready": False}
+    publish_runtime_boot_phase("entrypoint")
+    publish_runtime_boot_phase("ready")
+
+    def report(sample):
+        return sidecar.build_sidecar_lifecycle_report(
+            base_dir=tmp_path, transport_snapshot={}, runtime_listener_ready=True,
+            source_epoch="sidecar", revision=1, runtime_state=sample,
+        )["supervisor"]
+
+    def cancelled():
+        supervisor = report(runtime)
+        preparation = supervisor["preparation"]
+        assert preparation["core"]["phase"] == "ready"
+        assert "phases" not in preparation["core"]
+        assert preparation["application_registry"]["phase"] == "preparing"
+        assert supervisor["runtime"]["runtime_api_ready"] is False
+        return outcome == "cancelled"
+
+    navigation = ApplicationRegistryProjection(state).navigation
+    store = ApplicationStore(state)
+    if outcome == "cancelled":
+        with pytest.raises(NavigationProjectionUnavailable, match="rebuild_cancelled"):
+            navigation.rebuild(store, cancelled=cancelled)
+    else:
+        assert navigation.rebuild(store, cancelled=cancelled)["status"] == "ready"
+
+    preparation = report(runtime)["preparation"]
+    registry = preparation["application_registry"]
+    assert registry["phase"] == outcome
+    assert runtime["last_start_at"] <= registry["started_at"] <= registry["observed_at"]
+    assert "entrypoint" in read_active_runtime_preparation(state, runtime, include_history=True)["core"]["phases"]
+    assert "preparation" not in report({**runtime, "runtime_instance_id": "rt-replacement"})
+    assert "preparation" not in report({**runtime, "stopping": True})
