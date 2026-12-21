@@ -4457,6 +4457,15 @@ def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_comp
     assert widget["inputs"]["mediaKey"] == "evidence" and widget["inputs"]["mediaTimelineKey"] == "audio-chart"
     assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
 
+    timeline.update(media_start_ms=10_050, media_end_ms=11_046, peaks=[],
+                    breaks=[{"start_ms": 91_500, "end_ms": 91_800}])
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
+    timeline.pop("media_end_ms")
+    with pytest.raises(BuilderWorkflowError, match="invalid semantic Prototype.*media_start_ms"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+
+    timeline.update(media_end_ms=11_046)
     timeline["end_ms"] = timeline["start_ms"]
     with pytest.raises(BuilderWorkflowError, match="invalid audio_timeline"):
         compile_semantic_prototype_candidate(candidate, brief=brief)

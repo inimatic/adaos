@@ -3114,6 +3114,7 @@
         "mediaSeekStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input with an absolute timestamp in milliseconds, or null. Seeks within the loaded audio timeline locally." },
         "mediaFocusStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input range {start_ms,end_ms} on the audio timeline. Highlights the selected interval and uses it for repeat." },
         "mediaPositionStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state output for the current position in milliseconds, emitted at 200 ms intervals. Keep this key out of the media read parameters." },
+        "mediaRangeStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Optional boolean state for choosing how the data source supplies audio. Set to false by the viewer if browser Range playback is unavailable." },
         "mediaTransportActions": { "type": "boolean", "description": "Place declared details commands alongside the audio transport controls." },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },

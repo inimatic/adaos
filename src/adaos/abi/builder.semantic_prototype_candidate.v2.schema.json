@@ -1921,11 +1921,18 @@
     },
     "audioTimelineValue": {
       "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms", "peaks"],
+      "dependentRequired": { "media_start_ms": ["media_end_ms"], "media_end_ms": ["media_start_ms"] },
       "properties": {
         "start_ms": { "type": "integer" },
         "end_ms": { "type": "integer" },
+        "media_start_ms": { "type": "integer", "minimum": 0 },
+        "media_end_ms": { "type": "integer", "minimum": 0 },
         "peaks": { "type": "array", "items": { "type": "number" } },
         "markers": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+          "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
+        } },
+        "breaks": { "type": "array", "items": {
           "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
           "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
         } }
