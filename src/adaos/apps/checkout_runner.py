@@ -24,7 +24,7 @@ def _assert_bind_free(host: str, port: int) -> None:
 
 
 def run(host: str, port: int, *, isolated: bool = False) -> None:
-    from adaos.apps.supervisor_runtime.source import checkout_mode
+    from adaos.services.runtime_topology import checkout_mode, runtime_graceful_shutdown_timeout_sec
 
     if isolated:
         if not os.getenv("ADAOS_BASE_DIR") or os.getenv("ADAOS_SUPERVISOR_ENABLED") == "1":
@@ -45,13 +45,11 @@ def run(host: str, port: int, *, isolated: bool = False) -> None:
 
     if not isolated:
         publish_runtime_boot_phase("context")
-    from adaos.apps.bootstrap import init_ctx
     from adaos.apps.cli.commands.api import (
         _advertise_base, _cleanup_pidfile, _configure_runtime_endpoint_env,
         _pidfile_path, _uvicorn_loop_mode, _write_pidfile,
     )
     from adaos.services.node_config import load_config, save_config
-    from adaos.services.runtime_topology import runtime_graceful_shutdown_timeout_sec
     from adaos.services.runtime_memory_profile import (
         RuntimeMemoryProfileSession, finish_active_runtime_memory_profile,
         register_active_runtime_memory_profile,
@@ -65,7 +63,6 @@ def run(host: str, port: int, *, isolated: bool = False) -> None:
     advertised = _advertise_base(host, port)
     _configure_runtime_endpoint_env(advertised_base=advertised, launch_mode=mode)
     os.environ.setdefault("ADAOS_RUNTIME_BACKGROUND_BOOT", "1")
-    init_ctx()
     from adaos.apps.api.server import app
 
     pidfile = _pidfile_path(host, port)
