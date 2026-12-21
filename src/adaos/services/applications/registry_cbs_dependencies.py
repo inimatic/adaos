@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservation
 from adaos.services.capability_binding_state.local_state import BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY
 from adaos.services.mutation_lock import MutationLockTimeout
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
@@ -157,7 +158,10 @@ def _indexed_scope(workspace_dir: Path, *, canonical_project_slots: bool = True)
     return canonical_payload_digest(address)
 
 
-def _resolution_set(lock: WorkspaceLock | None) -> tuple[str, str] | None:
+def _resolution_set(lock: WorkspaceLock | WorkspaceLockObservation | None) -> tuple[str, str] | None:
+    if isinstance(lock, WorkspaceLockObservation):
+        address = lock.cbs_resolution
+        return address if address is not None and address[0].startswith("application-resolution:workspace-set/") else None
     if lock is None or lock.cbs is None:
         return None
     ref, digest = lock.cbs["application_resolution_ref"], lock.cbs["application_resolution_digest"]
@@ -315,7 +319,7 @@ def rebuild_current_cbs_dependencies(
                 navigation = ApplicationRegistryProjection(state_dir).navigation
                 with navigation._read() as con:
                     prior = _current_dependency_cut(
-                        con, _indexed_scope(workspace_dir), lock_source, require_current_profile=True,
+                        con, _indexed_scope(workspace_dir), sha256_digest(lock_source), require_current_profile=True,
                     )
                 if prior is not None:
                     return {"status": "ready", "resolution_set_digest": prior["resolution_digest"], "reused": True}
@@ -336,13 +340,13 @@ def rebuild_current_cbs_dependencies(
 
 
 def _current_dependency_cut(
-    con: sqlite3.Connection | None, scope: str, lock_source: bytes, *, require_current_profile: bool,
+    con: sqlite3.Connection | None, scope: str, lock_source_digest: str, *, require_current_profile: bool,
 ) -> sqlite3.Row | None:
     if con is None or not con.execute("""SELECT 1 FROM sqlite_schema
                    WHERE type='table' AND name='application_cbs_dependency_cut'""").fetchone():
         return None
     profile = ""
-    key = (scope, sha256_digest(lock_source))
+    key = (scope, lock_source_digest)
     if require_current_profile:
         columns = {row[1] for row in con.execute("PRAGMA table_info(application_cbs_dependency_cut)")}
         if "dependency_profile_version" not in columns:
@@ -365,26 +369,36 @@ def _resolution_bytes_match(state_dir: Path, cut: sqlite3.Row) -> bool:
 
 
 def observe_committed_cbs_member(
-    state_dir: Path, workspace_dir: Path, lock: WorkspaceLock, application_ref: str,
+    state_dir: Path, workspace_dir: Path, lock: WorkspaceLock | WorkspaceLockObservation, application_ref: str,
 ) -> dict[str, Any] | None:
     """Hydrate one prepared member from the current verified Workspace cut."""
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
     address = _resolution_set(lock)
     lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
-    lock_source = _read_workspace_lock_bytes(lock_path)
-    if address is None or lock_source is None:
+    if address is None:
         return None
+    source_digest = lock.source_digest if isinstance(lock, WorkspaceLockObservation) else None
     scope = _indexed_scope(workspace_dir)
     navigation = ApplicationRegistryProjection(state_dir).navigation
     try:
+        if source_digest is None:
+            source = _read_workspace_lock_bytes(lock_path)
+            if source is None:
+                return None
+            source_digest = sha256_digest(source)
         with navigation._read() as con:
-            cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=True)
+            cut = _current_dependency_cut(con, scope, source_digest, require_current_profile=True)
             if cut is None or cut["resolution_digest"] != address[1]:
+                return None
+            if isinstance(lock, WorkspaceLockObservation) and cut["lock_digest"] != lock.lock_digest.strip().lower():
                 return None
             row = con.execute("""SELECT payload_json,payload_digest FROM application_cbs_resolution_member
                 WHERE scope=? AND application_ref=?""", (scope, application_ref)).fetchone()
-        if row is None or not _resolution_bytes_match(state_dir, cut) or _read_workspace_lock_bytes(lock_path) != lock_source:
+        if row is None or not _resolution_bytes_match(state_dir, cut):
+            return None
+        source = _read_workspace_lock_bytes(lock_path)
+        if source is None or sha256_digest(source) != source_digest:
             return None
         member = json.loads(row["payload_json"])
         if (not isinstance(member, dict) or member.get("application_ref") != application_ref
@@ -428,7 +442,7 @@ def notify_local_cbs_identity_changes(
     scope = _indexed_scope(workspace_dir)
     navigation = ApplicationRegistryProjection(state_dir).navigation
     with navigation._read() as con:
-        cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=True)
+        cut = _current_dependency_cut(con, scope, sha256_digest(lock_source), require_current_profile=True)
         if cut is None or navigation._current_state(con) is None:
             return ()
         rows = con.execute("""SELECT DISTINCT e.application_id FROM json_each(?) j
@@ -459,7 +473,7 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     unresolved_address = False
     rows = ()
     with navigation._read() as con:
-        cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=(
+        cut = _current_dependency_cut(con, scope, sha256_digest(lock_source), require_current_profile=(
             kind == _BINDING_IDENTITY or assessment_ref is not None
         ))
         if con is None or cut is None:

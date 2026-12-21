@@ -39,7 +39,7 @@ from adaos.services.artifact_pipeline.packages import ContentAddressedPackageSto
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.workspace_observation import (
-    WorkspaceLockObservationError, observe_workspace_lock,
+    WorkspaceLockObservation, WorkspaceLockObservationError, observe_workspace_lock, workspace_lock_observation_for_model,
 )
 from adaos.services.capability_binding_state import ResolutionPlanner
 from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
@@ -590,15 +590,22 @@ class NativeApplicationCBSActivationService:
 
     @classmethod
     def _observe_verified_workspace_admission(
-        cls, admission_service: NativeApplicationCBSAdmissionService, lock: WorkspaceLock, *, application_ref: str,
+        cls, admission_service: NativeApplicationCBSAdmissionService, lock: WorkspaceLock | WorkspaceLockObservation,
+        *, application_ref: str,
         project_release_digest: str, workspace_dir: Path | None = None,
     ) -> tuple[VerifiedApplicationCBSAdmission, tuple[ApplicationResolution, ...], dict[str, Any]]:
-        cbs = lock.cbs
-        if not isinstance(cbs, Mapping):
+        if isinstance(lock, WorkspaceLockObservation):
+            address = lock.cbs_resolution
+            slot = lock.native_slots_by_release.get(project_release_digest)
+        else:
+            cbs = lock.cbs
+            address = (cbs["application_resolution_ref"], cbs["application_resolution_digest"]) if cbs is not None else None
+            slot = lock.project_slot_for_release(project_release_digest)
+        if address is None:
             raise CurrentCBSBindingUnavailable("workspace_cbs_not_active")
-        if lock.project_slot_for_release(project_release_digest) is None:
+        if slot is None:
             raise CurrentCBSBindingUnavailable("application_slot_changed")
-        if not str(cbs.get("application_resolution_ref") or "").startswith("application-resolution:workspace-set/"):
+        if not address[0].startswith("application-resolution:workspace-set/"):
             raise CurrentCBSBindingUnavailable("native_resolution_set_required")
         member = None
         if workspace_dir is not None:
@@ -606,8 +613,12 @@ class NativeApplicationCBSActivationService:
 
             member = observe_committed_cbs_member(admission_service.state_dir, workspace_dir, lock, application_ref)
         if member is None:
-            members = [item for item in cls._load_current_members(admission_service.state_dir, lock)
-                       if item.get("application_ref") == application_ref]
+            if isinstance(lock, WorkspaceLockObservation):
+                record, _ = read_committed_cbs_resolution_set(admission_service.state_dir, *address)
+                current_members = record["members"]
+            else:
+                current_members = cls._load_current_members(admission_service.state_dir, lock)
+            members = [item for item in current_members if item.get("application_ref") == application_ref]
             if not members:
                 raise CurrentCBSBindingUnavailable("application_resolution_absent")
             if len(members) != 1:
@@ -693,10 +704,16 @@ class NativeApplicationCBSActivationService:
 
         try:
             manager = self.activation_manager
-            lock = manager.load_lock() if manager is not None else None
-            if lock is None or not isinstance(lock.cbs, Mapping):
+            if manager is None:
                 raise CurrentCBSBindingUnavailable("workspace_cbs_not_active")
-            cbs = lock.cbs
+            try:
+                lock = observe_workspace_lock(manager.lock_path)
+            except WorkspaceLockObservationError:
+                # The native reader also accepts null digests and larger locks.
+                model = manager.load_lock()
+                lock = workspace_lock_observation_for_model(model) if model is not None else None
+            if lock is None or lock.cbs_resolution is None:
+                raise CurrentCBSBindingUnavailable("workspace_cbs_not_active")
             admission_service = NativeApplicationCBSAdmissionService(self.state_dir)
             try:
                 verified, resolutions, member = self._observe_verified_workspace_admission(
@@ -775,10 +792,8 @@ class NativeApplicationCBSActivationService:
             package_value = delivery_value["package"]
             if package_value not in value["package_closure"]:
                 raise CurrentCBSBindingUnavailable("binding_package_outside_release")
-            packages = [item for item in lock.components
-                        if (item.kind, item.artifact_id, item.version, item.digest) ==
-                           (package_value["kind"], package_value["id"], package_value["version"], package_value["digest"])]
-            if len(packages) != 1:
+            package = lock.packages.get(f"{package_value['kind']}:{package_value['id']}")
+            if package is None or (package.version, package.digest) != (package_value["version"], package_value["digest"]):
                 raise CurrentCBSBindingUnavailable("binding_package_not_active")
             # Only the exact admitted, package-verified authored mapping can
             # select an executable tool. Older admissions remain observable;
@@ -792,9 +807,9 @@ class NativeApplicationCBSActivationService:
                 operation_map = selected_maps[0]
                 if (
                     len(selected_maps) != 1
-                    or packages[0].kind != "skill"
-                    or operation_map.component_ref != packages[0].key
-                    or operation_map.package_digest != packages[0].digest
+                    or package.kind != "skill"
+                    or operation_map.component_ref != package.key
+                    or operation_map.package_digest != package.digest
                     or operation_map.delivery_digest != delivery.digest
                     or definition_value["entry_protocol"] != "adaos.skill.tools.v1"
                     or {item["operation_id"] for item in contract["operations"]}
@@ -806,9 +821,11 @@ class NativeApplicationCBSActivationService:
             if len(value["binding_instances"]) != 1:
                 raise CurrentCBSBindingUnavailable("logical_binding_instance_ambiguous")
             selected = value["binding_instances"][0]
-            for records in (member["binding_instances"], cbs["binding_instances"]):
-                if [dict(item) for item in records if item["ref"] == selected["ref"]] != [selected]:
-                    raise CurrentCBSBindingUnavailable("binding_instance_not_active")
+            if lock.binding_instance_digests is None:
+                raise CurrentCBSBindingUnavailable("current_binding_authority_unavailable")
+            if ([dict(item) for item in member["binding_instances"] if item["ref"] == selected["ref"]] != [selected]
+                    or lock.binding_instance_digests.get(selected["ref"]) != canonical_payload_digest(selected)):
+                raise CurrentCBSBindingUnavailable("binding_instance_not_active")
             instance = self.identity_store.latest(selected["ref"], BindingInstance)
             if instance is None or instance.digest != selected["revision_digest"] or instance.authority_epoch != selected["authority_epoch"]:
                 raise CurrentCBSBindingUnavailable("binding_instance_changed")
@@ -821,7 +838,7 @@ class NativeApplicationCBSActivationService:
                     or local["environment_profile_digest"] != value["environment_profile_digest"]
                     or local["local_binding_ref"] != f"package:{delivery.package_digest}/{delivery_value['logical_entrypoint']}"):
                 raise CurrentCBSBindingUnavailable("binding_instance_identity_mismatch")
-            lock_digest = lock.to_dict()["lock_digest"]
+            lock_digest = lock.lock_digest.strip().lower()
             try:
                 current = observe_workspace_lock(manager.lock_path)
             except WorkspaceLockObservationError:
@@ -838,9 +855,9 @@ class NativeApplicationCBSActivationService:
             ):
                 raise CurrentCBSBindingUnavailable("committed_resolution_evidence_changed")
             return ActiveApplicationBindingObservation(
-                application_ref, project_release_digest, lock_digest, lock.lock_revision,
-                str(cbs["application_resolution_digest"]), admission["admission_digest"],
-                resolution, capability, operation_id, definition, delivery, instance, packages[0],
+                application_ref, project_release_digest, lock_digest, lock.revision,
+                lock.cbs_resolution[1], admission["admission_digest"],
+                resolution, capability, operation_id, definition, delivery, instance, package,
                 requirement, operation_tool, operation_policy,
             )
         except CurrentCBSBindingUnavailable:

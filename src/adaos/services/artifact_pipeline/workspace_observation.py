@@ -16,7 +16,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 from adaos.domain.artifact_release import (
-    ArtifactPackageRef, DependencyBinding, WorkspaceLock, WorkspaceSlot, sha256_digest,
+    ArtifactPackageRef, DependencyBinding, WorkspaceLock, WorkspaceSlot, canonical_payload_digest, sha256_digest,
 )
 
 
@@ -31,12 +31,47 @@ class WorkspaceLockObservationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceLockObservation:
-    source_digest: str
+    source_digest: str | None
     lock_digest: str
     revision: int
     project_slots: Mapping[str, WorkspaceSlot | None]
     packages: Mapping[str, ArtifactPackageRef]
     bindings_by_consumer: Mapping[str, tuple[DependencyBinding, ...]]
+    native_slots_by_release: Mapping[str, WorkspaceSlot | None]
+    cbs_resolution: tuple[str, str] | None
+    binding_instance_digests: Mapping[str, str | None] | None
+
+
+def workspace_lock_observation_for_model(
+    lock: WorkspaceLock, *, source_digest: str | None = None, lock_digest: str | None = None,
+) -> WorkspaceLockObservation:
+    """Prepare immutable facts from a native model that has already been validated."""
+    project_slots: dict[str, WorkspaceSlot | None] = {}
+    for slot in lock.slots:
+        project_slots[slot.project_id] = None if slot.project_id in project_slots else slot
+    bindings_by_consumer: dict[str, list[DependencyBinding]] = {}
+    for binding in lock.bindings:
+        bindings_by_consumer.setdefault(binding.consumer, []).append(binding)
+
+    cbs_resolution = None
+    binding_digests = None
+    if lock.cbs is not None:
+        cbs_resolution = (lock.cbs["application_resolution_ref"], lock.cbs["application_resolution_digest"])
+        instances = lock.cbs["binding_instances"]
+        if all(isinstance(item.get("ref"), str) for item in instances):
+            by_ref: dict[str, str | None] = {}
+            for item in instances:
+                ref = item["ref"]
+                by_ref[ref] = None if ref in by_ref else canonical_payload_digest(item)
+            binding_digests = MappingProxyType(by_ref)
+
+    return WorkspaceLockObservation(
+        source_digest, lock_digest or lock.to_dict()["lock_digest"], lock.lock_revision,
+        MappingProxyType(project_slots), MappingProxyType({package.key: package for package in lock.components}),
+        MappingProxyType({consumer: tuple(sorted(bindings, key=lambda item: item.dependency))
+                          for consumer, bindings in bindings_by_consumer.items()}),
+        MappingProxyType(lock.project_slots_by_release()), cbs_resolution, binding_digests,
+    )
 
 
 def _decode(raw: bytes) -> WorkspaceLockObservation:
@@ -44,23 +79,12 @@ def _decode(raw: bytes) -> WorkspaceLockObservation:
     if not isinstance(document, Mapping):
         raise WorkspaceLockObservationError("WorkspaceLock must be an object")
     lock = WorkspaceLock.from_mapping(document)
-    # WorkspaceLock.from_mapping verified the canonical digest. Retain
-    # only its immutable physical-delivery facts, not mutable CBS details.
+    # WorkspaceLock.from_mapping verified the canonical digest. The read
+    # view keeps immutable binding witnesses without sharing native lists.
     digest = document.get("lock_digest")
     if not isinstance(digest, str):
         raise WorkspaceLockObservationError("WorkspaceLock digest is missing")
-    project_slots: dict[str, WorkspaceSlot | None] = {}
-    for slot in lock.slots:
-        project_slots[slot.project_id] = None if slot.project_id in project_slots else slot
-    bindings_by_consumer: dict[str, list[DependencyBinding]] = {}
-    for binding in lock.bindings:
-        bindings_by_consumer.setdefault(binding.consumer, []).append(binding)
-    return WorkspaceLockObservation(
-        sha256_digest(raw), digest, lock.lock_revision, MappingProxyType(project_slots),
-        MappingProxyType({package.key: package for package in lock.components}),
-        MappingProxyType({consumer: tuple(sorted(bindings, key=lambda item: item.dependency))
-                          for consumer, bindings in bindings_by_consumer.items()}),
-    )
+    return workspace_lock_observation_for_model(lock, source_digest=sha256_digest(raw), lock_digest=digest)
 
 
 # Bytes are the key, not a path, revision or allow decision. Keep one

@@ -1567,11 +1567,13 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
         observed_read.setattr(AdmittedSkillOperationDelivery, "from_mapping",
             observe_decode(AdmittedSkillOperationDelivery, "resolution_digest", parsed_deliveries))
         observed_read.setattr(WorkspaceLock, "from_mapping", observe_decode(WorkspaceLock, "lock_digest", parsed_locks))
+        observed_read.setattr(owner.activation_manager, "load_lock",
+            lambda: pytest.fail("a current verified lock was reopened as a native model"))
         observed = owner.observe_current_binding(**address)
     assert parsed_resolutions == Counter(row["resolution_digest"] for row in admitted["resolutions"])
     assert parsed_requirements == Counter(row["requirement_digest"] for row in admitted["requirements"])
     assert parsed_deliveries == Counter(row["resolution_digest"] for row in maps)
-    assert parsed_locks == Counter({lock.lock_digest: 1})
+    assert not parsed_locks
     assert observed.operation_entry_point == "mail_provider.list_messages"
     assert observed.operation_policy.digest == policy_record["contract_digest"]
     assert observed.operation_policy.to_dict() == policy_record["contract"]
@@ -1586,6 +1588,13 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     for equivalent_digest in (f" {lock.lock_digest.upper()} ", None):
         atomic_write_json(lock_path, stored_lock | {"lock_digest": equivalent_digest})
         assert owner.observe_current_binding(**address) == observed
+    duplicate = copy.deepcopy(stored_lock)
+    duplicate["cbs"]["binding_instances"] *= 2
+    duplicate["lock_digest"] = None
+    atomic_write_json(lock_path, WorkspaceLock.from_mapping(duplicate).to_dict())
+    with pytest.raises(CurrentCBSBindingUnavailable, match="binding_instance_not_active"):
+        owner.observe_current_binding(**address)
+    atomic_write_json(lock_path, stored_lock)
     with pytest.raises(CurrentCBSBindingUnavailable, match="capability_operation_absent"):
         owner.observe_current_binding(**(address | {"operation_id": "list_messages"}))
 
