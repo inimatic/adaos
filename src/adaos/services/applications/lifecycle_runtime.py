@@ -382,7 +382,7 @@ async def _reconcile(owner):
                 # lifecycle recovery rail when it needs reconstruction.
                 _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
             else:
-                if navigation["status"] == "ready" and not navigation_stop.is_set():
+                if isinstance(navigation, dict) and navigation.get("status") == "ready" and not navigation_stop.is_set():
                     try:
                         await asyncio.to_thread(
                             cbs_dependencies.observe, application_store.state_dir, Path(owner.paths.workspace_dir()),
