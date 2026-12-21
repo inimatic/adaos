@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import os
 import re
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Iterable, Mapping, TypeVar
 
@@ -41,6 +44,7 @@ class StateAttachmentError(ValueError):
 
 RevisionRecord = BindingInstance | StateSpace
 RecordT = TypeVar("RecordT", BindingInstance, StateSpace)
+_LOG = logging.getLogger(__name__)
 
 
 def _ref_key(value: str) -> str:
@@ -60,11 +64,14 @@ class LocalIdentityStore:
     def writer_lock_path(self) -> Path:
         return Path(self.root) / ".identity-writer.lock"
 
+    def _revision_directory(self, stable_ref: str, model: type[RecordT]) -> Path:
+        kind = "binding-instances" if issubclass(model, BindingInstance) else "state-spaces"
+        return Path(self.root) / kind / _ref_key(stable_ref)
+
     def append(self, record: RecordT) -> RecordT:
         if not isinstance(record, (BindingInstance, StateSpace)):
             raise LocalIdentityConflict("only revisioned local identity records may be appended")
-        kind = "binding-instances" if isinstance(record, BindingInstance) else "state-spaces"
-        directory = Path(self.root) / kind / _ref_key(record.stable_ref)
+        directory = self._revision_directory(record.stable_ref, type(record))
         path = directory / f"{record.revision:020d}.json"
         with mutation_lock(self.writer_lock_path):
             revisions = self._revision_paths(directory)
@@ -75,6 +82,7 @@ class LocalIdentityStore:
                     raise LocalIdentityConflict(
                         f"revision {record.stable_ref}#{record.revision} already has different content"
                     )
+                self._index_revision(directory, existing, repair=True)
                 return existing
             if not revisions:
                 if record.revision != 1 or record.predecessor_digest is not None:
@@ -92,11 +100,32 @@ class LocalIdentityStore:
                 if isinstance(record, StateSpace) and record.generation < latest.generation:
                     raise LocalIdentityConflict("state generation cannot decrease")
             atomic_write_json(path, record.to_dict())
+            self._index_revision(directory, record)
         return record
 
+    @staticmethod
+    def _index_revision(directory: Path, record: RevisionRecord, *, repair: bool = False) -> None:
+        # The numbered file owns the immutable revision. The digest locator
+        # can be repaired on an idempotent append after an interrupted write.
+        path = directory / "by-digest" / f"{_ref_key(record.digest)}.json"
+        if repair and LocalIdentityStore._read_revision_locator(path) == record.revision:
+            return
+        try:
+            atomic_write_json(path, {"revision": record.revision})
+        except OSError:
+            _LOG.debug("Could not publish the addressed local identity revision", exc_info=True)
+
+    @staticmethod
+    def _read_revision_locator(path: Path) -> int | None:
+        try:
+            locator = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        revision = locator.get("revision") if isinstance(locator, dict) else None
+        return revision if type(revision) is int and revision > 0 else None
+
     def latest(self, stable_ref: str, model: type[RecordT]) -> RecordT | None:
-        kind = "binding-instances" if model is BindingInstance else "state-spaces"
-        directory = Path(self.root) / kind / _ref_key(stable_ref)
+        directory = self._revision_directory(stable_ref, model)
         revisions = self._revision_paths(directory)
         if not revisions:
             return None
@@ -107,8 +136,19 @@ class LocalIdentityStore:
         return record
 
     def by_digest(self, stable_ref: str, digest: str, model: type[RecordT]) -> RecordT:
-        kind = "binding-instances" if model is BindingInstance else "state-spaces"
-        directory = Path(self.root) / kind / _ref_key(stable_ref)
+        directory = self._revision_directory(stable_ref, model)
+        address = directory / "by-digest" / f"{_ref_key(digest)}.json"
+        revision = self._read_revision_locator(address)
+        if revision is not None:
+            try:
+                path = directory / f"{revision:020d}.json"
+                record = model.from_mapping(json.loads(path.read_text(encoding="utf-8")))
+                if record.revision == revision and record.stable_ref == stable_ref and record.digest == digest:
+                    return record
+            except (OSError, ValueError):
+                pass
+        # Existing revisions and a committed revision whose locator was
+        # interrupted remain readable from the current native owner.
         for path in self._revision_paths(directory):
             value = json.loads(path.read_text(encoding="utf-8"))
             record = model.from_mapping(value)
@@ -123,8 +163,7 @@ class LocalIdentityStore:
     def revisions(self, stable_ref: str, model: type[RecordT]) -> tuple[RecordT, ...]:
         """Return the exact immutable history for one local identity."""
 
-        kind = "binding-instances" if model is BindingInstance else "state-spaces"
-        directory = Path(self.root) / kind / _ref_key(stable_ref)
+        directory = self._revision_directory(stable_ref, model)
         records: list[RecordT] = []
         for path in self._revision_paths(directory):
             record = model.from_mapping(json.loads(path.read_text(encoding="utf-8")))
@@ -193,9 +232,12 @@ class LocalIdentityStore:
 
     @staticmethod
     def _revision_paths(directory: Path) -> list[Path]:
-        if not directory.is_dir():
+        try:
+            with os.scandir(directory) as entries:
+                return sorted(directory / entry.name for entry in entries
+                              if fnmatch(entry.name, "*.json") and entry.is_file())
+        except (FileNotFoundError, NotADirectoryError):
             return []
-        return sorted(path for path in directory.glob("*.json") if path.is_file())
 
 
 def redacted_graph_record(record: CanonicalRecord) -> dict[str, Any]:

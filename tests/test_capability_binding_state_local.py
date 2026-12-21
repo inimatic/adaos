@@ -258,6 +258,64 @@ def test_state_generation_appends_revision_while_package_relocation_preserves_id
     assert store.latest(first.state_space.stable_ref, StateSpace) == after_write.state_space
 
 
+def test_exact_local_identity_revision_uses_its_native_address(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services.capability_binding_state.local_state import _ref_key
+
+    resource, store, projector, prior, capability, state, definition, profile = _projection(tmp_path)
+    resource.operate(RESOURCE_TYPE, "update", record_id="one", payload={"status": "done"}, expected_revision=1)
+    current = projector.project(
+        RESOURCE_TYPE, workspace_ref="workspace:local", tenant_ref="tenant:test",
+        capability_contract=capability, state_contract=state, binding_definition=definition,
+        delivery=_delivery(definition, package_digest=DIGEST_B), environment_profile=profile,
+    )
+    for historic, latest in ((prior.binding_instance, current.binding_instance), (prior.state_space, current.state_space)):
+        assert historic.revision == 1 and latest.revision == 2
+        model = type(historic)
+        directory = store._revision_directory(historic.stable_ref, model)
+        locator = directory / "by-digest" / f"{_ref_key(historic.digest)}.json"
+        locator.write_text('{"revision": 2}', encoding="utf-8")
+        assert store.by_digest(historic.stable_ref, historic.digest, model) == historic
+        assert store.append(historic) == historic
+
+        with monkeypatch.context() as addressed:
+            addressed.setattr(LocalIdentityStore, "_revision_paths", lambda *_: pytest.fail("walked identity history"))
+            assert store.by_digest(historic.stable_ref, historic.digest, model) == historic
+            assert store.by_digest(latest.stable_ref, latest.digest, model) == latest
+        assert store.revisions(historic.stable_ref, model) == (historic, latest)
+
+
+def test_interrupted_local_identity_locator_keeps_the_committed_revision_readable(tmp_path: Path, monkeypatch) -> None:
+    from adaos.services.capability_binding_state import local_state
+
+    resource, store, projector, first, capability, state, definition, profile = _projection(tmp_path)
+    resource.operate(RESOURCE_TYPE, "update", record_id="one", payload={"status": "done"}, expected_revision=1)
+    write = local_state.atomic_write_json
+
+    def commit_revision(path, payload):
+        if path.parent.name == "by-digest":
+            raise PermissionError("fixture interrupted locator publication")
+        write(path, payload)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(local_state, "atomic_write_json", commit_revision)
+        current = projector.project(
+            RESOURCE_TYPE, workspace_ref="workspace:local", tenant_ref="tenant:test",
+            capability_contract=capability, state_contract=state, binding_definition=definition,
+            delivery=_delivery(definition), environment_profile=profile,
+        ).state_space
+
+    assert current.revision == first.state_space.revision + 1
+    assert store.latest(current.stable_ref, StateSpace) == current
+    assert store.by_digest(current.stable_ref, current.digest, StateSpace) == current
+    directory = store._revision_directory(current.stable_ref, StateSpace)
+    native = directory / f"{current.revision:020d}.json"
+    committed = native.read_bytes()
+    assert store.append(current) == current
+    assert native.read_bytes() == committed
+    monkeypatch.setattr(LocalIdentityStore, "_revision_paths", lambda *_: pytest.fail("walked repaired identity history"))
+    assert store.by_digest(current.stable_ref, current.digest, StateSpace) == current
+
+
 def test_effective_guarantees_admit_and_reject_state_ports(tmp_path: Path) -> None:
     _resource, _store, _projector, projected, capability, state, definition, profile = _projection(tmp_path)
     effective = validate_state_attachment(
