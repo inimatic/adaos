@@ -477,7 +477,7 @@ def test_create_trial_derives_and_persists_sealed_automation_evidence(
 
 @pytest.mark.parametrize("recovery", [False, True])
 @pytest.mark.parametrize("unplaced", [False, True])
-def test_promote_stable_publishes_attested_project_and_link_trial_first(
+def test_promote_stable_publishes_attested_project_before_local_stabilization(
     monkeypatch, tmp_path: Path, recovery: bool, unplaced: bool,
 ) -> None:
     from adaos.services.artifact_pipeline import trial_activation
@@ -609,12 +609,15 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
     assert [item[0] for item in calls] == [
         "project_observation",
         "project",
-        "trial",
         "stable",
     ]
-    assert calls[2][1][2]["mode"] == "link_only"
+    assert calls[2][1] == ("mail_reader", candidate_id, {
+        "publisher_ref": "subnet:home",
+        "expected_stable_digest": None,
+        "local_stabilization": True,
+    })
     assert result["project_publication"]["status"] == "promoted"
-    assert result["trial_publication"]["mode"] == "link_only"
+    assert result["trial_publication"] is None
     assert result["publication_verification"]["publication_allowed"] is True
     assert verification_webspaces == [None]
 
@@ -1076,6 +1079,7 @@ def test_promote_existing_private_stable_preserves_visibility(
     )
     registered = []
     published = []
+    promoted = []
 
     class _Applications:
         store = SimpleNamespace(
@@ -1106,7 +1110,8 @@ def test_promote_existing_private_stable_preserves_visibility(
             return {"mode": kwargs["mode"]}
 
         @staticmethod
-        def promote_stable(*_args, **_kwargs):
+        def promote_stable(application_id, candidate_id, **kwargs):
+            promoted.append((application_id, candidate_id, kwargs))
             return {"channel": {"release_digest": "sha256:" + "c" * 64}}
 
     monkeypatch.setattr(applications, "_application", lambda *_args: application)
@@ -1136,7 +1141,13 @@ def test_promote_existing_private_stable_preserves_visibility(
     assert registered == []
     assert application.visibility == "private"
     assert application.revision == 4
-    assert published[0]["mode"] == "link_only"
+    assert published == []
+    assert promoted == [("mail_reader", "mail-reader-0-2-0-candidate", {
+        "publisher_ref": "subnet:home",
+        "expected_stable_digest": "sha256:" + "a" * 64,
+        "local_stabilization": True,
+    })]
+    assert result["trial_publication"] is None
     assert result["visibility_transition"] is None
 
 
