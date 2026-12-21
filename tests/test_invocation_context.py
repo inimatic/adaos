@@ -555,9 +555,9 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
     counts = Counter()
 
     @contextmanager
-    def channel_connection(owner):
+    def channel_connection(owner, **options):
         counts["native_channel"] += 1
-        with original_connection(owner) as con:
+        with original_connection(owner, **options) as con:
             yield con
 
     def release_read(store, application_id, release_digest):

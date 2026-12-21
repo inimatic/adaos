@@ -196,9 +196,9 @@ def test_scoped_and_logical_invocation_share_the_native_channel_and_transition_c
     connection = ApplicationRuntimeChannel._connection
 
     @contextmanager
-    def observe_connection(owner):
+    def observe_connection(owner, **options):
         calls.append(owner.application_id)
-        with connection(owner) as con:
+        with connection(owner, **options) as con:
             yield con
 
     def scoped():
@@ -523,9 +523,9 @@ def test_owned_tool_reuses_the_current_channel_under_its_execution_lease(
     connection = ApplicationRuntimeChannel._connection
 
     @contextmanager
-    def observe_connection(owner):
+    def observe_connection(owner, **options):
         connections.append(owner.application_id)
-        with connection(owner) as con:
+        with connection(owner, **options) as con:
             yield con
 
     monkeypatch.setattr(ApplicationRuntimeChannel, "_connection", observe_connection)

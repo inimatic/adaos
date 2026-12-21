@@ -394,11 +394,15 @@ class ApplicationRuntimeChannel:
 
     def observe_snapshot(self, *, include_pending: bool = True) -> RuntimeChannelObservation:
         """Observe the exact channel and recovery fence in the same SQLite cut."""
-        if not self.path.is_file():
-            return RuntimeChannelObservation(None)
-        with self._connection() as connection:
-            connection.execute("BEGIN")
-            return self._observe_transaction(connection, include_pending=include_pending)
+        try:
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN")
+                return self._observe_transaction(connection, include_pending=include_pending)
+        except sqlite3.OperationalError as exc:
+            code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code == sqlite3.SQLITE_CANTOPEN and not self.path.is_file():
+                return RuntimeChannelObservation(None)
+            raise
 
     def _observe_transaction(self, connection: sqlite3.Connection, *, include_pending: bool) -> RuntimeChannelObservation:
         tables = {row[0] for row in connection.execute(

@@ -810,9 +810,9 @@ def test_exact_open_reuses_one_native_channel_and_verified_release_read(tmp_path
     connection, read = ApplicationRuntimeChannel._connection, ApplicationNavigationProjection._read
     verified = ApplicationStore._verified_release_record
     @contextmanager
-    def native_read(owner):
+    def native_read(owner, **options):
         native.append(owner.application_id)
-        with connection(owner) as con:
+        with connection(owner, **options) as con:
             yield con
     @contextmanager
     def registry_read(owner):

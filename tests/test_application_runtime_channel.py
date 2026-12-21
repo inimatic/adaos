@@ -24,6 +24,29 @@ def selection(webspace="desktop", *, beta=False, revision=1):
         runtime_root_ref="trial:candidate" if beta else "workspace", revision=revision)
 
 
+def test_current_channel_reads_open_only_existing_native_state(tmp_path, monkeypatch):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    assert channel.observe_snapshot().snapshot is None
+    assert not channel.path.parent.exists()
+    selected = channel.select(selection(), expected_revision=0)
+    is_file = Path.is_file
+    mkdir = Path.mkdir
+
+    def forbid_probe(path, *args, **kwargs):
+        assert path != channel.path
+        return is_file(path, *args, **kwargs)
+
+    def forbid_preparation(path, *args, **kwargs):
+        assert path != channel.path.parent
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", forbid_probe)
+    monkeypatch.setattr(Path, "mkdir", forbid_preparation)
+    observed = channel.observe_snapshot()
+    assert observed.snapshot.placement("desktop") == selected
+    assert not observed.transition_pending
+
+
 def test_one_channel_across_webspaces_and_cas(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     channel.select(selection(), expected_revision=0)
