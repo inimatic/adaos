@@ -89,6 +89,27 @@ def export_project(adapter: ProjectArchiveAdapter, project_id: str) -> dict:
             path.unlink(missing_ok=True)
 
 
+def export_file(adapter: ProjectArchiveAdapter, project_id: str, destination: Path) -> str:
+    """Write a .adaosproj file from an operating-system owner's local adapter.
+
+    The local command owns its explicit data and output paths. Tool handlers use
+    export_project so Core can enforce caller permissions and issue an attachment
+    receipt. Existing files are preserved.
+    """
+    if destination.suffix.lower() != ARCHIVE_SUFFIX:
+        raise ProjectArchiveError("Use a .adaosproj output filename")
+    snapshot = adapter.capture(project_id)
+    if snapshot.project_id != project_id:
+        raise ProjectArchiveError("Capture returned a different project")
+    output = destination.open("xb")
+    try:
+        with output:
+            return write_project_archive(output, snapshot, project_type=adapter.project_type, data_version=adapter.data_version)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
 def stage_import(filename: str) -> dict:
     """Accept the verified .adaosproj binary attachment into owned import staging.
 
@@ -141,6 +162,7 @@ __all__ = [
     "ProjectArchiveError",
     "ProjectImport",
     "ProjectSnapshot",
+    "export_file",
     "export_project",
     "import_project",
     "read_attachment",
