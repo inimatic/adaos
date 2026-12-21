@@ -1366,14 +1366,16 @@ class ApplicationStore:
         project = release.project_release
         package = next((value for value in project.components
                         if value.kind == "skill" and value.key == component_ref), None)
+        dependency = next((value for value in project.resolved_dependencies
+                           if value.kind == "skill" and value.key == component_ref), None)
+        if package is not None and dependency is not None:
+            raise NavigationProjectionUnavailable("release_component_ambiguous")
         if package is not None:
             package_digest, version, manifest_digest = package.digest, package.version, package.manifest_digest
-        else:
-            dependency = next((value for value in project.resolved_dependencies
-                               if value.kind == "skill" and value.key == component_ref), None)
-            if dependency is None:
-                raise FileNotFoundError("Skill component is absent from the exact Application release")
+        elif dependency is not None:
             package_digest, version, manifest_digest = dependency.package_digest, dependency.version, None
+        else:
+            raise FileNotFoundError("Skill component is absent from the exact Application release")
         tool = self._navigation_projection().skill_tool_interface(
             package_digest=package_digest, component_ref=component_ref, version=version,
             manifest_digest=manifest_digest, tool_name=tool_name,

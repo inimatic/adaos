@@ -2403,7 +2403,7 @@ def test_application_list_includes_read_only_workspace_project_projection(
 
     class Projection:
         def __init__(self, _state_dir):
-            pass
+            self.navigation = SimpleNamespace(catalog_candidates=lambda **_: None)
 
         def list_workspace_projects(self, **_kwargs):
             return [

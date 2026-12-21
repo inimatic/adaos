@@ -103,6 +103,8 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
         {"query": "claimed_legacy"},
         {"query": "legacy_z"},
         {"owner_application_id": "alpha"},
+        {"catalog_only": True},
+        {"available_only": True},
     )
     ready(projection, 0)
     previous = [sdk.list_applications(view="full", include_development=False, **case) for case in cases]

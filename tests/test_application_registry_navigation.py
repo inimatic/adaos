@@ -251,6 +251,11 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
     assert stable_fact["input_schema"]["properties"]["value"]["type"] == "integer"
     assert stable_fact["policy"]["side_effects"] == "read_only"
     assert read(shared)["tool_interface_digest"] == stable_fact["tool_interface_digest"]
+    ambiguous_project = replace(stable.project_release, release_digest=None,
+                                resolved_dependencies=shared.project_release.resolved_dependencies).seal()
+    ambiguous = store.put_release(replace(stable, project_release=ambiguous_project))
+    with pytest.raises(NavigationProjectionUnavailable, match="release_component_ambiguous"):
+        read(ambiguous)
     with pytest.raises(NavigationProjectionUnavailable, match="skill_package_interface_unprepared"):
         read(beta)
     with pytest.raises(FileNotFoundError, match="exact Skill package"):
@@ -258,6 +263,9 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
 
     packages.put(beta_package.archive_bytes)
     store.save_installation(installation(beta), expected_revision=0)
+    beta_before_promotion = read(beta)
+    store.set_channel(app.application_id, "stable", beta.release_digest, expected_release_digest=stable.release_digest)
+    store.set_channel(app.application_id, "prerelease", None, expected_release_digest=beta.release_digest)
     (tmp_path / "stable_skill" / "skill.yaml").write_text("tools: []\n", encoding="utf-8")
     registry.nav.rebuild(store)
     monkeypatch.setattr(ContentAddressedPackageStore, "package_path",
@@ -265,6 +273,7 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
     monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("addressed interface listed applications"))
     assert read(stable) == stable_fact
     beta_fact = read(beta)
+    assert beta_fact == beta_before_promotion
     assert beta_fact["output_schema"] == {"type": "string"}
     assert beta_fact["policy"]["side_effects"] == "local_write"
     assert beta_fact["tool_interface_digest"] != stable_fact["tool_interface_digest"]

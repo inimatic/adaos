@@ -485,6 +485,8 @@ def _access_management() -> ApplicationAccessManagementService:
 
 def _local_subnet_ref() -> str:
     config = require_ctx("sdk.applications").config
+    if config is None:
+        raise SdkRuntimeNotInitialized("sdk.applications", "AgentContext.config is not configured")
     subnet_id = str(
         config.subnet_id_value
         if hasattr(config, "subnet_id_value")
@@ -2559,7 +2561,7 @@ def list_applications(
     normalized_query = str(query or "").strip().casefold()
     owner_id = str(owner_application_id or "").strip().lower()
     development = _local_development_index() if include_development and developed_only else {}
-    if not developed_only and (compact or limit is not None or normalized_query or owner_id):
+    if not developed_only and (compact or limit is not None or normalized_query or owner_id or catalog_only or available_only):
         page_limit = max(1, int(limit)) if limit is not None else None
         page_offset = max(0, int(offset))
         if page_offset <= 2**63 - 1:
