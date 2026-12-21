@@ -3263,6 +3263,16 @@ class ApplicationService:
             model["managed_projects"] = project_summaries
         return model
 
+    def list_summary_models_for_ids(
+        self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
+        release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        include_operations: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.list_catalog_models_for_ids(
+            application_ids, subscriber_subnet_ref=subscriber_subnet_ref, release_summaries=release_summaries,
+            summary=True, include_operations=include_operations,
+        )
+
     def list_catalog_models_for_ids(
         self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
         release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
