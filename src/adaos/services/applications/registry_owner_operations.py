@@ -20,6 +20,9 @@ from .registry_operations import OperationRecordCandidates, PendingOperationRefe
 
 OWNER_OPERATION_FAMILIES = ("authoring", "distribution")
 AUTHORING_UPDATED_INDEX = "application_authoring_by_application_update"
+AUTHORING_SOURCE_INDEX = "application_authoring_by_application_source"
+AUTHORING_COUNT_TRIGGERS = ("application_authoring_count_added", "application_authoring_count_removed",
+                            "application_authoring_count_moved")
 _OWNER_SOURCE_VALIDATOR = b"adaos.application.owner-operation-source.v1\x00"
 
 
@@ -207,6 +210,43 @@ def ensure_owner_operations_schema(con: sqlite3.Connection) -> None:
     con.execute(f"""CREATE INDEX IF NOT EXISTS {AUTHORING_UPDATED_INDEX} ON application_owner_operation_index(
         subnet_ref,application_id,json_extract(payload_json,'$.updated_at') DESC,operation_id DESC
     ) WHERE family='authoring'""")
+    con.execute(f"""CREATE INDEX IF NOT EXISTS {AUTHORING_SOURCE_INDEX} ON application_owner_operation_index(
+        subnet_ref,application_id,json_extract(payload_json,'$.updated_at') DESC,operation_id DESC
+    ) WHERE family='authoring' AND json_extract(payload_json,'$.intent.source_webspace_id') <> ''""")
+    _ensure_authoring_counts(con)
+
+
+def _ensure_authoring_counts(con: sqlite3.Connection) -> None:
+    # Keep the aggregate in the same commit as the prepared owner rows.
+    # The triggers also follow older writers that still use the original table.
+    if con.execute("""SELECT COUNT(*) FROM sqlite_schema WHERE name IN
+                   ('application_authoring_operation_count',?,?,?)""", AUTHORING_COUNT_TRIGGERS).fetchone()[0] == 4:
+        return
+    con.execute("""CREATE TABLE IF NOT EXISTS application_authoring_operation_count(
+        subnet_ref TEXT NOT NULL, application_id TEXT NOT NULL, operation_count INTEGER NOT NULL CHECK(operation_count>=0),
+        PRIMARY KEY(subnet_ref,application_id)
+    ) WITHOUT ROWID""")
+    added, removed, moved = AUTHORING_COUNT_TRIGGERS
+    increment = """INSERT INTO application_authoring_operation_count
+        SELECT NEW.subnet_ref,NEW.application_id,1 WHERE NEW.family='authoring' AND NEW.subnet_ref IS NOT NULL
+        ON CONFLICT(subnet_ref,application_id) DO UPDATE SET operation_count=operation_count+1;"""
+    decrement = """UPDATE application_authoring_operation_count SET operation_count=operation_count-1
+        WHERE OLD.family='authoring' AND subnet_ref=OLD.subnet_ref AND application_id=OLD.application_id;
+        DELETE FROM application_authoring_operation_count WHERE OLD.family='authoring'
+        AND subnet_ref=OLD.subnet_ref AND application_id=OLD.application_id AND operation_count=0;"""
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {added} AFTER INSERT ON application_owner_operation_index
+        WHEN NEW.family='authoring' AND NEW.subnet_ref IS NOT NULL BEGIN {increment} END""")
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {removed} AFTER DELETE ON application_owner_operation_index
+        WHEN OLD.family='authoring' AND OLD.subnet_ref IS NOT NULL BEGIN {decrement} END""")
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {moved}
+        AFTER UPDATE OF family,subnet_ref,application_id ON application_owner_operation_index
+        WHEN (OLD.family='authoring' OR NEW.family='authoring')
+        AND (OLD.family<>NEW.family OR OLD.subnet_ref IS NOT NEW.subnet_ref OR OLD.application_id<>NEW.application_id)
+        BEGIN {decrement} {increment} END""")
+    con.execute("DELETE FROM application_authoring_operation_count")
+    con.execute("""INSERT INTO application_authoring_operation_count
+        SELECT subnet_ref,application_id,COUNT(*) FROM application_owner_operation_index
+        WHERE family='authoring' AND subnet_ref IS NOT NULL GROUP BY subnet_ref,application_id""")
 
 
 def reset_owner_operation_epoch(con: sqlite3.Connection, *, preserve_sources: bool = False) -> None:
@@ -260,6 +300,7 @@ def authoring_development_states(
 ) -> dict[str, dict[str, Any]] | None:
     """Count committed operations and read the newest display and source facts."""
     scope = " AND application_id=:application" if application_id is not None else ""
+    count_scope = " AND c.application_id=:application" if application_id is not None else ""
     params = {"subnet": subnet_ref, "application": application_id}
     if con.execute(
         "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'authoring:%'" + scope + " LIMIT 1",
@@ -271,25 +312,22 @@ def authoring_development_states(
     con.create_function("normalize_workspace_ref", 1, lambda value: (value or "").strip() or None,
                         deterministic=True)
     rows = con.execute(f"""
-        WITH counts AS (
-            SELECT application_id,COUNT(*) AS operation_count
-            FROM application_owner_operation_index
-            WHERE family='authoring' AND subnet_ref=:subnet{scope}
-            GROUP BY application_id
-        )
         SELECT c.application_id,o.status,o.action,json_extract(o.payload_json,'$.updated_at') AS updated_at,
                c.operation_count,
                (SELECT normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id'))
-                FROM application_owner_operation_index s WHERE s.family='authoring' AND s.subnet_ref=:subnet
+                FROM application_owner_operation_index s INDEXED BY {AUTHORING_SOURCE_INDEX}
+                WHERE s.family='authoring' AND s.subnet_ref=c.subnet_ref
                  AND s.application_id=c.application_id
+                 AND json_extract(s.payload_json,'$.intent.source_webspace_id') <> ''
                  AND normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id')) IS NOT NULL
                 ORDER BY json_extract(s.payload_json,'$.updated_at') DESC,s.operation_id DESC LIMIT 1) AS source_webspace_id
-        FROM counts c JOIN application_owner_operation_index o ON o.family='authoring' AND o.operation_id=(
+        FROM application_authoring_operation_count c
+        CROSS JOIN application_owner_operation_index o ON o.family='authoring' AND o.operation_id=(
             SELECT h.operation_id FROM application_owner_operation_index h
-            WHERE h.family='authoring' AND h.subnet_ref=:subnet AND h.application_id=c.application_id
+            WHERE h.family='authoring' AND h.subnet_ref=c.subnet_ref AND h.application_id=c.application_id
             ORDER BY json_extract(h.payload_json,'$.updated_at') DESC,h.operation_id DESC LIMIT 1
         )
-        WHERE o.action!='delete' OR o.status!='succeeded'
+        WHERE c.subnet_ref=:subnet{count_scope} AND (o.action!='delete' OR o.status!='succeeded')
     """, params)
     return {row["application_id"]: {
         "exists": True, "status": row["status"], "latest_action": row["action"],

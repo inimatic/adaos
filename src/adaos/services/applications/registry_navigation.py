@@ -62,6 +62,8 @@ from .registry_grants import (
     grant_references, grant_references_by_application, prepared_grant_sources,
 )
 from .registry_owner_operations import (
+    AUTHORING_COUNT_TRIGGERS,
+    AUTHORING_SOURCE_INDEX,
     AUTHORING_UPDATED_INDEX,
     OWNER_OPERATION_FAMILIES,
     OperationSource,
@@ -405,6 +407,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
             """SELECT profile_version, non_definition_generation,publisher_channels_ready,publisher_channel_generation,
                       (SELECT 1 FROM application_operation_source LIMIT 0),
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
+                      (SELECT 1 FROM application_authoring_operation_count LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
                       (SELECT 1 FROM application_installation_source LIMIT 0),
                       (SELECT 1 FROM application_runtime_channel_source LIMIT 0),
@@ -412,8 +415,10 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
-               AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?))=4""",
-            (AUTHORING_UPDATED_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX, CATALOG_TITLE_INDEX),
+               AND (SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN (?,?,?,?,?))=5
+               AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?))=3""",
+            (AUTHORING_UPDATED_INDEX, AUTHORING_SOURCE_INDEX, INSTALLED_RECENCY_INDEX, MARKETPLACE_RECENCY_INDEX,
+             CATALOG_TITLE_INDEX, *AUTHORING_COUNT_TRIGGERS),
         ).fetchone()
     except sqlite3.OperationalError as exc:
         # Older databases can have the current profile and indexes while

@@ -112,6 +112,10 @@ def test_development_index_groups_prepared_history_after_schema_upgrade(prepared
     before = nav.diagnostics()["owner_operations"]
     with nav._write() as con:
         con.execute(f"DROP INDEX {owners.AUTHORING_UPDATED_INDEX}")
+        con.execute(f"DROP INDEX {owners.AUTHORING_SOURCE_INDEX}")
+        for trigger in owners.AUTHORING_COUNT_TRIGGERS:
+            con.execute(f"DROP TRIGGER {trigger}")
+        con.execute("DROP TABLE application_authoring_operation_count")
     assert nav.authoring_development_states("subnet:home") is None
     assert applications._local_development_index() == expected
     with closing(nav.registry._connect()):
@@ -122,6 +126,27 @@ def test_development_index_groups_prepared_history_after_schema_upgrade(prepared
     assert applications._local_development_index() == expected
     assert applications._local_development_index("target") == expected
     assert applications._local_development_index("unrelated") == {}
+
+
+def test_authoring_counts_follow_older_projected_writes_in_the_same_transaction(prepared):
+    _, _, _, nav, original, queued = prepared
+
+    def counts(con):
+        return {tuple(row[:2]): row[2] for row in con.execute("SELECT * FROM application_authoring_operation_count")}
+
+    target, other, moved = ("subnet:home", "target"), ("subnet:other", "unrelated"), ("subnet:other", "target")
+    with nav._write() as con:
+        assert counts(con) == {target: 2, other: 1}
+        con.execute("UPDATE application_owner_operation_index SET subnet_ref='subnet:other' WHERE family='authoring' AND operation_id=?",
+                    (queued["operation_id"],))
+        assert counts(con) == {target: 1, other: 1, moved: 1}
+        con.execute("DELETE FROM application_owner_operation_index WHERE family='authoring' AND operation_id=?",
+                    (original["operation_id"],))
+        assert counts(con) == {other: 1, moved: 1}
+        con.rollback()
+    assert nav.authoring_development_states("subnet:home")["target"]["operation_count"] == 2
+    with nav._read() as con:
+        assert counts(con) == {target: 2, other: 1}
 
 
 def test_successful_write_updates_native_only_cut_and_queue(prepared):
