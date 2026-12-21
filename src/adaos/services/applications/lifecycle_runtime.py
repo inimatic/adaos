@@ -489,7 +489,8 @@ async def _run(owner, key: str):
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
             tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
             tasks.create_task(
-                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir()))),
+                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir())),
+                                                         Path(owner.paths.workspace_dir())),
                 name="application-source-notifications",
             )
     finally:

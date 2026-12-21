@@ -59,7 +59,7 @@ def _activation_root(state_dir: Path) -> Path:
 
 
 def _identity_store(state_dir: Path) -> LocalIdentityStore:
-    return LocalIdentityStore(Path(state_dir) / "capability-binding-state" / "local")
+    return LocalIdentityStore.for_node(state_dir)
 
 
 class NativeApplicationCBSActivationError(ValueError):

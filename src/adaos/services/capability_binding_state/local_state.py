@@ -45,6 +45,8 @@ class StateAttachmentError(ValueError):
 RevisionRecord = BindingInstance | StateSpace
 RecordT = TypeVar("RecordT", BindingInstance, StateSpace)
 _LOG = logging.getLogger(__name__)
+BINDING_INSTANCE_DIRECTORY = "binding-instances"
+STATE_SPACE_DIRECTORY = "state-spaces"
 
 
 def _ref_key(value: str) -> str:
@@ -60,13 +62,26 @@ def _slug(value: str) -> str:
 class LocalIdentityStore:
     root: Path
 
+    @classmethod
+    def for_node(cls, state_dir: Path) -> LocalIdentityStore:
+        return cls(Path(state_dir) / "capability-binding-state" / "local")
+
     @property
     def writer_lock_path(self) -> Path:
         return Path(self.root) / ".identity-writer.lock"
 
     def _revision_directory(self, stable_ref: str, model: type[RecordT]) -> Path:
-        kind = "binding-instances" if issubclass(model, BindingInstance) else "state-spaces"
+        kind = BINDING_INSTANCE_DIRECTORY if issubclass(model, BindingInstance) else STATE_SPACE_DIRECTORY
         return Path(self.root) / kind / _ref_key(stable_ref)
+
+    def revision_file_address(self, path: Path) -> tuple[str, str] | None:
+        if path.parent.parent.parent != self.root:
+            return None
+        kind, token = path.parent.parent.name, path.parent.name
+        if (kind not in {BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY} or not re.fullmatch(r"[0-9a-f]{64}", token)
+                or not re.fullmatch(r"[0-9]{20,}\.json", path.name)):
+            return None
+        return kind, "sha256:" + token
 
     def append(self, record: RecordT) -> RecordT:
         if not isinstance(record, (BindingInstance, StateSpace)):

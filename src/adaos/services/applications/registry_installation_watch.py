@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sqlite3
 from threading import Event, Lock
 import time
 
@@ -162,7 +163,7 @@ class InstallationSourceWatch:
         return counts
 
 
-async def observe_application_source_notifications(store: ApplicationStore) -> None:
+async def observe_application_source_notifications(store: ApplicationStore, workspace_dir: Path | None = None) -> None:
     """Wake addressed reconciliation for the native Application owners."""
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
@@ -175,9 +176,13 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
         _LOG.info("Native Application source notifications unavailable")
         return
 
+    from adaos.services.capability_binding_state.local_state import LocalIdentityStore
+    from .registry_cbs_dependencies import notify_local_cbs_identity_changes
+
     installations = store.root / "installations"
     channels = store.root / "channels"
     runtime_channels = store.root / "runtime_channels"
+    local_identities = LocalIdentityStore.for_node(store.state_dir)
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
     stopped = Event()
@@ -194,9 +199,9 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
                         continue
                     path = Path(os.fsdecode(address))
                     runtime_address = runtime_channel_notification_address(runtime_channels, path)
-                    if runtime_address is None and not is_channel_set_address(channels, path) and (
-                        event.event_type == "deleted" or not is_current_native_record_address(installations, path)
-                    ):
+                    cbs_address = workspace_dir is not None and local_identities.revision_file_address(path) is not None
+                    if (runtime_address is None and not cbs_address and not is_channel_set_address(channels, path)
+                            and (event.event_type == "deleted" or not is_current_native_record_address(installations, path))):
                         continue
                     path = runtime_address or path
                     if path in pending or len(pending) >= _MAX_NOTIFICATION_BATCH:
@@ -224,7 +229,10 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
     try:
         handler = ApplicationSourceChanges()
         watched = False
-        for directory, recursive in ((installations, True), (channels, False), (runtime_channels, False)):
+        watched_sources = [(installations, True), (channels, False), (runtime_channels, False)]
+        if workspace_dir is not None:
+            watched_sources.append((local_identities.root, True))
+        for directory, recursive in watched_sources:
             try:
                 directory.mkdir(parents=True, exist_ok=True)
                 observer.schedule(handler, str(directory), recursive=recursive)
@@ -250,6 +258,14 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
                         await asyncio.to_thread(watch.observe, store, cancelled=stopped.is_set, notified_paths=addresses)
                     except Exception:
                         _LOG.warning("Addressed Application source notification deferred", exc_info=True)
+            if workspace_dir is not None:
+                cbs_addresses = {address for path in paths if (address := local_identities.revision_file_address(path)) is not None}
+                if cbs_addresses:
+                    try:
+                        await asyncio.to_thread(notify_local_cbs_identity_changes, store.state_dir, workspace_dir,
+                                                cbs_addresses, cancelled=stopped.is_set)
+                    except (OSError, sqlite3.Error, NavigationProjectionUnavailable):
+                        _LOG.info("Application CBS source notification deferred", exc_info=True)
     finally:
         stopped.set()
         observer.stop()

@@ -959,6 +959,7 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
     installed = {}
     members, slots = [], []
     target = sha256_digest(b"shared contract")
+    state_ref = "state-space:shared-fixture"
     for application_id in ("a_no_slot", "b_other_release", "c_removed", "d_first", "e_second"):
         value = store.save_application(application(application_id, application_id), expected_revision=0)
         committed = store.put_release(release(value, application_id))
@@ -971,7 +972,8 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
         members.append({
             "application_ref": f"application:{application_id}", "project_release_digest": committed.release_digest,
             "admission_digest": sha256_digest(application_id.encode()), "resolutions": [],
-            "binding_instances": [], "state_attachments": [], "evidence": [],
+            "binding_instances": [], "evidence": [],
+            "state_attachments": [{"state_space_ref": state_ref, "revision_digest": sha256_digest(b"state revision")}],
             "contract_dependencies": {"capability_contract": [], "binding_definition": [], "state_contract": [target]},
         })
     workspace_set = {"schema": "adaos.application.cbs_resolution_set.v1", "workspace_ref": "workspace:home", "members": members}
@@ -1003,6 +1005,24 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
             "release_digest": installed[application_id].installed_release_digest, "installation_revision": 1,
             "admission_digest": sha256_digest(application_id.encode())},)
     assert page(2) == ()
+    from adaos.services import application_launcher_events
+    from adaos.services.capability_binding_state.local_state import STATE_SPACE_DIRECTORY
+
+    published = []
+    monkeypatch.setattr(application_launcher_events, "publish_application_dashboard_changed",
+                        lambda target_state, app_id: published.append((target_state, app_id)))
+    addresses = {(STATE_SPACE_DIRECTORY, sha256_digest(state_ref.encode("utf-8"))),
+                 (STATE_SPACE_DIRECTORY, sha256_digest(b"unrelated state"))}
+    assert impact.notify_local_cbs_identity_changes(state, workspace, addresses, cancelled=lambda: False) == (
+        "d_first", "e_second",
+    )
+    assert published == [(state, "d_first"), (state, "e_second")]
+    # A previous cut cannot wake consumers once the native WorkspaceLock moves.
+    atomic_write_json(workspace / ".adaos/workspace.lock.json", replace(lock, lock_revision=2).to_dict())
+    assert impact.notify_local_cbs_identity_changes(state, workspace, addresses, cancelled=lambda: False) == ()
+    atomic_write_json(workspace / ".adaos/workspace.lock.json", lock.to_dict())
+    assert len(published) == 2
+
     navigation.begin_installation(installed["a_no_slot"])
     assert page()[0]["application_id"] == "d_first"
     navigation.begin_installation(installed["e_second"])

@@ -13,6 +13,7 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.capability_binding_state.local_state import BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY
 from adaos.services.mutation_lock import MutationLockTimeout
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
 
@@ -24,8 +25,11 @@ _MEMBER_RELATIONS = {
 }
 _CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
 _PROVIDER_OBSERVATION = "provider_observation"
+_BINDING_IDENTITY = "binding_identity"
+_STATE_IDENTITY = "state_identity"
+_LOCAL_IDENTITY_KINDS = {BINDING_INSTANCE_DIRECTORY: _BINDING_IDENTITY, STATE_SPACE_DIRECTORY: _STATE_IDENTITY}
 CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
-_DEPENDENCY_PROFILE_VERSION = 3
+_DEPENDENCY_PROFILE_VERSION = 4
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -137,16 +141,11 @@ def _member_revisions(
     revisions = _read_committed_contracts(state_dir, member, admission)
     revisions = revisions | {kind: [item[address] for item in member[relation]]
                              for kind, (relation, address) in _MEMBER_RELATIONS.items()}
-    # Observations can advance independently of the committed binding revision.
-    # Keep the stable instance address so the next observation can find its consumers.
-    revisions[_PROVIDER_OBSERVATION] = [
-        _provider_dependency_digest(item["ref"]) for item in member["binding_instances"]
-    ]
+    # Local revisions and provider observations can advance independently of
+    # the WorkspaceLock. Use the same stable identity as the native directory.
+    revisions[_BINDING_IDENTITY] = [sha256_digest(item["ref"].encode("utf-8")) for item in member["binding_instances"]]
+    revisions[_STATE_IDENTITY] = [sha256_digest(item["state_space_ref"].encode("utf-8")) for item in member["state_attachments"]]
     return revisions
-
-
-def _provider_dependency_digest(dependency_ref: str) -> str:
-    return canonical_payload_digest({"binding_instance_ref": dependency_ref})
 
 
 def _indexed_scope(workspace_dir: Path, *, canonical_project_slots: bool = True) -> str:
@@ -273,6 +272,12 @@ def publish_committed_cbs_dependencies(
                     (scope, *current, source_bytes_digest, lock_digest, lock_bytes_digest, _DEPENDENCY_PROFILE_VERSION))
         con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (legacy_scope,))
         con.execute("DELETE FROM application_cbs_dependency_cut WHERE scope=?", (legacy_scope,))
+    if changed_application_ref is not None:
+        from adaos.services.application_launcher_events import publish_application_dashboard_changed
+
+        application_id = changed_application_ref.removeprefix("application:")
+        if _ID.fullmatch(application_id):
+            publish_application_dashboard_changed(state_dir, application_id)
 
 
 def rebuild_current_cbs_dependencies(
@@ -343,6 +348,41 @@ def _resolution_bytes_match(state_dir: Path, cut: sqlite3.Row) -> bool:
         return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == cut["source_bytes_digest"]
 
 
+def notify_local_cbs_identity_changes(
+    state_dir: Path, workspace_dir: Path, addresses: set[tuple[str, str]], *, cancelled: Callable[[], bool],
+) -> tuple[str, ...]:
+    """Wake installed consumers of a changed native identity in the current Workspace cut."""
+    from adaos.services.application_launcher_events import publish_application_dashboard_changed
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    requested = sorted({(_LOCAL_IDENTITY_KINDS[directory], digest) for directory, digest in addresses})
+    if not requested or cancelled():
+        return ()
+    lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
+    lock_source = _read_workspace_lock_bytes(lock_path)
+    if lock_source is None:
+        return ()
+    scope = _indexed_scope(workspace_dir)
+    navigation = ApplicationRegistryProjection(state_dir).navigation
+    with navigation._read() as con:
+        cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=True)
+        if cut is None or navigation._current_state(con) is None:
+            return ()
+        rows = con.execute("""SELECT DISTINCT e.application_id FROM json_each(?) j
+            CROSS JOIN application_cbs_dependency_edge e ON e.scope=?
+                AND e.kind=json_extract(j.value,'$[0]') AND e.dependency_digest=json_extract(j.value,'$[1]')
+                AND e.slot_current=1
+            CROSS JOIN application_installation_index i ON i.application_id=e.application_id
+                AND i.release_digest=e.release_digest AND i.status='active'
+            ORDER BY e.application_id""", (json.dumps(requested), scope)).fetchall()
+    if not rows or cancelled() or not _resolution_bytes_match(state_dir, cut) or _read_workspace_lock_bytes(lock_path) != lock_source:
+        return ()
+    applications = tuple(row[0] for row in rows if _ID.fullmatch(row[0]))
+    for application_id in applications:
+        publish_application_dashboard_changed(state_dir, application_id)
+    return applications
+
+
 def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: bytes | None,
                          kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
                          ) -> tuple[str, InstalledApplicationImpactPage | None] | None:
@@ -357,7 +397,7 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     rows = ()
     with navigation._read() as con:
         cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=(
-            kind == _PROVIDER_OBSERVATION or assessment_ref is not None
+            kind == _BINDING_IDENTITY or assessment_ref is not None
         ))
         if con is None or cut is None:
             return None
@@ -450,13 +490,14 @@ def observe_installed_cbs_impact(
             observation = ExternalChangeMonitorStore.for_node(state_dir).get_exact(digest)
         except (OSError, TypeError, ValueError) as exc:
             raise NavigationProjectionUnavailable("cbs_provider_observation_unavailable") from exc
-        digest = _provider_dependency_digest(observation.dependency_ref)
+        kind = _BINDING_IDENTITY
+        digest = sha256_digest(observation.dependency_ref.encode("utf-8"))
     path = workspace_dir / ".adaos" / "workspace.lock.json"
     lock_source = _read_workspace_lock_bytes(path)
     prepared = _read_indexed_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit,
                                     assessment_ref=assessment_ref)
     if prepared is None:
-        if kind == _PROVIDER_OBSERVATION or assessment_ref is not None:
+        if kind == _BINDING_IDENTITY or assessment_ref is not None:
             return None, None
         prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if _read_workspace_lock_bytes(path) != lock_source:
