@@ -7,7 +7,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -180,64 +180,65 @@ def _resolve_ticket_application(
     return ranked[0][2]
 
 
-def _forward_ticket_to_application_publisher(
-    service: DevelopmentTicketService,
-    ticket_id: str,
+def _forward_ticket_development_reports(
+    requests: Iterable[tuple[str, DevelopmentTicketService]],
     *,
     reports: Any | None = None,
-    applications: Any | None = None,
 ) -> None:
-    """Best-effort local-to-publisher bridge; the report outbox remains durable."""
-
-    ticket = service.get_ticket(ticket_id)
-    if not ticket or str(ticket.get("source") or "") not in {
-        "client_feedback",
-        "ui_feedback",
-    }:
-        return
-    if not _development_ticket_application_identity_weights(ticket):
+    """Resolve current publisher candidates for the batch before forwarding."""
+    pending = []
+    identities: set[str] = set()
+    for ticket_id, service in requests:
+        ticket = service.get_ticket(ticket_id)
+        if not ticket or ticket.get("source") not in {"client_feedback", "ui_feedback"}:
+            continue
+        weights = _development_ticket_application_identity_weights(ticket)
+        if weights:
+            pending.append((ticket_id, service, ticket))
+            identities.update(weights)
+    if not pending:
         return
     try:
         from adaos.services.applications import get_development_report_service
 
         reports = reports or get_development_report_service()
-        # The Application registry can contain hundreds of current.json files.
-        # Re-reading the whole registry once per ticket made a single status
-        # reconciliation perform O(tickets * applications) filesystem work and
-        # starve first-paint API calls on Windows. Callers reconciling a batch
-        # pass one immutable snapshot; one-off forwarding resolves it here.
-        if applications is None:
-            applications = reports.application_store.list_applications()
+        applications = reports.application_store.application_definitions_for_identities(identities)
+    except Exception as exc:
+        _LOG.debug("Development Report candidate lookup deferred error=%s", type(exc).__name__, exc_info=True)
+        return
+
+    for ticket_id, service, ticket in pending:
         application = _resolve_ticket_application(ticket, applications)
         if application is None or application.publisher_ref == reports.subnet_ref:
-            return
-        created = reports.create_report(
-            application_id=application.application_id,
-            summary=str(ticket.get("summary") or "")[:500],
-            details=json.dumps(
-                {
-                    "ticket_id": ticket_id,
-                    "target_scope": ticket.get("target_scope") or {},
-                    "origin_scope": ticket.get("origin_scope") or {},
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            )[:8_000],
-            idempotency_key=f"dev-ticket:{ticket_id}",
-        )
-        service.link_development_report(
-            ticket_id,
-            report=created["report"],
-            relay=created.get("relay") if isinstance(created, Mapping) else None,
-        )
-    except Exception as exc:
-        _LOG.warning(
-            "Development Report forwarding deferred ticket_id=%s error=%s",
-            ticket_id,
-            type(exc).__name__,
-            exc_info=True,
-        )
+            continue
+        try:
+            created = reports.create_report(
+                application_id=application.application_id,
+                summary=str(ticket.get("summary") or "")[:500],
+                details=json.dumps(
+                    {
+                        "ticket_id": ticket_id,
+                        "target_scope": ticket.get("target_scope") or {},
+                        "origin_scope": ticket.get("origin_scope") or {},
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )[:8_000],
+                idempotency_key=f"dev-ticket:{ticket_id}",
+            )
+            service.link_development_report(
+                ticket_id,
+                report=created["report"],
+                relay=created.get("relay") if isinstance(created, Mapping) else None,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Development Report forwarding deferred ticket_id=%s error=%s",
+                ticket_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
 
 
 def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
@@ -255,7 +256,7 @@ def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
 
         reports = get_development_report_service()
         tickets = service.list_report_sync_candidates(limit=1000)
-        applications = reports.application_store.list_applications()
+        pending = []
         for ticket in tickets:
             linked = (
                 ticket.get("metadata", {}).get("development_report", {})
@@ -263,12 +264,8 @@ def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
                 else {}
             )
             if not str(linked.get("report_id") or "").strip():
-                _forward_ticket_to_application_publisher(
-                    service,
-                    str(ticket.get("ticket_id") or ""),
-                    reports=reports,
-                    applications=applications,
-                )
+                pending.append((str(ticket.get("ticket_id") or ""), service))
+        _forward_ticket_development_reports(pending, reports=reports)
         reports.flush_outbox(limit=50)
         reports.receive(limit=50)
         for ticket in service.list_report_sync_candidates(limit=1000):
@@ -335,26 +332,7 @@ def _schedule_ticket_development_report_sync(
                     with _REPORT_SYNC_SCHEDULE_LOCK:
                         pending = list(_REPORT_FORWARD_PENDING.items())
                         _REPORT_FORWARD_PENDING.clear()
-                    pending_reports = None
-                    pending_applications = None
-                    if pending:
-                        try:
-                            from adaos.services.applications import get_development_report_service
-
-                            pending_reports = get_development_report_service()
-                            pending_applications = (
-                                pending_reports.application_store.list_applications()
-                            )
-                        except Exception:
-                            pending_reports = None
-                            pending_applications = None
-                    for pending_ticket_id, pending_service in pending:
-                        _forward_ticket_to_application_publisher(
-                            pending_service,
-                            pending_ticket_id,
-                            reports=pending_reports,
-                            applications=pending_applications,
-                        )
+                    _forward_ticket_development_reports(pending)
                     _sync_ticket_development_reports(service)
                     with _REPORT_SYNC_SCHEDULE_LOCK:
                         if not _REPORT_FORWARD_PENDING:

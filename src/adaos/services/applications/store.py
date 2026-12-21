@@ -327,6 +327,31 @@ class ApplicationStore:
     def list_applications(self) -> tuple[Application, ...]:
         return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
 
+    def application_definitions_for_identities(self, tokens: Iterable[str]) -> tuple[Application, ...]:
+        """Hydrate only the current definitions matching the supplied identities."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        wanted = tuple(sorted(set(tokens)))
+        if not wanted:
+            return ()
+        navigation = self._navigation_projection()
+        candidates = navigation.definition_identity_candidates(wanted)
+        if candidates is None:
+            raise NavigationProjectionUnavailable("definition_identity_profile_unprepared")
+        applications = []
+        for application_id, expected in candidates:
+            try:
+                definition = self.get_application(application_id)
+                projected = json.loads(expected)
+            except (OSError, ValueError, TypeError) as exc:
+                raise NavigationProjectionUnavailable("definition_identity_source_unavailable") from exc
+            if definition.to_dict() != projected:
+                raise NavigationProjectionUnavailable("definition_identity_source_changed")
+            applications.append(definition)
+        if navigation.definition_identity_candidates(wanted) != candidates:
+            raise NavigationProjectionUnavailable("definition_identity_membership_changed")
+        return tuple(applications)
+
     def publisher_application_page(
         self, publisher_ref: str, *, offset: int, limit: int | None,
     ) -> tuple[Application, ...] | None:

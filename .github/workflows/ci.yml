@@ -278,6 +278,9 @@ jobs:
         tests/test_candidate_source_checkpoints.py
         tests/test_application_dashboard.py
         tests/test_application_catalog_presentation.py
+        tests/test_application_registry_catalog.py
+        tests/test_development_ticket_api.py::test_report_sync_retries_unlinked_feedback_and_coalesces_polling
+        tests/test_development_ticket_api.py::test_report_forwarding_reads_one_scope_and_keeps_ambiguous_feedback_local
         tests/test_sdk_applications.py
         tests/test_application_development.py
         tests/test_builder_source_trials.py

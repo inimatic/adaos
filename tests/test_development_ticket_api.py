@@ -2275,11 +2275,11 @@ def test_report_sync_retries_unlinked_feedback_and_coalesces_polling(
         def __init__(self) -> None:
             self.flushes = 0
             self.receives = 0
-            self.application_reads = 0
+            self.application_reads = []
             self.application_store = self
 
-        def list_applications(self):
-            self.application_reads += 1
+        def application_definitions_for_identities(self, identities):
+            self.application_reads.append(set(identities))
             return ()
 
         def flush_outbox(self, *, limit: int) -> None:
@@ -2292,25 +2292,63 @@ def test_report_sync_retries_unlinked_feedback_and_coalesces_polling(
             return None
 
     reports = _Reports()
-    forwarded: list[str] = []
     monkeypatch.setattr(tickets_api, "_REPORT_SYNC_NEXT_AT", 0.0)
     monkeypatch.setattr(
         "adaos.services.applications.get_development_report_service",
         lambda: reports,
     )
-    monkeypatch.setattr(
-        tickets_api,
-        "_forward_ticket_to_application_publisher",
-        lambda _service, ticket_id, **_kwargs: forwarded.append(ticket_id),
-    )
 
     tickets_api._sync_ticket_development_reports(service)
     tickets_api._sync_ticket_development_reports(service)
 
-    assert forwarded == [ticket["ticket_id"]]
+    assert service.get_ticket(ticket["ticket_id"])["source"] == "client_feedback"
     assert reports.flushes == 50
     assert reports.receives == 50
-    assert reports.application_reads == 1
+    assert reports.application_reads == [{"mail_focus_reader"}]
+
+
+def test_report_forwarding_reads_one_scope_and_keeps_ambiguous_feedback_local() -> None:
+    shared = {
+        "mail": {
+            "source": "client_feedback", "summary": "Mail feedback",
+            "target_scope": {"type": "scenario", "id": "reader"},
+        },
+        "ambiguous": {
+            "source": "ui_feedback", "summary": "Shared project feedback",
+            "target_scope": {"type": "project", "id": "shared"},
+        },
+    }
+    candidates = [
+        SimpleNamespace(application_id="mail", legacy_project_id="mail", slug="mail",
+                        publisher_ref="subnet:publisher", entrypoints=({"presentation_ref": "scenario:Reader"},)),
+        SimpleNamespace(application_id="one", legacy_project_id="shared", slug="one",
+                        publisher_ref="subnet:publisher", entrypoints=()),
+        SimpleNamespace(application_id="two", legacy_project_id="shared", slug="two",
+                        publisher_ref="subnet:other", entrypoints=()),
+    ]
+    reads = []
+    sent = []
+    linked = []
+
+    def observe(identities):
+        reads.append(set(identities))
+        return candidates
+
+    def create(**payload):
+        sent.append((payload["application_id"], payload["idempotency_key"]))
+        return {"report": {"report_id": "pending"}}
+
+    reports = SimpleNamespace(
+        subnet_ref="subnet:local",
+        application_store=SimpleNamespace(application_definitions_for_identities=observe),
+        create_report=create,
+    )
+    service = SimpleNamespace(get_ticket=shared.get, link_development_report=lambda ticket_id, **_: linked.append(ticket_id))
+    tickets_api._forward_ticket_development_reports(((ticket_id, service) for ticket_id in shared), reports=reports)
+
+    assert reads == [{"reader", "shared"}]
+    assert sent == [("mail", "dev-ticket:mail")]
+    assert linked == ["mail"]
 
 
 def test_application_tokens_include_nested_scenario_identity() -> None:

@@ -2567,6 +2567,30 @@ class ApplicationNavigationProjection:
             (APPLICATION_STORE_SOURCE_KIND, value),
         ))
 
+    @observe_read("application_registry.definition_identity_candidates")
+    def definition_identity_candidates(self, tokens: tuple[str, ...]) -> tuple[tuple[str, str], ...] | None:
+        """Current definition addresses matching declared names and presentations."""
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return None
+            if con.execute("SELECT 1 FROM application_navigation_intent WHERE fact='definition' LIMIT 1").fetchone():
+                raise NavigationProjectionUnavailable("definition_identity_projection_pending")
+            return tuple(tuple(row) for row in con.execute("""
+                WITH wanted AS (SELECT value FROM json_each(?)),
+                named_presentations AS (
+                    SELECT application_id FROM application_entrypoint_index
+                    WHERE source_kind=?
+                      AND lower(substr(presentation_ref,instr(presentation_ref,':')+1)) IN wanted
+                )
+                SELECT a.application_id,json_extract(a.payload_json,'$.application')
+                FROM application_index a
+                WHERE a.source_kind=? AND a.validation_status='valid'
+                  AND (a.application_id IN wanted OR a.legacy_project_id IN wanted
+                       OR json_extract(a.payload_json,'$.application.slug') IN wanted
+                       OR a.application_id IN named_presentations)
+                ORDER BY a.application_id
+            """, (json.dumps(tokens), APPLICATION_STORE_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND)))
+
     def public_publisher_catalog(self, publisher_ref: str) -> tuple[tuple[str, int], ...]:
         """Membership and definition revisions for one publisher's signed export."""
         with self._read() as con:

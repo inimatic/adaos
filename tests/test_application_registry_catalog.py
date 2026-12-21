@@ -220,6 +220,59 @@ def test_serving_full_installed_catalog_uses_verified_current_installation_membe
     assert projection.navigation.diagnostics()["process_lookup_counts"]["installed_catalog.unprepared_fallback"] == 1
 
 
+def test_definition_identity_read_only_hydrates_matching_current_definitions(catalog, monkeypatch):
+    store, projection, _ = catalog
+    matches = (
+        ("beta", "mail-reader", "scenario:MailReader"),
+        ("managed", "other", "skill:MailReader"),
+    )
+    for application_id, slug, presentation in matches:
+        original = store.get_application(application_id)
+        store.save_application(
+            replace(original, slug=slug, revision=original.revision + 1,
+                    entrypoints=({"entrypoint_id": "main", "presentation_ref": presentation},)),
+            expected_revision=original.revision,
+        )
+    open_definition = store.get_application
+    opened = []
+
+    def observe(application_id):
+        opened.append(application_id)
+        return open_definition(application_id)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("identity lookup opened the definition inventory"))
+    assert tuple(item.application_id for item in store.application_definitions_for_identities(
+        ("claimed_legacy", "mail-reader", "mailreader", "missing"),
+    )) == ("beta", "managed")
+    assert opened == ["beta", "managed"]
+    assert store.application_definitions_for_identities(("missing",)) == ()
+    assert opened == ["beta", "managed"]
+    ready(projection, 0)
+    with pytest.raises(NavigationProjectionUnavailable, match="definition_identity_profile_unprepared"):
+        store.application_definitions_for_identities(("beta",))
+
+
+def test_definition_identity_read_rejects_changed_membership(catalog, monkeypatch):
+    store, _, _ = catalog
+    candidate = store.get_application("managed")
+    open_definition = store.get_application
+    changed = False
+
+    def observe(application_id):
+        nonlocal changed
+        if not changed:
+            changed = True
+            store.save_application(
+                replace(candidate, slug="alpha", revision=candidate.revision + 1), expected_revision=candidate.revision,
+            )
+        return open_definition(application_id)
+
+    monkeypatch.setattr(store, "get_application", observe)
+    with pytest.raises(NavigationProjectionUnavailable, match="definition_identity_membership_changed"):
+        store.application_definitions_for_identities(("alpha",))
+
+
 def test_serving_full_catalog_preserves_all_models_without_opening_retired_installations(catalog, monkeypatch):
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, runtime_channel_record_key
     from adaos.services.artifact_pipeline.storage import atomic_write_json
