@@ -359,6 +359,7 @@ async def _reconcile(owner):
     from .registry_channel_set_watch import ChannelSetSourceWatch
     from .registry_definition_watch import DefinitionSourceWatch
     from .registry_installation_watch import InstallationSourceWatch
+    from .registry_runtime_channel_watch import RuntimeChannelSourceWatch
 
     recovered_requests = False
     navigation_stop = Event()
@@ -368,6 +369,7 @@ async def _reconcile(owner):
     definition_sources = DefinitionSourceWatch()
     installation_sources = InstallationSourceWatch()
     channel_sources = ChannelSetSourceWatch()
+    runtime_sources = RuntimeChannelSourceWatch()
     cbs_dependencies = WorkspaceCBSDependencyWatch()
     application_store = ApplicationStore(Path(owner.paths.state_dir()))
     wakeup.register()
@@ -401,6 +403,10 @@ async def _reconcile(owner):
                 await asyncio.to_thread(channel_sources.observe, application_store, cancelled=navigation_stop.is_set)
             except Exception:
                 _LOG.warning("Application channel set reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(runtime_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application runtime channel reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:

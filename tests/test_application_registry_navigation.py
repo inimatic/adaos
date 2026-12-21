@@ -2824,6 +2824,101 @@ def test_preexisting_navigation_profile_prepares_publisher_sources_before_servin
         assert con.execute("SELECT record_key FROM application_channel_set_source").fetchone()[0] == r.store._channel_path(app_id).stem
 
 
+def _commit_runtime_channel_from_older_owner(channel, snapshot):
+    with closing(sqlite3.connect(channel.path)) as con, con:
+        con.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(snapshot),))
+    return channel.path.read_bytes()
+
+
+def test_runtime_channel_watch_rejects_replay_and_recovers_an_interrupted_projection(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_runtime_channel_watch import RuntimeChannelSourceWatch
+
+    r = registry
+    app_id = r.app.application_id
+    channel = ApplicationRuntimeChannel(r.state, app_id)
+    original = channel.read_snapshot()
+    moved = replace(original.placements[0], webspace_id="legacy-placement-room")
+    replay = replace(original, placements=(moved,), placement_generations=((moved.webspace_id, 1),))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    _commit_runtime_channel_from_older_owner(channel, replay)
+
+    status = RuntimeChannelSourceWatch().observe(r.store, limit=1, budget_s=2)
+    assert status == {"examined": 1, "native_reads": 1, "reconciled": 0, "rejected": 1, "deferred": 0}
+    assert r.nav.selections_for_application(app_id) == original.placements
+
+    current = replace(replay, placements_revision=original.placements_revision + 1)
+    bytes_at_commit = _commit_runtime_channel_from_older_owner(channel, current)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(ApplicationNavigationProjection, "finish_selection", lambda *_args, **_kwargs: None)
+        status = RuntimeChannelSourceWatch().observe(r.store, limit=1, budget_s=2)
+    assert status["deferred"] == 1 and status["reconciled"] == 0
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.selections_for_application(app_id) == current.placements
+    assert channel.path.read_bytes() == bytes_at_commit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+async def test_native_runtime_channel_notification_projects_one_legacy_placement(registry, monkeypatch, journal_mode):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import observe_application_source_notifications
+
+    r = registry
+    app_id = r.app.application_id
+    channel = ApplicationRuntimeChannel(r.state, app_id)
+    previous = channel.read_snapshot()
+    moved = replace(previous.placements[0], webspace_id="legacy-placement-room")
+    updated = replace(previous, placements=(moved,), placements_revision=previous.placements_revision + 1,
+                      placement_generations=((moved.webspace_id, previous.placements_revision + 1),))
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    sibling = r.store.put_release(release(neighbor, "neighbor_screen"))
+    neighbor_selection = r.store.save_runtime_selection(selection(sibling), expected_revision=0)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    started = asyncio.Event()
+    schedule = Observer.schedule
+
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == channel.path.parent:
+            started.set()
+        return result
+
+    async def current_placement():
+        while True:
+            try:
+                if await asyncio.to_thread(r.nav.selections_for_application, app_id) == updated.placements:
+                    return
+            except NavigationProjectionUnavailable:
+                pass
+            await asyncio.sleep(.05)
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(observe_application_source_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        with closing(sqlite3.connect(channel.path)) as writer:
+            assert writer.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+            native_before = channel.path.read_bytes()
+            with writer:
+                writer.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(updated),))
+            bytes_at_commit = channel.path.read_bytes()
+            if journal_mode == "wal":
+                assert bytes_at_commit == native_before
+            await asyncio.wait_for(current_placement(), timeout=8)
+            assert channel.path.read_bytes() == bytes_at_commit
+        assert r.nav.selections_for_application(neighbor.application_id) == (neighbor_selection,)
+        changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+        assert [(change.application_id, change.kind) for change in changes.changes] == [(app_id, "upsert")]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
     from adaos.services import runtime_identity
     from adaos.services.applications.lifecycle_runtime import reconcile_navigation_projection

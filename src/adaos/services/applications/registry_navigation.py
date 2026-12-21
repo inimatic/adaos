@@ -17,7 +17,7 @@ authority rebuild; there is no hot-path repair scan.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager, nullcontext
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -1473,6 +1473,66 @@ class ApplicationNavigationProjection:
         self._finish(intent, lambda con: self._apply_selection(
             con, snapshot, descriptor, transition_pending=transition_pending,
         ))
+
+    def runtime_channel_observation_status(self, snapshot: RuntimeChannelSnapshot | None, *, transition_pending: bool) -> str:
+        """Compare a current native channel with the settled registry address."""
+        if snapshot is None:
+            return "unchanged"
+        app_id = snapshot.application_id
+        return self.runtime_channel_observation_statuses({app_id: snapshot}, {app_id} if transition_pending else set())[app_id]
+
+    def runtime_channel_observation_statuses(
+        self, snapshots: Mapping[str, RuntimeChannelSnapshot], transitioning: set[str],
+    ) -> dict[str, str]:
+        if not snapshots:
+            return {}
+        application_ids = json.dumps(list(snapshots))
+        with self._read() as con:
+            if self._current_state(con) is None:
+                return dict.fromkeys(snapshots, "deferred")
+            previous = {row["application_id"]: row for row in con.execute("""
+                SELECT a.application_id,e.edition_revision,e.placements_revision,e.payload_json,e.transition_pending,r.selection_digest
+                FROM application_index a LEFT JOIN application_selected_edition_index e USING(application_id)
+                LEFT JOIN application_selected_release_index r USING(application_id)
+                WHERE a.source_kind=? AND a.validation_status='valid'
+                AND a.application_id IN (SELECT value FROM json_each(?))
+            """, (APPLICATION_STORE_SOURCE_KIND, application_ids))}
+            pending = defaultdict(set)
+            for app_id, fact in con.execute("""
+                SELECT application_id,fact FROM application_navigation_intent
+                WHERE application_id IN (SELECT value FROM json_each(?))
+                AND (fact IN ('definition','selection') OR fact LIKE 'release:%')
+            """, (application_ids,)):
+                pending[app_id].add(fact)
+        result = {}
+        for app_id, snapshot in snapshots.items():
+            edition = snapshot.selected_edition
+            release_fact = "release:" + edition.release_digest if edition is not None else ""
+            if app_id not in previous or pending[app_id].intersection(("definition", "selection", release_fact)):
+                result[app_id] = "deferred"
+            else:
+                result[app_id] = self._compare_runtime_channel_source(snapshot, previous[app_id], app_id in transitioning)
+        return result
+
+    @staticmethod
+    def _compare_runtime_channel_source(snapshot: RuntimeChannelSnapshot, previous: sqlite3.Row, transition_pending: bool) -> str:
+        if previous["edition_revision"] is None:
+            return "changed"
+        edition = snapshot.selected_edition
+        edition_revision, placements_revision = previous["edition_revision"], previous["placements_revision"]
+        if snapshot.edition_revision < edition_revision or snapshot.placements_revision < placements_revision:
+            return "rejected"
+        if snapshot.edition_revision == edition_revision:
+            payload = _json(edition.to_dict()) if edition is not None else None
+            if payload != previous["payload_json"]:
+                return "rejected"
+            if snapshot.placements_revision == placements_revision:
+                digest = snapshot.observation_digest() if edition is not None else None
+                if digest != previous["selection_digest"]:
+                    return "rejected"
+                if transition_pending == bool(previous["transition_pending"]):
+                    return "unchanged"
+        return "changed"
 
     def begin_installation(self, value: ApplicationInstallation,
                             descriptor: Mapping[str, Any] | None = None) -> NavigationIntent:

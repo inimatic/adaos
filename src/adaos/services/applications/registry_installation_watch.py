@@ -21,6 +21,7 @@ from .registry_definition_watch import (
     is_current_native_record_address, native_record_directory_entries, read_native_record_bytes,
 )
 from .registry_navigation import ApplicationNavigationProjection, NavigationProjectionUnavailable
+from .registry_runtime_channel_watch import RuntimeChannelSourceWatch, runtime_channel_notification_address
 from .store import ApplicationStore, ApplicationStoreError, application_installation_record_path
 
 
@@ -162,7 +163,7 @@ class InstallationSourceWatch:
 
 
 async def observe_application_source_notifications(store: ApplicationStore) -> None:
-    """Wake addressed reconciliation for the native installation and publisher owners."""
+    """Wake addressed reconciliation for the native Application owners."""
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
     if not runtime_shared_state_write_authorized():
@@ -176,6 +177,7 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
 
     installations = store.root / "installations"
     channels = store.root / "channels"
+    runtime_channels = store.root / "runtime_channels"
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
     stopped = Event()
@@ -191,10 +193,12 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
                     if not address:
                         continue
                     path = Path(os.fsdecode(address))
-                    if not is_channel_set_address(channels, path) and (
+                    runtime_address = runtime_channel_notification_address(runtime_channels, path)
+                    if runtime_address is None and not is_channel_set_address(channels, path) and (
                         event.event_type == "deleted" or not is_current_native_record_address(installations, path)
                     ):
                         continue
+                    path = runtime_address or path
                     if path in pending or len(pending) >= _MAX_NOTIFICATION_BATCH:
                         continue
                     if not pending:
@@ -216,10 +220,11 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
 
     installation_watch = InstallationSourceWatch()
     channel_watch = ChannelSetSourceWatch()
+    runtime_watch = RuntimeChannelSourceWatch()
     try:
         handler = ApplicationSourceChanges()
         watched = False
-        for directory, recursive in ((installations, True), (channels, False)):
+        for directory, recursive in ((installations, True), (channels, False), (runtime_channels, False)):
             try:
                 directory.mkdir(parents=True, exist_ok=True)
                 observer.schedule(handler, str(directory), recursive=recursive)
@@ -238,6 +243,7 @@ async def observe_application_source_notifications(store: ApplicationStore) -> N
             for watch, addresses in (
                 (installation_watch, tuple(path for path in paths if is_current_native_record_address(installations, path))),
                 (channel_watch, tuple(path for path in paths if is_channel_set_address(channels, path))),
+                (runtime_watch, tuple(path for path in paths if runtime_channel_notification_address(runtime_channels, path) == path)),
             ):
                 if addresses:
                     try:

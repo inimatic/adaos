@@ -305,10 +305,12 @@ class ApplicationRuntimeChannel:
                            "selections": [item.to_dict() for item in snapshot.placements]}, ensure_ascii=False)
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _connection(self, *, create: bool = True) -> Iterator[sqlite3.Connection]:
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         # Do not queue a cutover behind unbounded application work.
-        connection = sqlite3.connect(self.path, timeout=0.25, isolation_level=None)
+        address = self.path if create else self.path.absolute().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(address, uri=not create, timeout=0.25, isolation_level=None)
         try:
             yield connection
         except sqlite3.OperationalError as exc:
@@ -396,19 +398,43 @@ class ApplicationRuntimeChannel:
             return RuntimeChannelObservation(None)
         with self._connection() as connection:
             connection.execute("BEGIN")
-            tables = {row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')"
-            )}
-            pending = (self._pending_transitions(connection)
-                       if include_pending and "transitions" in tables else ())
-            if "channel" not in tables:
-                if pending:
-                    raise RuntimeChannelConflict("Application transition has no native source channel")
-                return RuntimeChannelObservation(None)
-            row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
-            if row is None:
-                raise RuntimeChannelConflict("Application channel record is missing")
-            return RuntimeChannelObservation(self._decode_snapshot(row[0]), pending)
+            return self._observe_transaction(connection, include_pending=include_pending)
+
+    def _observe_transaction(self, connection: sqlite3.Connection, *, include_pending: bool) -> RuntimeChannelObservation:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')"
+        )}
+        pending = self._pending_transitions(connection) if include_pending and "transitions" in tables else ()
+        if "channel" not in tables:
+            if pending:
+                raise RuntimeChannelConflict("Application transition has no native source channel")
+            return RuntimeChannelObservation(None)
+        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+        if row is None:
+            raise RuntimeChannelConflict("Application channel record is missing")
+        return RuntimeChannelObservation(self._decode_snapshot(row[0]), pending)
+
+    def reconcile_committed_projection(self, *, cancelled: Callable[[], bool] = lambda: False) -> str:
+        """Settle a discovered current channel without changing its native document."""
+        from adaos.services.application_launcher_events import publish_application_dashboard_changed
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        projection = ApplicationRegistryProjection(self.state_dir).navigation
+        with self._connection(create=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._observe_transaction(connection, include_pending=True)
+            if cancelled():
+                return "deferred"
+            outcome = projection.runtime_channel_observation_status(current.snapshot, transition_pending=current.transition_pending)
+            if outcome != "changed":
+                return outcome
+            assert current.snapshot is not None
+            self._commit_snapshot(connection, current.snapshot, write_document=False)
+            settled = projection.runtime_channel_observation_status(current.snapshot, transition_pending=current.transition_pending)
+        if settled == "unchanged":
+            publish_application_dashboard_changed(self.state_dir, self.application_id)
+            return "reconciled"
+        return "deferred"
 
     def read_snapshot(self) -> RuntimeChannelSnapshot | None:
         return self.observe_snapshot(include_pending=False).snapshot
