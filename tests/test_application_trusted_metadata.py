@@ -89,19 +89,25 @@ def test_root_catalog_subscription_requires_previously_pinned_publisher_and_refr
     from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import federated_catalog_sync as delivery
+    from adaos.services.applications.trusted_metadata_delta import build_catalog_delta
 
     publisher_ref = "subnet:publisher"
     publisher = _authority(tmp_path / "producer", publisher_ref=publisher_ref)
     pin = publisher.signers["root"].key_id
     target = _target_with_confirmed_stable(publisher)
     bundle = publisher.publish((target,))
+    previous = None
     calls = []
 
     class Root:
-        def get_application_catalog_bundle(self, origin, *, accepted_digest=None):
+        def get_application_catalog_bundle(self, origin, *, accepted_digest=None, allow_delta=False):
             assert origin == "publisher"
-            calls.append(accepted_digest)
-            return None if accepted_digest == canonical_payload_digest(bundle) else canonical_json_bytes(bundle)
+            calls.append((accepted_digest, allow_delta))
+            if accepted_digest == canonical_payload_digest(bundle):
+                return None
+            if allow_delta and previous and accepted_digest == canonical_payload_digest(previous):
+                return canonical_json_bytes(build_catalog_delta(previous, bundle))
+            return canonical_json_bytes(bundle)
 
     monkeypatch.setattr(delivery, "_hub_root", lambda _: Root())
     state = tmp_path / "receiver"
@@ -110,18 +116,29 @@ def test_root_catalog_subscription_requires_previously_pinned_publisher_and_refr
     wrong = delivery.RootCatalogSource(publisher_ref, "sha256:" + "f" * 64)
     with pytest.raises(TrustedMetadataError, match="pinned root key"):
         delivery.follow_root_catalog(ctx, wrong)
-    assert not calls[-1]
+    assert calls[-1] == (None, False)
     source = delivery.RootCatalogSource(publisher_ref, pin)
     diagnostic = delivery.follow_root_catalog(ctx, source)
     assert diagnostic["status"] == "current" and diagnostic["delivery"] == "following"
     initial = canonical_payload_digest(bundle)
     asyncio.run(delivery.refresh_followed_catalogs(ctx))
-    assert calls[-1] == initial
+    assert calls[-1] == (initial, True)
+    previous = bundle
     bundle = publisher.publish(())
     asyncio.run(delivery.refresh_followed_catalogs(ctx))
-    assert calls[-1] == initial
+    assert calls[-1] == (initial, True)
     assert federation.catalog_diagnostics(pin)["accepted_bundle_digest"] == canonical_payload_digest(bundle)
     assert federation.observe_release(pin, target["application_id"], target["release_digest"])["state"] == "not_observed"
+
+    # Keep the canonical trust head while simulating loss of its local delta input.
+    for path in federation._catalog_input_slots(federation.metadata_client(pin, publisher_ref=publisher_ref)):
+        path.unlink(missing_ok=True)
+    previous = bundle
+    bundle = publisher.publish((target,))
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-2:] == [(canonical_payload_digest(previous), True), (None, False)]
+    assert federation.catalog_diagnostics(pin)["accepted_bundle_digest"] == canonical_payload_digest(bundle)
+    assert federation.observe_release(pin, target["application_id"], target["release_digest"])["state"] == "current"
 
     assert delivery.unfollow_root_catalog(ctx, source)["status"] == "unfollowed"
     received = len(calls)

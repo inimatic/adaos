@@ -22,6 +22,7 @@ from .federated_catalog_publisher import publisher_metadata_directory
 from .registry_federation import ApplicationFederationProjection
 from .store import ApplicationStore
 from .trusted_metadata import TrustedMetadataAuthority, TrustedMetadataError
+from .trusted_metadata_delta import CATALOG_DELTA_SCHEMA
 
 
 _SUBSCRIPTIONS_SCHEMA = "adaos.application.root_catalog_subscriptions.v1"
@@ -96,13 +97,18 @@ def publish_root_catalog(ctx) -> dict[str, Any]:
     return {"status": "published", **expected, "stored": bool(answer.get("stored"))}
 
 
-def _fetch(client: RootHttpClient, source: RootCatalogSource, *, accepted_digest: str | None = None) -> dict | None:
-    data = client.get_application_catalog_bundle(source.publisher_ref.removeprefix("subnet:"), accepted_digest=accepted_digest)
+def _fetch(
+    client: RootHttpClient, source: RootCatalogSource, *, accepted_digest: str | None = None, allow_delta: bool = False,
+) -> dict | None:
+    data = client.get_application_catalog_bundle(source.publisher_ref.removeprefix("subnet:"),
+                                                 accepted_digest=accepted_digest, allow_delta=allow_delta)
     if data is None:
         return None
     bundle = json.loads(data)
     if not isinstance(bundle, dict):
         raise TrustedMetadataError("Root returned an invalid Application catalog envelope")
+    if bundle.get("schema") == CATALOG_DELTA_SCHEMA and (not allow_delta or bundle.get("base_bundle_digest") != accepted_digest):
+        raise TrustedMetadataError("Root returned a delta for a different Application catalog base")
     return bundle
 
 
@@ -161,11 +167,20 @@ async def refresh_followed_catalogs(ctx) -> None:
     for source in sources.values():
         try:
             accepted = await asyncio.to_thread(_accepted_transport_digest, federation, source)
-            bundle = await asyncio.to_thread(_fetch, client, source, accepted_digest=accepted)
+            bundle = await asyncio.to_thread(_fetch, client, source, accepted_digest=accepted, allow_delta=True)
             if bundle is not None:
                 # Shutdown or unfollow can cancel a network wait without
                 # leaving an intake that can later change projection state.
-                await anyio.to_thread.run_sync(_admit_followed_catalog, federation, source, bundle)
+                try:
+                    await anyio.to_thread.run_sync(_admit_followed_catalog, federation, source, bundle)
+                except TrustedMetadataError as exc:
+                    if bundle.get("schema") != CATALOG_DELTA_SCHEMA:
+                        raise
+                    _log.warning("Root Application catalog delta declined publisher=%s error_type=%s",
+                                 source.publisher_ref, type(exc).__name__)
+                    full = await asyncio.to_thread(_fetch, client, source)
+                    if full is not None:
+                        await anyio.to_thread.run_sync(_admit_followed_catalog, federation, source, full)
         except (OSError, RuntimeError, ValueError) as exc:
             _log.warning("Root Application catalog refresh unavailable publisher=%s error_type=%s status=%s",
                          source.publisher_ref, type(exc).__name__, getattr(exc, "status_code", None))

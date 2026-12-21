@@ -1438,11 +1438,16 @@ class RootHttpClient:
             headers={"Content-Type": "application/vnd.adaos.application-catalog+json"},
         ))
 
-    def get_application_catalog_bundle(self, publisher_subnet: str, *, accepted_digest: str | None = None) -> bytes | None:
+    def get_application_catalog_bundle(
+        self, publisher_subnet: str, *, accepted_digest: str | None = None, allow_delta: bool = False,
+    ) -> bytes | None:
         """Read a bounded transport envelope. Only the pinned receiver may admit it."""
         path = "/v1/artifacts/application-catalog/" + quote(publisher_subnet, safe="")
         media = "application/vnd.adaos.application-catalog+json"
-        headers = {"Accept": media}
+        media_types = [media]
+        if allow_delta and accepted_digest is not None:
+            media_types.append("application/vnd.adaos.application-catalog-delta+json")
+        headers = {"Accept": ", ".join(media_types)}
         if accepted_digest is not None:
             headers["If-None-Match"] = f'"{accepted_digest}"'
         try:
@@ -1451,7 +1456,7 @@ class RootHttpClient:
                     return None
                 if response.status_code != 200:
                     raise RootHttpError("Root Application catalog request failed", status_code=response.status_code)
-                if response.headers.get("content-type", "").split(";", 1)[0].strip() != media:
+                if response.headers.get("content-type", "").split(";", 1)[0].strip() not in media_types:
                     raise RootHttpError("Root returned an unexpected Application catalog type", status_code=502)
                 bundle = bytearray()
                 for chunk in response.iter_bytes():
