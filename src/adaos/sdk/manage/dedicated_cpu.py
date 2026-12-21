@@ -99,12 +99,15 @@ def _reviewed_node(node: dict) -> dict:
     return {f"expected_{key}": node[key] for key in keys if node.get(key) is not None}
 
 
-def _erase_retired_profile(ctx: Any, node: dict) -> dict:
+def _confirm_member_departure(ctx: Any, node: dict) -> None:
     from adaos.services.access_links import delete_member_link, member_departure
     from adaos.services.node_departure import report_deleted_node_to_root
 
-    member = node["member_id"]
-    operation = node["operation_id"]
+    member = node.get("member_id")
+    operation = node.get("operation_id")
+    if not member or not operation:
+        raise RootHttpError("Released membership identity is unavailable", status_code=409,
+                            error_code="cloud_member_departure_unconfirmed")
     subnet = str(ctx.config.subnet_id)
     owner = getattr(ctx, "authority_context", None) or ctx
     with use_ctx(owner):
@@ -119,9 +122,19 @@ def _erase_retired_profile(ctx: Any, node: dict) -> dict:
         if confirmation.get("status") != "confirmed":
             raise RootHttpError("Member departure remains unconfirmed", status_code=503,
                                 error_code="cloud_member_departure_unconfirmed")
-    erase_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-profile-erase:{subnet}:{operation}"))
+
+
+def _erase_retired_profile(ctx: Any, node: dict) -> dict:
+    _confirm_member_departure(ctx, node)
+    erase_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-profile-erase:{ctx.config.subnet_id}:{node['operation_id']}"))
     return _client(ctx).request("POST", _ROUTE, json={"action": "erase", "operation_id": erase_id,
                                                       **_reviewed_node(node)}, timeout=10)
+
+
+def _released_enrolled_node(snapshot: dict, node: dict) -> bool:
+    return (snapshot.get("controller_online") is True and bool(node.get("member_id"))
+            and node.get("phase") == "released" and node.get("billing_state") == "released"
+            and node.get("profile_saved") is False)
 
 
 def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None,
@@ -151,6 +164,8 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
         if action == "delete" and node.get("phase") == "retiring" and not operation:
             return _erase_retired_profile(ctx, node)
         if operation_id in (node.get("operation_id"), operation.get("operation_id")):
+            if action == "delete" and not operation and _released_enrolled_node(snapshot, node):
+                _confirm_member_departure(ctx, node)
             return {**snapshot, "operation_id": operation_id}
         if operation:
             return {"ok": False, "error": "cloud_node_state_conflict"}
@@ -182,6 +197,10 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
         if action == "create":
             if node and node.get("phase") not in {"failed", "released"}:
                 return {"ok": False, "error": "cloud_node_state_conflict"}
+            if node.get("phase") == "released" and node.get("member_id"):
+                if not _released_enrolled_node(snapshot, node):
+                    return {"ok": False, "error": "cloud_member_departure_unconfirmed"}
+                _confirm_member_departure(ctx, node)
             member_id = str(uuid5(NAMESPACE_URL, f"adaos:member:{operation_id}"))
             admission = client.request("POST", "/v1/subnets/join-code",
                                        json={"ttl_minutes": 30, "length": 12}, timeout=8)
@@ -192,15 +211,20 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
                                "url": f"{root_url}/hubs/{subnet_id}", "code": pairing.code.replace("-", ""),
                                "member_id": member_id}
         accepted = client.request("POST", _ROUTE, json=body, timeout=10)
-        if action != "delete" or not node.get("profile_saved") or not accepted.get("ok"):
+        if action != "delete" or not node.get("member_id") or not accepted.get("ok"):
             return accepted
         deadline = monotonic() + 8
         while monotonic() < deadline:
-            checked = _status(ctx).get("node") or {}
+            observed = _status(ctx)
+            checked = observed.get("node") or {}
             if _reviewed_node(checked) != _reviewed_node(node):
                 break
-            if checked.get("phase") == "retiring" and checked.get("operation_id") == operation_id:
-                return _erase_retired_profile(ctx, checked)
+            if checked.get("operation_id") == operation_id and not observed.get("operation"):
+                if checked.get("phase") == "retiring":
+                    return _erase_retired_profile(ctx, checked)
+                if _released_enrolled_node(observed, checked):
+                    _confirm_member_departure(ctx, checked)
+                    return accepted
             sleep(0.5)
         return accepted
     except RootHttpError as error:

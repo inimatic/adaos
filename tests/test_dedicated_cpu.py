@@ -168,3 +168,65 @@ def test_profile_erase_waits_for_terminal_departure_receipt(dedicated_context, m
     assert dedicated_cpu.change("delete", expected_incarnation=2)["ok"]
     assert events[-2:] == ["departed", "root-confirmed"]
     assert calls[0]["action"] == "erase" and calls[0]["expected_incarnation"] == 2
+
+
+@pytest.mark.parametrize("departure_confirmed", [True, False])
+def test_create_settles_released_membership_before_issuing_join_codes(dedicated_context, monkeypatch, departure_confirmed):
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "new-node"})
+    node = {"cloud_node_id": "retired-cloud", "member_id": "retired-member", "incarnation": 1,
+            "phase": "released", "billing_state": "released", "profile_saved": False, "operation_id": "old-delete"}
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": node, "controller_online": True,
+                                                           "can_allocate": True, "offer": {"hourly_kopecks": 3780}})
+    events = []
+
+    def confirm(ctx, retired):
+        assert retired == node
+        events.append("departed")
+        if not departure_confirmed:
+            raise dedicated_cpu.RootHttpError("Awaiting Root", status_code=503,
+                                              error_code="cloud_member_departure_unconfirmed")
+
+    def request(method, path, *, json, timeout):
+        if path == "/v1/subnets/join-code":
+            events.append("root_join_code")
+            return {"code": "root-code"}
+        assert json["action"] == "create" and json["pairing"]["member_id"] != node["member_id"]
+        events.append("create")
+        return {"ok": True}
+
+    monkeypatch.setattr(dedicated_cpu, "_confirm_member_departure", confirm)
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(request=request, base_url="https://root.test"))
+    monkeypatch.setattr(dedicated_cpu, "create_join_code", lambda **kw:
+                        events.append("hub_join_code") or SimpleNamespace(code="hub-code"))
+    answer = dedicated_cpu.change("create", confirmed_hourly_kopecks=3780)
+    if departure_confirmed:
+        assert answer["ok"] and events == ["departed", "root_join_code", "hub_join_code", "create"]
+    else:
+        assert answer["error"] == "cloud_member_departure_unconfirmed" and events == ["departed"]
+
+
+@pytest.mark.parametrize("incarnation", [1, 2])
+def test_profileless_delete_confirms_only_the_released_incarnation(dedicated_context, monkeypatch, incarnation):
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "remove"})
+    node = {"cloud_node_id": "legacy-cloud", "member_id": "legacy-member", "incarnation": 1,
+            "phase": "off", "profile_saved": False}
+    released = {**node, "incarnation": incarnation, "phase": "released", "billing_state": "released"}
+    observations = iter([{"node": node}, {"node": released, "controller_online": True}])
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: next(observations))
+    clock = iter([0, 1, 10])
+    monkeypatch.setattr(dedicated_cpu, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(dedicated_cpu, "sleep", lambda seconds: None)
+    events = []
+
+    def request(method, path, *, json, timeout):
+        assert json["action"] == "delete" and json["expected_incarnation"] == 1
+        released["operation_id"] = json["operation_id"]
+        events.append("delete")
+        return {"ok": True, "operation_id": json["operation_id"]}
+
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(request=request))
+    monkeypatch.setattr(dedicated_cpu, "_confirm_member_departure", lambda ctx, target: events.append(target["member_id"]))
+    assert dedicated_cpu.change("delete", expected_member_id=node["member_id"], expected_incarnation=1)["ok"]
+    assert events == (["delete", node["member_id"]] if incarnation == 1 else ["delete"])
