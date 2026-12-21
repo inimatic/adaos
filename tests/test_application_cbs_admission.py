@@ -993,6 +993,12 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
     navigation.rebuild(store)
     impact.publish_committed_cbs_dependencies(state, workspace, previous_lock=None, lock=lock,
         resolution_set=workspace_set, source_bytes_digest=source_digest, changed_application_ref=None)
+    assert impact.observe_committed_cbs_member(state, workspace, lock, "application:d_first") == members[3]
+    assert impact.observe_committed_cbs_member(state, workspace, lock, "application:a_no_slot") is None
+    native_source = source_path.read_bytes()
+    source_path.write_bytes(native_source + b"\n")
+    assert impact.observe_committed_cbs_member(state, workspace, lock, "application:d_first") is None
+    source_path.write_bytes(native_source)
     monkeypatch.setattr(impact, "_read_compatibility_impact", lambda *_args, **_kwargs: pytest.fail("current cut fell back"))
 
     def page(offset=0):
@@ -1020,6 +1026,7 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
     # A previous cut cannot wake consumers once the native WorkspaceLock moves.
     atomic_write_json(workspace / ".adaos/workspace.lock.json", replace(lock, lock_revision=2).to_dict())
     assert impact.notify_local_cbs_identity_changes(state, workspace, addresses, cancelled=lambda: False) == ()
+    assert impact.observe_committed_cbs_member(state, workspace, lock, "application:d_first") is None
     atomic_write_json(workspace / ".adaos/workspace.lock.json", lock.to_dict())
     assert len(published) == 2
 
@@ -1084,6 +1091,10 @@ def test_current_capability_binding_reads_committed_member_not_latest_admission(
     assert repeated.activation.idempotent_replay
     assert repeated.activation.workspace_lock == activation.activation.workspace_lock
     initial = service.observe_current_binding(**address)
+    with monkeypatch.context() as prepared:
+        prepared.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                         lambda *_: pytest.fail("bound invocation expanded the full Workspace resolution set"))
+        assert service.observe_current_binding(**address) == initial
     with pytest.raises(CurrentCBSBindingUnavailable):
         service.observe_current_binding(**(address | {"application_ref": "application:unrelated"}))
     committed = activation.activation.workspace_lock

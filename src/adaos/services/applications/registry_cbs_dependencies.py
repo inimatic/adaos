@@ -29,7 +29,7 @@ _BINDING_IDENTITY = "binding_identity"
 _STATE_IDENTITY = "state_identity"
 _LOCAL_IDENTITY_KINDS = {BINDING_INSTANCE_DIRECTORY: _BINDING_IDENTITY, STATE_SPACE_DIRECTORY: _STATE_IDENTITY}
 CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
-_DEPENDENCY_PROFILE_VERSION = 4
+_DEPENDENCY_PROFILE_VERSION = 5
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -224,6 +224,10 @@ def publish_committed_cbs_dependencies(
         con.execute("""CREATE INDEX IF NOT EXISTS application_cbs_assessment_address
             ON application_cbs_dependency_edge(scope,kind,assessment_ref,dependency_digest,application_id)
             WHERE assessment_ref IS NOT NULL""")
+        con.execute("""CREATE TABLE IF NOT EXISTS application_cbs_resolution_member(
+            scope TEXT NOT NULL, application_ref TEXT NOT NULL,
+            payload_json TEXT NOT NULL, payload_digest TEXT NOT NULL,
+            PRIMARY KEY(scope,application_ref)) WITHOUT ROWID""")
         former = con.execute("""SELECT resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
                                         dependency_profile_version
                                  FROM application_cbs_dependency_cut WHERE scope=?""", (scope,)).fetchone()
@@ -244,14 +248,21 @@ def publish_committed_cbs_dependencies(
                 raise NavigationProjectionUnavailable("cbs_changed_resolution_member_invalid")
             changed_id = changed_application_ref.removeprefix("application:")
             con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=? AND application_id=?", (scope, changed_id))
+            con.execute("DELETE FROM application_cbs_resolution_member WHERE scope=? AND application_ref=?",
+                        (scope, changed_application_ref))
         else:
             con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (scope,))
+            con.execute("DELETE FROM application_cbs_resolution_member WHERE scope=?", (scope,))
         rows = []
+        member_rows = []
         for member in members:
             address = _member_address(member)
             if address is not None:
                 _, release_digest, _ = address
                 slot_current = project_slots.get(release_digest) is not None
+                if slot_current:
+                    member_rows.append((scope, member["application_ref"], json.dumps(member),
+                                        canonical_payload_digest(member)))
                 admission = (_read_committed_admission(state_dir, member) if "contract_dependencies" not in member else None)
                 refs = _read_committed_assessment_refs(state_dir, member, admission) if slot_current else {}
                 for kind, revisions in _member_revisions(state_dir, member, admission).items():
@@ -261,6 +272,8 @@ def publish_committed_cbs_dependencies(
         con.executemany("""INSERT INTO application_cbs_dependency_edge(
             scope,kind,dependency_digest,application_id,release_digest,admission_digest,slot_current,assessment_ref
             ) VALUES(?,?,?,?,?,?,?,?)""", rows)
+        con.executemany("""INSERT INTO application_cbs_resolution_member(
+            scope,application_ref,payload_json,payload_digest) VALUES(?,?,?,?)""", member_rows)
         con.execute("""INSERT INTO application_cbs_dependency_cut(
                            scope,resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
                            dependency_profile_version
@@ -272,6 +285,7 @@ def publish_committed_cbs_dependencies(
                     (scope, *current, source_bytes_digest, lock_digest, lock_bytes_digest, _DEPENDENCY_PROFILE_VERSION))
         con.execute("DELETE FROM application_cbs_dependency_edge WHERE scope=?", (legacy_scope,))
         con.execute("DELETE FROM application_cbs_dependency_cut WHERE scope=?", (legacy_scope,))
+        con.execute("DELETE FROM application_cbs_resolution_member WHERE scope=?", (legacy_scope,))
     if changed_application_ref is not None:
         from adaos.services.application_launcher_events import publish_application_dashboard_changed
 
@@ -346,6 +360,37 @@ def _resolution_bytes_match(state_dir: Path, cut: sqlite3.Row) -> bool:
     source = _activation_root(state_dir) / "resolutions" / f"{_digest_token(cut['resolution_digest'])}.json"
     with source.open("rb") as stream:
         return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() == cut["source_bytes_digest"]
+
+
+def observe_committed_cbs_member(
+    state_dir: Path, workspace_dir: Path, lock: WorkspaceLock, application_ref: str,
+) -> dict[str, Any] | None:
+    """Hydrate one prepared member from the current verified Workspace cut."""
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    address = _resolution_set(lock)
+    lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
+    lock_source = _read_workspace_lock_bytes(lock_path)
+    if address is None or lock_source is None:
+        return None
+    scope = _indexed_scope(workspace_dir)
+    navigation = ApplicationRegistryProjection(state_dir).navigation
+    try:
+        with navigation._read() as con:
+            cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=True)
+            if cut is None or cut["resolution_digest"] != address[1]:
+                return None
+            row = con.execute("""SELECT payload_json,payload_digest FROM application_cbs_resolution_member
+                WHERE scope=? AND application_ref=?""", (scope, application_ref)).fetchone()
+        if row is None or not _resolution_bytes_match(state_dir, cut) or _read_workspace_lock_bytes(lock_path) != lock_source:
+            return None
+        member = json.loads(row["payload_json"])
+        if (not isinstance(member, dict) or member.get("application_ref") != application_ref
+                or canonical_payload_digest(member) != row["payload_digest"]):
+            return None
+        return member
+    except (OSError, sqlite3.Error, NavigationProjectionUnavailable, ValueError, TypeError):
+        return None
 
 
 def notify_local_cbs_identity_changes(

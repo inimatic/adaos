@@ -590,7 +590,7 @@ class NativeApplicationCBSActivationService:
     @classmethod
     def _observe_verified_workspace_admission(
         cls, admission_service: NativeApplicationCBSAdmissionService, lock: WorkspaceLock, *, application_ref: str,
-        project_release_digest: str,
+        project_release_digest: str, workspace_dir: Path | None = None,
     ) -> tuple[VerifiedApplicationCBSAdmission, tuple[ApplicationResolution, ...], dict[str, Any]]:
         cbs = lock.cbs
         if not isinstance(cbs, Mapping):
@@ -599,13 +599,21 @@ class NativeApplicationCBSActivationService:
             raise CurrentCBSBindingUnavailable("application_slot_changed")
         if not str(cbs.get("application_resolution_ref") or "").startswith("application-resolution:workspace-set/"):
             raise CurrentCBSBindingUnavailable("native_resolution_set_required")
-        members = [item for item in cls._load_current_members(admission_service.state_dir, lock)
-                   if item.get("application_ref") == application_ref]
-        if not members:
-            raise CurrentCBSBindingUnavailable("application_resolution_absent")
-        if len(members) != 1 or members[0].get("project_release_digest") != project_release_digest:
+        member = None
+        if workspace_dir is not None:
+            from .registry_cbs_dependencies import observe_committed_cbs_member
+
+            member = observe_committed_cbs_member(admission_service.state_dir, workspace_dir, lock, application_ref)
+        if member is None:
+            members = [item for item in cls._load_current_members(admission_service.state_dir, lock)
+                       if item.get("application_ref") == application_ref]
+            if not members:
+                raise CurrentCBSBindingUnavailable("application_resolution_absent")
+            if len(members) != 1:
+                raise CurrentCBSBindingUnavailable("application_resolution_changed")
+            member = members[0]
+        if member.get("project_release_digest") != project_release_digest:
             raise CurrentCBSBindingUnavailable("application_resolution_changed")
-        member = members[0]
         verified = admission_service.read_verified(application_ref, member["admission_digest"])
         admission = verified.record
         if (admission["status"] != "admitted" or admission["project_release_digest"] != project_release_digest
@@ -692,7 +700,7 @@ class NativeApplicationCBSActivationService:
             try:
                 verified, resolutions, member = self._observe_verified_workspace_admission(
                     admission_service, lock, application_ref=application_ref,
-                    project_release_digest=project_release_digest,
+                    project_release_digest=project_release_digest, workspace_dir=self.workspace_root,
                 )
             except CurrentCBSBindingUnavailable as exc:
                 if exc.reason == "application_resolution_absent":
