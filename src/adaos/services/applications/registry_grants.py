@@ -35,6 +35,15 @@ class AccessGrantReference:
 
 
 @dataclass(frozen=True, slots=True)
+class AccessGrantReferenceCut:
+    application_id: str
+    subject_refs: tuple[str, ...] | None
+    epoch_id: str
+    generation: int
+    references: tuple[AccessGrantReference, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class GrantReferenceSource:
     reference: AccessGrantReference
     witness: str

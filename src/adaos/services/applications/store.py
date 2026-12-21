@@ -2624,13 +2624,14 @@ class ApplicationStore:
 
         navigation = self._navigation_projection()
         with read_phase("indexed_references"):
-            references = navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs)
-        if references is None:
+            observed = navigation.access_grant_reference_cut(application_id, subject_ref, subject_refs=subject_refs)
+        if observed is None:
             return None
         with read_phase("native_grant_verification", measure_thread_cpu=True):
-            grants = self._verified_application_access_grants(references)
+            grants = self._verified_application_access_grants(observed.references)
         with read_phase("reference_recheck"):
-            if navigation.access_grant_references(application_id, subject_ref, subject_refs=subject_refs) != references:
+            current = navigation.access_grant_reference_cut(application_id, subject_ref, subject_refs=subject_refs, previous=observed)
+            if current is None or current.references != observed.references:
                 raise NavigationProjectionUnavailable("access_grant_membership_changed")
         return grants
 

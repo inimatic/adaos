@@ -58,7 +58,7 @@ from .registry_channel_set_sources import (
     prune_channel_set_sources, publish_channel_set_sources,
 )
 from .registry_grants import (
-    AccessGrantReference, GrantReferenceSource, apply_grant_reference, ensure_grant_schema,
+    AccessGrantReference, AccessGrantReferenceCut, GrantReferenceSource, apply_grant_reference, ensure_grant_schema,
     grant_references, grant_references_by_application, prepared_grant_sources,
 )
 from .registry_owner_operations import (
@@ -1814,6 +1814,14 @@ class ApplicationNavigationProjection:
         self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
     ) -> tuple[AccessGrantReference, ...] | None:
         """Read one Application's grant references within the supplied subject scope."""
+        cut = self.access_grant_reference_cut(application_id, subject_ref, subject_refs=subject_refs)
+        return cut.references if cut is not None else None
+
+    def access_grant_reference_cut(
+        self, application_id: str, subject_ref: str | None = None, *, subject_refs: tuple[str, ...] | None = None,
+        previous: AccessGrantReferenceCut | None = None,
+    ) -> AccessGrantReferenceCut | None:
+        """Recheck a prepared scope against the committed grant generation."""
         if subject_ref is not None:
             if subject_refs is not None:
                 raise ValueError("choose a single grant subject or a subject set")
@@ -1821,9 +1829,17 @@ class ApplicationNavigationProjection:
         outcome = "unavailable"
         try:
             with self._read() as con:
-                if self._current_state(con) is None:
+                state = self._current_state(con)
+                if state is None:
                     outcome = "unprepared_fallback"
                     return None
+                epoch, generation = str(state["change_epoch_id"] or ""), int(state["access_generation"])
+                if (previous is not None and epoch and previous.epoch_id == epoch and previous.generation == generation
+                        and previous.application_id == application_id and previous.subject_refs == subject_refs):
+                    # The intent and commit each advance this generation. A
+                    # fresh header can confirm the same verified references.
+                    outcome = "indexed"
+                    return previous
                 if subject_refs is None:
                     pending = con.execute(
                         """SELECT 1 FROM application_navigation_intent
@@ -1840,7 +1856,8 @@ class ApplicationNavigationProjection:
                 if pending:
                     raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
                 outcome = "indexed"
-                return grant_references(con, application_id, subject_refs)
+                references = grant_references(con, application_id, subject_refs)
+                return AccessGrantReferenceCut(application_id, subject_refs, epoch, generation, references)
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1

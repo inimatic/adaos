@@ -849,15 +849,23 @@ class WebspaceResolutionService:
         except Exception:
             scenario_dir = None
         if inputs.scenario_source == "application_trial":
-            from adaos.services.applications.runtime_selection import selected_trial
+            from adaos.services.applications.runtime_selection import selected_trial, selected_trial_exact
 
-            selected = selected_trial(runtime.ctx, inputs.webspace_id, "scenario", scenario_id)
+            identity = (inputs.metadata.get("materialization", {}).get("identity", {})
+                        if inputs.verified_scenario_root is not None else {})
+            application_id = identity.get("application_id")
+            release_digest = identity.get("application_release_digest")
+            if inputs.verified_scenario_root is not None and application_id and release_digest:
+                selected = selected_trial_exact(
+                    runtime.ctx, inputs.webspace_id, application_id, release_digest, "scenario", scenario_id, fresh=True,
+                )
+            else:
+                selected = selected_trial(runtime.ctx, inputs.webspace_id, "scenario", scenario_id)
             if selected is None:
                 raise ValueError("Selected Trial disappeared before resource materialization")
             if inputs.verified_scenario_root is not None:
-                identity = inputs.metadata.get("materialization", {}).get("identity", {})
                 if (
-                    identity.get("application_release_digest") != selected.release_digest
+                    release_digest != selected.release_digest
                     or identity.get("revision") != selected.candidate_id
                 ):
                     raise ValueError("Selected Trial changed during materialization")

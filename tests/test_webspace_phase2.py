@@ -7609,7 +7609,8 @@ def test_trial_catalog_survives_resolution_cache_and_stays_in_selected_webspace(
     assert "scenario:example" not in removed.installed["apps"]
 
 
-def test_selected_trial_keeps_its_scope_when_the_launcher_catalog_is_empty(monkeypatch, tmp_path):
+@pytest.mark.parametrize("addressed", [True, False])
+def test_selected_trial_keeps_its_scope_when_the_launcher_catalog_is_empty(monkeypatch, tmp_path, addressed):
     from adaos.services.applications import runtime_selection
 
     webspace_runtime_module._RUNTIME.cache.clear_resolved_webspaces()
@@ -7618,10 +7619,18 @@ def test_selected_trial_keeps_its_scope_when_the_launcher_catalog_is_empty(monke
     scopes = []
 
     def selected_trial(_ctx, webspace_id, _kind, _scenario_id):
+        assert not addressed
+        scopes.append(webspace_id)
+        return SimpleNamespace(candidate_id=candidate, release_digest=digest)
+
+    def selected_trial_exact(_ctx, webspace_id, app_id, release, kind, scenario_id, *, fresh):
+        assert addressed and fresh
+        assert (app_id, release, kind, scenario_id) == ("app_review", digest, "scenario", "trial-page")
         scopes.append(webspace_id)
         return SimpleNamespace(candidate_id=candidate, release_digest=digest)
 
     monkeypatch.setattr(runtime_selection, "selected_trial", selected_trial)
+    monkeypatch.setattr(runtime_selection, "selected_trial_exact", selected_trial_exact)
     runtime = webspace_runtime_module.WebspaceScenarioRuntime(get_ctx())
     inputs = webspace_runtime_module.WebspaceResolverInputs(
         webspace_id="review-space",
@@ -7632,6 +7641,7 @@ def test_selected_trial_keeps_its_scope_when_the_launcher_catalog_is_empty(monke
         scenario_application={"desktop": {"pageSchema": {"id": "trial-page"}}},
         metadata={"trial_apps": [], "materialization": {"identity": {
             "revision": candidate, "application_release_digest": digest,
+            **({"application_id": "app_review"} if addressed else {}),
         }}},
     )
     resolved = runtime.resolve_webspace(inputs)

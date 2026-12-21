@@ -361,6 +361,42 @@ def test_grouped_grant_read_rechecks_changed_application_without_losing_other_sc
     assert pending
 
 
+def test_grant_recheck_reuses_only_the_current_epoch_and_scope(registry, monkeypatch):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    r = registry
+    app_id, subject = r.app.application_id, "user:member"
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.member", subject_ref=subject, application_id=app_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    r.store.save_application_access_grant(grant, expected_revision=0)
+    read_references = registry_navigation.grant_references
+    calls = []
+
+    def observe(*args):
+        calls.append(args[2])
+        return read_references(*args)
+
+    monkeypatch.setattr(registry_navigation, "grant_references", observe)
+    before = r.nav.access_grant_reference_cut(app_id, subject)
+    assert before.epoch_id and len(before.references) == 1
+    assert r.nav.access_grant_reference_cut(app_id, subject, previous=before) is before
+    assert r.store.addressed_application_access_grants(app_id, subject) == (grant,)
+    assert calls == [(subject,), (subject,)]
+
+    another_subject = "user:another"
+    assert r.nav.access_grant_reference_cut(app_id, another_subject, previous=before).references == ()
+    r.nav.begin_access_grant(replace(grant, grant_id="appgrant.another", subject_ref=another_subject))
+    unrelated = r.nav.access_grant_reference_cut(app_id, subject, previous=before)
+    assert unrelated.references == before.references and unrelated.generation != before.generation
+
+    r.nav.begin_access_grant(replace(grant, revision=2, status="revoked"))
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        r.nav.access_grant_reference_cut(app_id, subject, previous=unrelated)
+
+
 def test_bounded_menu_component_candidates_share_the_exact_cut(registry, monkeypatch):
     from contextlib import contextmanager
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
