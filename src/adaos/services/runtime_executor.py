@@ -9,11 +9,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import Any
+from weakref import WeakValueDictionary
 
 
 _LOCK = threading.Lock()
 _EXECUTOR: ThreadPoolExecutor | None = None
 _INTERACTIVE_EXECUTOR: ThreadPoolExecutor | None = None
+_INTERACTIVE_OBSERVATION_SLOTS: WeakValueDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = WeakValueDictionary()
 _CONTROL_EXECUTORS: dict[str, ThreadPoolExecutor] = {}
 _CONTROL_LANES = ("system_control", "browser_control", "attachment_control", "revocation_control")
 _LOG = logging.getLogger("adaos.runtime.executor")
@@ -256,15 +260,35 @@ async def run_runtime_interactive(func, /, *args, **kwargs):
     ``asyncio.to_thread`` propagates context variables; preserve that contract
     explicitly because Root MCP handlers depend on the active AgentContext.
     """
+    return await _run_runtime_interactive(func, args, kwargs, observation=False)
 
+
+async def run_runtime_interactive_observation(func, /, *args, **kwargs):
+    """Leave one worker available for foreground navigation."""
+    return await _run_runtime_interactive(func, args, kwargs, observation=True)
+
+
+async def _run_runtime_interactive(func, args, kwargs, *, observation: bool):
     if _INTERACTIVE_EXECUTOR is None or bool(
         getattr(_INTERACTIVE_EXECUTOR, "_shutdown", False)
     ):
         await install_runtime_interactive_executor()
     with _LOCK:
         executor = _INTERACTIVE_EXECUTOR
+        workers = _STATE["interactive_configured_workers"]
     if executor is None:  # pragma: no cover - guarded by installer
         raise RuntimeError("interactive runtime executor is unavailable")
+    loop = asyncio.get_running_loop()
+    slots = None
+    if observation:
+        # Runtime HTTP observations run on the serving loop. Active native
+        # calls and their waiters retain the loop's admission slots.
+        with _LOCK:
+            slots = _INTERACTIVE_OBSERVATION_SLOTS.get(loop)
+            if slots is None:
+                slots = asyncio.Semaphore(workers - 1)
+                _INTERACTIVE_OBSERVATION_SLOTS[loop] = slots
+        await slots.acquire()
     context = contextvars.copy_context()
     call = partial(func, *args, **kwargs)
     queued_at = time.perf_counter()
@@ -319,10 +343,23 @@ async def run_runtime_interactive(func, /, *args, **kwargs):
                     failed,
                 )
 
-    return await asyncio.get_running_loop().run_in_executor(
-        executor,
-        _invoke,
-    )
+    if slots is None:
+        return await loop.run_in_executor(executor, _invoke)
+    try:
+        future = executor.submit(_invoke)
+    except BaseException:
+        slots.release()
+        raise
+
+    def release_observation_slot(_finished):
+        try:
+            loop.call_soon_threadsafe(slots.release)
+        except RuntimeError:
+            # Shutdown can close the serving loop before native work exits.
+            pass
+
+    future.add_done_callback(release_observation_slot)
+    return await asyncio.wrap_future(future)
 
 
 async def _install_control_executor(lane: str) -> None:
@@ -453,6 +490,7 @@ def _reset_runtime_default_executor_for_tests() -> None:
         interactive = _INTERACTIVE_EXECUTOR
         _EXECUTOR = None
         _INTERACTIVE_EXECUTOR = None
+        _INTERACTIVE_OBSERVATION_SLOTS.clear()
         controls = tuple(_CONTROL_EXECUTORS.values())
         _CONTROL_EXECUTORS.clear()
     # The test reset is called between runs. Let all native completion

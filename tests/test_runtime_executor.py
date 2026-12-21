@@ -82,6 +82,47 @@ def test_runtime_interactive_executor_reports_queue_pressure(monkeypatch) -> Non
         runtime_executor._reset_runtime_default_executor_for_tests()
 
 
+def test_switch_observations_leave_capacity_for_navigation_after_waiter_cancellation(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+
+    async def run() -> None:
+        await runtime_executor.install_runtime_interactive_executor()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        next_entered = threading.Event()
+
+        def held_observation() -> None:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+
+        first = asyncio.create_task(runtime_executor.run_runtime_interactive_observation(held_observation))
+        next_read = None
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            next_read = asyncio.create_task(runtime_executor.run_runtime_interactive_observation(next_entered.set))
+            marker = contextvars.ContextVar("navigation_marker", default="missing")
+            marker.set("navigation")
+            current = await asyncio.wait_for(runtime_executor.run_runtime_interactive(marker.get), 2)
+            assert current == "navigation"
+            assert not next_entered.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+            if next_read is not None:
+                await asyncio.wait_for(next_read, 2)
+        assert next_entered.is_set()
+
+    try:
+        asyncio.run(run())
+    finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
 def test_browser_control_is_independent_of_background_and_interactive_queues(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_DEFAULT_EXECUTOR_WORKERS", "2")
     monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")

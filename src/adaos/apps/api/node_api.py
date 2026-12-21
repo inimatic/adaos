@@ -6816,7 +6816,7 @@ async def node_yjs_webspace_rebuild_state(
 async def node_yjs_application_switches(webspace_id: str, request: Request = None) -> dict[str, Any]:
     from adaos.apps.api.desktop_access import current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
-    from adaos.services.runtime_executor import run_runtime_interactive
+    from adaos.services.runtime_executor import run_runtime_interactive_observation
     from adaos.services.scenario.application_switch_observation import (
         observe_application_switches, observe_delegated_application_switches, unavailable_application_switches,
     )
@@ -6860,7 +6860,7 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
-    result = await run_runtime_interactive(read)
+    result = await run_runtime_interactive_observation(read)
     elapsed = (time.perf_counter() - submitted) * 1000
     if ingress is not None:
         # Includes dependency authentication, attachment and handler work.
