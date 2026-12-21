@@ -1220,7 +1220,7 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     monkeypatch.setattr(ApplicationStore, "list_applications", forbidden)
     monkeypatch.setattr(ApplicationStore, "list_installations", forbidden)
     monkeypatch.setattr(ApplicationStore, "get_installation", forbidden)
-    monkeypatch.setattr(ApplicationStore, "get_channels", forbidden)
+    monkeypatch.setattr(ApplicationStore, "list_channel_sets", forbidden)
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", forbidden)
     monkeypatch.setattr(ApplicationRuntimeChannel, "pending_transitions", forbidden)
     monkeypatch.setattr(LifecycleEvents, "record", forbidden)
@@ -1228,6 +1228,8 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
     read_record = ApplicationStore._verified_release_record
     channel_reads = []
     decode_snapshot = ApplicationRuntimeChannel._decode_snapshot
+    publisher_reads = []
+    get_channels = ApplicationStore.get_channels
 
     def observe_release_record(store, application_id, release_digest):
         release_reads.append((application_id, release_digest))
@@ -1237,11 +1239,17 @@ def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_
         channel_reads.append(channel.application_id)
         return decode_snapshot(channel, document)
 
+    def observe_publisher_channel(store, application_id):
+        publisher_reads.append(application_id)
+        return get_channels(store, application_id)
+
     monkeypatch.setattr(ApplicationStore, "_verified_release_record", observe_release_record)
     monkeypatch.setattr(ApplicationRuntimeChannel, "_decode_snapshot", observe_channel_snapshot)
+    monkeypatch.setattr(ApplicationStore, "get_channels", observe_publisher_channel)
     assert observe_lifecycle_leases(owner) == {"applications": len(definitions), "changed": len(definitions)}
     assert release_reads == [(edition.application_id, edition.release_digest) for edition in (placed, unplaced)]
     assert channel_reads == [placed.application_id]
+    assert publisher_reads == [placed.application_id, unplaced.application_id]
     events = LifecycleEvents(tmp_path).poll()
     assert len(events["events"]) == len(definitions)
     facts = {row["application_id"]: row["observation"] for row in events["events"]}
@@ -1336,6 +1344,63 @@ def test_lifecycle_observer_keeps_an_interrupted_installation_local_to_its_appli
         (target.application_id, "not_selected"),
     ]
     assert observe_lifecycle_leases(owner, observation=observation)["changed"] == 0
+
+
+def test_lifecycle_journal_uses_current_publisher_revisions_without_a_native_inventory(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.lifecycle_runtime import LifecycleObservation, observe_lifecycle_leases
+    from adaos.services.applications.materialization import request_path
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from test_application_registry_navigation import application, release
+
+    store = ApplicationStore(tmp_path)
+    target = store.save_application(application("target"), expected_revision=0)
+    sibling = store.save_application(application("sibling"), expected_revision=0)
+    previous = store.put_release(release(target))
+    candidate = store.put_release(release(target, version="2.0.0"))
+    store.set_channel(target.application_id, "stable", previous.release_digest, expected_release_digest=None)
+    nav = store._navigation_projection()
+    nav.rebuild(store)
+    nav.rebuild_operations(store)
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path), application_registry_profile_required=True)
+    observation = LifecycleObservation()
+    journal = LifecycleEvents(tmp_path)
+    monkeypatch.setattr(ApplicationStore, "list_channel_sets", lambda *_: pytest.fail("publisher inventory traversed"))
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 2, "changed": 2}
+    first = journal.poll()
+
+    native_runtime_cut = ApplicationStore.runtime_channel_catalog_snapshot
+
+    def publish_after_cut(store, **kwargs):
+        store.set_channel(target.application_id, "stable", candidate.release_digest, expected_release_digest=previous.release_digest)
+        return native_runtime_cut(store, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(ApplicationStore, "runtime_channel_catalog_snapshot", publish_after_cut)
+        assert observe_lifecycle_leases(owner, observation=observation) == {
+            "status": "deferred", "reason": "lifecycle_runtime_cut_changed",
+        }
+    assert journal.poll(cursor=first["observation_cursor"])["events"] == []
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 2, "changed": 1}
+    second = journal.poll(cursor=first["observation_cursor"])
+    assert [(event["application_id"], event["observation"]["channel_revision"]) for event in second["events"]] == [
+        (target.application_id, 2),
+    ]
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(type(nav), "finish_channels", lambda *_: None)
+        store.set_channel(target.application_id, "stable", previous.release_digest, expected_release_digest=candidate.release_digest)
+    atomic_write_json(request_path(tmp_path, sibling.application_id), {"status": "completed", "request_digest": "sibling"})
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 1, "changed": 1}
+    pending = journal.poll(cursor=second["observation_cursor"])
+    assert [event["application_id"] for event in pending["events"]] == [sibling.application_id]
+    assert nav.recover_pending(store, older_than_seconds=0)["recovered"] == 1
+    assert observe_lifecycle_leases(owner, observation=observation) == {"applications": 2, "changed": 1}
+    settled = journal.poll(cursor=pending["observation_cursor"])["events"]
+    assert [(event["application_id"], event["observation"]["channel_revision"]) for event in settled] == [
+        (target.application_id, 3),
+    ]
 
 
 def test_periodic_lifecycle_observer_applies_the_committed_catalog_changes(tmp_path, monkeypatch):

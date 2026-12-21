@@ -22,7 +22,7 @@ from .materialization import (
     recover_materialization_requests, request_path,
 )
 from .runtime_channel import runtime_channel_record_key
-from .store import ApplicationStore
+from .store import ApplicationStore, ApplicationStoreError
 
 if TYPE_CHECKING:
     from .registry_catalog import LifecycleDefinitionView
@@ -113,9 +113,12 @@ def observe_lifecycle_leases(
     phase_started = time.perf_counter()
     channel_record_keys = None
     runtime_cut = None
+    projected_channel_revisions = None
+    pending_channel_sets = frozenset()
     if due_applications is None:
         try:
-            runtime_cut = navigation.lifecycle_runtime_cut(tuple(applications)) if definitions is not None else None
+            runtime_cut = (navigation.lifecycle_runtime_cut(tuple(applications), include_publisher_channels=True)
+                           if definitions is not None else None)
         except NavigationProjectionUnavailable as exc:
             if require_addressed:
                 return deferred(exc.reason_code)
@@ -126,6 +129,10 @@ def observe_lifecycle_leases(
             installed, pending_installations = store.list_installations(), frozenset()
         else:
             installed, pending_installations = runtime_cut.installations, runtime_cut.pending_installations
+            projected_channel_revisions = runtime_cut.publisher_channel_revisions
+            pending_channel_sets = runtime_cut.pending_channel_sets
+            if projected_channel_revisions is None and require_addressed:
+                return deferred("publisher_channel_profile_unprepared")
             channel_record_keys = {
                 runtime_channel_record_key(application_id) for application_id in runtime_cut.channel_application_ids
             }
@@ -135,7 +142,7 @@ def observe_lifecycle_leases(
         channels, _ = store.runtime_channel_catalog_snapshot(
             include_pending=False, pending_application_ids=pending_applications, channel_record_keys=channel_record_keys,
         )
-        channel_sets = store.list_channel_sets()
+        channel_sets = store.list_channel_sets() if projected_channel_revisions is None else None
         request_candidates = (state / "applications/materialization_requests").glob("*.json")
     else:
         channels = []
@@ -160,7 +167,7 @@ def observe_lifecycle_leases(
     slot_observations = {}
     deadlines = {}
     for application_id, snapshot in grouped.items():
-        if application_id in pending_installations:
+        if application_id in pending_installations or application_id in pending_channel_sets:
             # Keep the last journal fact until the exact owner write settles.
             continue
         selection = snapshot.selected_edition if snapshot else None
@@ -171,7 +178,8 @@ def observe_lifecycle_leases(
         release_digest = selection.release_digest if selection else baseline.installed_release_digest if baseline_active else None
         runtime_root_ref = selection.runtime_root_ref if selection else "workspace" if baseline_active else None
         application = applications.get(application_id)
-        channel_set = channel_sets.get(application_id, {})
+        channel_set = channel_sets.get(application_id, {}) if channel_sets is not None else None
+        projected_revision = projected_channel_revisions.get(application_id, 0) if projected_channel_revisions is not None else 0
         fact = {"source": source, "release_digest": release_digest, "runtime_root_ref": runtime_root_ref,
                 "webspace_ids": sorted(s.webspace_id for s in selections),
                 "selected_edition": selection.to_dict() if selection else None,
@@ -192,10 +200,16 @@ def observe_lifecycle_leases(
                 fact["runtime_generation"] = "unavailable"
         try:
             baseline_kind = None
-            if runtime_root_ref == "workspace" and baseline_active and release_digest == baseline.installed_release_digest:
+            observes_baseline = (runtime_root_ref == "workspace" and baseline_active
+                                 and release_digest == baseline.installed_release_digest)
+            if application and channel_set is None and (observes_baseline or projected_revision is None):
+                # Active Workspace admission and legacy revision formats use
+                # the exact native channel even before a watcher sees a change.
+                channel_set = store.get_channels(application_id)
+            if observes_baseline:
                 baseline_kind = workspace_release_kind(store, application_id, release_digest,
                                                        verified_lifecycle=verified_lifecycle,
-                                                       channels=channel_set.get("channels", {}) if application else None)
+                                                       channels=channel_set.get("channels", {}) if channel_set is not None and application else None)
             admission = observe_effective_runtime_admission(
                 state, application_id, selection, baseline, now=observed, store=store, baseline_kind=baseline_kind,
                 transition_pending=application_id in pending_applications,
@@ -209,14 +223,15 @@ def observe_lifecycle_leases(
                     if admission["admission"] == "admitted":
                         deadline -= timedelta(seconds=EXPIRING_SECONDS)
                     deadlines[application_id] = deadline
-        except (OSError, ValueError, KeyError):
+        except (ApplicationStoreError, OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
         fact["transition_pending"] = application_id in pending_applications
         fact["application_revision"] = application.revision if application else None
         if application:
             fact['publisher_display_name'] = publishers.resolve(getattr(application, 'publisher_ref', ''),
                 getattr(application, 'publisher', {})).get('display_name')
-        fact["channel_revision"] = channel_set.get("revision", 0) if application else None
+        fact["channel_revision"] = (channel_set.get("revision", 0) if channel_set is not None
+                                    else projected_revision) if application else None
         operation = latest_operations.get(application_id)
         if operation:
             fact['operation'] = {key: operation[key] for key in ('operation_id', 'status', 'revision')}
@@ -231,11 +246,11 @@ def observe_lifecycle_leases(
         observations[application_id] = fact
     phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
-    if runtime_cut is not None and runtime_cut.empty_channels:
-        # A channel write advances this cut before it takes effect. Avoid
-        # recording a retained retirement across a newer owner observation.
+    if runtime_cut is not None and (runtime_cut.empty_channels or projected_channel_revisions is not None):
+        # A channel write advances this cut before it takes effect. Keep the
+        # journal on a consistent generation of publisher and retirement facts.
         try:
-            current = navigation.lifecycle_empty_channels_current(runtime_cut)
+            current = navigation.lifecycle_runtime_cut_current(runtime_cut)
         except NavigationProjectionUnavailable as exc:
             return deferred(exc.reason_code)
         if not current:
@@ -341,6 +356,7 @@ async def _reconcile(owner):
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
     from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
     from .registry_cbs_dependencies import rebuild_current_cbs_dependencies
+    from .registry_channel_set_watch import ChannelSetSourceWatch
     from .registry_definition_watch import DefinitionSourceWatch
     from .registry_installation_watch import InstallationSourceWatch
 
@@ -352,6 +368,7 @@ async def _reconcile(owner):
     dispatch = MaterializationDispatch()
     definition_sources = DefinitionSourceWatch()
     installation_sources = InstallationSourceWatch()
+    channel_sources = ChannelSetSourceWatch()
     application_store = ApplicationStore(Path(owner.paths.state_dir()))
     wakeup.register()
     try:
@@ -382,6 +399,10 @@ async def _reconcile(owner):
                 await asyncio.to_thread(installation_sources.observe, application_store, cancelled=navigation_stop.is_set)
             except Exception:
                 _LOG.warning("Application installation source reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(channel_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application channel set reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:
@@ -456,7 +477,7 @@ async def _observe(owner):
 
 async def _run(owner, key: str):
     from adaos.services.application_launcher_events import observe_application_catalog_events
-    from .registry_installation_watch import observe_installation_notifications
+    from .registry_installation_watch import observe_application_source_notifications
 
     try:
         async with asyncio.TaskGroup() as tasks:
@@ -464,8 +485,8 @@ async def _run(owner, key: str):
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
             tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
             tasks.create_task(
-                observe_installation_notifications(ApplicationStore(Path(owner.paths.state_dir()))),
-                name="application-installation-notifications",
+                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir()))),
+                name="application-source-notifications",
             )
     finally:
         _TASKS.pop(key, None)

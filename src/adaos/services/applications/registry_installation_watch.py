@@ -16,6 +16,7 @@ import time
 
 from adaos.domain.application import APPLICATION_INSTALLATION_SCHEMA, ApplicationInstallation
 from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
+from .registry_channel_set_watch import ChannelSetSourceWatch, is_channel_set_address
 from .registry_definition_watch import (
     is_current_native_record_address, native_record_directory_entries, read_native_record_bytes,
 )
@@ -160,8 +161,8 @@ class InstallationSourceWatch:
         return counts
 
 
-async def observe_installation_notifications(store: ApplicationStore) -> None:
-    """Use native file notifications to wake addressed installation reconciliation."""
+async def observe_application_source_notifications(store: ApplicationStore) -> None:
+    """Wake addressed reconciliation for the native installation and publisher owners."""
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
 
     if not runtime_shared_state_write_authorized():
@@ -170,57 +171,79 @@ async def observe_installation_notifications(store: ApplicationStore) -> None:
         from watchdog.events import FileSystemEventHandler
         from watchdog.observers import Observer
     except ImportError:
-        _LOG.info("Native Application installation notifications unavailable")
+        _LOG.info("Native Application source notifications unavailable")
         return
 
-    directory = store.root / "installations"
+    installations = store.root / "installations"
+    channels = store.root / "channels"
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
     stopped = Event()
     pending: dict[Path, None] = {}
     lock = Lock()
 
-    class InstallationChanges(FileSystemEventHandler):
+    class ApplicationSourceChanges(FileSystemEventHandler):
         def on_any_event(self, event) -> None:
-            if stopped.is_set() or event.is_directory or event.event_type not in {"created", "modified", "moved"}:
-                return
-            path = Path(os.fsdecode(event.dest_path or event.src_path))
-            if not is_current_native_record_address(directory, path):
+            if stopped.is_set() or event.is_directory or event.event_type not in {"created", "modified", "moved", "deleted"}:
                 return
             with lock:
-                if path in pending or len(pending) >= _MAX_NOTIFICATION_BATCH:
-                    return
-                if not pending:
-                    try:
-                        loop.call_soon_threadsafe(ready.set)
-                    except RuntimeError:
-                        return
-                pending[path] = None
+                for address in (event.src_path, event.dest_path):
+                    if not address:
+                        continue
+                    path = Path(os.fsdecode(address))
+                    if not is_channel_set_address(channels, path) and (
+                        event.event_type == "deleted" or not is_current_native_record_address(installations, path)
+                    ):
+                        continue
+                    if path in pending or len(pending) >= _MAX_NOTIFICATION_BATCH:
+                        continue
+                    if not pending:
+                        try:
+                            loop.call_soon_threadsafe(ready.set)
+                        except RuntimeError:
+                            return
+                    pending[path] = None
 
     observer = Observer()
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        observer.schedule(InstallationChanges(), str(directory), recursive=True)
         observer.start()
     except (OSError, RuntimeError):
         observer.stop()
         if observer.is_alive():
             await asyncio.to_thread(observer.join, 1)
-        _LOG.info("Native Application installation notifications deferred", exc_info=True)
+        _LOG.info("Native Application source notifications deferred", exc_info=True)
         return
 
-    watch = InstallationSourceWatch()
+    installation_watch = InstallationSourceWatch()
+    channel_watch = ChannelSetSourceWatch()
     try:
+        handler = ApplicationSourceChanges()
+        watched = False
+        for directory, recursive in ((installations, True), (channels, False)):
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                observer.schedule(handler, str(directory), recursive=recursive)
+            except (OSError, RuntimeError):
+                _LOG.info("Native Application notifications deferred for %s", directory.name, exc_info=True)
+            else:
+                watched = True
+        if not watched:
+            return
         while True:
             await ready.wait()
             with lock:
                 paths = tuple(pending)
                 pending.clear()
                 ready.clear()
-            try:
-                await asyncio.to_thread(watch.observe, store, cancelled=stopped.is_set, notified_paths=paths)
-            except Exception:
-                _LOG.warning("Addressed Application installation notification deferred", exc_info=True)
+            for watch, addresses in (
+                (installation_watch, tuple(path for path in paths if is_current_native_record_address(installations, path))),
+                (channel_watch, tuple(path for path in paths if is_channel_set_address(channels, path))),
+            ):
+                if addresses:
+                    try:
+                        await asyncio.to_thread(watch.observe, store, cancelled=stopped.is_set, notified_paths=addresses)
+                    except Exception:
+                        _LOG.warning("Addressed Application source notification deferred", exc_info=True)
     finally:
         stopped.set()
         observer.stop()

@@ -339,7 +339,11 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     # component/dependency edges. Authority records are never affected.
     con.execute("DROP TABLE IF EXISTS application_selected_component_index")
     for table, columns in (
-        ("application_navigation_state", (("non_definition_generation", "INTEGER NOT NULL DEFAULT 0"),)),
+        ("application_navigation_state", (
+            ("non_definition_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ("publisher_channels_ready", "INTEGER NOT NULL DEFAULT 0"),
+            ("publisher_channel_generation", "INTEGER NOT NULL DEFAULT 0"),
+        )),
         ("application_navigation_intent", (("last_attempt_at", "TEXT"),)),
         ("application_release_interface", (
             ("source_mtime_ns", "INTEGER"), ("source_ctime_ns", "INTEGER"),
@@ -384,7 +388,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             """UPDATE application_navigation_state
                SET profile_version=?,ready=0,generation=generation+1,
                    operations_ready=0,operation_generation=operation_generation+1,
-                   access_generation=access_generation+1
+                   access_generation=access_generation+1,publisher_channels_ready=0
                WHERE singleton=1 AND profile_version!=?""",
             (NAVIGATION_PROFILE_VERSION, NAVIGATION_PROFILE_VERSION),
         )
@@ -398,13 +402,13 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
 
     try:
         row = con.execute(
-            """SELECT profile_version, non_definition_generation,
+            """SELECT profile_version, non_definition_generation,publisher_channels_ready,publisher_channel_generation,
                       (SELECT 1 FROM application_operation_source LIMIT 0),
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
                       (SELECT 1 FROM application_installation_source LIMIT 0),
                       (SELECT 1 FROM application_runtime_channel_source LIMIT 0),
-                      (SELECT 1 FROM application_channel_set_source LIMIT 0),
+                      (SELECT record_key FROM application_channel_set_source LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
@@ -414,7 +418,10 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
     except sqlite3.OperationalError as exc:
         # Older databases can have the current profile and indexes while
         # still requiring an additive source migration.
-        if "no such table" in str(exc) or str(exc) == "no such column: non_definition_generation":
+        if "no such table" in str(exc) or str(exc) in {
+            "no such column: non_definition_generation", "no such column: publisher_channels_ready",
+            "no such column: publisher_channel_generation", "no such column: record_key",
+        }:
             return False
         raise
     return row is not None and row[0] == NAVIGATION_PROFILE_VERSION
@@ -584,6 +591,8 @@ class ApplicationNavigationProjection:
         assignment = f"{column}={column}+1"
         if committed and fact in {"installation", "selection", "channels"}:
             assignment += ",non_definition_generation=non_definition_generation+1"
+        if fact == "channels":
+            assignment += ",publisher_channel_generation=publisher_channel_generation+1"
         con.execute(f"UPDATE application_navigation_state SET {assignment} WHERE singleton=1")
 
     @staticmethod
@@ -1599,6 +1608,81 @@ class ApplicationNavigationProjection:
         update_catalog_fact(self.registry, con, application_id, "channels", dict(value.get("channels") or {}))
         if source_digest is not None:
             publish_channel_set_sources(con, (ChannelSetSource.observe(value, source_digest),))
+        else:
+            con.execute("DELETE FROM application_channel_set_source WHERE application_id=?", (application_id,))
+
+    def apply_observed_channel_set(
+        self, application_id: str, source: ChannelSetSource | None,
+        verified_releases: Sequence[tuple[ApplicationRelease, str]], *, epoch_id: str | None,
+    ) -> str:
+        """Publish current native publisher pointers under the existing owner lock."""
+        from adaos.services.application_launcher_events import publish_application_catalog_changed
+        from .registry_definition_watch import native_record_digest
+        from .store import ApplicationStore
+
+        if source is not None and source.application_id != application_id:
+            return "rejected"
+
+        facts = ["definition", "channels", *("release:" + value.release_digest for value, _ in verified_releases)]
+        with self._write() as con:
+            state = self._current_state(con)
+            if state is None or state["epoch_id"] != epoch_id or con.execute("""
+                SELECT 1 FROM application_navigation_intent WHERE application_id=?
+                AND fact IN (SELECT value FROM json_each(?)) LIMIT 1
+            """, (application_id, json.dumps(facts))).fetchone():
+                return "deferred"
+            previous = con.execute("""
+                SELECT s.revision,s.content_digest,a.stable_release_digest,a.prerelease_release_digest
+                FROM application_index a LEFT JOIN application_channel_set_source s USING(application_id)
+                WHERE a.source_kind=? AND a.application_id=? AND a.validation_status='valid'
+            """, (APPLICATION_STORE_SOURCE_KIND, application_id)).fetchone()
+            if previous is None:
+                return "deferred"
+            path = ApplicationStore(self.registry.state_dir)._channel_path(application_id)
+            if source is None:
+                if previous["content_digest"] is None:
+                    return "unchanged"
+                try:
+                    path.lstat()
+                    return "deferred"
+                except FileNotFoundError:
+                    if not path.parent.is_dir():
+                        return "deferred"
+                value = {}
+            else:
+                if previous["content_digest"] == source.content_digest:
+                    return "unchanged"
+                if previous["revision"] is not None and (
+                    source.revision is None or source.revision < previous["revision"] or (
+                        source.revision == previous["revision"] and (
+                            source.stable != previous["stable_release_digest"]
+                            or source.prerelease != previous["prerelease_release_digest"]
+                        )
+                    )
+                ):
+                    return "rejected"
+                value = {"application_id": application_id, "revision": source.revision, "channels": source.channels}
+
+            descriptors = []
+            for release, digest in verified_releases:
+                native = self.release_validation_source(application_id, release.release_digest)
+                if native_record_digest(native.path) != digest:
+                    return "deferred"
+                if self._reconciled_release_interface(con, release, digest) is None:
+                    descriptors.append((prepare_release_interface(release), release, digest))
+            if source is not None and native_record_digest(path) != source.content_digest:
+                return "deferred"
+
+            def apply(con):
+                for descriptor, release, digest in descriptors:
+                    self._apply_release(con, descriptor, release, digest)
+                self._apply_channels(con, application_id, value, (), source.content_digest if source else None)
+
+            catalog_views = self._apply_addressed_fact(con, application_id, "channels", apply)
+            self._advance(con, "channels", committed=True)
+        if catalog_views:
+            publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        return "reconciled"
 
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
         return self._begin(value.application_id, "operation:" + value.operation_id)
@@ -2195,8 +2279,10 @@ class ApplicationNavigationProjection:
             return LifecycleDefinitionView(epoch, sequence, lifecycle_definition_facts(con))
 
     @observe_read("application_registry.lifecycle_installations")
-    def lifecycle_runtime_cut(self, definition_ids: tuple[str, ...]) -> LifecycleRuntimeCut | None:
-        """Locate current channels and return settled retirement revisions for lifecycle."""
+    def lifecycle_runtime_cut(
+        self, definition_ids: tuple[str, ...], *, include_publisher_channels: bool = False,
+    ) -> LifecycleRuntimeCut | None:
+        """Locate live channels and return the settled lifecycle observations."""
         from .registry_catalog import LifecycleRuntimeCut, installation_facts
 
         with self._read() as con:
@@ -2221,14 +2307,31 @@ class ApplicationNavigationProjection:
                    ORDER BY e.application_id""",
                 (json.dumps(definition_ids),),
             ))
+            publisher_revisions = None
+            pending_channels = frozenset()
+            publisher_generation = 0
+            if include_publisher_channels and "publisher_channels_ready" in state.keys() and state["publisher_channels_ready"]:
+                publisher_revisions = {row[0]: row[1] for row in con.execute("""
+                    SELECT s.application_id,s.revision FROM json_each(?) ids
+                    JOIN application_channel_set_source s ON s.application_id=ids.value
+                """, (json.dumps(definition_ids),))}
+                pending_channels = frozenset(row[0] for row in con.execute(
+                    "SELECT application_id FROM application_navigation_intent WHERE fact='channels'",
+                ))
+                publisher_generation = int(state["publisher_channel_generation"])
             return LifecycleRuntimeCut(installation_facts(con), pending, channels, empty_channels,
-                                       int(state["generation"]), state["epoch_id"])
+                                       int(state["generation"]), state["epoch_id"], publisher_revisions, pending_channels,
+                                       publisher_generation)
 
-    @observe_read("application_registry.lifecycle_empty_channels_current")
-    def lifecycle_empty_channels_current(self, cut: LifecycleRuntimeCut) -> bool:
+    @observe_read("application_registry.lifecycle_runtime_cut_current")
+    def lifecycle_runtime_cut_current(self, cut: LifecycleRuntimeCut) -> bool:
         with self._read() as con:
             state = self._current_state(con)
             if state is None or state["epoch_id"] != cut.epoch_id:
+                return False
+            if cut.publisher_channel_revisions is not None and (
+                not state["publisher_channels_ready"] or state["publisher_channel_generation"] != cut.publisher_channel_generation
+            ):
                 return False
             if int(state["generation"]) == cut.generation:
                 return True
@@ -2256,7 +2359,7 @@ class ApplicationNavigationProjection:
                 return None
             pending = frozenset(row[0] for row in con.execute(
                 "SELECT application_id FROM application_navigation_intent"
-                " WHERE application_id IN (SELECT value FROM json_each(?)) AND fact IN ('definition','installation')",
+                " WHERE application_id IN (SELECT value FROM json_each(?)) AND fact IN ('definition','installation','channels')",
                 (json.dumps(application_ids),),
             ))
             ready = tuple(application_id for application_id in application_ids if application_id not in pending)
@@ -2998,8 +3101,9 @@ class ApplicationNavigationProjection:
             check_cancelled()
             with self._write() as con:
                 state = self._state(con)
+                publisher_channels_prepared = bool(state["publisher_channels_ready"])
                 if state["ready"] == 1:
-                    if only_if_unprepared and state["profile_version"] == NAVIGATION_PROFILE_VERSION:
+                    if only_if_unprepared and state["profile_version"] == NAVIGATION_PROFILE_VERSION and publisher_channels_prepared:
                         return {"status": "ready", "generation": int(state["generation"]), "reused": True}
                     con.execute(
                         "UPDATE application_navigation_state SET ready=-1,generation=generation+1 WHERE singleton=1"
@@ -3074,7 +3178,7 @@ class ApplicationNavigationProjection:
                             if definition_updates is not None:
                                 reuse_mode = "definition_edits_reconciled"
                     phase = finish_phase("definition_witness_verification", phase)
-                if reuse_mode is not None:
+                if reuse_mode is not None and publisher_channels_prepared:
                     check_cancelled()
                     with self._write() as con:
                         phase = finish_phase("projection_write_wait", phase)
@@ -3346,7 +3450,7 @@ class ApplicationNavigationProjection:
                         catalog_writes += 1
                 prune_channel_set_sources(con, channel_sets)
                 publish_channel_set_sources(con, (source for app_id, source in channel_sets.items()
-                                                  if app_id not in reused_channel_sets))
+                                                  if not publisher_channels_prepared or app_id not in reused_channel_sets))
                 check_cancelled()
                 if not reconcile_catalog:
                     index_catalog_search(self.registry, con)
@@ -3439,6 +3543,7 @@ class ApplicationNavigationProjection:
             """UPDATE application_navigation_state
                SET profile_version=?,ready=1,generation=generation+1,
                    desktop_generation=desktop_generation+1,access_generation=access_generation+1,
+                   publisher_channels_ready=1,publisher_channel_generation=publisher_channel_generation+1,
                    epoch_id=COALESCE(epoch_id,?) WHERE singleton=1""",
             (NAVIGATION_PROFILE_VERSION, "apreg.catalog." + uuid.uuid4().hex),
         )
@@ -3751,7 +3856,8 @@ class ApplicationNavigationProjection:
             if con is None:
                 return "unprepared"
             state = self._state(con)
-            if state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
+            if (state["ready"] != 1 or state["profile_version"] != NAVIGATION_PROFILE_VERSION
+                    or "publisher_channels_ready" not in state.keys() or not state["publisher_channels_ready"]):
                 return "unprepared"
             if con.execute(
                 """SELECT 1 FROM application_navigation_intent WHERE fact NOT LIKE 'operation:%'

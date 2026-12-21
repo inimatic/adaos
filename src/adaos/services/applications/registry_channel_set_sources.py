@@ -26,8 +26,9 @@ class ChannelSetSource:
     def observe(cls, value: Mapping[str, Any], digest: str) -> "ChannelSetSource":
         pointers = value["channels"]
         revision = value.get("revision")
-        return cls(str(value["application_id"]), revision if type(revision) is int else None,
-                   pointers.get("stable"), pointers.get("prerelease"), digest)
+        if type(revision) is not int or not -(2**63) <= revision < 2**63:
+            revision = None
+        return cls(str(value["application_id"]), revision, pointers.get("stable"), pointers.get("prerelease"), digest)
 
     @property
     def channels(self) -> dict[str, str | None]:
@@ -46,9 +47,14 @@ def ensure_channel_set_source_schema(con: sqlite3.Connection) -> None:
             application_id TEXT PRIMARY KEY,
             revision INTEGER,
             content_digest TEXT NOT NULL,
-            witness TEXT NOT NULL
+            witness TEXT NOT NULL,
+            record_key TEXT
         );
     """)
+    if not any(row[1] == "record_key" for row in con.execute("PRAGMA table_info(application_channel_set_source)")):
+        con.execute("ALTER TABLE application_channel_set_source ADD COLUMN record_key TEXT")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS application_channel_set_source_key "
+                "ON application_channel_set_source(record_key)")
 
 
 def prepared_channel_set_sources(con: sqlite3.Connection) -> tuple[ChannelSetSource, ...]:
@@ -70,11 +76,15 @@ def prepared_channel_set_sources(con: sqlite3.Connection) -> tuple[ChannelSetSou
 def publish_channel_set_sources(
     con: sqlite3.Connection, sources: Iterable[ChannelSetSource],
 ) -> None:
+    from .store import _key
+
     con.executemany("""
-        INSERT INTO application_channel_set_source(application_id,revision,content_digest,witness) VALUES(?,?,?,?)
+        INSERT INTO application_channel_set_source(application_id,revision,content_digest,witness,record_key)
+        VALUES(?,?,?,?,?)
         ON CONFLICT(application_id) DO UPDATE SET revision=excluded.revision,
-         content_digest=excluded.content_digest,witness=excluded.witness
-    """, [(item.application_id, item.revision, item.content_digest, item.witness) for item in sources])
+         content_digest=excluded.content_digest,witness=excluded.witness,record_key=excluded.record_key
+    """, [(item.application_id, item.revision, item.content_digest, item.witness, _key(item.application_id))
+          for item in sources])
 
 
 def prune_channel_set_sources(con: sqlite3.Connection, applications: Iterable[str]) -> None:

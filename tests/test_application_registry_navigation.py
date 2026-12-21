@@ -2669,14 +2669,16 @@ async def test_native_installation_notification_reconciles_the_exact_address(reg
     monkeypatch.setattr(registry_installation_watch, "native_record_directory_entries",
                         lambda *_: pytest.fail("addressed notification walked the installation directory"))
     started = asyncio.Event()
-    start = Observer.start
+    schedule = Observer.schedule
 
-    def record_start(observer):
-        start(observer)
-        started.set()
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == r.store.root / "installations":
+            started.set()
+        return result
 
-    monkeypatch.setattr(Observer, "start", record_start)
-    task = asyncio.create_task(registry_installation_watch.observe_installation_notifications(r.store))
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(registry_installation_watch.observe_application_source_notifications(r.store))
     try:
         await asyncio.wait_for(started.wait(), timeout=10)
         installed = installation(r.beta)
@@ -2695,6 +2697,122 @@ async def test_native_installation_notification_reconciles_the_exact_address(reg
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+def test_publisher_channel_watch_bounds_missed_notifications_and_rejects_replayed_revision(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_definition_watch
+    from adaos.services.applications.registry_channel_set_watch import ChannelSetSourceWatch
+
+    r = registry
+    app_id = r.app.application_id
+    sibling = r.store.save_application(application("zz-sibling", "sibling"), expected_revision=0)
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    candidate = release(r.app, "editor", version="9.0.0")
+    store_module.atomic_write_json(r.store._release_path(app_id, candidate.release_digest), candidate.to_dict())
+    path = r.store._channel_path(app_id)
+    changed = {**former, "channels": {"stable": candidate.release_digest}}
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(r.store, "list_channel_sets", lambda: pytest.fail("publisher inventory traversed"))
+
+    store_module.atomic_write_json(path, changed)
+    watch = ChannelSetSourceWatch()
+    assert watch.observe(r.store, limit=1, budget_s=2) == {
+        "source_reads": 1, "reconciled": 0, "rejected": 1, "deferred": 0,
+    }
+    store_module.atomic_write_json(path, {**changed, "revision": former["revision"] + 1})
+    assert watch.observe(r.store, limit=1, budget_s=2)["reconciled"] == 0  # sibling
+    assert watch.observe(r.store, limit=1, budget_s=2)["source_reads"] == 0  # rotate
+    assert watch.observe(r.store, limit=1, budget_s=2)["reconciled"] == 1
+    cut = r.nav.lifecycle_runtime_cut((app_id, sibling.application_id), include_publisher_channels=True)
+    assert cut.publisher_channel_revisions == {app_id: former["revision"] + 1}
+    assert r.nav.release_interface(app_id, candidate.release_digest, current_source=True) == prepare_release_interface(candidate)
+    assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+
+    store_module.atomic_write_json(path, {**changed, "revision": former["revision"] + 2})
+    read_digest = registry_definition_watch.native_record_digest
+
+    def advance_before_publication(address):
+        if address == path:
+            store_module.atomic_write_json(path, {**former, "revision": former["revision"] + 3})
+        return read_digest(address)
+
+    with monkeypatch.context() as race:
+        race.setattr(registry_definition_watch, "native_record_digest", advance_before_publication)
+        assert watch.observe(r.store, notified_paths=(path,), budget_s=2)["deferred"] == 1
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions == {
+        app_id: former["revision"] + 1,
+    }
+    assert watch.observe(r.store, notified_paths=(path,), budget_s=2)["reconciled"] == 1
+
+
+@pytest.mark.asyncio
+async def test_native_publisher_file_notification_refreshes_and_retires_the_exact_pointer(registry, monkeypatch):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import observe_application_source_notifications
+
+    r = registry
+    app_id = r.app.application_id
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    candidate = r.store.put_release(release(r.app, "editor", version="9.0.0"))
+    path = r.store._channel_path(app_id)
+    started = asyncio.Event()
+    schedule = Observer.schedule
+
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == r.store.root / "channels":
+            started.set()
+        return result
+
+    def publisher_cut():
+        with r.nav._read() as con:
+            return con.execute("""SELECT stable_release_digest FROM application_index
+                                  WHERE application_id=? AND source_kind=?""", (app_id, APPLICATION_STORE_SOURCE_KIND)).fetchone()[0]
+
+    async def current_pointer(expected):
+        while await asyncio.to_thread(publisher_cut) != expected:
+            await asyncio.sleep(.05)
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(observe_application_source_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await asyncio.to_thread(store_module.atomic_write_json, path, {
+            **former, "revision": former["revision"] + 1, "channels": {"stable": candidate.release_digest},
+        })
+        await asyncio.wait_for(current_pointer(candidate.release_digest), timeout=8)
+        await asyncio.to_thread(path.unlink)
+        await asyncio.wait_for(current_pointer(None), timeout=8)
+        cut = r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True)
+        assert cut.publisher_channel_revisions == {}
+        assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_preexisting_navigation_profile_prepares_publisher_sources_before_serving(registry):
+    r = registry
+    app_id = r.app.application_id
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    with closing(sqlite3.connect(r.projection.db_path)) as prior:
+        prior.execute("DROP INDEX application_channel_set_source_key")
+        prior.execute("ALTER TABLE application_channel_set_source DROP COLUMN record_key")
+        prior.execute("ALTER TABLE application_navigation_state DROP COLUMN publisher_channels_ready")
+        prior.execute("ALTER TABLE application_navigation_state DROP COLUMN publisher_channel_generation")
+        prior.commit()
+    assert r.nav.work_state() == "unprepared"
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions is None
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions == {
+        app_id: former["revision"],
+    }
+    with r.nav._read() as con:
+        assert con.execute("SELECT record_key FROM application_channel_set_source").fetchone()[0] == r.store._channel_path(app_id).stem
 
 
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):

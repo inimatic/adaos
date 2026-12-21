@@ -133,6 +133,9 @@ class LifecycleRuntimeCut:
     empty_channels: tuple[RuntimeChannelSnapshot, ...]
     generation: int
     epoch_id: str | None
+    publisher_channel_revisions: dict[str, int | None] | None = None
+    pending_channel_sets: frozenset[str] = frozenset()
+    publisher_channel_generation: int = 0
 
 
 def lifecycle_definition_facts(
