@@ -66,6 +66,7 @@ def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
         catalog = shared_workspace_launcher_catalog(direct)
         direct_refs = shared_workspace_launcher_ids(catalog)
         if catalog != direct:
+            data.pop(txn, "catalog")
             set_map_value_if_changed(data, txn, "catalog", catalog)
     elif direct is not None:
         data.pop(txn, "catalog")
@@ -76,6 +77,9 @@ def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
         if isinstance(value, Mapping):
             shared = redact(value, direct_refs)
             if shared != value:
+                # Replace the whole legacy subtree so removed map keys are
+                # absent even from the wire encoding of the first sync.
+                target.pop(txn, key)
                 set_map_value_if_changed(target, txn, key, shared)
         elif value is not None:
             target.pop(txn, key)

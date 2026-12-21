@@ -628,6 +628,14 @@ def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool
             if not isinstance(layout, Mapping):
                 return False, None
             current = redact(layout, shared_launchers)
+        elif segments[0] == "registry":
+            from adaos.services.named_entity_projection import NAMED_ENTITY_BROWSER_KEYS, shared_workspace_named_entity_view
+
+            if segments[1] in NAMED_ENTITY_BROWSER_KEYS:
+                entities = _clone_json_like(current)
+                if not isinstance(entities, Mapping):
+                    return False, None
+                current = shared_workspace_named_entity_view(entities)
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
@@ -7238,6 +7246,7 @@ async def node_yjs_webspace_materialization_snapshot(
             shared_workspace_launcher_catalog,
             shared_workspace_launcher_ids,
         )
+        from adaos.services.named_entity_projection import NAMED_ENTITY_BROWSER_KEYS, shared_workspace_named_entity_view
 
         # Disk, detached fallback and live first paint have the same shared view.
         data = _coerce_dict((snapshot or {}).get("data"))
@@ -7253,7 +7262,12 @@ async def node_yjs_webspace_materialization_snapshot(
             layout = target.pop(key, None)
             if isinstance(layout, Mapping):
                 target[key] = redact(layout, shared_launchers)
-        snapshot = {**snapshot, "data": data, "ui": ui}
+        registry = _coerce_dict((snapshot or {}).get("registry"))
+        for key in NAMED_ENTITY_BROWSER_KEYS:
+            entities = registry.pop(key, None)
+            if isinstance(entities, Mapping):
+                registry[key] = shared_workspace_named_entity_view(entities)
+        snapshot = {**snapshot, "data": data, "ui": ui, "registry": registry}
     result = {
         "ok": True,
         "accepted": True,
@@ -7304,11 +7318,13 @@ async def node_yjs_webspace_path(
         )
 
     from adaos.services.applications.presentation import SHARED_WORKSPACE_LAYOUT_BRANCHES
+    from adaos.services.named_entity_projection import NAMED_ENTITY_BROWSER_KEYS
     from adaos.services.yjs_projection_codec import PROJECTIONS_KEY
 
     shared_catalog = False
     if (segments[:2] in (["data", "catalog"], ["ui", PROJECTIONS_KEY])
-            or ".".join(segments[:2]) in SHARED_WORKSPACE_LAYOUT_BRANCHES):
+            or ".".join(segments[:2]) in SHARED_WORKSPACE_LAYOUT_BRANCHES
+            or (segments[0] == "registry" and segments[1] in NAMED_ENTITY_BROWSER_KEYS)):
         from adaos.services.workspaces.index import observe_workspace_manifest
 
         manifest = await asyncio.to_thread(observe_workspace_manifest, target_webspace_id)

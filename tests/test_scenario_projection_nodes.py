@@ -84,6 +84,7 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
 
 def test_shared_layout_projects_only_currently_shared_launcher_references():
     from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.named_entity_projection import protect_shared_workspace_named_entities
     from adaos.services.yjs import scenario_projection as projection
 
     hidden = 'layout:sample:scenario:private_fixture'
@@ -100,9 +101,18 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
     doc = Y.YDoc()
     with doc.begin_transaction() as txn:
         ui, data = doc.get_map('ui'), doc.get_map('data')
+        registry = doc.get_map('registry')
+        scenario_label = {'canonical_ref': 'scenario:private_fixture', 'kind': 'scenario', 'display_label': 'Private fixture'}
+        assistant = {'canonical_ref': 'assistant:workspace', 'kind': 'assistant', 'display_label': 'Assistant'}
+        conflict = {'label': 'Private fixture', 'candidates': [scenario_label, assistant]}
+        registry.set(txn, 'namedEntitiesV2', Y.YMap({
+            'entities': Y.YMap({row['canonical_ref']: Y.YMap(row) for row in (scenario_label, assistant)}),
+            'meta': {'count': 2}, 'conflicts': {'fixture': conflict},
+        }))
+        registry.set(txn, 'named_entities', {'items': [scenario_label, assistant], 'conflicts': [conflict]})
         ui.set(txn, 'current_scenario', 'web_desktop')
         for key, value in (('catalog', catalog), ('desktop', layout), ('installed', installed)):
-            data.set(txn, key, value)
+            data.set(txn, key, Y.YMap({**value, 'iconMediaOverrides': Y.YMap(value['iconMediaOverrides'])}) if key == 'desktop' else value)
         ui.set(txn, 'application', {'desktop': layout})
         nodes, current = projection.open_projection(ui, txn, 'web_desktop', 'owner-cut')
         # Older catalogs can already be protected while the corresponding
@@ -118,11 +128,16 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
         projection.write_projection_branch(retained, txn, 'ui.application', {'desktop': layout, 'page': 'x' * 4096})
 
     assert _read_ydoc_json_path(doc, 'data/desktop/pinnedApplications', shared_workspace_catalog=True) == (True, [public])
+    assert _read_ydoc_json_path(doc, 'registry/namedEntitiesV2/entities', shared_workspace_catalog=True) == (True, {
+        'assistant:workspace': assistant,
+    })
     assert hidden.encode() in Y.encode_state_as_update(doc)
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn)
     update = Y.encode_state_as_update(doc)
     assert hidden.encode() not in update
+    assert b'scenario:private_fixture' not in update and b'Private fixture' not in update
     replica = Y.YDoc()
     Y.apply_update(replica, update)
     assert projection.effective_branch(replica, 'data', 'desktop') == expected_layout
@@ -132,6 +147,7 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
     with doc.begin_transaction() as txn:
         assert not projection.set_effective_branch(doc, txn, 'data', 'desktop', layout)
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn)
     assert Y.encode_state_as_update(doc) == update
 
 

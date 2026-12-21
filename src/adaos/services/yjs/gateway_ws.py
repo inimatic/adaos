@@ -7502,7 +7502,10 @@ class WorkspaceWebsocketServer(WebsocketServer):
                         # snapshots. Sanitize before the first sync frame.
                         with room.ydoc.begin_transaction() as txn:
                             if space == "workspace":
+                                from adaos.services.named_entity_projection import protect_shared_workspace_named_entities
+
                                 protect_shared_workspace_launcher_catalogs(room.ydoc, txn)
+                                protect_shared_workspace_named_entities(room.ydoc, txn)
                             data = room.ydoc.get_map("data")
                             previous = data.get("webspaces")
                             raw = json.loads(previous.to_json()) if hasattr(previous, "to_json") else previous

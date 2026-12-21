@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -207,6 +208,70 @@ def _resolve_webspace_id(payload: Mapping[str, Any] | None = None) -> str:
 NAMED_ENTITIES_V2_KEY = "namedEntitiesV2"
 NAMED_ENTITIES_V2_SCHEMA = "adaos.named-entities.projection.v2"
 NAMED_ENTITIES_PROJECTION_VERSION = 2
+NAMED_ENTITY_BROWSER_KEYS = (NAMED_ENTITIES_V2_KEY, "named_entities", "namedEntities")
+
+
+def _browser_named_entity(item: Any, reference: str = "") -> bool:
+    return isinstance(item, Mapping) and item.get("kind") not in ("app", "scenario") and not (
+        reference.startswith(("app:", "scenario:")) or str(item.get("canonical_ref") or "").startswith(("app:", "scenario:"))
+    )
+
+
+def _browser_named_entity_conflict(value: Any) -> bool:
+    if not isinstance(value, Mapping) or not isinstance(candidates := value.get("candidates"), list):
+        return False
+    return len(candidates) >= 2 and all(_browser_named_entity(candidate) for candidate in candidates)
+
+
+def _browser_named_entity_fingerprint(items: Iterable[Mapping[str, Any]]) -> str:
+    digest = hashlib.sha256()
+    for item in sorted(items, key=lambda row: str(row.get("canonical_ref") or "")):
+        reference = str(item.get("canonical_ref") or "").encode("utf-8")
+        digest.update(len(reference).to_bytes(4, "big"))
+        digest.update(reference)
+        digest.update(str(item.get("fingerprint") or "").encode("ascii", errors="ignore"))
+    return digest.hexdigest()
+
+
+def shared_workspace_named_entity_view(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Use the shared identity projection for labels and the scoped catalog for navigation."""
+    entities, conflicts = value.get("entities"), value.get("conflicts")
+    if isinstance(entities, Mapping):
+        shared = {ref: item for ref, item in entities.items() if isinstance(ref, str) and _browser_named_entity(item, ref)}
+        shared_conflicts = {ref: item for ref, item in conflicts.items() if _browser_named_entity_conflict(item)} if isinstance(conflicts, Mapping) else {}
+        if shared == entities and shared_conflicts == conflicts:
+            return dict(value)
+        meta = value.get("meta")
+        return {**value, "entities": shared, "conflicts": shared_conflicts,
+                "meta": {**(meta if isinstance(meta, Mapping) else {}), "count": len(shared),
+                         "conflict_count": len(shared_conflicts), "fingerprint": _browser_named_entity_fingerprint(shared.values())}}
+    items = value.get("items")
+    if not isinstance(items, list):
+        return {}
+    shared = [item for item in items if _browser_named_entity(item)]
+    shared_conflicts = [item for item in conflicts if _browser_named_entity_conflict(item)] if isinstance(conflicts, list) else []
+    if shared == items and shared_conflicts == conflicts:
+        return dict(value)
+    summary = value.get("summary")
+    return {**value, "items": shared, "conflicts": shared_conflicts,
+            "summary": {**(summary if isinstance(summary, Mapping) else {}), "count": len(shared), "returned_count": len(shared),
+                        "conflict_count": len(shared_conflicts), "fingerprint": _browser_named_entity_fingerprint(shared)}}
+
+
+def protect_shared_workspace_named_entities(ydoc: Any, txn: Any) -> None:
+    registry = ydoc.get_map("registry")
+    for key in NAMED_ENTITY_BROWSER_KEYS:
+        current = registry.get(key)
+        value = json.loads(current.to_json()) if is_y_map_value(current) else current
+        if isinstance(value, Mapping):
+            shared = shared_workspace_named_entity_view(value)
+            if shared != value:
+                # Replace the old subtree before the first sync. Editing an
+                # attached map can retain deleted named keys in its history.
+                registry.pop(txn, key)
+                set_map_value_if_changed(registry, txn, key, shared)
+        elif current is not None:
+            registry.pop(txn, key)
 
 
 def _legacy_projection_enabled() -> bool:
@@ -456,9 +521,13 @@ async def _apply_snapshot_to_live_room(
     changed_refs: Iterable[str] | None = None,
     expected_room_generation: int | str | None = None,
 ) -> dict[str, Any]:
+    from adaos.services.workspaces.index import observe_workspace_manifest
     from adaos.services.yjs.doc import submit_live_room_mutation
 
     payload = dict(snapshot.payload)
+    manifest = await asyncio.to_thread(observe_workspace_manifest, snapshot.webspace_id)
+    if manifest is None or manifest.effective_source_mode == "workspace":
+        payload = shared_workspace_named_entity_view(payload)
     selected_refs = tuple(changed_refs) if changed_refs is not None else None
 
     def _apply(ydoc: Any, txn: Any) -> bool:
