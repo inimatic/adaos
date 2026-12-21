@@ -24,7 +24,8 @@ _MEMBER_RELATIONS = {
 }
 _CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
 _PROVIDER_OBSERVATION = "provider_observation"
-_DEPENDENCY_PROFILE_VERSION = 2
+CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
+_DEPENDENCY_PROFILE_VERSION = 3
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -63,9 +64,24 @@ class WorkspaceCBSDependencyWatch:
         return result
 
 
-def _read_committed_contracts(state_dir: Path, member: Mapping[str, Any]) -> dict[str, list[str]]:
-    from .cbs_activation import resolution_contract_dependencies
+def _read_committed_admission(state_dir: Path, member: Mapping[str, Any]) -> dict[str, Any]:
     from .cbs_admission import NativeApplicationCBSAdmissionService
+
+    try:
+        exact = NativeApplicationCBSAdmissionService(state_dir).get_exact(member["application_ref"], member["admission_digest"])
+    except FileNotFoundError as exc:
+        raise NavigationProjectionUnavailable("cbs_committed_admission_unavailable") from exc
+    if (exact["project_release_digest"] != member["project_release_digest"]
+            or {(row["resolution_ref"], row["resolution_digest"]) for row in exact["resolutions"]}
+            != {(row["resolution_ref"], row["resolution_digest"]) for row in member["resolutions"]}):
+        raise NavigationProjectionUnavailable("cbs_committed_admission_mismatch")
+    return exact
+
+
+def _read_committed_contracts(
+    state_dir: Path, member: Mapping[str, Any], admission: Mapping[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    from .cbs_activation import resolution_contract_dependencies
 
     if "contract_dependencies" in member:
         value = member["contract_dependencies"]
@@ -76,16 +92,31 @@ def _read_committed_contracts(state_dir: Path, member: Mapping[str, Any]) -> dic
             raise NavigationProjectionUnavailable("cbs_resolution_contracts_invalid")
         return value
     # Older Workspace sets provide the exact admission and its child identities.
+    exact = admission if admission is not None else _read_committed_admission(state_dir, member)
+    return resolution_contract_dependencies(exact["resolutions"])
+
+
+def _read_committed_assessment_refs(
+    state_dir: Path, member: Mapping[str, Any], admission: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    if "assessment_refs" in member:
+        references = member["assessment_refs"]
+        digests = {item["assessment_digest"] for item in member["evidence"]}
+        if (not isinstance(references, dict) or not references.keys() <= digests
+                or any(not isinstance(ref, str) or not re.match(CBS_ASSESSMENT_REF_PATTERN, ref) for ref in references.values())):
+            raise NavigationProjectionUnavailable("cbs_resolution_assessment_refs_invalid")
+        return references
+    if not member["evidence"]:
+        return {}
+    from .cbs_activation import resolution_assessment_refs
+
     try:
-        exact = NativeApplicationCBSAdmissionService(state_dir).get_exact(member["application_ref"], member["admission_digest"])
-    except FileNotFoundError as exc:
-        raise NavigationProjectionUnavailable("cbs_committed_admission_unavailable") from exc
-    resolutions = exact["resolutions"]
-    if (exact["project_release_digest"] != member["project_release_digest"]
-            or {(row["resolution_ref"], row["resolution_digest"]) for row in resolutions}
-            != {(row["resolution_ref"], row["resolution_digest"]) for row in member["resolutions"]}):
-        raise NavigationProjectionUnavailable("cbs_committed_admission_mismatch")
-    return resolution_contract_dependencies(resolutions)
+        exact = admission if admission is not None else _read_committed_admission(state_dir, member)
+        return resolution_assessment_refs(exact, member["evidence"])
+    except (NavigationProjectionUnavailable, OSError, ValueError, KeyError, TypeError):
+        # A retained member can still supply its committed digest edge. The
+        # stable-reference read needs the exact historical admission.
+        return {}
 
 
 def _member_address(member: Mapping[str, Any]) -> tuple[str, str, str] | None:
@@ -100,8 +131,10 @@ def _member_address(member: Mapping[str, Any]) -> tuple[str, str, str] | None:
     return application_id, release_digest, admission_digest
 
 
-def _member_revisions(state_dir: Path, member: Mapping[str, Any]) -> dict[str, list[str]]:
-    revisions = _read_committed_contracts(state_dir, member)
+def _member_revisions(
+    state_dir: Path, member: Mapping[str, Any], admission: Mapping[str, Any] | None,
+) -> dict[str, list[str]]:
+    revisions = _read_committed_contracts(state_dir, member, admission)
     revisions = revisions | {kind: [item[address] for item in member[relation]]
                              for kind, (relation, address) in _MEMBER_RELATIONS.items()}
     # Observations can advance independently of the committed binding revision.
@@ -183,10 +216,15 @@ def publish_committed_cbs_dependencies(
         con.execute("""CREATE TABLE IF NOT EXISTS application_cbs_dependency_edge(
             scope TEXT NOT NULL, kind TEXT NOT NULL, dependency_digest TEXT NOT NULL,
             application_id TEXT NOT NULL, release_digest TEXT NOT NULL, admission_digest TEXT NOT NULL,
-            slot_current INTEGER NOT NULL CHECK(slot_current IN (0,1)),
+            slot_current INTEGER NOT NULL CHECK(slot_current IN (0,1)), assessment_ref TEXT,
             PRIMARY KEY(scope,kind,dependency_digest,application_id)) WITHOUT ROWID""")
+        if "assessment_ref" not in {row[1] for row in con.execute("PRAGMA table_info(application_cbs_dependency_edge)")}:
+            con.execute("ALTER TABLE application_cbs_dependency_edge ADD COLUMN assessment_ref TEXT")
         con.execute("""CREATE INDEX IF NOT EXISTS application_cbs_dependency_member
             ON application_cbs_dependency_edge(scope,application_id)""")
+        con.execute("""CREATE INDEX IF NOT EXISTS application_cbs_assessment_address
+            ON application_cbs_dependency_edge(scope,kind,assessment_ref,dependency_digest,application_id)
+            WHERE assessment_ref IS NOT NULL""")
         former = con.execute("""SELECT resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
                                         dependency_profile_version
                                  FROM application_cbs_dependency_cut WHERE scope=?""", (scope,)).fetchone()
@@ -215,9 +253,15 @@ def publish_committed_cbs_dependencies(
             if address is not None:
                 _, release_digest, _ = address
                 slot_current = project_slots.get(release_digest) is not None
-                for kind, revisions in _member_revisions(state_dir, member).items():
-                    rows.extend((scope, kind, digest, *address, slot_current) for digest in sorted(set(revisions)))
-        con.executemany("INSERT INTO application_cbs_dependency_edge VALUES(?,?,?,?,?,?,?)", rows)
+                admission = (_read_committed_admission(state_dir, member) if "contract_dependencies" not in member else None)
+                refs = _read_committed_assessment_refs(state_dir, member, admission) if slot_current else {}
+                for kind, revisions in _member_revisions(state_dir, member, admission).items():
+                    rows.extend((scope, kind, digest, *address, slot_current,
+                                 refs.get(digest) if kind == "evidence_assessment" else None)
+                                for digest in sorted(set(revisions)))
+        con.executemany("""INSERT INTO application_cbs_dependency_edge(
+            scope,kind,dependency_digest,application_id,release_digest,admission_digest,slot_current,assessment_ref
+            ) VALUES(?,?,?,?,?,?,?,?)""", rows)
         con.execute("""INSERT INTO application_cbs_dependency_cut(
                            scope,resolution_ref,resolution_digest,source_bytes_digest,lock_digest,lock_bytes_digest,
                            dependency_profile_version
@@ -250,7 +294,7 @@ def rebuild_current_cbs_dependencies(
                 navigation = ApplicationRegistryProjection(state_dir).navigation
                 with navigation._read() as con:
                     prior = _current_dependency_cut(
-                        con, _indexed_scope(workspace_dir), lock_source, require_provider_profile=True,
+                        con, _indexed_scope(workspace_dir), lock_source, require_current_profile=True,
                     )
                 if prior is not None:
                     return {"status": "ready", "resolution_set_digest": prior["resolution_digest"], "reused": True}
@@ -271,14 +315,14 @@ def rebuild_current_cbs_dependencies(
 
 
 def _current_dependency_cut(
-    con: sqlite3.Connection | None, scope: str, lock_source: bytes, *, require_provider_profile: bool,
+    con: sqlite3.Connection | None, scope: str, lock_source: bytes, *, require_current_profile: bool,
 ) -> sqlite3.Row | None:
     if con is None or not con.execute("""SELECT 1 FROM sqlite_schema
                    WHERE type='table' AND name='application_cbs_dependency_cut'""").fetchone():
         return None
     profile = ""
     key = (scope, sha256_digest(lock_source))
-    if require_provider_profile:
+    if require_current_profile:
         columns = {row[1] for row in con.execute("PRAGMA table_info(application_cbs_dependency_cut)")}
         if "dependency_profile_version" not in columns:
             return None
@@ -300,7 +344,7 @@ def _resolution_bytes_match(state_dir: Path, cut: sqlite3.Row) -> bool:
 
 
 def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: bytes | None,
-                         kind: str, digest: str, *, offset: int, limit: int,
+                         kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
                          ) -> tuple[str, InstalledApplicationImpactPage | None] | None:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -309,9 +353,12 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     scope = _indexed_scope(workspace_dir)
     navigation = ApplicationRegistryProjection(state_dir).navigation
     pending = False
+    unresolved_address = False
     rows = ()
     with navigation._read() as con:
-        cut = _current_dependency_cut(con, scope, lock_source, require_provider_profile=kind == _PROVIDER_OBSERVATION)
+        cut = _current_dependency_cut(con, scope, lock_source, require_current_profile=(
+            kind == _PROVIDER_OBSERVATION or assessment_ref is not None
+        ))
         if con is None or cut is None:
             return None
         state = navigation._current_state(con)
@@ -324,15 +371,24 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
                 WHERE n.fact='installation' AND e.scope=? AND e.kind=? AND e.dependency_digest=?
                 AND e.slot_current=1 LIMIT 1""", address).fetchone() is not None
             if not pending:
-                rows = con.execute("""SELECT e.application_id,e.release_digest,e.admission_digest,i.revision
+                query = """SELECT e.application_id,e.release_digest,e.admission_digest,i.revision
                     FROM application_cbs_dependency_edge e CROSS JOIN application_installation_index i
                     ON i.application_id=e.application_id AND i.release_digest=e.release_digest AND i.status='active'
-                    WHERE e.scope=? AND e.kind=? AND e.dependency_digest=? AND e.slot_current=1
-                    ORDER BY e.application_id LIMIT ? OFFSET ?""", (*address, limit, offset)).fetchall()
+                    WHERE e.scope=? AND e.kind=? AND e.dependency_digest=? AND e.slot_current=1"""
+                filters = address
+                if assessment_ref is not None:
+                    unresolved_address = con.execute(query + " AND e.assessment_ref IS NULL LIMIT 1", address).fetchone() is not None
+                    query += " AND e.assessment_ref=?"
+                    filters += (assessment_ref,)
+                if not unresolved_address:
+                    rows = con.execute(query + " ORDER BY e.application_id LIMIT ? OFFSET ?",
+                                       (*filters, limit, offset)).fetchall()
     if not _resolution_bytes_match(state_dir, cut):
         return None
     if pending:
         raise NavigationProjectionUnavailable("addressed_projection_pending")
+    if unresolved_address:
+        raise NavigationProjectionUnavailable("cbs_assessment_address_unavailable")
     if state is None:
         return cut["lock_digest"], None
     applications = []
@@ -383,8 +439,10 @@ def _read_legacy_members(state_dir: Path, workspace_dir: Path, lock_source: byte
 
 
 def observe_installed_cbs_impact(
-    state_dir: Path, workspace_dir: Path, kind: str, digest: str, *, offset: int, limit: int,
+    state_dir: Path, workspace_dir: Path, kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
 ) -> tuple[str | None, InstalledApplicationImpactPage | None]:
+    if assessment_ref is not None and (kind != "evidence_assessment" or not re.match(CBS_ASSESSMENT_REF_PATTERN, assessment_ref)):
+        raise ValueError("An assessment reference requires an evidence assessment revision")
     if kind == _PROVIDER_OBSERVATION:
         from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
 
@@ -395,9 +453,10 @@ def observe_installed_cbs_impact(
         digest = _provider_dependency_digest(observation.dependency_ref)
     path = workspace_dir / ".adaos" / "workspace.lock.json"
     lock_source = _read_workspace_lock_bytes(path)
-    prepared = _read_indexed_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
+    prepared = _read_indexed_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit,
+                                    assessment_ref=assessment_ref)
     if prepared is None:
-        if kind == _PROVIDER_OBSERVATION:
+        if kind == _PROVIDER_OBSERVATION or assessment_ref is not None:
             return None, None
         prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if _read_workspace_lock_bytes(path) != lock_source:

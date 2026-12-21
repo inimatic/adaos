@@ -55,6 +55,7 @@ from adaos.services.applications.configuration import ApplicationConfigurationSt
 from adaos.services.applications.conditions import application_condition_projection, enrich_application_conditions
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.read_observation import observe_read, read_phase
+from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
@@ -340,6 +341,7 @@ CBSDependencyKind = Literal[
     "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
     "provider_observation",
 ]
+CBSAssessmentRef = Annotated[str, {"pattern": CBS_ASSESSMENT_REF_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
 
 
 class ApplicationCBSDependencyImpactRow(ApplicationInstalledImpactRow):
@@ -349,6 +351,7 @@ class ApplicationCBSDependencyImpactRow(ApplicationInstalledImpactRow):
 class ApplicationCBSDependencyImpactResult(TypedDict):
     dependency_kind: CBSDependencyKind
     dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    assessment_ref: NotRequired[CBSAssessmentRef]
     applications: Annotated[list[ApplicationCBSDependencyImpactRow], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
     page: ApplicationCatalogPageMetadata
 
@@ -3329,25 +3332,30 @@ def list_application_package_impact(
 def list_application_cbs_dependency_impact(
     dependency_kind: CBSDependencyKind,
     dependency_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
-    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    *, assessment_ref: CBSAssessmentRef | None = None,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
     read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
 ) -> ApplicationCBSDependencyImpactEnvelope:
-    """List installed releases referencing one exact committed CBS dependency revision."""
+    """List installed releases referencing a committed CBS revision, with an optional stable assessment reference."""
     arguments = {"dependency_kind": dependency_kind, "dependency_digest": dependency_digest, "limit": limit,
                  "read": _registry_read_payload(read)}
+    if assessment_ref is not None:
+        arguments["assessment_ref"] = assessment_ref
     if cursor is not None:
         arguments["cursor"] = cursor
     return _call_application_registry_tool("applications.list_cbs_dependency_impact", arguments=arguments)
 
 
-def _get_application_cbs_dependency_impact_page(kind: str, digest: str, *, offset: int, limit: int):
+def _get_application_cbs_dependency_impact_page(
+    kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
+):
     from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
 
     ctx = require_ctx("sdk.applications.cbs")
     owner = getattr(ctx, "authority_context", None) or ctx
     return observe_installed_cbs_impact(_state_dir(), Path(owner.paths.workspace_dir()), kind, digest,
-                                        offset=offset, limit=limit)
+                                        offset=offset, limit=limit, assessment_ref=assessment_ref)
 
 
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:

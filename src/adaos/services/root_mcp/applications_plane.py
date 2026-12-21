@@ -14,7 +14,7 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.federated_permission_profile import PUBLIC_PRIVACY_LABELS, PUBLIC_PROFILE_GROUPS
-from adaos.services.applications.registry_cbs_dependencies import CBS_IMPACT_KINDS
+from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
@@ -257,6 +257,8 @@ def _package_impact_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
 def _cbs_dependency_impact_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
     digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
     identity = {"dependency_kind": {"enum": list(CBS_IMPACT_KINDS)}, "dependency_digest": digest}
+    assessment = {"type": "string", "pattern": CBS_ASSESSMENT_REF_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH,
+                  "description": "Stable reference for an exact evidence assessment revision."}
     limit = {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}
     page = {**_registry_read_witness_properties(), "offset": {"type": "integer", "minimum": 0}, "limit": limit,
             "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
@@ -268,14 +270,15 @@ def _cbs_dependency_impact_tool(metadata: Mapping[str, Any]) -> RootMcpToolContr
         id="applications.list_cbs_dependency_impact", title="Find installed Applications with a committed CBS dependency revision",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
         summary=("Page installed releases whose committed Workspace resolution references an exact capability contract, "
-                 "state contract, binding definition or instance, state space, or evidence assessment. A provider observation "
+                 "state contract, binding definition or instance, state space, or evidence assessment. An assessment can also "
+                 "be addressed by its stable reference. A provider observation "
                  "finds installed consumers of its committed BindingInstance. Returns release, installation and admission identities."),
         input_schema=schema_object(properties={
-            **identity, "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
+            **identity, "assessment_ref": assessment, "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
             "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}, "read": _registry_read_schema(),
         }, required=list(identity)),
         output_schema=result_response(schema_object(properties={
-            **identity, "applications": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS,
+            **identity, "assessment_ref": assessment, "applications": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS,
                                          "items": schema_object(properties=row, required=list(row))},
             "page": schema_object(properties=page, required=list(page)),
         }, required=[*identity, "applications", "page"]), error_schema=_registry_read_error_schema()),
@@ -4051,10 +4054,13 @@ def _handle_list_package_impact(arguments: dict[str, Any], *, dry_run: bool) -> 
 
 
 def _handle_list_cbs_dependency_impact(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return _list_installed_impact(arguments, "installed_cbs_dependency_impact", ("dependency_kind", "dependency_digest"))
+    fields = ("dependency_kind", "dependency_digest")
+    if "assessment_ref" in arguments:
+        fields += ("assessment_ref",)
+    return _list_installed_impact(arguments, "installed_cbs_dependency_impact", fields)
 
 
-def _list_installed_impact(arguments: Mapping[str, Any], view: str, lookup_fields: tuple[str, str]) -> dict[str, Any]:
+def _list_installed_impact(arguments: Mapping[str, Any], view: str, lookup_fields: tuple[str, ...]) -> dict[str, Any]:
     from .registry_read import current_application_registry_reader, registry_page_limit
 
     binding = current_application_registry_reader()

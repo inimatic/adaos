@@ -818,14 +818,38 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         acceptance_evidence=({"status": "passed", "validator": "test"},), provenance_refs=(plan.release.release_digest,)))
     applications.save_installation(installation(release), expected_revision=0)
     ApplicationRegistryProjection(state).navigation.rebuild(applications)
-    activation = owner.activate(admission=admitted, release_plan=plan, application_id=application_id,
-        idempotency_key="activate-cbs", actor_ref="user:owner")
+    with monkeypatch.context() as legacy_member:
+        if older_writer:
+            build_member = NativeApplicationCBSActivationService._application_member
+
+            def without_assessment_refs(service, **inputs):
+                result = build_member(service, **inputs)
+                result.pop("assessment_refs")
+                return result
+
+            legacy_member.setattr(NativeApplicationCBSActivationService, "_application_member", without_assessment_refs)
+        activation = owner.activate(admission=admitted, release_plan=plan, application_id=application_id,
+            idempotency_key="activate-cbs", actor_ref="user:owner")
     previous = activation.activation.workspace_lock
     binding_digest = previous.cbs["binding_instances"][0]["revision_digest"]
     _, before = registry_cbs_dependencies.observe_installed_cbs_impact(
         state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
     )
     assert [row["application_id"] for row in before.applications] == [app.application_id]
+    assessment = admitted["evidence_assessments"][0]
+    with monkeypatch.context() as addressed_assessment:
+        addressed_assessment.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
+                                     lambda *_args, **_kwargs: pytest.fail("assessment lookup scanned admission history"))
+        basis, exact_assessment = registry_cbs_dependencies.observe_installed_cbs_impact(
+            state, workspace, "evidence_assessment", assessment["assessment_digest"],
+            offset=0, limit=2, assessment_ref=assessment["assessment_ref"],
+        )
+        assert basis == previous.to_dict()["lock_digest"] and exact_assessment.applications == before.applications
+        _, different_assessment = registry_cbs_dependencies.observe_installed_cbs_impact(
+            state, workspace, "evidence_assessment", assessment["assessment_digest"],
+            offset=0, limit=2, assessment_ref="evidence-assessment:other",
+        )
+        assert different_assessment.applications == ()
     monitor = ExternalChangeMonitorStore.for_node(state)
     instance_ref = previous.cbs["binding_instances"][0]["ref"]
     lock_at_activation = (workspace / ".adaos/workspace.lock.json").read_bytes()

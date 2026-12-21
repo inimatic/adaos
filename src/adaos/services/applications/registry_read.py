@@ -29,7 +29,7 @@ from adaos.ports.resource_registry import (
 
 from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
-from .registry_cbs_dependencies import CBS_IMPACT_KINDS
+from .registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
 from .registry_changes import CatalogChangeSlice
 from .registry_federation import (
     FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
@@ -158,7 +158,7 @@ def cbs_dependency_impact_read_profile() -> dict[str, Any]:
         collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
         covers=("committed_native_cbs_members", "capability_contracts", "state_contracts", "binding_definitions",
-                "binding_instance_revisions", "state_space_revisions", "evidence_assessments",
+                "binding_instance_revisions", "state_space_revisions", "evidence_assessments", "evidence_assessment_refs",
                 "provider_observations_of_committed_binding_instances"),
         excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),
         supports_at_least=False,
@@ -803,15 +803,23 @@ class ApplicationRegistryReadProvider:
         from adaos.sdk.applications import _get_application_cbs_dependency_impact_page
 
         kind, digest = request.get("dependency_kind"), request.get("dependency_digest")
+        assessment_ref = request.get("assessment_ref")
         limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
-        if (set(request) - {"view", "dependency_kind", "dependency_digest", "limit", "cursor"}
+        invalid_assessment_ref = assessment_ref is not None and (
+            kind != "evidence_assessment" or not isinstance(assessment_ref, str)
+            or len(assessment_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH or not re.match(CBS_ASSESSMENT_REF_PATTERN, assessment_ref)
+        )
+        if (set(request) - {"view", "dependency_kind", "dependency_digest", "assessment_ref", "limit", "cursor"}
                 or kind not in CBS_IMPACT_KINDS or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+                or invalid_assessment_ref
                 or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
                 or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
             return self._failure("invalid", "invalid_cbs_dependency_impact_query")
 
+        address = {"assessment_ref": assessment_ref} if assessment_ref is not None else {}
+
         def observe(offset: int) -> _AddressedPage | RegistryPage:
-            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1)
+            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1, **address)
             if page is None or not page.epoch_id:
                 return self._failure("unavailable", "registry_profile_unprepared")
             revision = canonical_payload_digest({"workspace_lock": lock_digest, "epoch_id": page.epoch_id,
@@ -821,7 +829,7 @@ class ApplicationRegistryReadProvider:
             return _AddressedPage(revision, records, len(page.applications) > limit)
 
         return self._read_addressed_page(
-            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit},
+            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit, **address},
             actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_IMPACT_COLLECTION,
             namespace=_CBS_IMPACT_NAMESPACE, field_mask="applications", profile="cbs_dependency_impact",
         )

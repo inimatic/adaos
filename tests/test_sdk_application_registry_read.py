@@ -466,6 +466,15 @@ def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registr
     assert calls == [("applications.list_cbs_dependency_impact", {"dependency_kind": "binding_instance",
                      "dependency_digest": digest, "limit": 3, "read": {"mode": "current"}},
                      "ApplicationsCatalogReader", "skill:mail_reader")]
+    reference = "evidence-assessment:application-release/example"
+    applications.list_application_cbs_dependency_impact("evidence_assessment", digest, assessment_ref=reference, limit=3)
+    assert calls[-1] == ("applications.list_cbs_dependency_impact", {"dependency_kind": "evidence_assessment",
+                         "dependency_digest": digest, "assessment_ref": reference, "limit": 3, "read": {"mode": "current"}},
+                         "ApplicationsCatalogReader", "skill:mail_reader")
+    sdk_ref = tool["input_schema"]["properties"]["assessment_ref"]
+    sdk_ref = next(item for item in sdk_ref.get("anyOf", (sdk_ref,)) if item.get("type") == "string")
+    root_ref = mcp.input_schema["properties"]["assessment_ref"]
+    assert all(sdk_ref[key] == root_ref[key] for key in ("pattern", "maxLength"))
 
 
 def test_sdk_application_read_bounds_match_root_mcp_contracts():

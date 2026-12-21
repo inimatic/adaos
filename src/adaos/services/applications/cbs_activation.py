@@ -176,6 +176,14 @@ def _deduplicate(
     return [records[key] for key in sorted(records)]
 
 
+def resolution_assessment_refs(
+    admission: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]],
+) -> dict[str, str]:
+    linked = {item["assessment_digest"] for item in evidence}
+    return {item["assessment_digest"]: item["assessment_ref"] for item in admission.get("evidence_assessments", ())
+            if item["assessment_digest"] in linked}
+
+
 def resolution_contract_dependencies(resolutions: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
     """Immutable contract addresses selected by the native requirement resolutions."""
     selected: dict[str, set[str]] = {kind: set() for kind in (
@@ -381,6 +389,7 @@ class NativeApplicationCBSActivationService:
             "binding_instances": binding_instances,
             "state_attachments": state_attachments,
             "evidence": evidence,
+            "assessment_refs": resolution_assessment_refs(admission, evidence),
             "contract_dependencies": resolution_contract_dependencies(payloads),
         }
 
