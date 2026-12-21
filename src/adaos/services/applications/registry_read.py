@@ -124,7 +124,7 @@ def cbs_summary_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_CBS_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_authority_actor_visibility_and_summary",
-        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary"),
+        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary", "committed_binding_provider_observation_summary"),
         excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
         supports_at_least=False, supports_query=False,
     )

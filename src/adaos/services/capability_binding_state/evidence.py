@@ -8,19 +8,19 @@ that can be rebuilt without rewriting either packages or claims.
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import canonical_payload_digest, sha256_digest
 from adaos.domain.capability_binding_state import (
     EvidenceAssessment,
     EvidenceClaim,
     ExternalDependencyObservation,
 )
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock, read_atomic_json
 
 
 _SAFE_TOKEN = re.compile(r"[^A-Za-z0-9._-]+")
@@ -354,6 +354,9 @@ class ExternalChangeMonitorStore:
     ) -> None:
         self.root = Path(root)
         self.observations_dir = self.root / "observations"
+        self.current_dir = self.root / "current"
+        self._profile_path = self.current_dir / "profile.json"
+        self._writer_lock = self.root / ".writer.lock"
         self.event_sink = event_sink
 
     @classmethod
@@ -366,7 +369,7 @@ class ExternalChangeMonitorStore:
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", observation_digest):
             raise EvidenceFreshnessError("invalid external observation digest")
         path = self.observations_dir / f"{observation_digest.removeprefix('sha256:')}.json"
-        value = ExternalDependencyObservation.from_mapping(json.loads(path.read_bytes()))
+        value = ExternalDependencyObservation.from_mapping(read_atomic_json(path))
         if value.digest != observation_digest:
             raise EvidenceFreshnessError("external observation address does not match the record")
         return value
@@ -402,7 +405,11 @@ class ExternalChangeMonitorStore:
             observed_version=observed_version,
             fingerprint=fingerprint,
         )
-        self._write_once(observation)
+        self._order(observation)
+        with mutation_lock(self._writer_lock):
+            self._prepare_current_locked()
+            self._write_once(observation)
+            self._publish_current(observation)
         if self.event_sink is not None:
             self.event_sink(
                 {
@@ -456,20 +463,116 @@ class ExternalChangeMonitorStore:
                 latest[item.dependency_ref] = item
         return latest
 
+    @staticmethod
+    def _address(reference: str) -> str:
+        return sha256_digest(reference.encode("utf-8"))
+
+    @staticmethod
+    def _order(observation: ExternalDependencyObservation) -> tuple[datetime, str]:
+        return _utc(observation.to_dict()["observed_at"], field="observation.observed_at"), observation.digest
+
+    def current_file_address(self, path: Path) -> str | None:
+        if path.parent == self.current_dir and re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            return "sha256:" + path.stem
+        return None
+
+    def history_file_address(self, path: Path) -> str | None:
+        if path.parent == self.observations_dir and re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            return "sha256:" + path.stem
+        return None
+
+    def project_retained_observations(self, digests: Iterable[str]) -> None:
+        """Repair the current head from exact facts written by an older local producer."""
+        with mutation_lock(self._writer_lock):
+            self._prepare_current_locked()
+            for digest in digests:
+                try:
+                    observation = self.get_exact(digest)
+                    self._order(observation)
+                except (OSError, ValueError):
+                    continue
+                self._publish_current(observation)
+
+    def _current_path(self, address: str) -> Path:
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", address):
+            raise EvidenceFreshnessError("invalid external dependency address")
+        return self.current_dir / f"{address.removeprefix('sha256:')}.json"
+
+    def _current_digest(self, address: str) -> str | None:
+        try:
+            value = read_atomic_json(self._current_path(address))
+        except FileNotFoundError:
+            return None
+        digest = value.get("observation_digest") if isinstance(value, Mapping) else None
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise EvidenceFreshnessError("invalid current external observation")
+        return digest
+
+    def _current_record(self, address: str, digest: str) -> ExternalDependencyObservation:
+        record = self.get_exact(digest)
+        if self._address(record.dependency_ref) != address:
+            raise EvidenceFreshnessError("current external observation names another dependency")
+        return record
+
+    def observe_current(self, references: Iterable[str]) -> dict[str, ExternalDependencyObservation]:
+        """Read exact committed observations without enumerating history."""
+        addresses = {ref: self._address(ref) for ref in references}
+        if not addresses:
+            return {}
+        if not self._profile_path.is_file() and self.observations_dir.is_dir():
+            raise EvidenceFreshnessError("current external observations are preparing")
+        before = {ref: self._current_digest(key) for ref, key in addresses.items()}
+        records = {ref: self._current_record(addresses[ref], digest) for ref, digest in before.items() if digest is not None}
+        if before != {ref: self._current_digest(key) for ref, key in addresses.items()}:
+            raise EvidenceFreshnessError("current external observations changed during the read")
+        return records
+
+    def observe_current_reference(self, address: str) -> str | None:
+        """Validate the precise observation that caused an owner notification."""
+        digest = self._current_digest(address)
+        if digest is None:
+            return None
+        record = self._current_record(address, digest)
+        return record.dependency_ref if digest == self._current_digest(address) else None
+
+    def prepare_current(self) -> None:
+        """Prepare the addressed heads of legacy observations before ordinary reads."""
+        if self._profile_path.is_file():
+            return
+        with mutation_lock(self._writer_lock):
+            self._prepare_current_locked()
+
+    def _prepare_current_locked(self) -> None:
+        if self._profile_path.is_file():
+            return
+        latest: dict[str, ExternalDependencyObservation] = {}
+        for path in self.observations_dir.glob("*.json"):
+            try:
+                record = self.get_exact("sha256:" + path.stem)
+                order = self._order(record)
+                current = latest.get(record.dependency_ref)
+                if current is None or order > self._order(current):
+                    latest[record.dependency_ref] = record
+            except (OSError, ValueError):
+                continue
+        for record in latest.values():
+            self._publish_current(record)
+        atomic_write_json(self._profile_path, {"schema": "adaos.external_observation.current.v1"})
+
+    def _publish_current(self, observation: ExternalDependencyObservation) -> None:
+        address = self._address(observation.dependency_ref)
+        digest = self._current_digest(address)
+        if digest is not None and self._order(self._current_record(address, digest)) >= self._order(observation):
+            return
+        atomic_write_json(self._current_path(address), {"observation_digest": observation.digest})
+
     def _write_once(self, observation: ExternalDependencyObservation) -> None:
-        self.observations_dir.mkdir(parents=True, exist_ok=True)
         path = self.observations_dir / f"{observation.digest.removeprefix('sha256:')}.json"
-        payload = json.dumps(observation.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         if path.exists():
-            if path.read_text(encoding="utf-8") != payload:
+            if self.get_exact(observation.digest) != observation:
                 raise EvidenceFreshnessError("external observation digest collision")
             return
-        temporary = path.with_suffix(f".tmp-{os.getpid()}")
-        temporary.write_text(payload, encoding="utf-8")
-        try:
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_write_json(path, observation.to_dict())
 
 
 def build_reverification_claim(

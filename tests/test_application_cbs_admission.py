@@ -677,6 +677,34 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
            "installation_revision": installed.revision, "admission_digest": admitted["admission_digest"]}
     basis, impact = observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
     assert basis == lock.to_dict()["lock_digest"] and impact.applications == (row,)
+
+    from adaos.services import application_launcher_events
+    from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
+
+    monitor = ExternalChangeMonitorStore.for_node(state_dir)
+    binding_ref = lock.cbs["binding_instances"][0]["ref"]
+    reported_at = FIXED_NOW + timedelta(minutes=3)
+    provider = monitor.observe(dependency_ref=binding_ref, observed_at=reported_at.isoformat(),
+        trust_domain="test-provider", observed_version="fixture-next", source={"kind": "test", "ref": "fixture:provider"},
+        provenance={"observer": "fixture-monitor"})
+    notify = []
+    with monkeypatch.context() as scoped:
+        scoped.setattr(application_launcher_events, "publish_application_dashboard_changed", lambda _, key: notify.append(key))
+        registry_cbs_dependencies.notify_local_cbs_identity_changes(
+            state_dir, workspace_root, set(), provider_addresses={sha256_digest(binding_ref.encode("utf-8"))},
+            cancelled=lambda: False,
+        )
+    assert notify == [app.application_id]
+    provider_view = observe()
+    Draft202012Validator(cbs_browser_summary_schema()).validate(provider_view)
+    assert provider_view["stages"]["activation"] == {"status": "active", "provider_observations": {
+        "status": "observed", "count": 1, "latest_observed_at": reported_at.isoformat(),
+    }}
+    assert provider_view["stages"]["resolution"] == summary["stages"]["resolution"]
+    assert provider_view["stages"]["lock"] == summary["stages"]["lock"]
+    assert "fixture:provider" not in json.dumps(provider_view)
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "provider_observation", provider.digest,
+                                        offset=0, limit=2)[1].applications == (row,)
     assessment = admitted["resolutions"][0]["evidence"][0]["assessment_digest"]
     assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
                                         offset=0, limit=2)[1].applications == (row,)

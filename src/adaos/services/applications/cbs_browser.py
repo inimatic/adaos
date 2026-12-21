@@ -14,7 +14,7 @@ from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS
 from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
 
 from .cbs import ApplicationCBSService
-from .lifecycle import observe_effective_runtime_admission
+from .lifecycle import observe_effective_runtime_admission, timestamp
 from .registry_navigation import NavigationProjectionUnavailable
 from .runtime_channel import RuntimeChannelConflict
 from .store import ApplicationStore, ApplicationStoreError
@@ -108,6 +108,14 @@ def browser_cbs_summary(lifecycle: Mapping[str, Any], *, state: str = "observed"
     )
     plans = stages["plan"].get("plan_digests")
     result["plan"]["count"] = _count(len(plans)) if isinstance(plans, list) else None
+    observations = stages["activation"].get("provider_observations")
+    if isinstance(observations, Mapping):
+        latest = timestamp(observations.get("latest_observed_at"))
+        result["activation"]["provider_observations"] = {
+            "status": _one_of(observations.get("status"), ("observed", "not_available")),
+            "count": _count(observations.get("count")),
+            "latest_observed_at": latest.isoformat() if latest is not None else None,
+        }
     return {"schema": _SCHEMA, "state": state,
             "selected_release_digest": _digest(stages["activation"].get("release_digest")),
             "stages": result}
@@ -121,10 +129,15 @@ def cbs_browser_summary_schema() -> dict[str, Any]:
         status={"enum": list(_EVIDENCE_STATES)}, count=count, stale_count=count,
     ))
     fields["plan"]["count"] = count
+    stages = {name: _object_schema(**stage) for name, stage in fields.items()}
+    stages["activation"]["properties"]["provider_observations"] = _object_schema(
+        status={"enum": ["observed", "not_available"]}, count=count,
+        latest_observed_at={"type": ["string", "null"], "format": "date-time"},
+    )
     return _object_schema(
         schema={"const": _SCHEMA}, state={"enum": list(_READ_STATES)},
         selected_release_digest={"type": ["string", "null"], "pattern": _DIGEST},
-        stages=_object_schema(**{name: _object_schema(**stage) for name, stage in fields.items()}),
+        stages=_object_schema(**stages),
     )
 
 

@@ -395,12 +395,26 @@ def observe_committed_cbs_member(
 
 def notify_local_cbs_identity_changes(
     state_dir: Path, workspace_dir: Path, addresses: set[tuple[str, str]], *, cancelled: Callable[[], bool],
+    provider_addresses: set[str] | None = None,
 ) -> tuple[str, ...]:
     """Wake installed consumers of a changed native identity in the current Workspace cut."""
     from adaos.services.application_launcher_events import publish_application_dashboard_changed
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
-    requested = sorted({(_LOCAL_IDENTITY_KINDS[directory], digest) for directory, digest in addresses})
+    requested = {(_LOCAL_IDENTITY_KINDS[directory], digest) for directory, digest in addresses}
+    if provider_addresses:
+        from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
+
+        external = ExternalChangeMonitorStore.for_node(state_dir)
+        for address in provider_addresses:
+            if cancelled():
+                return ()
+            try:
+                reference = external.observe_current_reference(address)
+            except (OSError, ValueError):
+                continue
+            if reference is not None and reference.startswith("binding-instance:"):
+                requested.add((_BINDING_IDENTITY, address))
     if not requested or cancelled():
         return ()
     lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
@@ -419,7 +433,7 @@ def notify_local_cbs_identity_changes(
                 AND e.slot_current=1
             CROSS JOIN application_installation_index i ON i.application_id=e.application_id
                 AND i.release_digest=e.release_digest AND i.status='active'
-            ORDER BY e.application_id""", (json.dumps(requested), scope)).fetchall()
+            ORDER BY e.application_id""", (json.dumps(sorted(requested)), scope)).fetchall()
     if not rows or cancelled() or not _resolution_bytes_match(state_dir, cut) or _read_workspace_lock_bytes(lock_path) != lock_source:
         return ()
     applications = tuple(row[0] for row in rows if _ID.fullmatch(row[0]))

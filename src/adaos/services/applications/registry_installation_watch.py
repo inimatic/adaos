@@ -176,6 +176,7 @@ async def observe_application_source_notifications(store: ApplicationStore, work
         _LOG.info("Native Application source notifications unavailable")
         return
 
+    from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
     from adaos.services.capability_binding_state.local_state import LocalIdentityStore
     from .registry_cbs_dependencies import notify_local_cbs_identity_changes
 
@@ -183,6 +184,7 @@ async def observe_application_source_notifications(store: ApplicationStore, work
     channels = store.root / "channels"
     runtime_channels = store.root / "runtime_channels"
     local_identities = LocalIdentityStore.for_node(store.state_dir)
+    external_dependencies = ExternalChangeMonitorStore.for_node(store.state_dir)
     loop = asyncio.get_running_loop()
     ready = asyncio.Event()
     stopped = Event()
@@ -200,7 +202,11 @@ async def observe_application_source_notifications(store: ApplicationStore, work
                     path = Path(os.fsdecode(address))
                     runtime_address = runtime_channel_notification_address(runtime_channels, path)
                     cbs_address = workspace_dir is not None and local_identities.revision_file_address(path) is not None
-                    if (runtime_address is None and not cbs_address and not is_channel_set_address(channels, path)
+                    provider_address = workspace_dir is not None and external_dependencies.current_file_address(path) is not None
+                    historical_provider = (workspace_dir is not None and event.event_type != "deleted"
+                                           and external_dependencies.history_file_address(path) is not None)
+                    if (runtime_address is None and not cbs_address and not provider_address and not historical_provider
+                            and not is_channel_set_address(channels, path)
                             and (event.event_type == "deleted" or not is_current_native_record_address(installations, path))):
                         continue
                     path = runtime_address or path
@@ -232,6 +238,8 @@ async def observe_application_source_notifications(store: ApplicationStore, work
         watched_sources = [(installations, True), (channels, False), (runtime_channels, False)]
         if workspace_dir is not None:
             watched_sources.append((local_identities.root, True))
+            watched_sources.append((external_dependencies.current_dir, False))
+            watched_sources.append((external_dependencies.observations_dir, False))
         for directory, recursive in watched_sources:
             try:
                 directory.mkdir(parents=True, exist_ok=True)
@@ -242,6 +250,11 @@ async def observe_application_source_notifications(store: ApplicationStore, work
                 watched = True
         if not watched:
             return
+        if workspace_dir is not None:
+            try:
+                await asyncio.to_thread(external_dependencies.prepare_current)
+            except (OSError, ValueError):
+                _LOG.info("External dependency observation preparation deferred", exc_info=True)
         while True:
             await ready.wait()
             with lock:
@@ -260,10 +273,17 @@ async def observe_application_source_notifications(store: ApplicationStore, work
                         _LOG.warning("Addressed Application source notification deferred", exc_info=True)
             if workspace_dir is not None:
                 cbs_addresses = {address for path in paths if (address := local_identities.revision_file_address(path)) is not None}
-                if cbs_addresses:
+                provider_addresses = {address for path in paths if (address := external_dependencies.current_file_address(path)) is not None}
+                retained = {address for path in paths if (address := external_dependencies.history_file_address(path)) is not None}
+                if retained:
+                    try:
+                        await asyncio.to_thread(external_dependencies.project_retained_observations, retained)
+                    except (OSError, ValueError):
+                        _LOG.info("External dependency observation publication deferred", exc_info=True)
+                if cbs_addresses or provider_addresses:
                     try:
                         await asyncio.to_thread(notify_local_cbs_identity_changes, store.state_dir, workspace_dir,
-                                                cbs_addresses, cancelled=stopped.is_set)
+                                                cbs_addresses, provider_addresses=provider_addresses, cancelled=stopped.is_set)
                     except (OSError, sqlite3.Error, NavigationProjectionUnavailable):
                         _LOG.info("Application CBS source notification deferred", exc_info=True)
     finally:

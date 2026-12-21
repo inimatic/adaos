@@ -81,6 +81,24 @@ def _retained_evidence_summary(
     }
 
 
+def _current_binding_provider_observations(state_dir: Path, admission: Mapping[str, Any]) -> dict[str, Any] | None:
+    from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
+    from .lifecycle import timestamp
+
+    references = {item["ref"] for resolution in admission["resolutions"] for item in resolution["binding_instances"]}
+    if not references:
+        return None
+    try:
+        records = ExternalChangeMonitorStore.for_node(state_dir).observe_current(references)
+        if not records:
+            return None
+        observed = [timestamp(record.to_dict()["observed_at"]) for record in records.values()]
+        latest = max(value for value in observed if value is not None)
+    except (OSError, ValueError, TypeError):
+        return {"status": "not_available", "count": None, "latest_observed_at": None}
+    return {"status": "observed", "count": len(records), "latest_observed_at": latest.isoformat()}
+
+
 @dataclass(frozen=True, slots=True)
 class CBSLifecycleSources:
     application_ref: str
@@ -923,6 +941,9 @@ class ApplicationCBSService:
                 self.state_dir, admission,
             )
             activation["dependency_freshness"] = freshness
+            provider_observations = _current_binding_provider_observations(self.state_dir, admission)
+            if provider_observations is not None:
+                activation["provider_observations"] = provider_observations
             if activation["status"] == "active":
                 if "not_available" in freshness.values():
                     activation.update(status="not_available", reason="LocalDependencyRevisionUnavailable",
