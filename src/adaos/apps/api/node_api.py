@@ -6843,7 +6843,8 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive_observation
     from adaos.services.scenario.application_switch_observation import (
-        observe_application_switches, observe_delegated_application_switches, unavailable_application_switches,
+        OwnerApplicationSwitchReads, observe_application_switches, observe_delegated_application_switches,
+        unavailable_application_switches,
     )
 
     target = _coerce_node_webspace_id(webspace_id)
@@ -6860,32 +6861,43 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
     admitted_manifest = getattr(request.state, "adaos_switch_workspace_manifest", None) if request is not None else None
 
-    def read():
-        timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
+    def read(*, shared_owner_read: bool = False):
+        phases = timings
+        phases["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
         subject, _ = policy.invocation_subject(principal)
         # The HTTP ingress already authorized the exact manifest. Internal calls
         # and a differently normalized address still need their own admission.
-        workspace_row = admitted_manifest
+        workspace_row = None if shared_owner_read else admitted_manifest
         if workspace_row is None or workspace_row.workspace_id != target:
             workspace_row = policy.require_attachment_manifest(principal, target)
-        timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
+        phases["access_before"] = round((time.perf_counter() - started) * 1000, 3)
         if subject == policy.access.owner:
-            result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
+            result = observe_application_switches(target, timing_sink=phases, workspace_row=workspace_row)
         else:
             result = observe_delegated_application_switches(
-                target, principal, timing_sink=timings, workspace_row=workspace_row,
+                target, principal, timing_sink=phases, workspace_row=workspace_row,
             )
         started = time.perf_counter()
         policy.require_attachment(principal, target)
-        timings["access_after"] = round((time.perf_counter() - started) * 1000, 3)
+        phases["access_after"] = round((time.perf_counter() - started) * 1000, 3)
         current_subject, _ = policy.invocation_subject(principal)
         if current_subject != subject:
-            return unavailable_application_switches(target, "visibility_profile_unqualified")
-        return result
+            result = unavailable_application_switches(target, "visibility_profile_unqualified")
+        return result, phases
 
-    result = await run_runtime_interactive_observation(read)
+    if (admitted_manifest is not None and principal.session_id is None and principal.expires_at is None
+            and getattr(request.state, "adaos_owner_node_credential", False)):
+        reads = getattr(request.app.state, "application_switch_reads", None)
+        if reads is None or reads.loop is not asyncio.get_running_loop():
+            reads = request.app.state.application_switch_reads = OwnerApplicationSwitchReads()
+        (result, phases), joined = await reads.run(target, principal, read)
+        if joined:
+            timings.update({phase: value for phase, value in phases.items() if not phase.startswith("ingress.")})
+        timings["shared_owner_read"] = int(joined)
+    else:
+        result, _ = await run_runtime_interactive_observation(read)
     elapsed = (time.perf_counter() - submitted) * 1000
     if ingress is not None:
         # Includes dependency authentication, attachment and handler work.
