@@ -910,7 +910,21 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         raise ValueError("Bound evidence output requires an admitted v2 Brief")
     contract = semantic_prototype_candidate_contract(version=version)
     if _strict_objects:
-        contract["$defs"]["audioTimelineValue"]["required"].append("markers")
+        timeline = contract["$defs"]["audioTimelineValue"]
+        base_fields = [*timeline["required"], "markers"]
+        file_clock = ("media_start_ms", "media_end_ms")
+        variants = []
+        # Strict providers require every declared field. Keep the legacy
+        # shape and represent paired file offsets without dependentRequired.
+        for extra_fields in ((), ("breaks",), file_clock, (*file_clock, "breaks")):
+            fields = [*base_fields, *extra_fields]
+            variants.append({
+                "type": "object",
+                "additionalProperties": False,
+                "required": fields,
+                "properties": {name: timeline["properties"][name] for name in fields},
+            })
+        contract["$defs"]["audioTimelineValue"] = {"anyOf": variants}
         if version == "v2":
             contract["$defs"]["media"]["required"].append("timeline_field_ref")
     if version=='v2':

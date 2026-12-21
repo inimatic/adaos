@@ -1522,7 +1522,20 @@ def test_semantic_model_contract_is_strict_and_bounded(version) -> None:
             for child in node:
                 assert_strict(child)
 
-    assert_strict(semantic_prototype_provider_contract(version=version))
+    versioned_provider = semantic_prototype_provider_contract(version=version)
+    assert_strict(versioned_provider)
+
+    from jsonschema import Draft202012Validator
+
+    timeline = Draft202012Validator(versioned_provider["$defs"]["audioTimelineValue"])
+    sample = {"start_ms": 91_000, "end_ms": 92_000, "peaks": [], "markers": []}
+    timeline.validate(sample)
+    timeline.validate({**sample, "breaks": []})
+    timeline.validate({**sample, "media_start_ms": 10_000, "media_end_ms": 11_000})
+    timeline.validate({**sample, "media_start_ms": 10_000, "media_end_ms": 11_000, "breaks": []})
+    with pytest.raises(ValidationError):
+        timeline.validate({**sample, "media_start_ms": 10_000})
+
     assert contract["properties"]["resource"]["properties"]["records"][
         "maxItems"
     ] == 12
