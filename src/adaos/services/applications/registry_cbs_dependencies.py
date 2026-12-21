@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -26,6 +28,39 @@ _DEPENDENCY_PROFILE_VERSION = 2
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        value = path.stat()
+    except FileNotFoundError:
+        return None
+    return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+@dataclass(slots=True)
+class WorkspaceCBSDependencyWatch:
+    _settled_source: tuple[Path, Path, tuple[int, ...] | None, tuple[int, ...] | None] | None = None
+
+    def observe(
+        self, state_dir: Path, workspace_dir: Path, *, cancelled: Callable[[], bool] = lambda: False,
+    ) -> dict[str, Any]:
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        if cancelled():
+            return {"status": "deferred"}
+        lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
+        lock_stamp = _file_stamp(lock_path)
+        database_stamp = _file_stamp(ApplicationRegistryProjection(state_dir).db_path)
+        source = (state_dir, lock_path, lock_stamp, database_stamp[:2] if database_stamp is not None else None)
+        if source == self._settled_source:
+            return {"status": "unchanged"}
+        result = rebuild_current_cbs_dependencies(state_dir, workspace_dir, only_if_unprepared=True)
+        # File metadata schedules reconciliation. The indexed read and the
+        # owner publishing recovery still verify the exact native bytes.
+        if result["status"] in {"ready", "not_required"} and _file_stamp(lock_path) == lock_stamp:
+            self._settled_source = source
+        return result
 
 
 def _read_committed_contracts(state_dir: Path, member: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -209,9 +244,7 @@ def rebuild_current_cbs_dependencies(
     try:
         with mutation_lock(root / ".workspace-writer.lock", timeout_s=0.25 if only_if_unprepared else 30.0):
             lock_source = _read_workspace_lock_bytes(lock_path)
-            lock = _decode_workspace_lock(lock_source)
-            address = _resolution_set(lock)
-            if lock_source is None or lock is None or address is None:
+            if lock_source is None:
                 return {"status": "not_required"}
             if only_if_unprepared:
                 navigation = ApplicationRegistryProjection(state_dir).navigation
@@ -220,7 +253,11 @@ def rebuild_current_cbs_dependencies(
                         con, _indexed_scope(workspace_dir), lock_source, require_provider_profile=True,
                     )
                 if prior is not None:
-                    return {"status": "ready", "resolution_set_digest": address[1], "reused": True}
+                    return {"status": "ready", "resolution_set_digest": prior["resolution_digest"], "reused": True}
+            lock = _decode_workspace_lock(lock_source)
+            address = _resolution_set(lock)
+            if lock is None or address is None:
+                return {"status": "not_required"}
             record, source = read_committed_cbs_resolution_set(state_dir, *address)
             publish_committed_cbs_dependencies(
                 state_dir, workspace_dir, previous_lock=None, lock=lock, resolution_set=record,

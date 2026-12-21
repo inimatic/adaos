@@ -781,8 +781,8 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
                                         offset=0, limit=2)[1].applications == ()
 
 
-@pytest.mark.parametrize("application_id", ["mail_client", "mail_focus"])
-def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch, application_id):
+@pytest.mark.parametrize(("application_id", "older_writer"), [("mail_client", False), ("mail_focus", False), ("mail_focus", True)])
+def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_path, monkeypatch, application_id, older_writer):
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.cbs_activation import read_committed_cbs_resolution_set
@@ -881,12 +881,20 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
             state, workspace, only_if_unprepared=True,
         )["status"] == "ready"
         assert provider_page(latest)[1].applications == before.applications
-        assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(
-            state, workspace, only_if_unprepared=True,
-        )["reused"] is True
+        with monkeypatch.context() as native_cut:
+            native_cut.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
+                               lambda *_: pytest.fail("reparsed the verified WorkspaceLock"))
+            assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(
+                state, workspace, only_if_unprepared=True,
+            )["reused"] is True
 
-    proof = owner.retire_workspace_slot(application_id=application_id, project_id=project_id,
-        release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
+    watch = registry_cbs_dependencies.WorkspaceCBSDependencyWatch()
+    assert watch.observe(state, workspace)["reused"] is True
+    with monkeypatch.context() as writer:
+        if older_writer:
+            writer.setattr(registry_cbs_dependencies, "publish_committed_cbs_dependencies", lambda *_args, **_kwargs: None)
+        proof = owner.retire_workspace_slot(application_id=application_id, project_id=project_id,
+            release_digest=plan.release.release_digest, removable_packages={item.key: item.digest for item in plan.packages})
     assert proof["status"] == "retired"
     current = manager.load_lock()
     assert current.slots == tuple(slot for slot in previous.slots if slot.project_id == "other_app")
@@ -895,6 +903,15 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
     assert current.cbs["application_resolution_digest"] != previous.cbs["application_resolution_digest"]
     retained, _ = read_committed_cbs_resolution_set(state, activation.resolution_set_ref, activation.resolution_set_digest)
     assert retained["members"][0]["admission_digest"] == admitted["admission_digest"]
+    if older_writer:
+        assert provider_page(latest) == (None, None)
+        assert watch.observe(state, workspace) == {
+            "status": "ready", "resolution_set_digest": current.cbs["application_resolution_digest"], "members": 0,
+        }
+        with monkeypatch.context() as steady:
+            steady.setattr(registry_cbs_dependencies, "rebuild_current_cbs_dependencies",
+                           lambda *_args, **_kwargs: pytest.fail("repeated unchanged Workspace reconciliation"))
+            assert watch.observe(state, workspace) == {"status": "unchanged"}
     with monkeypatch.context() as guard:
         guard.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
                       lambda *_: pytest.fail("retirement did not publish the addressed reverse cut"))
