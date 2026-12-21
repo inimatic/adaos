@@ -1998,7 +1998,9 @@ class ApplicationStore:
         reason = "installation_profile_unprepared"
         for _attempt in range(2):
             try:
-                cut = navigation.lifecycle_runtime_cut((), include_removed_installations=False)
+                cut = navigation.lifecycle_runtime_cut(
+                    (), include_removed_installations=False, include_all_empty_channels=include_all_channels,
+                )
                 if cut is None:
                     break
                 if cut.pending_installations:
@@ -2011,16 +2013,17 @@ class ApplicationStore:
                     reason = "installation_catalog_source_changed"
                     continue
                 pending: set[str] = set()
-                channel_options = {}
-                if not include_all_channels:
-                    identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
-                    channel_options["channel_record_keys"] = {runtime_channel_record_key(identity) for identity in identities}
+                identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
                 snapshots, _ = self.runtime_channel_catalog_snapshot(
-                    include_pending=False, pending_application_ids=pending, **channel_options,
+                    include_pending=False, pending_application_ids=pending,
+                    channel_record_keys={runtime_channel_record_key(identity) for identity in identities},
                 )
                 if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
                     pending_application_ids.update(pending)
-                    return installations, snapshots
+                    # Preserve retired revisions and their mask over legacy
+                    # placements. Installed channels still get a native read.
+                    archived = (channel for channel in cut.empty_channels if channel.application_id not in identities)
+                    return installations, tuple(sorted((*snapshots, *archived), key=lambda channel: channel.application_id))
                 reason = "installation_catalog_membership_changing"
             except NavigationProjectionUnavailable as exc:
                 reason = exc.reason_code

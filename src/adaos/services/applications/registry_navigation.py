@@ -2374,7 +2374,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.lifecycle_installations")
     def lifecycle_runtime_cut(
         self, definition_ids: tuple[str, ...], *, include_publisher_channels: bool = False,
-        include_removed_installations: bool = True,
+        include_removed_installations: bool = True, include_all_empty_channels: bool = False,
     ) -> LifecycleRuntimeCut | None:
         """Locate live channels and return the settled lifecycle observations."""
         from .registry_catalog import LifecycleRuntimeCut, installation_facts
@@ -2392,14 +2392,16 @@ class ApplicationNavigationProjection:
                    UNION SELECT application_id FROM application_navigation_intent WHERE fact='selection'
                    ORDER BY application_id""",
             ))
+            empty_scope = ("application_selected_edition_index e" if include_all_empty_channels else
+                           "json_each(?) ids JOIN application_selected_edition_index e ON e.application_id=ids.value")
+            empty_params = () if include_all_empty_channels else (json.dumps(definition_ids),)
             empty_channels = tuple(RuntimeChannelSnapshot(row[0], row[1], None, (), row[2]) for row in con.execute(
-                """SELECT e.application_id,e.edition_revision,e.placements_revision FROM json_each(?) ids
-                   JOIN application_selected_edition_index e ON e.application_id=ids.value
+                f"""SELECT e.application_id,e.edition_revision,e.placements_revision FROM {empty_scope}
                    WHERE e.payload_json IS NULL AND e.transition_pending=0
                      AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
                                      WHERE n.application_id=e.application_id AND n.fact='selection')
                    ORDER BY e.application_id""",
-                (json.dumps(definition_ids),),
+                empty_params,
             ))
             publisher_revisions = None
             pending_channels = frozenset()

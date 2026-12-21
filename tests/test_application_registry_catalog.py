@@ -221,27 +221,81 @@ def test_serving_full_installed_catalog_uses_verified_current_installation_membe
 
 
 def test_serving_full_catalog_preserves_all_models_without_opening_retired_installations(catalog, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, runtime_channel_record_key
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
     store, projection, _ = catalog
+    prior = store.get_release("beta", store.get_installation("beta").installed_release_digest)
+    retired_placement = selection(prior)
+    store.save_runtime_selection(retired_placement, expected_revision=0)
+    retired = ApplicationRuntimeChannel(store.state_dir, "beta")
+    retired.retire()
+    retired_revision = retired.read_snapshot().edition_revision
+    managed = store.put_release(release(store.get_application("managed"), "managed_screen"))
+    for placement in (retired_placement, selection(managed)):
+        identity = store._selection_identity(placement.webspace_id, placement.application_id)
+        atomic_write_json(store._current_path("runtime_selections", identity), placement.to_dict())
+    projection.navigation.rebuild(store)
+
     options = {"view": "full", "include_development": False, "include_projects": True}
     expected = sdk.list_applications(**options)
-    assert {row["application"]["application_id"] for row in expected} >= {"alpha", "beta", "managed", "trial_app"}
-    assert any(row["local_beta_active"] for row in expected if row["application"]["application_id"] == "trial_app")
+    by_id = {row["application"]["application_id"]: row for row in expected}
+    assert by_id["alpha"]["installed"]
+    assert by_id["trial_app"]["local_beta_active"] and by_id["managed"]["local_beta_active"]
+    assert by_id["beta"]["edition_revision"] == retired_revision
+    assert by_id["beta"]["runtime_selections"] == []
     monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
     monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("full catalog opened retired records"))
     opened = []
+    scopes = []
     get_installation = store.get_installation
+    channel_snapshot = store.runtime_channel_catalog_snapshot
 
     def observe(application_id):
         opened.append(application_id)
         return get_installation(application_id)
 
+    def observe_channels(**options):
+        scopes.append(options["channel_record_keys"])
+        return channel_snapshot(**options)
+
     monkeypatch.setattr(store, "get_installation", observe)
+    monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", observe_channels)
     assert sdk.list_applications(**options) == expected
     assert opened == ["alpha"]
+    assert scopes == [{runtime_channel_record_key(app_id) for app_id in ("alpha", "managed", "trial_app")}]
 
     ready(projection, 0)
     with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
         sdk.list_applications(**options)
+
+
+def test_full_catalog_reobserves_a_retired_channel_after_concurrent_selection(catalog, monkeypatch):
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, runtime_channel_record_key
+
+    store, _, _ = catalog
+    value = store.get_release("beta", store.get_installation("beta").installed_release_digest)
+    placement = selection(value)
+    store.save_runtime_selection(placement, expected_revision=0)
+    ApplicationRuntimeChannel(store.state_dir, "beta").retire()
+    channel_snapshot = store.runtime_channel_catalog_snapshot
+    scopes = []
+
+    def select_during_read(**options):
+        keys = options["channel_record_keys"]
+        if not scopes:
+            store.save_runtime_selection(placement, expected_revision=0)
+        scopes.append(keys)
+        return channel_snapshot(**options)
+
+    monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", select_during_read)
+    _, snapshots = store.observe_installed_catalog(
+        pending_application_ids=set(), require_addressed=True, include_all_channels=True,
+    )
+    beta = next(channel for channel in snapshots if channel.application_id == "beta")
+    assert beta.selected_edition is not None
+    assert beta.selected_edition.release_digest == value.release_digest
+    assert len(scopes) == 2 and scopes[1] - scopes[0] == {runtime_channel_record_key("beta")}
 
 
 def test_serving_installed_catalog_distinguishes_changed_native_record_from_absence(catalog, monkeypatch):
