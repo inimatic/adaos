@@ -484,13 +484,14 @@ async def _run(owner, key: str):
     from .registry_installation_watch import observe_application_source_notifications
 
     try:
+        workspace_path = getattr(owner.paths, "workspace_dir", None)
+        workspace_dir = Path(workspace_path()) if callable(workspace_path) else None
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(_observe(owner), name="application-lifecycle-observation")
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
             tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
             tasks.create_task(
-                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir())),
-                                                         Path(owner.paths.workspace_dir())),
+                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir())), workspace_dir),
                 name="application-source-notifications",
             )
     finally:
