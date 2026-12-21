@@ -10,7 +10,7 @@ import re
 import sqlite3
 from typing import Any, Mapping, TYPE_CHECKING
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import APPLICATION_INSTALLATION_SCHEMA, ApplicationInstallation, utc_now
 from adaos.domain.application_access import canonical_payload_digest
 
 if TYPE_CHECKING:
@@ -28,6 +28,33 @@ CURRENT_VALIDATION_REPORT_JOIN = """JOIN validation_report r ON r.report_id=(
 class ApplicationRecordFact(StrEnum):
     DEFINITION = "definition"
     INSTALLATION = "installation"
+
+
+@dataclass(frozen=True, slots=True)
+class InstallationProjectionRecord:
+    application_id: str
+    installed_release_digest: str
+    revision: int
+    status: str
+    record_digest: str
+    payload: dict[str, Any] | None
+    source_bytes_digest: str | None = None
+
+    @classmethod
+    def from_installation(
+        cls, value: ApplicationInstallation, source_bytes_digest: str | None = None,
+    ) -> "InstallationProjectionRecord":
+        payload = value.to_dict()
+        return cls(value.application_id, value.installed_release_digest, value.revision, value.status,
+                   canonical_payload_digest(payload), payload if value.status != "removed" else None, source_bytes_digest)
+
+    @property
+    def source_witness(self) -> str:
+        return canonical_payload_digest({
+            "validator": f"{APPLICATION_INSTALLATION_SCHEMA}/1", "source_bytes_digest": self.source_bytes_digest,
+            "application_id": self.application_id, "release_digest": self.installed_release_digest,
+            "revision": self.revision, "status": self.status, "record_digest": self.record_digest,
+        })
 
 
 @dataclass(frozen=True, slots=True)

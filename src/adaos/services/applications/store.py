@@ -34,7 +34,7 @@ from adaos.domain.application_access import (
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
 from .read_observation import observe_read, read_phase
-from .registry_source_validation import ApplicationRecordFact, NativeSourceValidation
+from .registry_source_validation import ApplicationRecordFact, InstallationProjectionRecord, NativeSourceValidation
 
 if TYPE_CHECKING:
     from .registry_grants import AccessGrantReference, GrantReferenceSource
@@ -262,8 +262,18 @@ def _decode_event_cursor(cursor: str | None) -> int:
 @dataclass(slots=True)
 class NavigationSourceObservation:
     definition_digests: dict[Path, str] = field(default_factory=dict)
+    installation_digests: dict[Path, str] = field(default_factory=dict)
     grant_digests: dict[Path, str] = field(default_factory=dict)
     non_definition_digest: str | None = None
+
+
+@dataclass(slots=True)
+class NavigationOwnerSources:
+    installations: dict[str, InstallationProjectionRecord]
+    grants: dict[str, GrantReferenceSource]
+    digests: dict[Path, str]
+    reused_installations: set[str]
+    reused_grants: set[str]
 
 
 class ApplicationStore:
@@ -392,20 +402,43 @@ class ApplicationStore:
         return dict(sorted(definitions.items())), digests, reused
 
     def read_navigation_installations_and_grants(
-        self, *, prepared_grants: Iterable[GrantReferenceSource] = (),
+        self, *, prepared_installations: Mapping[Path, tuple[str, InstallationProjectionRecord]] | None = None,
+        observed_installations: Mapping[Path, str] | None = None,
+        prepared_grants: Iterable[GrantReferenceSource] = (),
         observed_grants: Mapping[Path, str] | None = None, check_cancelled: Callable[[], None] = lambda: None,
-    ) -> tuple[tuple[ApplicationInstallation, ...], dict[str, GrantReferenceSource], set[str], dict[Path, str]]:
+    ) -> NavigationOwnerSources:
         """Use the bytes parsed for reconciliation as the same owner witness."""
         from .registry_grants import GrantReferenceSource
 
         digests: dict[Path, str] = {}
-        installations = []
-        for path in (self.root / "installations").glob("*/current.json"):
+        installations = {}
+        reused_installations = set()
+        prepared_installations = prepared_installations or {}
+        paths = (list(observed_installations) if observed_installations is not None
+                 else (self.root / "installations").glob("*/current.json"))
+        observed_installations = observed_installations or {}
+        for path in paths:
             check_cancelled()
-            value = ApplicationInstallation.from_mapping(_read(path, source_digests=digests))
-            if application_installation_record_path(self.state_dir, value.application_id) != path:
-                raise ApplicationStoreError("ApplicationInstallation path identity mismatch")
-            installations.append(value)
+            previous = prepared_installations.get(path)
+            digest = observed_installations.get(path)
+            content = None
+            if previous is None or digest != previous[0]:
+                try:
+                    content = path.read_bytes()
+                except OSError as exc:
+                    raise ApplicationStoreError("cannot read Application installation record") from exc
+                digest = hashlib.sha256(content).hexdigest()
+            if previous is not None and digest == previous[0]:
+                record = previous[1]
+                reused_installations.add(record.application_id)
+            else:
+                assert content is not None
+                value = ApplicationInstallation.from_mapping(_read(path, source=content))
+                if application_installation_record_path(self.state_dir, value.application_id) != path:
+                    raise ApplicationStoreError("ApplicationInstallation path identity mismatch")
+                record = InstallationProjectionRecord.from_installation(value, "sha256:" + digest)
+            digests[path] = digest
+            installations[record.application_id] = record
         prepared = {self._current_path("application_access_grants", source.reference.grant_id): source
                     for source in prepared_grants}
         observed = observed_grants or {}
@@ -434,7 +467,7 @@ class ApplicationStore:
                     source = GrantReferenceSource.observe(value, "sha256:" + digest)
             digests[path] = digest
             grants[source.reference.grant_id] = source
-        return tuple(sorted(installations, key=lambda item: item.application_id)), grants, reused, digests
+        return NavigationOwnerSources(installations, grants, digests, reused_installations, reused)
 
     def navigation_source_digest(
         self, release_refs: Iterable[tuple[str, str]], *,
@@ -446,6 +479,7 @@ class ApplicationStore:
         """Fingerprint the exact sources of a prepared navigation generation."""
         root = self.root
         channel_root = root / "runtime_channels"
+        installation_root = root / "installations"
         grant_root = root / "application_access_grants"
 
         def channel_files() -> frozenset[Path] | None:
@@ -481,6 +515,7 @@ class ApplicationStore:
                                   for path, ref in releases.items() if ref in release_record_digests})
         contents = []
         observed_definitions = {}
+        observed_installations = {}
         observed_grants = {}
         non_definition_contents = []
         try:
@@ -501,7 +536,9 @@ class ApplicationStore:
                         observed_definitions[path] = digest
                     else:
                         non_definition_contents.append(item)
-                        if path.parent.parent == grant_root and digest is not None:
+                        if path.parent.parent == installation_root and digest is not None:
+                            observed_installations[path] = digest
+                        elif path.parent.parent == grant_root and digest is not None:
                             observed_grants[path] = digest
         except OSError:
             return None
@@ -509,6 +546,7 @@ class ApplicationStore:
             return None
         if observation is not None:
             observation.definition_digests = observed_definitions
+            observation.installation_digests = observed_installations
             observation.grant_digests = observed_grants
             observation.non_definition_digest = hashlib.sha256(
                 json.dumps(non_definition_contents, separators=(",", ":")).encode(),

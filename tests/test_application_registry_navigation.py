@@ -1258,6 +1258,51 @@ def test_navigation_rebuild_refuses_a_misplaced_current_definition(registry):
     assert r.nav.interactive_navigation_readiness(require_prepared=True) == "preparing"
 
 
+@pytest.mark.parametrize("cut", ["sealed", "unsealed", "explicit_rebuild", "damaged_installation"])
+def test_installation_reconciliation_reuses_only_bound_native_records(registry, monkeypatch, cut):
+    r = registry
+    store = r.store
+    previous = r.projection.start_epoch(runtime_instance_id="previous-installations")
+    current = store.save_installation(installation(r.beta), expected_revision=0)
+    retained = {}
+    for app_id, status in (("current_neighbor", "active"), ("old_neighbor", "removed")):
+        definition = store.save_application(application(app_id, app_id), expected_revision=0)
+        accepted = store.put_release(release(definition, app_id))
+        value = installation(accepted, status=status)
+        retained[app_id] = store.save_installation(value, expected_revision=0)
+    r.nav.rebuild(store)
+    if cut == "damaged_installation":
+        with r.nav._write() as con:
+            con.execute("UPDATE application_installation_index SET status='active' WHERE application_id='old_neighbor'")
+    if cut != "unsealed":
+        r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    changed = replace(current, revision=2, status="degraded")
+    store_module.atomic_write_json(store._current_path("installations", changed.application_id), changed.to_dict())
+    r.projection.start_epoch(runtime_instance_id="restart-installations")
+
+    validations = []
+    validate = ApplicationInstallation.from_mapping
+
+    def observe_validation(cls, payload):
+        validations.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(ApplicationInstallation, "from_mapping", classmethod(observe_validation))
+    result = r.nav.rebuild(store, only_if_unprepared=cut != "explicit_rebuild")
+    expected = {changed.application_id}
+    if cut != "sealed":
+        expected.add("old_neighbor")
+    if cut in {"unsealed", "explicit_rebuild"}:
+        expected.add("current_neighbor")
+    assert set(validations) == expected
+    assert len(validations) == result["installations_validated"] == len(expected)
+    assert result["installations_reused"] == 3 - len(expected)
+    assert result["installation_rows_retained"] == int(cut == "sealed")
+    assert store.addressed_component_installations(frozenset({"scenario:editor"})) == (changed,)
+    assert store.addressed_component_installations(frozenset({"scenario:current_neighbor"})) == (retained["current_neighbor"],)
+    assert store.addressed_component_installations(frozenset({"scenario:old_neighbor"})) == ()
+
+
 def test_current_catalog_and_explicit_repair_use_the_same_application_source(tmp_path):
     store = ApplicationStore(tmp_path)
     projection = ApplicationRegistryProjection(tmp_path)

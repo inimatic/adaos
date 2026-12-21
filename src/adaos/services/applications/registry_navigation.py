@@ -75,7 +75,9 @@ from .registry_owner_operations import (
     prepared_operation_sources,
     reset_owner_operation_epoch,
 )
-from .registry_source_validation import CURRENT_VALIDATION_REPORT_JOIN, ApplicationRecordFact, NativeSourceValidation
+from .registry_source_validation import (
+    CURRENT_VALIDATION_REPORT_JOIN, ApplicationRecordFact, InstallationProjectionRecord, NativeSourceValidation,
+)
 
 if TYPE_CHECKING:
     from .registry_catalog import DesktopInstallationFact, LifecycleDefinitionFact, LifecycleDefinitionView, LifecycleRuntimeCut
@@ -317,6 +319,12 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             status TEXT NOT NULL,
             delivery_status TEXT NOT NULL DEFAULT 'unresolved'
         );
+        CREATE TABLE IF NOT EXISTS application_installation_source(
+            application_id TEXT PRIMARY KEY REFERENCES application_installation_index(application_id) ON DELETE CASCADE,
+            content_digest TEXT NOT NULL,
+            record_digest TEXT NOT NULL,
+            witness TEXT NOT NULL
+        );
         """
     )
     # The earlier component-only derived pilot is superseded by exact
@@ -384,6 +392,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
                       (SELECT 1 FROM application_operation_source LIMIT 0),
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
+                      (SELECT 1 FROM application_installation_source LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
@@ -1134,6 +1143,47 @@ class ApplicationNavigationProjection:
                 prepared[path] = (row["checked_digest"].removeprefix("sha256:"), payload)
         return prepared
 
+    def _reconciled_installation_sources(
+        self, con: sqlite3.Connection, check_cancelled: Callable[[], None],
+    ) -> dict[Path, tuple[str, InstallationProjectionRecord]]:
+        from .store import application_installation_record_path
+
+        prepared = {}
+        for row in con.execute("""
+            SELECT i.application_id,i.revision,i.release_digest,i.status,s.content_digest,s.record_digest,s.witness,
+                   CASE WHEN i.status!='removed' THEN a.payload_json END AS catalog_json
+            FROM application_installation_source s JOIN application_installation_index i USING(application_id)
+            LEFT JOIN application_index a ON a.source_kind=? AND a.application_id=i.application_id
+            WHERE i.status!='removed' OR i.delivery_status='inactive'
+        """, (APPLICATION_STORE_SOURCE_KIND,)):
+            check_cancelled()
+            app_id = row["application_id"]
+            digest = row["content_digest"]
+            record_digest = row["record_digest"]
+            if (type(row["revision"]) is not int
+                    or not all(isinstance(value, str) for value in (app_id, digest, record_digest,
+                                                                   row["release_digest"], row["status"]))):
+                continue
+            try:
+                payload = None
+                if row["status"] != "removed":
+                    catalog = json.loads(row["catalog_json"])
+                    payload = catalog.get("installation") if isinstance(catalog, dict) else None
+                    if (not isinstance(payload, dict) or payload.get("schema") != APPLICATION_INSTALLATION_SCHEMA
+                            or payload.get("application_id") != app_id or payload.get("revision") != row["revision"]
+                            or payload.get("installed_release_digest") != row["release_digest"]
+                            or payload.get("status") != row["status"] or canonical_payload_digest(payload) != record_digest):
+                        continue
+            except (TypeError, ValueError):
+                continue
+            record = InstallationProjectionRecord(
+                app_id, row["release_digest"], row["revision"], row["status"], record_digest, payload, digest,
+            )
+            if record.source_witness == row["witness"]:
+                path = application_installation_record_path(self.registry.state_dir, app_id)
+                prepared[path] = (digest.removeprefix("sha256:"), record)
+        return prepared
+
     def record_rejected_source(self, source: NativeSourceValidation, source_bytes_digest: str | None) -> None:
         with self._read() as con:
             existing = source.read(con) if con is not None else None
@@ -1411,8 +1461,12 @@ class ApplicationNavigationProjection:
 
     def _apply_installation(self, con: sqlite3.Connection, value: ApplicationInstallation,
                             *, update_catalog: bool = True, source_bytes_digest: str | None = None) -> None:
-        payload = value.to_dict()
-        record_digest = canonical_payload_digest(payload)
+        self._apply_installation_record(
+            con, InstallationProjectionRecord.from_installation(value, source_bytes_digest), update_catalog=update_catalog,
+        )
+
+    def _apply_installation_record(self, con: sqlite3.Connection, value: InstallationProjectionRecord,
+                                   *, update_catalog: bool, record_validation: bool = True) -> None:
         descriptor = self._get_interface(con, value.application_id, value.installed_release_digest, current_source=True) if (
             value.status == "active") else None
         delivery_status = ("inactive" if value.status != "active" else
@@ -1426,20 +1480,23 @@ class ApplicationNavigationProjection:
             (value.application_id, value.installed_release_digest, value.revision, value.status, delivery_status),
         )
         self.registry._replace_application_store_components(
-            con, {"application_id": value.application_id,
-                  "installation": payload if value.status != "removed" else None},
-            payload_digest=record_digest,
+            con, {"application_id": value.application_id, "installation": value.payload},
+            payload_digest=value.record_digest,
         )
-        if source_bytes_digest is not None:
+        if record_validation and value.source_bytes_digest is not None:
             source = self.current_record_validation_source(value.application_id, ApplicationRecordFact.INSTALLATION)
-            source.record(self.registry, con, status="valid", checked_digest=source_bytes_digest,
-                          binding={"source_record_digest": record_digest, "revision": value.revision,
+            source.record(self.registry, con, status="valid", checked_digest=value.source_bytes_digest,
+                          binding={"source_record_digest": value.record_digest, "revision": value.revision,
                                    "installed_release_digest": value.installed_release_digest})
+            con.execute("""INSERT INTO application_installation_source VALUES(?,?,?,?)
+                           ON CONFLICT(application_id) DO UPDATE SET content_digest=excluded.content_digest,
+                               record_digest=excluded.record_digest,witness=excluded.witness""",
+                        (value.application_id, value.source_bytes_digest, value.record_digest, value.source_witness))
         self._replace_delivery_edges(con, "installed", value.application_id, descriptor)
         if update_catalog:
             from .registry_catalog import update_catalog_fact
 
-            update_catalog_fact(self.registry, con, value.application_id, "installation", payload,
+            update_catalog_fact(self.registry, con, value.application_id, "installation", value.payload,
                 recover_definition=(lambda: self._recover_installation_definition(con, value.application_id))
                 if value.status != "removed" else None)
 
@@ -2959,12 +3016,14 @@ class ApplicationNavigationProjection:
             phase = finish_phase("initial_projection_cut", phase)
             observed_definitions = None
             verified_definitions = None
+            observed_installations = None
             observed_grants = None
             if reusable:
                 observation = NavigationSourceObservation()
                 source_digest = store.navigation_source_digest(witness["release_refs"], observation=observation)
                 if source_digest is not None:
                     observed_definitions = observation.definition_digests
+                    observed_installations = observation.installation_digests
                     observed_grants = observation.grant_digests
                 phase = finish_phase("source_witness_verification", phase)
                 reuse_mode = None
@@ -3016,27 +3075,28 @@ class ApplicationNavigationProjection:
                             "catalog_headers_written": catalog_writes, "definitions_validated": definitions_validated,
                             "definitions_reused": definitions_reused}
             prepared_grants = ()
+            prepared_installations = {}
             if reconcile_catalog:
                 with self._read() as con:
                     if con is not None:
                         prepared_grants = prepared_grant_sources(con)
+                        prepared_installations = self._reconciled_installation_sources(con, check_cancelled)
             native_sources_started = phase
-            installations, grants, reused_grants, owner_record_digests = store.read_navigation_installations_and_grants(
+            owners = store.read_navigation_installations_and_grants(
+                prepared_installations=prepared_installations, observed_installations=observed_installations,
                 prepared_grants=prepared_grants, observed_grants=observed_grants, check_cancelled=check_cancelled,
             )
-            installation_by_id = {item.application_id: item for item in installations}
-            installation_source_digests = {
-                app_id: "sha256:" + owner_record_digests[self.current_record_validation_source(
-                    app_id, ApplicationRecordFact.INSTALLATION,
-                ).path] for app_id in installation_by_id
-            }
+            installation_by_id = owners.installations
+            installations = tuple(installation_by_id[key] for key in sorted(installation_by_id))
+            grants = owners.grants
             for app_id, fact in pending_records:
                 if fact != "installation" or app_id not in installation_by_id:
                     continue
                 validation = self.current_record_validation_source(app_id, ApplicationRecordFact.INSTALLATION)
                 source, observed = store.observe_current_record(app_id, ApplicationRecordFact.INSTALLATION, validation)
-                if (observed != installation_by_id[app_id]
-                        or source["content_digest"] != installation_source_digests[app_id]):
+                current = installation_by_id[app_id]
+                if (observed is None or canonical_payload_digest(observed.to_dict()) != current.record_digest
+                        or source["content_digest"] != current.source_bytes_digest):
                     raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
             phase = finish_phase("installation_and_grant_reads", phase)
             channel_sets = store.list_channel_sets()
@@ -3109,7 +3169,7 @@ class ApplicationNavigationProjection:
             phase = finish_phase("release_and_interface_reads", phase)
             observation = NavigationSourceObservation()
             source_digest = store.navigation_source_digest(
-                release_refs, definition_digests=definition_digests, owner_record_digests=owner_record_digests,
+                release_refs, definition_digests=definition_digests, owner_record_digests=owners.digests,
                 release_record_digests=release_record_digests, observation=observation,
             )
             for app_id in external_definitions:
@@ -3120,6 +3180,11 @@ class ApplicationNavigationProjection:
                     raise NavigationProjectionUnavailable("external_definition_changed_during_recovery")
             phase = finish_phase("source_digest_verification", phase)
             phases_ms["native_sources"] = round((phase - native_sources_started) * 1000, 3)
+            retained_installations = {
+                app_id for app_id in owners.reused_installations
+                if installation_by_id[app_id].status == "removed"
+            }
+            retained_installation_ids = _json(sorted(retained_installations))
             with self._write() as con:
                 phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
@@ -3134,7 +3199,12 @@ class ApplicationNavigationProjection:
                 con.execute("DELETE FROM application_selected_edition_index")
                 con.execute("DELETE FROM application_active_delivery_index")
                 con.execute("DELETE FROM application_selected_placement_index")
-                con.execute("DELETE FROM application_installation_index")
+                if retained_installations:
+                    con.execute("""DELETE FROM application_installation_index
+                                   WHERE application_id NOT IN (SELECT value FROM json_each(?))""",
+                                (retained_installation_ids,))
+                else:
+                    con.execute("DELETE FROM application_installation_index")
                 if reconcile_catalog:
                     con.execute("""DELETE FROM application_access_grant_ref
                                    WHERE grant_id NOT IN (SELECT value FROM json_each(?))""", (_json(list(grants)),))
@@ -3178,15 +3248,19 @@ class ApplicationNavigationProjection:
                     self._apply_definition(con, app_id, payload, update_catalog=False, source_bytes_digest=digest)
                 for installation in installations:
                     check_cancelled()
-                    self._apply_installation(con, installation, update_catalog=False,
-                                             source_bytes_digest=installation_source_digests[installation.application_id])
+                    if installation.application_id in retained_installations:
+                        continue
+                    self._apply_installation_record(
+                        con, installation, update_catalog=False,
+                        record_validation=installation.application_id not in owners.reused_installations,
+                    )
                 for app_id, fact in pending_records:
                     current_ids = definitions if fact == "definition" else installation_by_id
                     if app_id not in current_ids:
                         validation = self.current_record_validation_source(app_id, ApplicationRecordFact(fact))
                         validation.record(self.registry, con, status="missing")
                 for grant_id, source in grants.items():
-                    if grant_id not in reused_grants:
+                    if grant_id not in owners.reused_grants:
                         check_cancelled()
                         apply_grant_reference(con, source)
                 empty_channels = []
@@ -3208,7 +3282,7 @@ class ApplicationNavigationProjection:
                     snapshot = grouped.get(app_id)
                     if write_catalog_header(
                         self.registry, con, payload,
-                        installation=installation_value.to_dict() if installation_value else None,
+                        installation=installation_value.payload if installation_value else None,
                         selections=[item.to_dict() for item in snapshot.placements] if snapshot else (),
                         selected_edition=(snapshot.selected_edition.to_dict()
                                           if snapshot and snapshot.selected_edition else None),
@@ -3237,8 +3311,11 @@ class ApplicationNavigationProjection:
                                  "definitions_checked": len(definitions), "catalog_headers_written": catalog_writes,
                                  "definitions_validated": len(definitions) - len(reused_definitions),
                                  "definitions_reused": len(reused_definitions),
-                                 "grants_validated": len(grants) - len(reused_grants),
-                                 "grants_reused": len(reused_grants),
+                                 "installations_validated": len(installations) - len(owners.reused_installations),
+                                 "installations_reused": len(owners.reused_installations),
+                                 "installation_rows_retained": len(retained_installations),
+                                 "grants_validated": len(grants) - len(owners.reused_grants),
+                                 "grants_reused": len(owners.reused_grants),
                                  "reused_release_interfaces": len(reconciled_interfaces),
                                  "phases_ms": phases_ms},
                 )
@@ -3249,9 +3326,12 @@ class ApplicationNavigationProjection:
                 "selected_applications": len(selected),
                 "pending_runtime_fences": len(pending_runtime_fences),
                 "installations": len(installations),
+                "installations_validated": len(installations) - len(owners.reused_installations),
+                "installations_reused": len(owners.reused_installations),
+                "installation_rows_retained": len(retained_installations),
                 "access_grants": len(grants),
-                "grants_validated": len(grants) - len(reused_grants),
-                "grants_reused": len(reused_grants),
+                "grants_validated": len(grants) - len(owners.reused_grants),
+                "grants_reused": len(owners.reused_grants),
                 "catalog_headers_written": catalog_writes,
                 "reused_release_interfaces": len(reconciled_interfaces),
                 "prepared_selected_releases": sum(
