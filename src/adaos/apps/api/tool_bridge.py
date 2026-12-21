@@ -4659,6 +4659,7 @@ async def _execute_exact_invocation(
     application_access: Mapping[str, Any] | None, trace: str,
     call_started_at: float, phase_timings: Mapping[str, float],
 ):
+    setup_started = time.perf_counter()
     from adaos.services.agent_context import use_ctx
     from adaos.services.applications.invocation_attempt import LocalInvocationAttempt
     from adaos.services.applications.invocation_execution import (
@@ -4765,9 +4766,12 @@ async def _execute_exact_invocation(
         grant_revision=int(verified["grant_revision"]), grant_set_digest=str(verified["grant_set_digest"]),
         logical_target=logical_target,
     )
-    fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
-    journal = InvocationJournal(Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()))
-    durable = journal if mutating or member_executor is not None or (logical_target is not None and key) else None
+    state_dir = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
+    durable = (
+        InvocationJournal(state_dir)
+        if mutating or member_executor is not None or (logical_target is not None and key)
+        else None
+    )
     attempt = LocalInvocationAttempt(envelope, journal=durable) if member_executor is None else None
     reserved_attempt = attempt.snapshot() if attempt is not None else InvocationAttempt(
         attempt_id="attempt:" + uuid4().hex, invocation_id=envelope.invocation_id,
@@ -4788,6 +4792,7 @@ async def _execute_exact_invocation(
             verify_current_invocation_access(manager.ctx, envelope)
 
     if durable is not None:
+        fingerprint = await run_response_work(_exact_idempotency_fingerprint, envelope, payload)
         # Do not share a second, process-local acceptance authority with
         # the durable mutation journal. A live legacy/read reservation of
         # the same namespace also cannot be turned into a fresh mutation.
@@ -4823,12 +4828,18 @@ async def _execute_exact_invocation(
             same_local_executor = member_executor is None and reservation.observation.attempt.node_ref == envelope.executor_node_ref
             _remember_exact_execution(request, response, envelope, manager if same_local_executor else None, result)
             return result
-    else:
-        if key and await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
+    elif key:
+        journal = InvocationJournal(state_dir)
+        if await anyio.to_thread.run_sync(journal.has_intent, principal, envelope.effective_scope, key):
             raise InvocationAdmissionError("idempotency_conflict", "durable_intent_already_exists")
-        mode, idempotency_key, entry = await run_response_work(
-            _tool_call_idempotency_begin, body, request, admitted_fingerprint=fingerprint,
-        )
+
+        def reserve_read():
+            fingerprint = _exact_idempotency_fingerprint(envelope, payload)
+            return _tool_call_idempotency_begin(body, request, admitted_fingerprint=fingerprint)
+
+        mode, idempotency_key, entry = await run_response_work(reserve_read)
+    else:
+        mode, idempotency_key, entry = "bypass", "", None
     if idempotency_key:
         response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
 
@@ -4847,11 +4858,12 @@ async def _execute_exact_invocation(
     dispatch_started = time.perf_counter()
 
     if member_executor is not None:
+        assert durable is not None
         dispatch = MemberExecutionRequest(envelope, reserved_attempt.attempt_id, payload, mutating)
         try:
             with admitted_invocation(envelope):
                 report, value, failure = await anyio.to_thread.run_sync(lambda: dispatch_member_execution(
-                    ctx, member_executor, dispatch, journal,
+                    ctx, member_executor, dispatch, durable,
                     validate_result=lambda result: validate_logical_output(prepared.logical_binding, result),
                 ))
                 if failure is not None:
@@ -4865,31 +4877,38 @@ async def _execute_exact_invocation(
             result = {"ok": True, "result": value, "trace_id": trace,
                       "invocation": envelope.projection(), "attempt": report.projection()}
             with anyio.CancelScope(shield=True):
-                await run_response_work(invocation_responses.put, journal, envelope.invocation_id, result)
+                await run_response_work(invocation_responses.put, durable, envelope.invocation_id, result)
             _remember_exact_execution(request, response, envelope, None, result)
             response.headers["Server-Timing"] = f"member_dispatch;dur={(time.perf_counter()-dispatch_started)*1000.0:.3f}"
             return result
         finally:
-            invocation_responses.active(journal, envelope.invocation_id, False)
+            invocation_responses.active(durable, envelope.invocation_id, False)
+
+    execution_started = execution_finished = dispatch_started
 
     def run_local(on_read_execution_deadline=None):
-        admitted_body = body.model_copy(update={"arguments": payload, "invocation_context_ref": None})
-        _reject_obsolete_projection_read(body, mutating=mutating)
-        budget = remaining()
-        if budget is not None and budget <= 0:
-            raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
-        with use_ctx(manager.ctx), admitted_tool(
-            ctx, manager, admitted_body, request, mutating=mutating,
-        ), _bind_preview_data_binding(None):
-            if mutating:
-                with _workspace_runtime_lock(skill):
-                    budget = remaining()
-                    if budget is not None and budget <= 0:
-                        raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
-                    return manager.run_tool(skill, public_tool, payload, timeout=budget)
-            return manager.run_tool(
-                skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
-            )
+        nonlocal execution_started, execution_finished
+        execution_started = time.perf_counter()
+        try:
+            admitted_body = body.model_copy(update={"arguments": payload, "invocation_context_ref": None})
+            _reject_obsolete_projection_read(body, mutating=mutating)
+            budget = remaining()
+            if budget is not None and budget <= 0:
+                raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+            with use_ctx(manager.ctx), admitted_tool(
+                ctx, manager, admitted_body, request, mutating=mutating,
+            ), _bind_preview_data_binding(None):
+                if mutating:
+                    with _workspace_runtime_lock(skill):
+                        budget = remaining()
+                        if budget is not None and budget <= 0:
+                            raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
+                        return manager.run_tool(skill, public_tool, payload, timeout=budget)
+                return manager.run_tool(
+                    skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
+                )
+        finally:
+            execution_finished = time.perf_counter()
 
     try:
         with admitted_invocation(envelope, attempt=attempt):
@@ -5024,6 +5043,7 @@ async def _execute_exact_invocation(
         with anyio.CancelScope(shield=True):
             await run_response_work(_tool_call_idempotency_store_result, entry, result)
     _remember_exact_execution(request, response, envelope, manager, result)
+    dispatch_finished = time.perf_counter()
     response.headers["Server-Timing"] = ", ".join([
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",
         f"selection-worker-queue;dur={float(phase_timings.get('selection_worker_queue_ms') or 0):.1f}",
@@ -5044,8 +5064,12 @@ async def _execute_exact_invocation(
         f"application-decision-work;dur={float(phase_timings.get('application_access_work_ms') or 0):.1f}",
         f"action-admission;dur={float(phase_timings.get('action_admission_ms') or 0):.1f}",
         f"executor-binding;dur={executor_binding_ms:.1f}",
-        f"skill-dispatch;dur={(time.perf_counter() - dispatch_started) * 1000:.1f}",
-        f"total;dur={(time.perf_counter() - call_started_at) * 1000:.1f}",
+        f"invocation-setup;dur={(dispatch_started - setup_started) * 1000:.1f}",
+        f"dispatch-queue;dur={(execution_started - dispatch_started) * 1000:.1f}",
+        f"local-execution;dur={(execution_finished - execution_started) * 1000:.1f}",
+        f"result-settlement;dur={(dispatch_finished - execution_finished) * 1000:.1f}",
+        f"skill-dispatch;dur={(dispatch_finished - dispatch_started) * 1000:.1f}",
+        f"total;dur={(dispatch_finished - call_started_at) * 1000:.1f}",
     ])
     return result
 

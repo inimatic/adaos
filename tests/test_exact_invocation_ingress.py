@@ -1,6 +1,7 @@
 """Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import sys
@@ -163,6 +164,53 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert call(executor, "invalid-reference").status_code == 409
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
     assert invocation_policy.tool_compatibility_snapshot()["counts"] == []
+
+
+def test_exact_read_prepares_keyed_reservation_in_one_response_worker(executor, monkeypatch):
+    from adaos.apps.api import response_work
+
+    batch = ContextVar("observed_response_work_batch", default=None)
+    observed = []
+    run_response_work = response_work.run_response_work
+    fingerprint = tool_bridge._exact_idempotency_fingerprint
+    reserve = tool_bridge._tool_call_idempotency_begin
+
+    async def observe_batch(function, *args, **kwargs):
+        token = batch.set(object())
+        try:
+            return await run_response_work(function, *args, **kwargs)
+        finally:
+            batch.reset(token)
+
+    def observe_fingerprint(*args, **kwargs):
+        observed.append(("fingerprint", batch.get()))
+        return fingerprint(*args, **kwargs)
+
+    def observe_reservation(*args, **kwargs):
+        observed.append(("reserve", batch.get()))
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(response_work, "run_response_work", observe_batch)
+    monkeypatch.setattr(tool_bridge, "_exact_idempotency_fingerprint", observe_fingerprint)
+    monkeypatch.setattr(tool_bridge, "_tool_call_idempotency_begin", observe_reservation)
+
+    ref = issue_modal(executor.world).ref
+    unkeyed = call(executor, ref, args={"value": 5})
+    assert unkeyed.status_code == 200 and unkeyed.json()["attempt"]["accepted"]
+    assert not observed
+
+    keyed = call(executor, ref, args={"value": 5}, request_id="read-response-worker")
+    assert keyed.status_code == 200 and keyed.json()["result"]["value"] == 5
+    assert keyed.headers["X-AdaOS-Idempotency-Key"] == "read-response-worker"
+    assert [operation for operation, _ in observed] == ["fingerprint", "reserve"]
+    assert observed[0][1] is not None and observed[0][1] is observed[1][1]
+    timings = {name: float(value) for name, value in
+               (part.split(";dur=", 1) for part in keyed.headers["Server-Timing"].split(", "))}
+    assert timings["invocation-setup"] >= 0
+    assert all(timings[stage] >= 0 for stage in ("dispatch-queue", "local-execution", "result-settlement"))
+    assert sum(timings[stage] for stage in ("dispatch-queue", "local-execution", "result-settlement")) == pytest.approx(
+        timings["skill-dispatch"], abs=0.2,
+    )
 
 
 def test_exact_production_read_reuses_workspace_classification_at_ingress(executor, monkeypatch):
