@@ -277,6 +277,21 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             source_size_bytes INTEGER,
             PRIMARY KEY(application_id, release_digest, compiler_version)
         );
+        CREATE TABLE IF NOT EXISTS application_skill_package_interface(
+            package_digest TEXT PRIMARY KEY,
+            interface_schema TEXT NOT NULL,
+            component_ref TEXT NOT NULL,
+            package_version TEXT NOT NULL,
+            package_manifest_digest TEXT NOT NULL,
+            interface_digest TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS application_skill_tool_interface(
+            package_digest TEXT NOT NULL REFERENCES application_skill_package_interface(package_digest) ON DELETE CASCADE,
+            tool_name TEXT NOT NULL,
+            tool_digest TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(package_digest,tool_name)
+        );
         CREATE TABLE IF NOT EXISTS application_selected_release_index(
             application_id TEXT PRIMARY KEY,
             release_digest TEXT NOT NULL,
@@ -409,6 +424,8 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
                       (SELECT 1 FROM application_authoring_operation_count LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
+                      (SELECT package_version FROM application_skill_package_interface LIMIT 0),
+                      (SELECT tool_digest FROM application_skill_tool_interface LIMIT 0),
                       (SELECT 1 FROM application_installation_source LIMIT 0),
                       (SELECT 1 FROM application_runtime_channel_source LIMIT 0),
                       (SELECT record_key FROM application_channel_set_source LIMIT 0),
@@ -985,6 +1002,73 @@ class ApplicationNavigationProjection:
         ).fetchone():
             raise NavigationProjectionUnavailable("release_projection_pending")
         return self._get_interface(con, application_id, release_digest, current_source=current_source)
+
+    def skill_tool_interface(
+        self, *, package_digest: str, component_ref: str, version: str,
+        manifest_digest: str | None, tool_name: str,
+    ) -> dict[str, Any] | None:
+        from .release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA, read_tool_interface
+
+        with self._read() as con:
+            if con is None or self._current_state(con) is None:
+                return None
+            row = con.execute(
+                """SELECT p.interface_digest,p.package_manifest_digest,t.tool_digest,t.payload_json
+                   FROM application_skill_package_interface p
+                   LEFT JOIN application_skill_tool_interface t ON t.package_digest=p.package_digest AND t.tool_name=?
+                   WHERE p.package_digest=? AND p.interface_schema=? AND p.component_ref=? AND p.package_version=?""",
+                (tool_name, package_digest, SKILL_PACKAGE_INTERFACE_SCHEMA, component_ref, version),
+            ).fetchone()
+        if row is None or (manifest_digest is not None and row["package_manifest_digest"] != manifest_digest):
+            return None
+        if row["payload_json"] is None:
+            raise FileNotFoundError("Tool is absent from the exact Skill package")
+        tool = read_tool_interface(row["payload_json"], row["interface_digest"], tool_name, row["tool_digest"])
+        if tool is None:
+            raise NavigationProjectionUnavailable("invalid_skill_tool_interface")
+        return {"package_manifest_digest": row["package_manifest_digest"],
+                "package_interface_digest": row["interface_digest"], "tool_interface_digest": row["tool_digest"], **tool}
+
+    def prepared_skill_package_digests(self, package_digests: tuple[str, ...]) -> frozenset[str]:
+        from .release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA
+
+        if not package_digests:
+            return frozenset()
+        with self._read() as con:
+            if con is None:
+                return frozenset()
+            return frozenset(row[0] for row in con.execute(
+                """SELECT package_digest FROM application_skill_package_interface
+                   WHERE interface_schema=? AND package_digest IN (SELECT value FROM json_each(?))""",
+                (SKILL_PACKAGE_INTERFACE_SCHEMA, _json(package_digests)),
+            ))
+
+    def put_skill_package_interfaces(self, interfaces: Iterable[Mapping[str, Any]]) -> None:
+        from .release_tool_interfaces import tool_interface_digest
+
+        rows = []
+        for value in interfaces:
+            digest, interface_digest = value["package_digest"], value["interface_digest"]
+            header = (digest, value["schema"], value["component_ref"], value["package_version"],
+                      value["package_manifest_digest"], interface_digest)
+            tools = [(digest, name, tool_interface_digest(interface_digest, name, tool), _json(tool))
+                     for name, tool in sorted(value["tools"].items())]
+            rows.append((header, tools))
+        if not rows:
+            return
+        with self._write() as con:
+            for header, tools in rows:
+                con.execute("DELETE FROM application_skill_package_interface WHERE package_digest=?", (header[0],))
+                con.execute(
+                    """INSERT INTO application_skill_package_interface(package_digest,interface_schema,
+                         component_ref,package_version,package_manifest_digest,interface_digest) VALUES(?,?,?,?,?,?)""",
+                    header,
+                )
+                con.executemany(
+                    """INSERT INTO application_skill_tool_interface(package_digest,tool_name,tool_digest,payload_json)
+                       VALUES(?,?,?,?)""",
+                    tools,
+                )
 
     def prepared_release_summary(self, application_id: str, release_digest: str) -> dict[str, Any] | None:
         """Exact display metadata; source stat is not admission integrity proof."""

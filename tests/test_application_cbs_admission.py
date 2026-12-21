@@ -1487,14 +1487,26 @@ def test_admitted_requirement_policy_cannot_change_its_realized_resolution(tmp_p
 
 def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path, monkeypatch):
     from collections import Counter
+    from adaos.domain.application import ApplicationRelease, ApplicationReleaseExpectation
     from adaos.domain.artifact_release import WorkspaceLock
     from adaos.domain.capability_binding_state import ApplicationResolution
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionError
+    from adaos.services.applications.store import ApplicationStore
     from adaos.services.artifact_pipeline.storage import atomic_write_json
     from adaos.services.artifact_pipeline.workspace_observation import observe_workspace_lock
+    from test_application_registry_navigation import application
 
     plan, packages = _release(tmp_path, provider_operation_id="messages.list")
     state, workspace = tmp_path / "state", tmp_path / "workspace"
+    store = ApplicationStore(state)
+    app = store.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    release = store.put_release(ApplicationRelease(
+        application_id=app.application_id, publisher_ref=app.publisher_ref, project_release=plan.release,
+        accepted_candidate_id="mail-client-tool-interface", acceptance_evidence=({"status": "passed"},),
+        provenance_refs=(plan.release.release_digest,),
+    ))
+    ApplicationRegistryProjection(state).navigation.rebuild(store)
     compilation = _compilation()
     compilation["application_ref"] = "application:mail_client"
     compilation["compilation_digest"] = canonical_payload_digest(
@@ -1563,6 +1575,13 @@ def test_current_operation_delivery_uses_exact_verified_authored_alias(tmp_path,
     assert observed.operation_entry_point == "mail_provider.list_messages"
     assert observed.operation_policy.digest == policy_record["contract_digest"]
     assert observed.operation_policy.to_dict() == policy_record["contract"]
+    interface = store.get_release_tool_interface(
+        ApplicationReleaseExpectation(release.application_id, release.release_digest),
+        component_ref="skill:mail_provider", tool_name="list_messages",
+    )
+    assert interface["package_digest"] == maps[0]["package_digest"]
+    assert canonical_payload_digest(interface["policy"]) == observed.operation_policy.digest
+    assert interface["output_schema"]["required"] == ["items"]
     stored_lock = json.loads(lock_path.read_bytes())
     for equivalent_digest in (f" {lock.lock_digest.upper()} ", None):
         atomic_write_json(lock_path, stored_lock | {"lock_digest": equivalent_digest})

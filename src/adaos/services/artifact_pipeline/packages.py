@@ -8,7 +8,7 @@ import stat
 import tempfile
 import unicodedata
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 from uuid import uuid4
@@ -239,6 +239,7 @@ class VerifiedArtifactPackage:
     cbs_operation_policies: tuple[tuple[str, PreparedSkillToolPolicy], ...] = ()
     cbs_provider_contracts: tuple[CapabilityContract, BindingDefinition] | None = None
     cbs_state_contracts: tuple[StateContract, ...] = ()
+    skill_tool_manifest: Mapping[str, Any] | None = field(default=None, repr=False, compare=False)
 
 
 def _normalized_member_name(value: str, *, error_type: type[RuntimeError]) -> str:
@@ -801,6 +802,7 @@ def _verify_artifact_package(
     expected_digest: str | None = None,
     limits: PackageLimits | None = None,
     extract_to: Path | None = None,
+    include_skill_tool_manifest: bool = False,
 ) -> VerifiedArtifactPackage:
     limits = limits or PackageLimits()
     if len(data) > limits.max_archive_bytes:
@@ -1168,6 +1170,12 @@ def _verify_artifact_package(
             )
         except ArtifactReleaseContractError as exc:
             raise PackageVerificationError(str(exc)) from exc
+        skill_tool_manifest = None
+        if include_skill_tool_manifest and manifest_name == "skill.yaml":
+            from adaos.services.skill.runtime_slot_observation import MAX_RESOLVED_RUNTIME_MANIFEST_BYTES
+
+            if len(verified_file_bytes[manifest_name]) <= MAX_RESOLVED_RUNTIME_MANIFEST_BYTES:
+                skill_tool_manifest = manifest_payload
         return VerifiedArtifactPackage(
             ref=ref,
             package_manifest=package_manifest,
@@ -1189,6 +1197,7 @@ def _verify_artifact_package(
                 (expected_cbs.capability, expected_cbs.binding) if expected_cbs is not None else None
             ),
             cbs_state_contracts=expected_cbs.state_contracts if expected_cbs is not None else (),
+            skill_tool_manifest=skill_tool_manifest,
         )
 
 
@@ -1197,11 +1206,13 @@ def verify_artifact_package(
     *,
     expected_digest: str | None = None,
     limits: PackageLimits | None = None,
+    include_skill_tool_manifest: bool = False,
 ) -> VerifiedArtifactPackage:
     return _verify_artifact_package(
         data,
         expected_digest=expected_digest,
         limits=limits,
+        include_skill_tool_manifest=include_skill_tool_manifest,
     )
 
 
@@ -1285,14 +1296,14 @@ class ContentAddressedPackageStore:
             temporary.unlink(missing_ok=True)
         return verified
 
-    def _read_verified(self, digest: str) -> tuple[bytes, VerifiedArtifactPackage]:
+    def _read_verified(self, digest: str, *, include_skill_tool_manifest: bool = False) -> tuple[bytes, VerifiedArtifactPackage]:
         path = self.package_path(digest)
         if not path.is_file():
             raise FileNotFoundError(f"package not found: {digest}")
         data = path.read_bytes()
         try:
             verified = verify_artifact_package(
-                data, expected_digest=digest, limits=self.limits
+                data, expected_digest=digest, limits=self.limits, include_skill_tool_manifest=include_skill_tool_manifest,
             )
         except Exception:
             self._quarantine_path(path, reason="verification-failed")
@@ -1303,10 +1314,10 @@ class ContentAddressedPackageStore:
         data, _ = self._read_verified(digest)
         return data
 
-    def read_verified(self, digest: str) -> tuple[bytes, VerifiedArtifactPackage]:
+    def read_verified(self, digest: str, *, include_skill_tool_manifest: bool = False) -> tuple[bytes, VerifiedArtifactPackage]:
         """Read and verify one cached archive in a single traversal."""
 
-        return self._read_verified(digest)
+        return self._read_verified(digest, include_skill_tool_manifest=include_skill_tool_manifest)
 
     def verify(self, digest: str) -> VerifiedArtifactPackage:
         _, verified = self._read_verified(digest)

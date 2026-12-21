@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import zipfile
 from dataclasses import dataclass
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
 CBS_ADMISSION_SCHEMA = "adaos.application.cbs_admission.v1"
 CBS_ADMISSION_POINTER_SCHEMA = "adaos.application.cbs_admission_pointer.v1"
+_log = logging.getLogger(__name__)
 
 
 class NativeApplicationCBSAdmissionError(ValueError):
@@ -645,6 +647,17 @@ class NativeApplicationCBSAdmissionService:
             # from the same verified package closure.
             return current
 
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .release_tool_interfaces import prepare_skill_package_interface
+
+        navigation = ApplicationRegistryProjection(self.state_dir).navigation
+        skill_digests = tuple(package.digest for package in release_plan.packages if package.kind == "skill")
+        try:
+            prepared_packages = navigation.prepared_skill_package_digests(skill_digests)
+        except NavigationProjectionUnavailable:
+            prepared_packages = frozenset()
+        prepared_interfaces = []
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
         state_contracts: list[StateContract] = []
@@ -656,11 +669,16 @@ class NativeApplicationCBSAdmissionService:
         logical_ui_packages = []
         presentation_ref = str(compilation.get("presentation_ref") or "").strip()
         for package in release_plan.packages:
-            archive_bytes, verified = package_store.read_verified(package.digest)
+            prepare_tool_interface = package.kind == "skill" and package.digest not in prepared_packages
+            manifest_options = {"include_skill_tool_manifest": True} if prepare_tool_interface else {}
+            archive_bytes, verified = package_store.read_verified(package.digest, **manifest_options)
             if verified.ref != package:
                 raise NativeApplicationCBSAdmissionError(
                     f"verified package identity changed: {package.key}"
                 )
+            if prepare_tool_interface:
+                if (interface := prepare_skill_package_interface(verified)) is not None:
+                    prepared_interfaces.append(interface)
             if package.kind == "scenario" and "webui.json" in verified.file_names:
                 scenario_packages.append(package)
             if presentation_ref and ":" not in presentation_ref and "webui.json" in verified.file_names:
@@ -1007,6 +1025,11 @@ class NativeApplicationCBSAdmissionService:
         record["admission_digest"] = canonical_payload_digest(record)
         validated = self._validate_record(record, application_ref=application_ref)
         self._put(validated)
+        try:
+            navigation.put_skill_package_interfaces(prepared_interfaces)
+        except (OSError, NavigationProjectionUnavailable) as exc:
+            _log.warning("CBS tool interface projection unavailable application=%s error_type=%s",
+                         application_ref, type(exc).__name__)
         return validated
 
     def _put(self, record: Mapping[str, Any]) -> None:

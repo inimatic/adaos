@@ -2353,6 +2353,95 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     assert denied.status_code == 401
 
 
+def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalog, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+    from adaos.apps.api import server as api_server
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services import runtime_executor
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    from adaos.services.root_mcp.applications_plane import contracts
+    from test_application_registry_navigation import release_with_tool, tool_package
+
+    _mcp_fixture(catalog, monkeypatch)
+    store, _, _ = catalog
+    built = tool_package(tmp_path / "qualified_skill")
+    ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages").put(built.archive_bytes)
+    sealed = store.put_release(release_with_tool(store.get_application("alpha"), built.ref))
+    arguments = {"application_id": sealed.application_id, "release_digest": sealed.release_digest,
+                 "component_ref": built.ref.key, "tool_name": "inspect"}
+    tool_id = "applications.observe_tool_interface"
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+
+    def invoke(tool=tool_id, *, args=arguments, scope="publisher", owner=auth):
+        return mcp_service.invoke_tool(tool, actor=owner["actor"], auth_method=owner["method"], auth_context=owner,
+                                       scope={"subnet_id": scope}, arguments=args).to_dict()
+
+    current = invoke()
+    assert current["ok"], current
+    contract = next(item for item in contracts() if item.id == tool_id)
+    Draft202012Validator(contract.output_schema).validate(current)
+    observation = current["result"]["observation"]
+    assert observation["package_digest"] == built.ref.digest
+    assert observation["output_schema_digest"] == canonical_payload_digest({"type": "integer"})
+    assert observation["read_only"] and "policy" not in observation and "input_schema" not in observation
+    assert invoke(scope="another_subnet")["error"]["code"] == "forbidden"
+    assert invoke(args=arguments | {"tool_name": "absent"})["error"]["code"] == "not_found"
+    assert invoke(args=arguments | {"release_digest": "sha256:" + "b" * 64})["error"]["code"] == "not_found"
+
+    sdk_scope = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")),
+                                paths=SimpleNamespace(workspace_dir=lambda: tmp_path))
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    client = TestClient(api_server.app)
+
+    def call_http(tool, *, arguments, capability_profile, actor, **options):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+            "tool_id": tool, "arguments": dict(arguments), "capability_profile": capability_profile, "actor": actor,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    http = call_http(tool_id, arguments=arguments, capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert http["ok"] and http["response"]["result"]["observation"] == observation
+    cut = http["response"]["result"]["registry"]["cut"]
+    assert cut != current["result"]["registry"]["cut"]
+    monkeypatch.setattr(sdk, "require_ctx", lambda *args: sdk_scope)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    exact = sdk.read_application_tool_interface(**arguments, read={"mode": "exact", "cut": cut})
+    assert exact["ok"] and exact["result"]["observation"] == observation
+    assert exact["result"]["registry"]["cut"] == cut and capabilities == ["applications.read"]
+
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    from adaos.services.root_mcp import tokens
+
+    issued = {"token_id": "fixture-token", "status": "active", "capabilities": ["applications.read"],
+              "expires_at": expires, "subnet_id": "publisher", "zone": "lo", "target_ids": []}
+    monkeypatch.setattr(tokens, "get_access_token_record", lambda _: dict(issued))
+    delegated = {"method": "mcp_access_token", "actor": "mcp_access_token:fixture-token", "verified": True,
+                 "access_token_id": "fixture-token", "capabilities": ["applications.read"], "subnet_id": "publisher",
+                 "zone": "lo", "grant_source": "issued_access_token"}
+    original = sdk._get_application_tool_interface
+
+    def revoke_during_read(address):
+        result = original(address)
+        issued["status"] = "revoked"
+        return result
+
+    monkeypatch.setattr(sdk, "_get_application_tool_interface", revoke_during_read)
+    denied = invoke(owner=delegated)
+    assert not denied["ok"] and denied["error"]["code"] == "forbidden" and not denied.get("result")
+    assert issued["status"] == "revoked"
+
+
 @pytest.mark.parametrize("tool_id,read_owner,arguments", [
     ("applications.list", "_indexed_summary_page", {"limit": 1}),
     ("applications.observe_cbs", "_get_application_cbs_summary", {"application_id": "alpha"}),

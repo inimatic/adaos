@@ -1008,6 +1008,55 @@ class ApplicationStore:
             raise ApplicationStoreError("Application release source digest was not recorded")
         return projection.finish_release(intent, descriptor, release=value, source_bytes_digest=source_digest)
 
+    def _prepare_release_tool_interfaces(self, release: ApplicationRelease, *, repair: bool = False) -> None:
+        from adaos.domain.artifact_release import ArtifactPackageRef
+        from adaos.services.artifact_pipeline.packages import (
+            ContentAddressedPackageStore, PackageVerificationError, verify_artifact_package,
+        )
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .release_tool_interfaces import prepare_skill_package_interface
+
+        project = release.project_release
+        components = tuple((package.digest, package) for package in project.components if package.kind == "skill")
+        dependencies = tuple((package.package_digest, package) for package in project.resolved_dependencies
+                             if package.kind == "skill")
+        packages = (*components, *dependencies)
+        if not packages:
+            return
+        archive_store = ContentAddressedPackageStore(self.state_dir / "artifact_pipeline" / "packages")
+        projection = self._navigation_projection()
+        try:
+            existing = frozenset() if repair else projection.prepared_skill_package_digests(tuple(digest for digest, _ in packages))
+        except NavigationProjectionUnavailable:
+            existing = frozenset()
+        interfaces = []
+        for digest, package in packages:
+            if digest in existing:
+                continue
+            try:
+                with archive_store.package_path(digest).open("rb") as source:
+                    archive = source.read(archive_store.limits.max_archive_bytes + 1)
+                verified = verify_artifact_package(
+                    archive, expected_digest=digest, limits=archive_store.limits, include_skill_tool_manifest=True,
+                )
+            except FileNotFoundError:
+                continue
+            except (OSError, PackageVerificationError, ValueError) as exc:
+                _log.info("Skill package interface unavailable package=%s error_type=%s", digest, type(exc).__name__)
+                continue
+            if isinstance(package, ArtifactPackageRef) and verified.ref != package:
+                continue
+            if (verified.ref.key == package.key and verified.ref.version == package.version
+                    and (interface := prepare_skill_package_interface(verified)) is not None):
+                interfaces.append(interface)
+        try:
+            projection.put_skill_package_interfaces(interfaces)
+        except (OSError, NavigationProjectionUnavailable) as exc:
+            # A completed release retains its authority if the derived view
+            # needs targeted repair. The exact ABI read reports unavailable.
+            _log.warning("Application tool interface projection unavailable application=%s error_type=%s",
+                         release.application_id, type(exc).__name__)
+
     def _require_release_owner(self, value: ApplicationRelease) -> None:
         application = self.get_application(value.application_id)
         if application.publisher_ref != value.publisher_ref:
@@ -1033,9 +1082,11 @@ class ApplicationStore:
             except (ApplicationStoreError, ValueError):
                 projection.record_rejected_source(validation, digest)
                 raise
-            if self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest):
-                return True
-            return projection.retain_verified_release_validation(app_id, requested, digest)
+            changed = self._persist_release_interface(release, release.to_dict(), existing_source_digest=digest)
+            if not changed:
+                changed = projection.retain_verified_release_validation(app_id, requested, digest)
+        self._prepare_release_tool_interfaces(release, repair=True)
+        return changed
 
     def inspect_release_validation(self, target: ApplicationReleaseExpectation) -> dict[str, Any]:
         """Compare a current immutable source with its private retained validation."""
@@ -1152,6 +1203,7 @@ class ApplicationStore:
         # rebuildable usage index. Legacy releases have no usage evidence.
         from adaos.services.contract_evolution.service import ContractEvolutionService
         ContractEvolutionService(self.state_dir).register_application_release(value)
+        self._prepare_release_tool_interfaces(value)
         return value
 
     def import_public_registry_release(
@@ -1292,6 +1344,7 @@ class ApplicationStore:
                 )
                 channel_status = "updated"
 
+        self._prepare_release_tool_interfaces(release)
         return {
             "application_id": application.application_id,
             "release_digest": release.release_digest,
@@ -1302,6 +1355,36 @@ class ApplicationStore:
 
     def get_release(self, application_id: str, release_digest: str) -> ApplicationRelease:
         return copy.deepcopy(self._verified_release(application_id, release_digest))
+
+    def get_release_tool_interface(
+        self, target: ApplicationReleaseExpectation, *, component_ref: str, tool_name: str,
+    ) -> dict[str, Any]:
+        """Address an authored operation through its immutable release and package."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        release = self._verified_release(target.application_id, target.release_digest)
+        project = release.project_release
+        package = next((value for value in project.components
+                        if value.kind == "skill" and value.key == component_ref), None)
+        if package is not None:
+            package_digest, version, manifest_digest = package.digest, package.version, package.manifest_digest
+        else:
+            dependency = next((value for value in project.resolved_dependencies
+                               if value.kind == "skill" and value.key == component_ref), None)
+            if dependency is None:
+                raise FileNotFoundError("Skill component is absent from the exact Application release")
+            package_digest, version, manifest_digest = dependency.package_digest, dependency.version, None
+        tool = self._navigation_projection().skill_tool_interface(
+            package_digest=package_digest, component_ref=component_ref, version=version,
+            manifest_digest=manifest_digest, tool_name=tool_name,
+        )
+        if tool is None:
+            raise NavigationProjectionUnavailable("skill_package_interface_unprepared")
+        return {"schema": "adaos.application.release_tool_interface.v1",
+                "application_id": target.application_id, "release_digest": target.release_digest,
+                "component_ref": component_ref, "tool_name": tool_name,
+                "package_digest": package_digest,
+                **tool}
 
     def observe_workspace_release_inputs(self, application_id: str, release_digest: str) -> tuple[str, set[str]]:
         """Return the lifecycle label and skill addresses from one verified release read."""
@@ -1792,7 +1875,22 @@ class ApplicationStore:
 
     def save_installation(self, value: ApplicationInstallation, *, expected_revision: int) -> ApplicationInstallation:
         self.get_application(value.application_id)
-        return self._save_revisioned("installations", value.application_id, value, expected_revision=expected_revision, loader=ApplicationInstallation.from_mapping)
+        saved = self._save_revisioned("installations", value.application_id, value, expected_revision=expected_revision, loader=ApplicationInstallation.from_mapping)
+        self._prepare_installed_tool_interfaces(saved)
+        return saved
+
+    def _prepare_installed_tool_interfaces(self, installation: ApplicationInstallation) -> None:
+        if installation.status == "removed" or not any(
+            item["component_ref"].startswith("skill:") for item in installation.component_refs
+        ):
+            return
+        try:
+            release = self._verified_release(installation.application_id, installation.installed_release_digest)
+        except (OSError, ApplicationStoreError, ValueError) as exc:
+            _log.info("Installed tool interface source unavailable application=%s error_type=%s",
+                      installation.application_id, type(exc).__name__)
+            return
+        self._prepare_release_tool_interfaces(release)
 
     def _persist_installation(self, path: Path, value: ApplicationInstallation) -> None:
         projection = self._navigation_projection()
@@ -1842,6 +1940,8 @@ class ApplicationStore:
                     )
             for value in ordered:
                 self._persist_installation(paths[value.application_id], value)
+        for value in ordered:
+            self._prepare_installed_tool_interfaces(value)
         return ordered
 
     def get_subscription(self, application_id: str) -> ApplicationSubscription:

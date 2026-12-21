@@ -23,7 +23,10 @@ from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
     cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
-    package_impact_read_profile,
+    package_impact_read_profile, release_tool_interface_read_profile,
+)
+from adaos.services.applications.release_tool_interfaces import (
+    RELEASE_TOOL_COMPONENT_PATTERN, ReleaseToolInterfaceAddress,
 )
 from adaos.services.applications.trusted_metadata import PUBLIC_CATALOG_CHANNELS
 
@@ -215,6 +218,38 @@ def _cbs_summary_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
                       "transport_envelope": "node_root_mcp_bridge.v1",
                       "result_paths": {"summary": "response.result.summary"},
                   }},
+    )
+
+
+def _release_tool_interface_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    address = {
+        "application_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"},
+        "release_digest": digest,
+        "component_ref": {"type": "string", "pattern": RELEASE_TOOL_COMPONENT_PATTERN,
+                          "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
+        "tool_name": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
+    }
+    observation = {
+        **address,
+        **dict.fromkeys(("package_digest", "package_manifest_digest", "package_interface_digest", "tool_interface_digest",
+                        "input_schema_digest", "output_schema_digest", "policy_digest"), digest),
+        "read_only": {"type": "boolean"}, "permission_count": {"type": "integer", "minimum": 0},
+    }
+    return RootMcpToolContract(
+        id="applications.observe_tool_interface", title="Observe an exact Application tool interface",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
+        summary="Read package, schema and declared policy digests for a Skill tool in one exact Application release.",
+        input_schema=schema_object(properties={**address, "read": _registry_read_schema()}, required=list(address)),
+        output_schema=result_response(schema_object(properties={
+            "observation": schema_object(properties=observation, required=list(observation)),
+            "registry": schema_object(
+                properties=_registry_read_witness_properties(addressed=True, resource_revision_schema=digest),
+                required=["resource_ref", "resource_revision", *_registry_read_witness_fields],
+            ),
+        }, required=["observation", "registry"]), error_schema=_registry_read_error_schema()),
+        metadata={**metadata, "handler": "applications_observe_tool_interface", "registry_provider": "applications",
+                  "registry_read_profile": release_tool_interface_read_profile()},
     )
 
 
@@ -2122,6 +2157,7 @@ def contracts() -> list[RootMcpToolContract]:
         _federated_release_tool(published),
         _node_availability_tool(published),
         _cbs_summary_tool(published),
+        _release_tool_interface_tool(published),
         _cbs_requirements_tool(published),
         _package_impact_tool(published),
         _cbs_dependency_impact_tool(published),
@@ -4056,6 +4092,28 @@ def _handle_observe_cbs(arguments: dict[str, Any], *, dry_run: bool) -> dict[str
                          "consistency": "current", "read_mode": read.mode, "cut": _registry_cut_payload(page.cut)}}
 
 
+def _handle_observe_tool_interface(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from .registry_read import current_application_registry_reader
+
+    binding = current_application_registry_reader()
+    if binding is None:
+        raise _registry_read_error("unsupported", "verified_registry_ingress_required")
+    try:
+        address = ReleaseToolInterfaceAddress(
+            arguments["application_id"], arguments["release_digest"], arguments["component_ref"], arguments["tool_name"],
+        )
+    except ValueError as exc:
+        raise _registry_read_error("invalid", "invalid_release_tool_address") from exc
+    read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))
+    page = binding.provider.get(address.resource_ref, actor=binding.actor, scope=binding.scope, read=read)
+    if page.status != "ready":
+        raise _registry_read_error(page.status, page.reason_code)
+    record = page.records[0]
+    return {"observation": record.value,
+            "registry": {"resource_ref": record.resource_ref, "resource_revision": record.revision,
+                         "consistency": "current", "read_mode": read.mode, "cut": _registry_cut_payload(page.cut)}}
+
+
 def _handle_list_cbs_requirements(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     from .registry_read import current_application_registry_reader, registry_page_limit
 
@@ -5673,6 +5731,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.observe_federated_release": _handle_observe_federated_release,
         NODE_AVAILABILITY_TOOL: _handle_observe_node_availability,
         "applications.observe_cbs": _handle_observe_cbs,
+        "applications.observe_tool_interface": _handle_observe_tool_interface,
         "applications.list_cbs_requirements": _handle_list_cbs_requirements,
         "applications.list_package_impact": _handle_list_package_impact,
         "applications.list_cbs_dependency_impact": _handle_list_cbs_dependency_impact,

@@ -9,12 +9,11 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 import hashlib
-import json
 import math
 import re
 from typing import Any, Literal, Mapping, get_args
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import CanonicalJsonSizeExceeded, bounded_canonical_payload_digest, canonical_payload_digest
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
@@ -116,22 +115,6 @@ def _dataclass_fields(value: Any, declaration: type, label: str) -> dict[str, An
     return _wire_fields(value, {item.name for item in fields(declaration)}, label)
 
 
-def _bounded_canonical_json_digest(value: Mapping[str, Any], *, maximum_bytes: int) -> tuple[str, int]:
-    """Hash canonical JSON incrementally so a bounded request needs no full copy."""
-    encoder = json.JSONEncoder(
-        allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    )
-    digest = hashlib.sha256()
-    size = 0
-    for chunk in encoder.iterencode(value):
-        encoded = chunk.encode("utf-8")
-        size += len(encoded)
-        if size > maximum_bytes:
-            raise InvocationContractError("request input exceeds size limit")
-        digest.update(encoded)
-    return "sha256:" + digest.hexdigest(), size
-
-
 @dataclass(frozen=True, slots=True)
 class InvocationRequest:
     """Normalized untrusted local browser request, not admitted authority.
@@ -175,12 +158,12 @@ class InvocationRequest:
     @classmethod
     def bind(cls, *, arguments: Mapping[str, Any], **claims: Any) -> "InvocationRequest":
         try:
-            input_digest, input_size_bytes = _bounded_canonical_json_digest(
+            input_digest, input_size_bytes = bounded_canonical_payload_digest(
                 dict(arguments), maximum_bytes=_MAX_JSON_INPUT_BYTES,
             )
+        except CanonicalJsonSizeExceeded as exc:
+            raise InvocationContractError("request input exceeds size limit") from exc
         except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-            if isinstance(exc, InvocationContractError):
-                raise
             raise InvocationContractError("request input is not canonical JSON") from exc
         return cls(input_digest=input_digest, input_size_bytes=input_size_bytes, **claims)
 

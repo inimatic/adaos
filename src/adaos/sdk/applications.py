@@ -15,7 +15,7 @@ import sqlite3
 from typing import Annotated, Any, Iterable, Literal, NotRequired, Required, TypedDict
 import uuid
 
-from adaos.domain.application import RuntimeSelection, utc_now
+from adaos.domain.application import ApplicationReleaseExpectation, RuntimeSelection, utc_now
 from adaos.domain.application_access import PLATFORM_ROLE_PRESETS
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.ports.resource_registry import (
@@ -65,10 +65,13 @@ from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
     cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
-    package_impact_read_profile,
+    package_impact_read_profile, release_tool_interface_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
 from adaos.services.applications.release_interface import release_home_presentation
+from adaos.services.applications.release_tool_interfaces import (
+    RELEASE_TOOL_COMPONENT_PATTERN, ReleaseToolInterfaceAddress,
+)
 from adaos.services.applications.runtime_credentials import (
     ApplicationRuntimeCredentials,
 )
@@ -321,6 +324,46 @@ class ApplicationCBSReadEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCBSReadResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+_ToolInterfaceDigest = Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+_ToolInterfaceComponent = Annotated[str, {"pattern": RELEASE_TOOL_COMPONENT_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+_ToolInterfaceName = Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
+
+
+class ApplicationToolInterfaceObservation(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    release_digest: _ToolInterfaceDigest
+    component_ref: _ToolInterfaceComponent
+    tool_name: _ToolInterfaceName
+    package_digest: _ToolInterfaceDigest
+    package_manifest_digest: _ToolInterfaceDigest
+    package_interface_digest: _ToolInterfaceDigest
+    tool_interface_digest: _ToolInterfaceDigest
+    input_schema_digest: _ToolInterfaceDigest
+    output_schema_digest: _ToolInterfaceDigest
+    policy_digest: _ToolInterfaceDigest
+    read_only: bool
+    permission_count: Annotated[int, {"minimum": 0}]
+
+
+class ApplicationToolInterfaceResult(TypedDict):
+    observation: ApplicationToolInterfaceObservation
+    registry: ApplicationRegistryDigestMetadata
+
+
+class ApplicationToolInterfaceEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationToolInterfaceResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -3369,6 +3412,26 @@ def read_application_cbs_summary(
     capabilities=("applications.read",), effects=("root_control_plane_read",),
     errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
             "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": release_tool_interface_read_profile(), "registry_operation": "get"},
+)
+def read_application_tool_interface(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: _ToolInterfaceDigest, component_ref: _ToolInterfaceComponent, tool_name: _ToolInterfaceName,
+    *, read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationToolInterfaceEnvelope:
+    """Observe the schema and policy identities for one tool in an exact release."""
+    return _call_application_registry_tool("applications.observe_tool_interface", arguments={
+        "application_id": application_id, "release_digest": release_digest, "component_ref": component_ref,
+        "tool_name": tool_name, "read": _registry_read_payload(read),
+    })
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
     boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
     stability="experimental", since="1.5.0",
@@ -3654,6 +3717,13 @@ def list_application_components(
             token, _empty_execution_placement(token, status="not_materialized", managed=False, partial=False),
         )
     return _application_component_inventory(model)
+
+
+def _get_application_tool_interface(address: ReleaseToolInterfaceAddress) -> dict[str, Any]:
+    return _service().store.get_release_tool_interface(
+        ApplicationReleaseExpectation(address.application_id, address.release_digest),
+        component_ref=address.component_ref, tool_name=address.tool_name,
+    )
 
 
 def get_component_application_owner_index(
@@ -7014,6 +7084,7 @@ __all__ = [
     "prepare_local_trial",
     "decide_local_candidate",
     "get_subscription",
+    "read_application_tool_interface",
     "get_update_batch",
     "get_users_access_surface",
     "grant_application_access",

@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.application import (
-    Application, ApplicationInstallation, ApplicationRelease, RuntimeSelection,
+    Application, ApplicationInstallation, ApplicationRelease, ApplicationReleaseExpectation, RuntimeSelection,
 )
 from adaos.domain.artifact_release import (
     ArtifactPackageRef, ArtifactSourceRef, ProjectCompositionLock,
@@ -85,6 +85,37 @@ def release(app, presentation="editor", *, supporting=(), version="1.0.0", decla
         project_release=project, accepted_candidate_id=f"candidate-{presentation}",
         acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
     )
+
+
+def tool_package(path, *, version="1.0.0", read_only=True):
+    from adaos.services.artifact_pipeline.packages import build_artifact_package
+
+    path.mkdir()
+    schema_type = "integer" if read_only else "string"
+    (path / "skill.yaml").write_text(json.dumps({
+        "name": "prepared_worker", "version": version,
+        "tools": [{"name": "inspect", "entry": "handler:inspect",
+                   "side_effects": "read_only" if read_only else "local_write",
+                   "input_schema": {"type": "object", "properties": {"value": {"type": schema_type}}},
+                   "output_schema": {"type": schema_type}}],
+    }), encoding="utf-8")
+    (path / "handler.py").write_text("def inspect(value):\n    return value\n", encoding="utf-8")
+    source = ArtifactSourceRef(forge="github", repository="example/worker", revision="a" * 40,
+                               path_scope=("skills/prepared_worker/",))
+    return build_artifact_package(path, kind="skill", source_ref=source)
+
+
+def release_with_tool(app, package, *, dependency=False):
+    presentation = app.entrypoints[0]["presentation_ref"].split(":", 1)[1]
+    base = release(app, presentation, version=package.version, declared=False)
+    project = base.project_release
+    if dependency:
+        exact = ResolvedDependency(package.kind, package.artifact_id, package.version, package.digest)
+        project = replace(project, resolved_dependencies=(exact,), release_digest=None)
+    else:
+        project = replace(project, components=(*project.components, package), release_digest=None)
+    project = project.seal()
+    return replace(base, project_release=project, provenance_refs=(project.release_digest,))
 
 
 def selection(value, *, room="desktop", revision=1, trial=True):
@@ -184,6 +215,60 @@ def registry(tmp_path):
     projection.navigation.rebuild(store)
     return SimpleNamespace(store=store, projection=projection, nav=projection.navigation,
                            app=app, beta=beta, state=tmp_path)
+
+
+def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(registry, tmp_path, monkeypatch):
+    from adaos.services.applications import release_tool_interfaces
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+
+    store = registry.store
+    packages = ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages")
+    app = store.get_application("sample")
+    stable_package = tool_package(tmp_path / "stable_skill")
+    beta_package = tool_package(tmp_path / "beta_skill", version="1.1.0", read_only=False)
+    packages.put(stable_package.archive_bytes)
+    prepared = []
+    compile_package = release_tool_interfaces.prepare_skill_package_interface
+
+    def observe_prepare(verified):
+        prepared.append(verified.ref.digest)
+        return compile_package(verified)
+
+    monkeypatch.setattr(release_tool_interfaces, "prepare_skill_package_interface", observe_prepare)
+    stable = store.put_release(release_with_tool(app, stable_package.ref))
+    beta = store.put_release(release_with_tool(app, beta_package.ref))
+    store.set_channel(app.application_id, "stable", stable.release_digest, expected_release_digest=None)
+    store.set_channel(app.application_id, "prerelease", beta.release_digest, expected_release_digest=None)
+    other = store.save_application(application("other"), expected_revision=0)
+    shared = store.put_release(release_with_tool(other, stable_package.ref, dependency=True))
+
+    def read(release, name="inspect"):
+        target = ApplicationReleaseExpectation(release.application_id, release.release_digest)
+        return store.get_release_tool_interface(target, component_ref="skill:prepared_worker", tool_name=name)
+
+    assert prepared == [stable_package.ref.digest]
+    stable_fact = read(stable)
+    assert stable_fact["input_schema"]["properties"]["value"]["type"] == "integer"
+    assert stable_fact["policy"]["side_effects"] == "read_only"
+    assert read(shared)["tool_interface_digest"] == stable_fact["tool_interface_digest"]
+    with pytest.raises(NavigationProjectionUnavailable, match="skill_package_interface_unprepared"):
+        read(beta)
+    with pytest.raises(FileNotFoundError, match="exact Skill package"):
+        read(stable, "no_such_tool")
+
+    packages.put(beta_package.archive_bytes)
+    store.save_installation(installation(beta), expected_revision=0)
+    (tmp_path / "stable_skill" / "skill.yaml").write_text("tools: []\n", encoding="utf-8")
+    registry.nav.rebuild(store)
+    monkeypatch.setattr(ContentAddressedPackageStore, "package_path",
+                        lambda *_: pytest.fail("addressed interface reopened a package"))
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("addressed interface listed applications"))
+    assert read(stable) == stable_fact
+    beta_fact = read(beta)
+    assert beta_fact["output_schema"] == {"type": "string"}
+    assert beta_fact["policy"]["side_effects"] == "local_write"
+    assert beta_fact["tool_interface_digest"] != stable_fact["tool_interface_digest"]
+    assert prepared == [stable_package.ref.digest, beta_package.ref.digest]
 
 
 def test_interrupted_release_recovers_its_interface_and_access_declarations(registry, monkeypatch):

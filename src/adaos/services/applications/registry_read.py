@@ -39,6 +39,7 @@ from .registry_federation import (
     FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
 )
 from .registry_navigation import NavigationProjectionUnavailable
+from .release_tool_interfaces import RELEASE_TOOL_INTERFACE_KIND, ReleaseToolInterfaceAddress
 
 
 _COLLECTION = "applications:catalog"
@@ -56,6 +57,8 @@ _FILTERED_AGGREGATE_COLLECTIONS = {
     _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
 }
 _CBS_COLLECTION = "applications:cbs_lifecycle"
+_TOOL_INTERFACE_COLLECTION = "applications:release_tool_interface"
+_TOOL_INTERFACE_NAMESPACE = "application.registry.release-tool-interface.v1"
 _NODE_AVAILABILITY_COLLECTION = "applications:node_availability"
 _NODE_AVAILABILITY_NAMESPACE = "application.registry.node-availability.v1"
 _CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
@@ -144,6 +147,17 @@ def cbs_summary_read_profile() -> dict[str, Any]:
         explicit_subnet_scope=False, cut_binding="same_application_authority_actor_visibility_and_summary",
         covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary", "committed_binding_provider_observation_summary"),
         excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def release_tool_interface_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=RELEASE_TOOL_INTERFACE_KIND, capability="applications.read",
+        collection=_TOOL_INTERFACE_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_release_skill_tool_and_actor_visibility",
+        covers=("immutable_package_identity", "input_output_schema_digests", "declared_tool_policy_digest"),
+        excludes=("protected_policy_payload", "runtime_slot_selection", "live_binding", "execution_authority"),
         supports_at_least=False, supports_query=False,
     )
 
@@ -963,6 +977,8 @@ class ApplicationRegistryReadProvider:
             return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix == NODE_AVAILABILITY_RESOURCE_KIND:
             return self._get_node_availability(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
+        if prefix == RELEASE_TOOL_INTERFACE_KIND:
+            return self._get_release_tool_interface(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
@@ -971,6 +987,46 @@ class ApplicationRegistryReadProvider:
             exact_application_id=identity if prefix == "application" else None,
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
+        )
+
+    def _get_release_tool_interface(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_tool_interface
+        from adaos.services.skill.tool_contract import side_effects_are_read_only
+
+        if scope.kind != "subnet":
+            return self._failure("unsupported", "tool_interface_subnet_scope_required")
+        try:
+            address = ReleaseToolInterfaceAddress.from_resource_ref(resource_ref)
+        except ValueError:
+            return self._failure("invalid", "invalid_release_tool_address")
+
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                tool = _get_application_tool_interface(address)
+            except FileNotFoundError:
+                return self._failure("not_found", "release_tool_not_found")
+            policy_fields = tool["policy"]
+            value = {key: tool[key] for key in (
+                "application_id", "release_digest", "component_ref", "tool_name", "package_digest",
+                "package_manifest_digest", "package_interface_digest", "tool_interface_digest",
+            )}
+            value.update(
+                input_schema_digest=canonical_payload_digest(tool["input_schema"]),
+                output_schema_digest=canonical_payload_digest(tool["output_schema"]),
+                policy_digest=canonical_payload_digest(policy_fields),
+                read_only=side_effects_are_read_only(policy_fields["side_effects"]),
+                permission_count=len(policy_fields["permissions"]),
+            )
+            revision = canonical_payload_digest(value)
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_TOOL_INTERFACE_COLLECTION, namespace=_TOOL_INTERFACE_NAMESPACE,
+            field_mask="tool-interface", profile="release_tool_interface",
         )
 
     def _get_node_availability(
