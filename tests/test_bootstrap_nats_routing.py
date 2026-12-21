@@ -982,6 +982,10 @@ def test_hub_route_local_http_timeout_allows_tools_call_to_finish() -> None:
     assert _hub_route_proxy._hub_route_local_http_timeout("/api/node/runtime-status") == (0.5, 4.5)
 
 
+def test_hub_route_waits_for_the_one_time_member_pairing_receipt() -> None:
+    assert _hub_route_proxy._hub_route_local_http_timeout("/api/node/join") == (1.5, 8.0)
+
+
 def test_navigation_admission_budget_preserves_at_most_once_mutation():
     for action in ('scenario', 'go-home'):
         path = f'/api/node/yjs/webspaces/test_cold_room/{action}'

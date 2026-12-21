@@ -1492,6 +1492,15 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     assert observation["runtime_authority_precondition"] == "application_runtime_authority.v1"
     intended = runtime_selection.addressed_scenario_release_observation(ctx, room, "editor", observe_admission=True)
     assert entry["runtime_authority_digest"] == intended.digest
+    passive = runtime_selection.addressed_scenario_release_observation(
+        ctx, room, "editor", observe_admission=True, open_destination=False,
+    )
+    assert passive.authority.release_digest == stable.release_digest
+    assert passive.digest == old["runtime_authority_digest"]
+    assert webspace_runtime._verify_expected_scenario_release(
+        room, "editor", ApplicationReleaseExpectation(app.application_id, stable.release_digest),
+        passive.digest, open_destination=False,
+    )
     # A real owner change after preliminary capture must be refused by the
     # batch before any candidate hydration, not disclosed as old readiness.
     capture = webspace_runtime.prepare_scenario_switch_identity_basis
@@ -1520,6 +1529,26 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     monkeypatch.setattr(runtime_placement, "is_workspace_deleted", lambda _: False)
     assert runtime_placement.attach_scenario_runtime(ctx, room, "editor", workspace=row, release_expectation=expectation)
     assert store.get_runtime_selection(room, app.application_id).release_digest == beta.release_digest
+
+
+def test_builtin_home_does_not_skip_an_explicit_release_bound_open(monkeypatch):
+    from adaos.domain.application import ApplicationReleaseChanged, ApplicationReleaseExpectation
+    from adaos.services.applications import runtime_placement
+
+    workspace = SimpleNamespace(is_dev=False, effective_home_scenario="web_desktop",
+                                home_scenario_ref_overlay={"application_id": "core:desktop"})
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: Path("unused")))
+    expected = ApplicationReleaseExpectation("web_desktop", "sha256:" + "a" * 64, "sha256:" + "b" * 64)
+    monkeypatch.setattr(runtime_placement, "ApplicationStore", lambda _: SimpleNamespace())
+    assert not runtime_placement.attach_scenario_runtime(
+        ctx, "desktop", "web_desktop", workspace=workspace, home_navigation=True, release_expectation=expected,
+    )
+    with pytest.raises(ApplicationReleaseChanged):
+        # A release-bound Open must reach the native authority check. The
+        # test deliberately supplies no observation to qualify this request.
+        runtime_placement.attach_scenario_runtime(
+            ctx, "desktop", "web_desktop", workspace=workspace, release_expectation=expected,
+        )
 
 
 def test_post_attach_observation_survives_neighbor_intent_and_publication(tmp_path, monkeypatch):
