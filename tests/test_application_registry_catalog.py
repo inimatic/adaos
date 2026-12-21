@@ -274,10 +274,11 @@ def test_definition_identity_read_rejects_changed_membership(catalog, monkeypatc
 
 
 def test_serving_full_catalog_preserves_all_models_without_opening_retired_installations(catalog, monkeypatch):
+    from adaos.services.applications import store as native
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, runtime_channel_record_key
     from adaos.services.artifact_pipeline.storage import atomic_write_json
 
-    store, projection, _ = catalog
+    store, projection, service = catalog
     prior = store.get_release("beta", store.get_installation("beta").installed_release_digest)
     retired_placement = selection(prior)
     store.save_runtime_selection(retired_placement, expected_revision=0)
@@ -299,23 +300,48 @@ def test_serving_full_catalog_preserves_all_models_without_opening_retired_insta
     assert by_id["beta"]["runtime_selections"] == []
     monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
     monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("full catalog opened retired records"))
+    monkeypatch.setattr(store, "_operation_summaries", lambda: pytest.fail("serving catalog scanned operation history"))
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        sdk.list_applications(**options)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        service.list_models(summary=True, require_addressed=True)
+    projection.navigation.rebuild_operations(store)
     opened = []
     scopes = []
+    definitions = []
+    publishers = []
     get_installation = store.get_installation
     channel_snapshot = store.runtime_channel_catalog_snapshot
+    observe_publisher_channels = store.observe_publisher_channels
+    read_record = native._read
 
     def observe(application_id):
         opened.append(application_id)
         return get_installation(application_id)
+
+    def observe_record(path, **kwargs):
+        if path.name == "current.json" and path.parent.parent.name == "definitions":
+            definitions.append(path)
+        return read_record(path, **kwargs)
+
+    def observe_publisher(application):
+        definitions_before = len(definitions)
+        publishers.append(application.application_id)
+        channels = observe_publisher_channels(application)
+        assert len(definitions) == definitions_before
+        return channels
 
     def observe_channels(**options):
         scopes.append(options["channel_record_keys"])
         return channel_snapshot(**options)
 
     monkeypatch.setattr(store, "get_installation", observe)
+    monkeypatch.setattr(native, "_read", observe_record)
+    monkeypatch.setattr(store, "observe_publisher_channels", observe_publisher)
     monkeypatch.setattr(store, "runtime_channel_catalog_snapshot", observe_channels)
     assert sdk.list_applications(**options) == expected
     assert opened == ["alpha"]
+    assert publishers == ["alpha", "beta", "managed", "trial_app"]
     assert scopes == [{runtime_channel_record_key(app_id) for app_id in ("alpha", "managed", "trial_app")}]
 
     ready(projection, 0)

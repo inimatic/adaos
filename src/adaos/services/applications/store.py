@@ -325,7 +325,13 @@ class ApplicationStore:
         return value
 
     def list_applications(self) -> tuple[Application, ...]:
-        return tuple(sorted(self._list_current("definitions", Application.from_mapping), key=lambda item: item.application_id))
+        applications = []
+        for path in (self.root / "definitions").glob("*/current.json"):
+            application = Application.from_mapping(_read(path))
+            if path.parent.name != _key(application.application_id):
+                raise ApplicationStoreError("Application path identity mismatch")
+            applications.append(application)
+        return tuple(sorted(applications, key=lambda item: item.application_id))
 
     def application_definitions_for_identities(self, tokens: Iterable[str]) -> tuple[Application, ...]:
         """Hydrate only the current definitions matching the supplied identities."""
@@ -1620,10 +1626,17 @@ class ApplicationStore:
     def get_channels(self, application_id: str) -> dict[str, Any]:
         return self._read_channel_set(application_id)
 
+    def observe_publisher_channels(self, application: Application) -> Mapping[str, Any]:
+        """Read current channel pointers for a definition observed in this read."""
+        return self._read_channel_set(application)["channels"]
+
     def _read_channel_set(
-        self, application_id: str, *, source_digests: dict[Path, str] | None = None,
+        self, application_id: str | Application, *, source_digests: dict[Path, str] | None = None,
     ) -> dict[str, Any]:
-        self.get_application(application_id)
+        if isinstance(application_id, Application):
+            application_id = application_id.application_id
+        else:
+            self.get_application(application_id)
         path = self._channel_path(application_id)
         try:
             value = _read(path, missing_message=f"Application channel set not found: {application_id}",

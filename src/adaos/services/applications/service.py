@@ -2891,10 +2891,11 @@ class ApplicationService:
         operation: ApplicationOperation | None,
         subscriber_subnet_ref: str | None,
         transition_pending: bool | None = None,
+        channels: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        channels = dict(
-            self.store.get_channels(application.application_id).get("channels") or {}
-        )
+        if channels is None:
+            channels = self.store.get_channels(application.application_id).get("channels") or {}
+        channels = dict(channels)
         runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
         edition = runtime_channel.selected_edition
         local_beta = bool(edition and edition.source == "local_trial")
@@ -3329,15 +3330,16 @@ class ApplicationService:
                 if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
         operations: dict[str, Any] = {}
         if include_operations:
+            operation_profile = {"require_addressed": True} if require_addressed else {}
             if summary:
-                scope = ({"application_ids": installed_scope, "require_addressed": require_addressed}
-                         if installed_scope is not None else {})
-                operations = {item["application_id"]: item for item in self.store.latest_operation_summaries(**scope)}
+                scope = {"application_ids": installed_scope} if installed_scope is not None else {}
+                operations = {item["application_id"]: item for item in
+                              self.store.latest_operation_summaries(**scope, **operation_profile)}
             else:
                 scoped_operations = getattr(self.store, "list_latest_operations_for_ids", None)
-                current = (scoped_operations(installed_scope, require_addressed=require_addressed)
+                current = (scoped_operations(installed_scope, **operation_profile)
                            if installed_scope is not None and callable(scoped_operations)
-                           else self.store.list_operations(latest_only=True))
+                           else self.store.list_operations(latest_only=True, **operation_profile))
                 for operation in current:
                     operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
@@ -3353,6 +3355,7 @@ class ApplicationService:
                     continue
         else:
             applications = self.store.list_applications()
+        observe_publisher_channels = getattr(self.store, "observe_publisher_channels", None) if require_addressed else None
         for application in applications:
             installation = installations.get(application.application_id)
             subscription = subscriptions.get(application.application_id)
@@ -3372,6 +3375,8 @@ class ApplicationService:
                     channel_sets.get(application.application_id, {}).get("channels")
                     or {}
                 )
+            elif callable(observe_publisher_channels):
+                reader_kwargs["channels"] = observe_publisher_channels(application)
             models.append(
                 reader(
                     application,
