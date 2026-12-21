@@ -255,9 +255,9 @@ class ApplicationDevelopmentCoordinator:
         current = self._indexed(query, hydrate=True)
         if current is not None:
             return current
-        from .registry_navigation import record_operation_inventory_fallback
+        from .registry_navigation import record_application_inventory_fallback
 
-        record_operation_inventory_fallback(self.state_dir, "authoring_operation")
+        record_application_inventory_fallback(self.state_dir, "authoring_operation")
         parent = self.operation_directory
         values = [self._read(path) for path in parent.glob("*.json")] if parent.is_dir() else []
         values = [item for item in values if query.matches(item)]
@@ -289,9 +289,9 @@ class ApplicationDevelopmentCoordinator:
         Old installations populate each entry once; any operation write makes
         it stale immediately. Recovery always reads the original journal.
         """
-        from .registry_navigation import record_operation_inventory_fallback
+        from .registry_navigation import record_application_inventory_fallback
 
-        record_operation_inventory_fallback(self.state_dir, "authoring_operation")
+        record_application_inventory_fallback(self.state_dir, "authoring_operation")
         parent = self.root_path / "operations"
         try:
             entries = os.scandir(parent)
@@ -327,9 +327,9 @@ class ApplicationDevelopmentCoordinator:
             # lease and checks queued_only before replaying its retained intent.
             return [{"created_at": row["created_at"], "operation_id": row["operation_id"]}
                     for row in reversed(current)]
-        from .registry_navigation import record_operation_inventory_fallback
+        from .registry_navigation import record_application_inventory_fallback
 
-        record_operation_inventory_fallback(self.state_dir, "authoring_operation")
+        record_application_inventory_fallback(self.state_dir, "authoring_operation")
         try:
             entries = os.scandir(self.root_path / "operations")
         except FileNotFoundError:

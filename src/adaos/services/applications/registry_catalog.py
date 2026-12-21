@@ -830,13 +830,15 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
 
 def installation_facts(
     con: sqlite3.Connection, *, application_id: str | None = None,
-    application_ids: tuple[str, ...] | None = None,
+    application_ids: tuple[str, ...] | None = None, include_removed: bool = True,
 ) -> tuple[DesktopInstallationFact, ...]:
     scope, params = "", ()
     if application_ids is not None:
         scope, params = " WHERE application_id IN (SELECT value FROM json_each(?))", (json.dumps(application_ids),)
     elif application_id is not None:
         scope, params = " WHERE application_id=?", (application_id,)
+    if not include_removed:
+        scope += (" AND " if scope else " WHERE ") + "status!='removed'"
     return tuple(DesktopInstallationFact(*row) for row in con.execute(
         f"SELECT application_id,release_digest,revision,status FROM application_installation_index{scope} ORDER BY application_id",
         params,

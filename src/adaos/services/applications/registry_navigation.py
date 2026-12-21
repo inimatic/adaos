@@ -117,7 +117,7 @@ _RECOVERY_TIMING_PROFILES = 32
 _RECOVERY_TIMING_SAMPLES = 32
 
 
-def record_operation_inventory_fallback(state: Path, profile: str) -> None:
+def record_application_inventory_fallback(state: Path, profile: str) -> None:
     db_path = str(ApplicationRegistryProjection(state).db_path)
     with _LOOKUP_LOCK:
         _LOOKUP_COUNTS[(db_path, profile, "unprepared_fallback")] += 1
@@ -2354,6 +2354,7 @@ class ApplicationNavigationProjection:
     @observe_read("application_registry.lifecycle_installations")
     def lifecycle_runtime_cut(
         self, definition_ids: tuple[str, ...], *, include_publisher_channels: bool = False,
+        include_removed_installations: bool = True,
     ) -> LifecycleRuntimeCut | None:
         """Locate live channels and return the settled lifecycle observations."""
         from .registry_catalog import LifecycleRuntimeCut, installation_facts
@@ -2392,7 +2393,8 @@ class ApplicationNavigationProjection:
                     "SELECT application_id FROM application_navigation_intent WHERE fact='channels'",
                 ))
                 publisher_generation = int(state["publisher_channel_generation"])
-            return LifecycleRuntimeCut(installation_facts(con), pending, channels, empty_channels,
+            installations = installation_facts(con, include_removed=include_removed_installations)
+            return LifecycleRuntimeCut(installations, pending, channels, empty_channels,
                                        int(state["generation"]), state["epoch_id"], publisher_revisions, pending_channels,
                                        publisher_generation)
 

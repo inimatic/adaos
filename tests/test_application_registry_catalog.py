@@ -195,6 +195,43 @@ def test_installed_models_address_native_channels_and_include_a_concurrent_trial
     assert scopes == [original_scope, original_scope | {runtime_channel_record_key("incoming")}]
 
 
+def test_serving_full_installed_catalog_uses_verified_current_installation_membership(catalog, monkeypatch):
+    store, projection, _ = catalog
+    projection.navigation.rebuild_operations(store)
+    ready(projection, 0)
+    expected = sdk.list_applications(view="full", installed_only=True, include_development=False)
+    ready(projection, 1)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("installed list opened retired records"))
+    opened = []
+    get_installation = store.get_installation
+
+    def observe(application_id):
+        opened.append(application_id)
+        return get_installation(application_id)
+
+    monkeypatch.setattr(store, "get_installation", observe)
+    assert sdk.list_applications(view="full", installed_only=True, include_development=False) == expected
+    assert opened == ["alpha"]
+
+    ready(projection, 0)
+    with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
+        sdk.list_applications(view="full", installed_only=True, include_development=False)
+    assert projection.navigation.diagnostics()["process_lookup_counts"]["installed_catalog.unprepared_fallback"] == 1
+
+
+def test_serving_installed_catalog_distinguishes_changed_native_record_from_absence(catalog, monkeypatch):
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    store, _, service = catalog
+    current = store.get_installation("alpha")
+    changed = replace(current, revision=current.revision + 1, status="degraded")
+    atomic_write_json(store._current_path("installations", current.application_id), changed.to_dict())
+    monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("installed list opened retired records"))
+    with pytest.raises(NavigationProjectionUnavailable, match="installation_catalog_source_changed"):
+        service.list_models(installed_only=True, include_operations=False, require_addressed=True)
+
+
 def test_installed_compatibility_cut_tracks_catalog_changes_and_fences_old_writers(catalog, tmp_path, monkeypatch):
     from adaos.services import application_launcher_events
     from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND

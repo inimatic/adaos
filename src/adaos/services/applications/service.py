@@ -3292,33 +3292,35 @@ class ApplicationService:
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
         include_operations: bool = True,
+        require_addressed: bool = False,
     ) -> list[dict[str, Any]]:
-        installations = {
-            item.application_id: item
-            for item in self.store.list_installations()
-            if item.status != "removed"
-        }
         subscriptions = {
             item.application_id: item for item in self.store.list_subscriptions()
         }
+        read_installed_catalog = getattr(self.store, "observe_installed_catalog", None)
         read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
         pending_application_ids = (set() if callable(getattr(self.store, "observe_application_runtime_channel", None))
                                    else None)
         channel_options = ({"pending_application_ids": pending_application_ids}
                            if pending_application_ids is not None else {})
-        if callable(read_channels):
-            read_installed_channels = getattr(self.store, "observe_installed_runtime_channels", None)
-            if installed_only and callable(read_installed_channels):
-                snapshots, _ = read_installed_channels(installations, include_pending=False, **channel_options)
-            else:
-                snapshots, _ = read_channels(include_pending=False, **channel_options)
+        if installed_only and callable(read_installed_catalog):
+            if pending_application_ids is None:
+                pending_application_ids = set()
+            installation_records, snapshots = read_installed_catalog(pending_application_ids=pending_application_ids,
+                                                                     require_addressed=require_addressed)
             channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
         else:
-            legacy: dict[str, list[RuntimeSelection]] = {}
-            for selection in self.store.list_runtime_selections():
-                legacy.setdefault(selection.application_id, []).append(selection)
-            channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
-                               for identity, values in legacy.items()}
+            installation_records = self.store.list_installations()
+            if callable(read_channels):
+                snapshots, _ = read_channels(include_pending=False, **channel_options)
+                channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
+            else:
+                legacy: dict[str, list[RuntimeSelection]] = {}
+                for selection in self.store.list_runtime_selections():
+                    legacy.setdefault(selection.application_id, []).append(selection)
+                channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
+                                   for identity, values in legacy.items()}
+        installations = {item.application_id: item for item in installation_records if item.status != "removed"}
         installed_scope = None
         if installed_only:
             installed_scope = set(installations) | {identity for identity, snapshot in channels_by_app.items()
@@ -3326,11 +3328,13 @@ class ApplicationService:
         operations: dict[str, Any] = {}
         if include_operations:
             if summary:
-                scope = {"application_ids": installed_scope} if installed_scope is not None else {}
+                scope = ({"application_ids": installed_scope, "require_addressed": require_addressed}
+                         if installed_scope is not None else {})
                 operations = {item["application_id"]: item for item in self.store.latest_operation_summaries(**scope)}
             else:
                 scoped_operations = getattr(self.store, "list_latest_operations_for_ids", None)
-                current = (scoped_operations(installed_scope) if installed_scope is not None and callable(scoped_operations)
+                current = (scoped_operations(installed_scope, require_addressed=require_addressed)
+                           if installed_scope is not None and callable(scoped_operations)
                            else self.store.list_operations(latest_only=True))
                 for operation in current:
                     operations.setdefault(operation.application_id, operation)

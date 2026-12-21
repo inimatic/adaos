@@ -1987,34 +1987,47 @@ class ApplicationStore:
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
-    def observe_installed_runtime_channels(
-        self, installation_ids: Iterable[str], *, include_pending: bool = False,
-        pending_application_ids: set[str] | None = None,
-    ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
-        """Read exact installation and active-edition channels for the installed catalog."""
-        from .registry_navigation import NavigationProjectionUnavailable
+    def observe_installed_catalog(
+        self, *, pending_application_ids: set[str], require_addressed: bool = False,
+    ) -> tuple[tuple[ApplicationInstallation, ...], tuple[RuntimeChannelSnapshot, ...]]:
+        """Verify native installations and their live channels in one prepared catalog cut."""
+        from .registry_navigation import NavigationProjectionUnavailable, record_application_inventory_fallback
         from .runtime_channel import runtime_channel_record_key
 
         navigation = self._navigation_projection()
-        installed = frozenset(installation_ids)
+        reason = "installation_profile_unprepared"
         for _attempt in range(2):
             try:
-                cut = navigation.lifecycle_runtime_cut(())
-            except NavigationProjectionUnavailable:
-                break
-            if cut is None:
-                break
-            identities = installed.union(cut.channel_application_ids)
-            records = {runtime_channel_record_key(identity) for identity in identities}
-            observed = self.runtime_channel_catalog_snapshot(include_pending=include_pending,
-                pending_application_ids=pending_application_ids, channel_record_keys=records)
-            try:
+                cut = navigation.lifecycle_runtime_cut((), include_removed_installations=False)
+                if cut is None:
+                    break
+                if cut.pending_installations:
+                    reason = "installation_catalog_membership_changing"
+                    continue
+                installations = tuple(self.get_installation(fact.application_id) for fact in cut.installations)
+                if any((value.revision, value.installed_release_digest, value.status) !=
+                       (fact.revision, fact.installed_release_digest, fact.status)
+                       for fact, value in zip(cut.installations, installations, strict=True)):
+                    reason = "installation_catalog_source_changed"
+                    continue
+                identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
+                pending: set[str] = set()
+                snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False, pending_application_ids=pending,
+                    channel_record_keys={runtime_channel_record_key(identity) for identity in identities})
                 if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
-                    return observed
-            except NavigationProjectionUnavailable:
-                break
-        return self.runtime_channel_catalog_snapshot(include_pending=include_pending,
-                                                       pending_application_ids=pending_application_ids)
+                    pending_application_ids.update(pending)
+                    return installations, snapshots
+                reason = "installation_catalog_membership_changing"
+            except NavigationProjectionUnavailable as exc:
+                reason = exc.reason_code
+            except (OSError, ApplicationStoreError, TypeError, ValueError):
+                reason = "installation_catalog_source_unavailable"
+        if require_addressed:
+            raise NavigationProjectionUnavailable(reason)
+        record_application_inventory_fallback(self.state_dir, "installed_catalog")
+        installations = tuple(item for item in self.list_installations() if item.status != "removed")
+        snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False, pending_application_ids=pending_application_ids)
+        return installations, snapshots
 
     def list_selected_runtime_editions(self) -> tuple[SelectedRuntimeEdition, ...]:
         """Maintenance observation of one logical edition per native channel."""
@@ -2087,11 +2100,14 @@ class ApplicationStore:
                                              require_addressed=require_addressed)
         return values
 
-    def list_latest_operations_for_ids(self, application_ids: Iterable[str]) -> tuple[ApplicationOperation, ...]:
+    def list_latest_operations_for_ids(
+        self, application_ids: Iterable[str], *, require_addressed: bool = False,
+    ) -> tuple[ApplicationOperation, ...]:
         requested = tuple(sorted(set(application_ids)))
         if not requested:
             return ()
-        values, _ = self._observe_operations(None, latest_only=True, application_ids=requested)
+        values, _ = self._observe_operations(None, latest_only=True, application_ids=requested,
+                                             require_addressed=require_addressed)
         return values
 
     def recent_operations(self, application_id: str, *, limit: int,
@@ -2106,7 +2122,7 @@ class ApplicationStore:
         latest_only: bool = False, require_addressed: bool = False, recent_limit: int | None = None,
         application_ids: tuple[str, ...] | None = None,
     ) -> tuple[tuple[ApplicationOperation, ...], int]:
-        from .registry_navigation import NavigationProjectionUnavailable, record_operation_inventory_fallback
+        from .registry_navigation import NavigationProjectionUnavailable, record_application_inventory_fallback
         from .registry_operations import operation_summary_payload
 
         statuses = frozenset(statuses) if statuses is not None else None
@@ -2166,7 +2182,7 @@ class ApplicationStore:
         # Explicit compatibility/standalone bootstrap. The prepared owner
         # relation serves both latest and filtered record reads without this
         # old collection walk or its stat-bound per-operation summary cache.
-        record_operation_inventory_fallback(self.state_dir, "addressed_operation")
+        record_application_inventory_fallback(self.state_dir, "addressed_operation")
         values = sorted((value for value in self._operation_summaries()
             if (application_id is None or value['application_id'] == application_id)
             and (wanted is None or value['application_id'] in wanted)
@@ -2237,7 +2253,7 @@ class ApplicationStore:
         require_addressed: bool = False,
     ) -> tuple[dict[str, Any], ...]:
         """Current per-Application status without copying historical execution plans."""
-        from .registry_navigation import NavigationProjectionUnavailable, record_operation_inventory_fallback
+        from .registry_navigation import NavigationProjectionUnavailable, record_application_inventory_fallback
         from .registry_operations import operation_summary_payload
 
         if application_id is not None and application_ids is not None:
@@ -2261,7 +2277,7 @@ class ApplicationStore:
         if indexed is None:
             if require_addressed:
                 raise NavigationProjectionUnavailable("operation_profile_unprepared")
-            record_operation_inventory_fallback(self.state_dir, "operation")
+            record_application_inventory_fallback(self.state_dir, "operation")
             for value in self._operation_summaries():
                 observe(value)
         else:
