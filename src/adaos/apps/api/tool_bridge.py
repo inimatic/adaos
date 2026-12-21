@@ -25,7 +25,9 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_tool_caller
-from adaos.apps.api.attachment_playback import PLAYBACK_QUERY, issue_playback, router as playback_router, same_host_origin
+from adaos.apps.api.attachment_playback import (
+    PLAYBACK_QUERY, issue_playback, owned_dev_preview, router as playback_router, same_host_origin,
+)
 from adaos.apps.api.invocation_context import (
     CONTEXT_HEADER, WEBSPACE_HEADER, invocation_context_service,
     invocation_failure_http, verified_browser_invocation_principal,
@@ -3453,6 +3455,16 @@ def _materialize_exact_tool_attachment(manager, envelope: InvocationEnvelope, lo
         return broker.materialize_digest(binding, digest, owner_ref=envelope.binding.component_ref)
 
 
+def _dev_attachment_runtime_stamp(manager, skill_name: str) -> tuple[str, str, int]:
+    runtime = manager.dev_runtime_status(skill_name)
+    if not runtime.get("active") or not runtime.get("ready"):
+        raise PermissionError("development playback runtime is unavailable")
+    manifest = Path(str(runtime.get("resolved_manifest") or ""))
+    if not manifest.is_file():
+        raise FileNotFoundError("development playback manifest is unavailable")
+    return str(manifest.resolve()), str(runtime.get("slot") or ""), manifest.stat().st_mtime_ns
+
+
 @router.get(
     "/tools/{skill_name}/{read_tool}/attachments/{logical_name}/{digest}/{filename}",
     dependencies=[Depends(require_tool_caller)],
@@ -3481,8 +3493,27 @@ async def download_tool_attachment(
     webspace_id = _attachment_invocation_webspace(request, webspace_id)
     wants_playback = playback == PLAYBACK_QUERY and not download
     explicit_context = request.headers.get(CONTEXT_HEADER) is not None
-    if wants_playback and (not explicit_context or not same_host_origin(request)):
+    if wants_playback and not same_host_origin(request):
         raise HTTPException(403, "attachment_playback_context_required")
+    state = getattr(request, "state", None)
+    actor = getattr(state, "adaos_verified_caller", None)
+    scope = getattr(state, "adaos_verified_caller_scope", None)
+    preview = None
+    preview_principal = None
+    preview_manager = None
+    preview_runtime = None
+    if wants_playback and not explicit_context:
+        from adaos.services.desktop_access import DesktopPrincipal
+
+        preview_principal = getattr(state, "adaos_desktop_principal", None)
+        if preview_principal is None and actor is not None and getattr(state, "adaos_owner_node_credential", False):
+            preview_principal = DesktopPrincipal(actor)
+        try:
+            preview = await asyncio.to_thread(owned_dev_preview, ctx, preview_principal, webspace_id, skill_name)
+            preview_manager = await _skill_manager_for_context(ctx)
+            preview_runtime = await asyncio.to_thread(_dev_attachment_runtime_stamp, preview_manager, skill_name)
+        except (CallerAccessDenied, OSError, ValueError) as exc:
+            raise HTTPException(403, "attachment_playback_preview_unavailable") from exc
     try:
         safe_filename = attachment_filename(filename)
     except ValueError as exc:
@@ -3499,11 +3530,8 @@ async def download_tool_attachment(
         },
         context={"webspace_id": webspace_id, "binary_egress": "attachment"},
         intent="read",
-        dev=dev,
+        dev=True if preview else dev,
     )
-    state = getattr(request, "state", None)
-    actor = getattr(state, "adaos_verified_caller", None)
-    scope = getattr(state, "adaos_verified_caller_scope", None)
     with verified_caller(actor, scope), verified_invocation(
         request_id=body.request_id,
         idempotency_key=_tool_call_idempotency_key(body, request) or None,
@@ -3552,6 +3580,21 @@ async def download_tool_attachment(
     except (ValueError, NotImplementedError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if wants_playback:
+        if preview:
+            def verify_preview_playback():
+                try:
+                    current_preview = owned_dev_preview(ctx, preview_principal, webspace_id, skill_name)
+                except CallerAccessDenied as exc:
+                    raise PermissionError("development playback owner changed") from exc
+                if current_preview != preview or _dev_attachment_runtime_stamp(preview_manager, skill_name) != preview_runtime:
+                    raise PermissionError("development playback binding changed")
+
+            try:
+                await asyncio.to_thread(verify_preview_playback)
+            except OSError as exc:
+                raise HTTPException(409, "attachment_playback_preview_changed") from exc
+            return issue_playback(request, path, verify_preview_playback)
+
         def verify_playback():
             with verified_caller(actor, scope), verified_invocation(
                 request_id=body.request_id, webspace_id=webspace_id,

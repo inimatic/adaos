@@ -1,5 +1,8 @@
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
+from types import SimpleNamespace
+
+import pytest
 
 from adaos.apps.api import attachment_playback
 
@@ -57,3 +60,36 @@ def test_open_media_handle_is_invalidated_on_file_replacement(tmp_path):
         assert browser.head(path).headers["content-length"] == str(len(b"first disk file"))
         replacement.replace(audio)
         assert browser.get(path).status_code == 404
+
+
+def test_preview_grant_is_scoped_to_its_owner_and_project_skill(tmp_path, monkeypatch):
+    from adaos.services import core_update_policy, desktop_access
+    from adaos.services.workspaces import relations
+
+    path = tmp_path / "recorder"
+    path.mkdir()
+    (path / "scenario.yaml").write_text("depends: [media_skill]\n", encoding="utf-8")
+    ctx = SimpleNamespace(paths=SimpleNamespace(dev_scenarios_dir=lambda: tmp_path))
+    checked = []
+    relation = SimpleNamespace(purpose=relations.BUILDER_PROJECT_PREVIEW, source_webspace_id="owner-desk",
+                               relation_id="preview-one", generation=2, metadata={"scenario_id": "recorder"})
+    workspace = SimpleNamespace(is_dev=True, selection_revision="rev", effective_home_scenario="recorder")
+    policy = SimpleNamespace(access=SimpleNamespace(owner="owner"),
+                             require=lambda principal, space, **_: checked.append(space),
+                             require_attachment=lambda principal, space: checked.append(space),
+                             require_attachment_manifest=lambda *args: workspace)
+    monkeypatch.setattr(core_update_policy, "current_env_type", lambda: "dev")
+    monkeypatch.setattr(desktop_access, "DesktopAccessService", lambda: policy)
+    monkeypatch.setattr(relations, "WebspaceRelationshipRegistry", lambda: SimpleNamespace(get_incoming=lambda _: relation))
+    principal = SimpleNamespace(actor="owner", session_id=None)
+    assert attachment_playback.owned_dev_preview(ctx, principal, "preview-dev", "media_skill") == (
+        "preview-one", 2, "recorder", "rev",
+    )
+    assert checked == ["owner-desk", "owner-desk"]
+    with pytest.raises(PermissionError, match="outside the preview"):
+        attachment_playback.owned_dev_preview(ctx, principal, "preview-dev", "other_skill")
+    with pytest.raises(PermissionError, match="preview owner"):
+        attachment_playback.owned_dev_preview(ctx, SimpleNamespace(actor="guest", session_id=None), "preview-dev", "media_skill")
+    workspace.effective_home_scenario = "another-project"
+    with pytest.raises(PermissionError, match="registered preview scenario"):
+        attachment_playback.owned_dev_preview(ctx, principal, "preview-dev", "media_skill")

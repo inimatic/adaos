@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+import re
 import secrets
 from threading import Lock
 from time import monotonic
@@ -24,6 +25,44 @@ _COOKIE = "adaos_attachment_playback"
 _TTL_SECONDS = 900
 _MAX_PLAYBACKS = 256
 _PRIVATE = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def owned_dev_preview(ctx, principal, webspace_id: str, skill_name: str) -> tuple[str, int, str, str]:
+    """The owner's preview is scoped by its Core relation and current DEV source."""
+    import yaml
+
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.core_update_policy import current_env_type
+    from adaos.services.desktop_access import DesktopAccessService
+    from adaos.services.scenario.validation import _dependency_ids
+    from adaos.services.workspaces.relations import BUILDER_PROJECT_PREVIEW, WebspaceRelationshipRegistry
+
+    if principal is None or current_env_type() != "dev":
+        raise PermissionError("development playback requires the preview owner")
+    with use_ctx(ctx):
+        policy = DesktopAccessService()
+        if principal.session_id:
+            policy.require_owner_session_attachment(principal, webspace_id)
+        elif principal.actor != policy.access.owner:
+            raise PermissionError("development playback requires the preview owner")
+        workspace = policy.require_attachment_manifest(principal, webspace_id)
+        relation = WebspaceRelationshipRegistry().get_incoming(webspace_id)
+        if not workspace.is_dev or relation is None or relation.purpose != BUILDER_PROJECT_PREVIEW:
+            raise PermissionError("development playback requires a Builder project preview")
+        policy.require(principal, relation.source_webspace_id, administer=True)
+        policy.require_attachment(principal, relation.source_webspace_id)
+        scenario_id = str(relation.metadata.get("scenario_id") or "")
+        if (scenario_id != workspace.effective_home_scenario
+                or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", scenario_id)):
+            raise PermissionError("development playback requires the registered preview scenario")
+        scenarios = Path(ctx.paths.dev_scenarios_dir()).resolve()
+        declaration = (scenarios / scenario_id / "scenario.yaml").resolve(strict=True)
+        if declaration.parent != scenarios / scenario_id:
+            raise PermissionError("development playback preview moved")
+        manifest = yaml.safe_load(declaration.read_bytes())
+        if not isinstance(manifest, dict) or skill_name not in _dependency_ids(manifest):
+            raise PermissionError("development playback skill is outside the preview")
+        return relation.relation_id, relation.generation, scenario_id, workspace.selection_revision or ""
 
 
 @dataclass(frozen=True)

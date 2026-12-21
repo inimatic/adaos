@@ -140,12 +140,20 @@ async def require_tool_caller(request: Request) -> None:
                 header_scope = str(request.headers.get(WEBSPACE_HEADER) or "").strip()
                 query_scope = str(request.query_params.get("webspace_id") or "").strip()
                 target = header_scope or query_scope
+                preview_playback = (request.method == "GET" and request.query_params.get("playback") == "range"
+                                    and "download" not in request.query_params)
                 if (
-                    not request.headers.get(CONTEXT_HEADER) or not target
+                    not target
                     or header_scope and query_scope and header_scope != query_scope
                 ):
                     raise PermissionError("desktop_tool_scope_required")
-                await run_runtime_browser_control(lambda: DesktopAccessService().require_attachment(principal, target))
+                if request.headers.get(CONTEXT_HEADER):
+                    await run_runtime_browser_control(lambda: DesktopAccessService().require_attachment(principal, target))
+                elif preview_playback:
+                    # The handler also verifies the exact current Builder preview and DEV skill.
+                    await run_runtime_browser_control(lambda: DesktopAccessService().require_owner_session_attachment(principal, target))
+                else:
+                    raise PermissionError("desktop_tool_scope_required")
             else:
                 body = await request.json()
                 context, arguments = body.get("context") or {}, body.get("arguments") or {}
