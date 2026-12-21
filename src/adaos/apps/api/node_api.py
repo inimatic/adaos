@@ -608,13 +608,26 @@ def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool
     current: Any = effective_branch(ydoc, *segments[:2])
     if current is None:
         return False, None
-    if shared_workspace_catalog and segments[:2] == ["data", "catalog"]:
-        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+    if shared_workspace_catalog:
+        from adaos.services.applications.presentation import (
+            SHARED_WORKSPACE_LAYOUT_BRANCHES,
+            shared_workspace_launcher_catalog,
+            shared_workspace_launcher_ids,
+        )
 
-        catalog = _clone_json_like(current)
-        if not isinstance(catalog, Mapping):
-            return False, None
-        current = shared_workspace_launcher_catalog(catalog)
+        redact = SHARED_WORKSPACE_LAYOUT_BRANCHES.get(".".join(segments[:2]))
+        if segments[:2] == ["data", "catalog"]:
+            catalog = _clone_json_like(current)
+            if not isinstance(catalog, Mapping):
+                return False, None
+            current = shared_workspace_launcher_catalog(catalog)
+        elif redact is not None:
+            catalog = _clone_json_like(effective_branch(ydoc, "data", "catalog"))
+            shared_launchers = shared_workspace_launcher_ids(catalog) if isinstance(catalog, Mapping) else frozenset()
+            layout = _clone_json_like(current)
+            if not isinstance(layout, Mapping):
+                return False, None
+            current = redact(layout, shared_launchers)
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
@@ -7220,13 +7233,27 @@ async def node_yjs_webspace_materialization_snapshot(
             exc_info=True,
         )
     if source_mode == "workspace":
-        from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+        from adaos.services.applications.presentation import (
+            SHARED_WORKSPACE_LAYOUT_BRANCHES,
+            shared_workspace_launcher_catalog,
+            shared_workspace_launcher_ids,
+        )
 
-        # Disk, detached fallback and live first-paint snapshots share this
-        # read boundary. Apply the current catalog rule before encoding any.
+        # Disk, detached fallback and live first paint have the same shared view.
         data = _coerce_dict((snapshot or {}).get("data"))
-        if isinstance(data.get("catalog"), Mapping):
-            snapshot = {**snapshot, "data": {**data, "catalog": shared_workspace_launcher_catalog(data["catalog"])}}
+        ui = _coerce_dict((snapshot or {}).get("ui"))
+        catalog = data.pop("catalog", None)
+        shared_launchers = frozenset()
+        if isinstance(catalog, Mapping):
+            data["catalog"] = shared_workspace_launcher_catalog(catalog)
+            shared_launchers = shared_workspace_launcher_ids(catalog)
+        for path, redact in SHARED_WORKSPACE_LAYOUT_BRANCHES.items():
+            root, key = path.split(".", 1)
+            target = data if root == "data" else ui
+            layout = target.pop(key, None)
+            if isinstance(layout, Mapping):
+                target[key] = redact(layout, shared_launchers)
+        snapshot = {**snapshot, "data": data, "ui": ui}
     result = {
         "ok": True,
         "accepted": True,
@@ -7276,15 +7303,17 @@ async def node_yjs_webspace_path(
             detail="path must address a child of data, ui, registry, or runtime",
         )
 
+    from adaos.services.applications.presentation import SHARED_WORKSPACE_LAYOUT_BRANCHES
     from adaos.services.yjs_projection_codec import PROJECTIONS_KEY
 
     shared_catalog = False
-    if segments[:2] in (["data", "catalog"], ["ui", PROJECTIONS_KEY]):
+    if (segments[:2] in (["data", "catalog"], ["ui", PROJECTIONS_KEY])
+            or ".".join(segments[:2]) in SHARED_WORKSPACE_LAYOUT_BRANCHES):
         from adaos.services.workspaces.index import observe_workspace_manifest
 
         manifest = await asyncio.to_thread(observe_workspace_manifest, target_webspace_id)
         shared_catalog = manifest is None or manifest.effective_source_mode == "workspace"
-        if shared_catalog and segments[0] == "ui":
+        if shared_catalog and segments[:2] == ["ui", PROJECTIONS_KEY]:
             raise HTTPException(status_code=400, detail="path must address an effective branch")
     async with async_read_ydoc(
         target_webspace_id,
@@ -7979,6 +8008,35 @@ async def node_yjs_refresh(webspace_id: str) -> dict[str, Any]:
         source_of_truth="runtime_selection", reseed_from_scenario=False)
 
 
+async def _desktop_launcher_visibility(webspace_id: str) -> frozenset[str] | None:
+    from adaos.services.applications.presentation import shared_workspace_launcher_ids
+    from adaos.services.desktop_applications import DesktopPinChoicesUnavailable, desktop_application_launchers
+    from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.workspaces.index import observe_workspace_manifest
+
+    principal = current_verified_desktop_principal()
+    if principal is None:
+        return None  # Trusted in-process Desktop operations have the native layout.
+    manifest = await asyncio.to_thread(observe_workspace_manifest, webspace_id)
+    if manifest is not None and manifest.effective_source_mode != "workspace":
+        return None
+    shared = await _read_live_catalog_items(webspace_id, "apps")
+    public_refs = shared_workspace_launcher_ids({"apps": shared})
+    try:
+        launchers = await asyncio.to_thread(desktop_application_launchers, webspace_id, principal)
+    except (DesktopPinChoicesUnavailable, CallerAccessDenied):
+        return public_refs
+    return public_refs.union(item["id"] for item in launchers)
+
+
+async def _desktop_layout_export(webspace_id: str, desktop: Any) -> dict[str, Any]:
+    from adaos.services.applications.presentation import shared_workspace_desktop_layout
+
+    native = desktop.to_dict()
+    visible = await _desktop_launcher_visibility(webspace_id)
+    return native if visible is None else shared_workspace_desktop_layout(native, visible)
+
+
 @router.post("/yjs/webspaces/{webspace_id}/toggle-install", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_toggle_install(webspace_id: str, payload: WebspaceToggleInstallRequest) -> dict[str, Any]:
     conf = load_config()
@@ -8004,14 +8062,18 @@ async def node_yjs_toggle_install(webspace_id: str, payload: WebspaceToggleInsta
         )
     installed = await svc.get_installed_async(target_webspace_id)
     desktop = await svc.get_snapshot_async(target_webspace_id)
+    from adaos.services.applications.presentation import shared_workspace_desktop_layout, shared_workspace_installed_layout
+
+    visible = await _desktop_launcher_visibility(target_webspace_id)
+    native_installed, native_desktop = installed.to_dict(), desktop.to_dict()
     return {
         "ok": True,
         "accepted": True,
         "webspace_id": target_webspace_id,
         "type": str(payload.type),
         "id": str(payload.id),
-        "installed": installed.to_dict(),
-        "desktop": desktop.to_dict(),
+        "installed": native_installed if visible is None else shared_workspace_installed_layout(native_installed, visible),
+        "desktop": native_desktop if visible is None else shared_workspace_desktop_layout(native_desktop, visible),
         "runtime": yjs_sync_runtime_snapshot(
             role=conf.role,
             webspace_id=target_webspace_id,
@@ -8028,7 +8090,7 @@ async def node_yjs_desktop_state(webspace_id: str) -> dict[str, Any]:
         "ok": True,
         "accepted": True,
         "webspace_id": target_webspace_id,
-        "desktop": desktop.to_dict(),
+        "desktop": await _desktop_layout_export(target_webspace_id, desktop),
         "runtime": yjs_sync_runtime_snapshot(
             role=conf.role,
             webspace_id=target_webspace_id,
@@ -8039,7 +8101,13 @@ async def node_yjs_desktop_state(webspace_id: str) -> dict[str, Any]:
 @router.get("/yjs/webspaces/{webspace_id}/desktop/icon-media", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_desktop_icon_media(webspace_id: str) -> dict[str, Any]:
     target = _coerce_node_webspace_id(webspace_id)
-    return {"ok": True, "webspace_id": target, "items": WebDesktopService().get_icon_media(target)}
+    icons = WebDesktopService().get_icon_media(target)
+    visible = await _desktop_launcher_visibility(target)
+    if visible is not None:
+        from adaos.services.applications.presentation import is_desktop_icon_media
+
+        icons = {reference: icon for reference, icon in icons.items() if reference in visible and is_desktop_icon_media(icon)}
+    return {"ok": True, "webspace_id": target, "items": icons}
 
 
 @router.put("/yjs/webspaces/{webspace_id}/desktop/icon-media", dependencies=[Depends(require_desktop_caller)])
@@ -8047,12 +8115,14 @@ async def node_yjs_set_desktop_icon_media(webspace_id: str, payload: WebspaceIco
     target = _coerce_node_webspace_id(webspace_id)
     if str(load_config().role or "").strip().lower() != "hub":
         return {"ok": False, "accepted": False, "error": "hub_role_required"}
+    visible = await _desktop_launcher_visibility(target)
+    if visible is not None and payload.item_id not in visible:
+        raise HTTPException(status_code=403, detail="desktop_launcher_unavailable")
     try:
         await WebDesktopService().set_icon_media(payload.item_id, payload.media, target)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"ok": True, "accepted": True, "webspace_id": target,
-            "items": WebDesktopService().get_icon_media(target)}
+    return {**await node_yjs_desktop_icon_media(webspace_id), "accepted": True}
 
 
 @router.get("/yjs/webspaces/{webspace_id}/catalog/{kind}", dependencies=[Depends(require_desktop_caller)], response_model=None)
@@ -8123,7 +8193,7 @@ async def node_yjs_set_pinned_widgets(
         "ok": True,
         "accepted": True,
         "webspace_id": target_webspace_id,
-        "desktop": desktop.to_dict(),
+        "desktop": await _desktop_layout_export(target_webspace_id, desktop),
         "runtime": yjs_sync_runtime_snapshot(
             role=conf.role,
             webspace_id=target_webspace_id,
@@ -8187,7 +8257,7 @@ async def node_yjs_set_pinned_applications(
         "ok": True,
         "accepted": True,
         "webspace_id": target_webspace_id,
-        "desktop": desktop.to_dict(),
+        "desktop": await _desktop_layout_export(target_webspace_id, desktop),
         "runtime": yjs_sync_runtime_snapshot(
             role=conf.role,
             webspace_id=target_webspace_id,
@@ -8210,6 +8280,13 @@ async def node_yjs_update_desktop(
             "error": "hub_role_required",
         }
     svc = WebDesktopService()
+    visible = None
+    icon_order = None
+    if payload.iconOrder is not None:
+        icon_order = [str(item or "").strip() for item in payload.iconOrder if str(item or "").strip()]
+        visible = await _desktop_launcher_visibility(target_webspace_id)
+        if visible is not None and set(icon_order) - visible:
+            raise HTTPException(status_code=403, detail="desktop_launcher_unavailable")
     if payload.installed is not None:
         installed = payload.installed if isinstance(payload.installed, dict) else {}
         svc.set_installed_with_live_room(
@@ -8236,11 +8313,8 @@ async def node_yjs_update_desktop(
         svc.set_topbar_with_live_room(list(payload.topbar or []), target_webspace_id)
     if payload.pageSchema is not None:
         svc.set_page_schema_with_live_room(dict(payload.pageSchema or {}), target_webspace_id)
-    if payload.iconOrder is not None:
-        svc.set_icon_order_with_live_room(
-            [str(item or "").strip() for item in payload.iconOrder if str(item or "").strip()],
-            target_webspace_id,
-        )
+    if icon_order is not None:
+        svc.set_icon_order_with_live_room(icon_order, target_webspace_id, **({"visible": visible} if visible is not None else {}))
     if payload.widgetOrder is not None:
         svc.set_widget_order_with_live_room(
             [str(item or "").strip() for item in payload.widgetOrder if str(item or "").strip()],
@@ -8256,7 +8330,7 @@ async def node_yjs_update_desktop(
         "ok": True,
         "accepted": True,
         "webspace_id": target_webspace_id,
-        "desktop": desktop.to_dict(),
+        "desktop": await _desktop_layout_export(target_webspace_id, desktop),
         "runtime": yjs_sync_runtime_snapshot(
             role=conf.role,
             webspace_id=target_webspace_id,

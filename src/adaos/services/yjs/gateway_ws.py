@@ -8590,16 +8590,35 @@ async def _apply_room_materialized_payload(
         )
 
         catalog = payload.get("catalog")
-        if payload.get("source_mode") == "workspace" and isinstance(catalog, Mapping):
-            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+        if payload.get("source_mode") == "workspace":
+            from adaos.services.applications.presentation import (
+                SHARED_WORKSPACE_LAYOUT_BRANCHES,
+                shared_workspace_launcher_catalog,
+                shared_workspace_launcher_ids,
+            )
 
-            shared_catalog = shared_workspace_launcher_catalog(catalog)
-            if shared_catalog != catalog:
-                payload = {**payload, "catalog": shared_catalog}
+            changes = {}
+            changed_paths = set()
+            if isinstance(catalog, Mapping):
+                shared_catalog = shared_workspace_launcher_catalog(catalog)
+                if shared_catalog != catalog:
+                    changes["catalog"] = shared_catalog
+                    changed_paths.add("data.catalog")
+            shared_launchers = shared_workspace_launcher_ids(catalog) if isinstance(catalog, Mapping) else frozenset()
+            for path, redact in SHARED_WORKSPACE_LAYOUT_BRANCHES.items():
+                field = path.split(".", 1)[1]
+                original = payload.get(field)
+                if isinstance(original, Mapping):
+                    shared = redact(original, shared_launchers)
+                    if shared != original:
+                        changes[field] = shared
+                        changed_paths.add(path)
+            if changes:
+                payload = {**payload, **changes}
                 fingerprints = payload.get(_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY)
                 if isinstance(fingerprints, Mapping):
                     payload[_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY] = {
-                        key: value for key, value in fingerprints.items() if key != "data.catalog"
+                        key: value for key, value in fingerprints.items() if key not in changed_paths
                     }
         runtime = WebspaceScenarioRuntime()
         # Publish the selector authority before mutating the room.  The room

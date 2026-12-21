@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
@@ -521,6 +520,7 @@ class WebDesktopService:
         next_order = _clone_text_list(icon_order)
         desktop_raw = effective_branch(ydoc, "data", "desktop") or {}
         desktop_next = _coerce_dict(desktop_raw)
+        desktop_next.pop("iconOrderPositions", None)
         desktop_next["iconOrder"] = next_order
         set_effective_branch(ydoc, txn, "data", "desktop", desktop_next)
 
@@ -789,34 +789,25 @@ class WebDesktopService:
 
     async def set_icon_media(self, item_id: str, media: Optional[Dict[str, Any]], webspace_id: Optional[str] = None) -> None:
         webspace = self._resolve_webspace(webspace_id)
+        from adaos.services.applications.presentation import is_desktop_icon_media
         from adaos.services.desktop_access import authorize_desktop_change
         authorize_desktop_change(webspace, "desktop.layout.customize")
         if workspace_index.get_workspace(webspace) is None:
             raise ValueError("Desktop Webspace does not exist")
         if not item_id or len(item_id) > 240 or item_id in {"__proto__", "constructor", "prototype"}:
             raise ValueError("A bounded exact catalog item id is required")
-        if media is not None:
-            if (set(media) != {"path", "mime", "sha256"}
-                    or not re.fullmatch(r"/media/files/content/[A-Za-z0-9_.-]+\.(png|jpg|jpeg|webp)", str(media.get("path", "")))
-                    or media.get("mime") not in {"image/png", "image/jpeg", "image/webp"}
-                    or not re.fullmatch(r"[a-f0-9]{64}", str(media.get("sha256", "")))):
-                raise ValueError("A digest-bound local raster media descriptor is required")
-        overlay = workspace_index.get_workspace_desktop_overlay(webspace)
-        overrides = _clone_json_dict(overlay.get("iconMediaOverrides"))
-        if media is None:
-            overrides.pop(item_id, None)
-        else:
-            overrides[item_id] = _clone_json_dict(media)
-        overlay["iconMediaOverrides"] = overrides
-        workspace_index.set_workspace_desktop_overlay(webspace, overlay)
+        if media is not None and not is_desktop_icon_media(media):
+            raise ValueError("A digest-bound local raster media descriptor is required")
+        workspace_index.set_workspace_icon_media_item(webspace, item_id, media)
 
         def apply(doc: Any, txn: Any) -> None:
             desktop = _coerce_dict(effective_branch(doc, "data", "desktop") or {})
-            desktop["iconMediaOverrides"] = overrides
+            desktop["iconMediaOverrides"] = self.get_icon_media(webspace)
             set_effective_branch(doc, txn, "data", "desktop", desktop)
 
-        mutate_live_room(webspace, apply, root_names=["data", "ui"], source="io_web.desktop",
-                         owner="core:desktop", channel="core.desktop.live_room")
+        if mutate_live_room(webspace, apply, root_names=["data", "ui"], source="io_web.desktop",
+                            owner="core:desktop", channel="core.desktop.live_room"):
+            return
         async with _desktop_async_write_meta():
             async with async_get_ydoc(webspace) as doc:
                 with doc.begin_transaction() as txn:
@@ -1682,17 +1673,24 @@ class WebDesktopService:
         self,
         icon_order: List[str],
         webspace_id: Optional[str] = None,
+        *,
+        visible: frozenset[str] | None = None,
     ) -> None:
+        from adaos.services.desktop_access import authorize_desktop_change
+
         webspace = self._resolve_webspace(webspace_id)
         next_icon_order = _clone_text_list(icon_order)
-        self._persist_overlay_icon_order(webspace, next_icon_order)
+        authorize_desktop_change(webspace, "desktop.layout.reorder")
+        workspace_index.set_workspace_icon_order_overlay(webspace, next_icon_order, visible=visible)
 
-        def _mutator(doc: Any, txn: Any) -> None:
-            self._apply_icon_order_state(doc, txn, next_icon_order)
+        def mutate(doc: Any, txn: Any) -> None:
+            current = workspace_index.observe_workspace_manifest(webspace)
+            if current is not None:
+                self._apply_icon_order_state(doc, txn, current.icon_order_overlay)
 
         live_applied = mutate_live_room(
             webspace,
-            _mutator,
+            mutate,
             root_names=["data", "ui"],
             source="io_web.desktop",
             owner="core:desktop",
@@ -1702,13 +1700,21 @@ class WebDesktopService:
             return
         _log.debug("mutate_live_room skipped for set_icon_order webspace=%s", webspace)
 
+        async def project() -> None:
+            async with _desktop_async_write_meta():
+                async with async_get_ydoc(webspace) as doc:
+                    current = await asyncio.to_thread(workspace_index.observe_workspace_manifest, webspace)
+                    if current is not None:
+                        with doc.begin_transaction() as txn:
+                            self._apply_icon_order_state(doc, txn, current.icon_order_overlay)
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            asyncio.run(self.set_icon_order_async(next_icon_order, webspace))
+            asyncio.run(project())
         else:
             loop.create_task(
-                self.set_icon_order_async(next_icon_order, webspace),
+                project(),
                 name=f"web-desktop-set-icon-order-{webspace}",
             )
 

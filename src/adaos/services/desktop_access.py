@@ -24,7 +24,7 @@ from adaos.services.application_launcher_events import (
     APPLICATION_ACCESS_CHANGED_TOPIC,
     APPLICATION_CATALOG_CHANGED_TOPICS,
     APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC,
-    WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
+    WORKSPACE_APPLICATION_LAUNCHER_TOPICS,
 )
 from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
@@ -1020,7 +1020,7 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
             with policy.access.read_batch():
                 return any(subject.ref() == subject_ref for subject in policy._subjects(principal))
         webspace_id = payload.get("webspace_id") if isinstance(payload, Mapping) else None
-        if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC or (kind == APPLICATION_DASHBOARD_CHANGED_TOPIC and webspace_id is not None):
+        if kind in WORKSPACE_APPLICATION_LAUNCHER_TOPICS or (kind == APPLICATION_DASHBOARD_CHANGED_TOPIC and webspace_id is not None):
             if not isinstance(webspace_id, str) or not webspace_id.strip():
                 return False
             policy.require_application_catalog_attachment(principal, webspace_id)
@@ -1039,7 +1039,7 @@ def desktop_event_message(principal: DesktopPrincipal | None, message: dict[str,
     if not desktop_event_allowed(principal, message):
         return None
     kind = message.get("kind") or message.get("type")
-    if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
+    if kind in WORKSPACE_APPLICATION_LAUNCHER_TOPICS:
         return {**message, "payload": {"webspace_id": message["payload"]["webspace_id"]}}
     if kind in (APPLICATION_DASHBOARD_CHANGED_TOPIC, APPLICATION_ACCESS_CHANGED_TOPIC):
         payload = message.get("payload")

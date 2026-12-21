@@ -14,6 +14,8 @@ from adaos.services.eventbus import emit
 
 APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC = "core.desktop.application_launchers.changed"
 WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC = "core.desktop.application_pins.changed"
+WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC = "core.desktop.application_layout.changed"
+WORKSPACE_APPLICATION_LAUNCHER_TOPICS = frozenset({WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC, WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC})
 APPLICATION_ACCESS_CHANGED_TOPIC = "core.application.access.changed"
 APPLICATION_CATALOG_CHANGED_TOPICS = {
     "installed": "core.application.catalog.installed.changed",
@@ -50,13 +52,20 @@ def publish_application_launcher_access_changed(subject_ref: str) -> None:
 
 
 def publish_workspace_application_pins_changed(webspace_id: str) -> None:
+    _publish_workspace_launcher_change(WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC, webspace_id)
+
+
+def publish_workspace_application_layout_changed(webspace_id: str) -> None:
+    _publish_workspace_launcher_change(WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC, webspace_id)
+
+
+def _publish_workspace_launcher_change(topic: str, webspace_id: str) -> None:
     try:
         ctx = get_ctx()
         owner = getattr(ctx, "authority_context", None) or ctx
-        Context().run(emit, owner.bus, WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
-                      {"webspace_id": webspace_id}, "workspaces.index")
+        Context().run(emit, owner.bus, topic, {"webspace_id": webspace_id}, "workspaces.index")
     except Exception:
-        _log.debug("Could not notify Desktop of committed Home pins", exc_info=True)
+        _log.debug("Could not notify Desktop of committed launcher layout topic=%s", topic, exc_info=True)
 
 
 def publish_application_dashboard_pin_changed(application_id: str, webspace_id: str) -> None:

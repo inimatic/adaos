@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+import re
 from typing import Any
 
 
@@ -126,6 +127,89 @@ def shared_workspace_launcher_catalog(catalog: Mapping[str, Any]) -> dict[str, A
                           if not isinstance(item, Mapping) or not is_local_release_launcher(item)]
         result["applicationLaunchers"] = "principal"
     return result
+
+
+def shared_workspace_launcher_ids(catalog: Mapping[str, Any]) -> frozenset[str]:
+    apps = catalog.get("apps")
+    if not isinstance(apps, list):
+        return frozenset()
+    return frozenset(
+        item["id"] for item in apps
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str) and not is_local_release_launcher(item)
+    )
+
+
+def _shared_layout_references(value: Any, launcher_ids: frozenset[str]) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [ref for ref in value if isinstance(ref, str) and ref in launcher_ids]
+
+
+def shared_workspace_installed_layout(installed: Mapping[str, Any], launcher_ids: frozenset[str]) -> dict[str, Any]:
+    result = dict(installed)
+    for field in ("apps", "removedApps", "removed_apps"):
+        if field in result:
+            result[field] = _shared_layout_references(result[field], launcher_ids)
+    return result
+
+
+def is_desktop_icon_media(value: Any) -> bool:
+    return (
+        isinstance(value, Mapping)
+        and set(value) == {"path", "mime", "sha256"}
+        and re.fullmatch(r"/media/files/content/[A-Za-z0-9_.-]+\.(png|jpg|jpeg|webp)", str(value["path"])) is not None
+        and value["mime"] in ("image/png", "image/jpeg", "image/webp")
+        and re.fullmatch(r"[a-f0-9]{64}", str(value["sha256"])) is not None
+    )
+
+
+def shared_workspace_desktop_layout(desktop: Mapping[str, Any], launcher_ids: frozenset[str]) -> dict[str, Any]:
+    """Publish the layout of shared launchers. Exact Application layout is caller scoped."""
+    result = dict(desktop)
+    if isinstance(result.get("installed"), Mapping):
+        result["installed"] = shared_workspace_installed_layout(result["installed"], launcher_ids)
+    if "pinnedApplications" in result:
+        result["pinnedApplications"] = _shared_layout_references(result["pinnedApplications"], launcher_ids)
+    if "iconMediaOverrides" in result:
+        icons = result["iconMediaOverrides"]
+        result["iconMediaOverrides"] = {
+            ref: image for ref, image in icons.items() if ref in launcher_ids and is_desktop_icon_media(image)
+        } if isinstance(icons, Mapping) else {}
+    if "iconOrder" in result:
+        order = result["iconOrder"]
+        existing = result.pop("iconOrderPositions", None)
+        result["iconOrder"] = []
+        positions: dict[str, int] = {}
+        if isinstance(order, list):
+            for position, ref in enumerate(order):
+                if not isinstance(ref, str) or ref not in launcher_ids:
+                    continue
+                retained = existing.get(ref) if isinstance(existing, Mapping) else None
+                if type(retained) in (int, float) and 0 <= retained <= 2**53 - 1 and int(retained) == retained:
+                    position = int(retained)
+                positions.setdefault(ref, position)
+                result["iconOrder"].append(ref)
+        if positions and (order != result["iconOrder"] or isinstance(existing, Mapping)):
+            # The scoped launcher rows use positions from the same native
+            # order. Shared entries therefore keep their relative placement.
+            result["iconOrderPositions"] = positions
+    else:
+        result.pop("iconOrderPositions", None)
+    return result
+
+
+def shared_workspace_application_layout(application: Mapping[str, Any], launcher_ids: frozenset[str]) -> dict[str, Any]:
+    result = dict(application)
+    if isinstance(result.get("desktop"), Mapping):
+        result["desktop"] = shared_workspace_desktop_layout(result["desktop"], launcher_ids)
+    return result
+
+
+SHARED_WORKSPACE_LAYOUT_BRANCHES = {
+    "data.installed": shared_workspace_installed_layout,
+    "data.desktop": shared_workspace_desktop_layout,
+    "ui.application": shared_workspace_application_layout,
+}
 
 
 def icon_fallback(title: str) -> dict[str, str]:

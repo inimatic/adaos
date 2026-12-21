@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1557,10 +1558,15 @@ def set_workspace_manifest(
 def _emit_application_pin_change(before: WebspaceManifest, after: WebspaceManifest) -> None:
     if before.ui_overlay_json == after.ui_overlay_json:
         return
-    if set(effective_application_pins(before.desktop_overlay)) != set(effective_application_pins(after.desktop_overlay)):
+    old_layout, new_layout = before.desktop_overlay, after.desktop_overlay
+    if set(effective_application_pins(old_layout)) != set(effective_application_pins(new_layout)):
         from adaos.services.application_launcher_events import publish_workspace_application_pins_changed
 
         publish_workspace_application_pins_changed(after.workspace_id)
+    elif any(old_layout.get(key) != new_layout.get(key) for key in ("iconOrder", "iconMediaOverrides")):
+        from adaos.services.application_launcher_events import publish_workspace_application_layout_changed
+
+        publish_workspace_application_layout_changed(after.workspace_id)
 
 
 class WorkspaceOverlayConflict(ValueError):
@@ -2451,8 +2457,39 @@ def set_workspace_page_schema_overlay(workspace_id: str, page_schema: Any) -> We
     return _set_workspace_desktop_field(workspace_id, "pageSchema", _clone_overlay_json_dict(page_schema))
 
 
-def set_workspace_icon_order_overlay(workspace_id: str, icon_order: Any) -> WebspaceManifest:
-    return _set_workspace_desktop_field(workspace_id, "iconOrder", _clone_overlay_text_list(icon_order))
+def set_workspace_icon_order_overlay(workspace_id: str, icon_order: Any, *, visible: frozenset[str] | None = None) -> WebspaceManifest:
+    requested = _clone_overlay_text_list(icon_order)
+    if visible is None:
+        return _set_workspace_desktop_field(workspace_id, "iconOrder", requested)
+    if set(requested) - visible:
+        raise ValueError("An icon order must address visible launchers")
+
+    def patch(overlay: dict[str, Any]) -> None:
+        desktop = overlay.setdefault("desktop", {})
+        next_visible = iter(requested)
+        order = []
+        for reference in desktop.get("iconOrder", ()):
+            if reference not in visible:
+                order.append(reference)
+            else:
+                replacement = next(next_visible, None)
+                if replacement is not None:
+                    order.append(replacement)
+        desktop["iconOrder"] = [*order, *next_visible]
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
+
+
+def set_workspace_icon_media_item(workspace_id: str, item_id: str, media: Mapping[str, Any] | None) -> WebspaceManifest:
+    def patch(overlay: dict[str, Any]) -> None:
+        desktop = overlay.setdefault("desktop", {})
+        overrides = desktop.setdefault("iconMediaOverrides", {})
+        if media is None:
+            overrides.pop(item_id, None)
+        else:
+            overrides[item_id] = dict(media)
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
 
 
 def set_workspace_widget_order_overlay(workspace_id: str, widget_order: Any) -> WebspaceManifest:

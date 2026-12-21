@@ -82,6 +82,59 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     assert Y.encode_state_as_update(doc) == update
 
 
+def test_shared_layout_projects_only_currently_shared_launcher_references():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.yjs import scenario_projection as projection
+
+    hidden = 'layout:sample:scenario:private_fixture'
+    public = 'scenario:workspace_home'
+    private = {'id': hidden, 'application_id': 'private_fixture', 'application_release_digest': 'sha256:' + 'b' * 64}
+    catalog = {'apps': [private, {'id': public}], 'applicationLaunchers': 'principal'}
+    installed = {'apps': [hidden, public], 'widgets': ['existing-widget']}
+    icon = {'path': '/media/files/content/example.png', 'mime': 'image/png', 'sha256': 'c' * 64}
+    layout = {'installed': installed, 'pinnedApplications': [hidden, public], 'iconOrder': [hidden, public],
+              'iconMediaOverrides': {hidden: icon, public: icon}, 'pinnedWidgets': [{'id': 'existing-widget'}]}
+    expected_installed = {'apps': [public], 'widgets': ['existing-widget']}
+    expected_layout = {**layout, 'installed': expected_installed, 'pinnedApplications': [public], 'iconOrder': [public],
+                       'iconOrderPositions': {public: 1}, 'iconMediaOverrides': {public: icon}}
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        ui, data = doc.get_map('ui'), doc.get_map('data')
+        ui.set(txn, 'current_scenario', 'web_desktop')
+        for key, value in (('catalog', catalog), ('desktop', layout), ('installed', installed)):
+            data.set(txn, key, value)
+        ui.set(txn, 'application', {'desktop': layout})
+        nodes, current = projection.open_projection(ui, txn, 'web_desktop', 'owner-cut')
+        # Older catalogs can already be protected while the corresponding
+        # Layout still carries the alias. The same rule handles both formats.
+        public_catalog = {**catalog, 'apps': [{'id': public}]}
+        projection.write_projection_branch(current, txn, 'data.catalog', public_catalog)
+        projection.write_projection_branch(current, txn, 'data.desktop', layout)
+        projection.write_projection_branch(current, txn, 'data.installed', installed)
+        projection.commit_projection(doc, txn, 'web_desktop', nodes, current, 'fixture-active-hash')
+        nodes.set(txn, 'retained', Y.YMap({'scope': 'owner-cut'}))
+        retained = nodes.get('retained')
+        projection.write_projection_branch(retained, txn, 'data.catalog', catalog)
+        projection.write_projection_branch(retained, txn, 'ui.application', {'desktop': layout, 'page': 'x' * 4096})
+
+    assert _read_ydoc_json_path(doc, 'data/desktop/pinnedApplications', shared_workspace_catalog=True) == (True, [public])
+    assert hidden.encode() in Y.encode_state_as_update(doc)
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    update = Y.encode_state_as_update(doc)
+    assert hidden.encode() not in update
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    assert projection.effective_branch(replica, 'data', 'desktop') == expected_layout
+    assert projection.effective_branch(replica, 'data', 'installed') == expected_installed
+    retained = replica.get_map('ui').get('application_projections').get('retained')
+    assert projection.decode_projection_branch(retained.get('ui.application')) == {'desktop': expected_layout, 'page': 'x' * 4096}
+    with doc.begin_transaction() as txn:
+        assert not projection.set_effective_branch(doc, txn, 'data', 'desktop', layout)
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+    assert Y.encode_state_as_update(doc) == update
+
+
 def test_workspace_first_sync_omits_unreadable_catalogs_without_losing_valid_branches():
     from adaos.apps.api.node_api import _read_ydoc_json_path
     from adaos.services.yjs import scenario_projection as projection

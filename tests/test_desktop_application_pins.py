@@ -94,6 +94,47 @@ def test_launcher_catalog_hides_exact_release_and_pin_from_other_participants(pi
     assert desktop_applications.desktop_application_launchers('desk', pins.user) == []
 
 
+def test_launcher_layout_reads_current_grants_and_retains_hidden_order_on_edit(pins, monkeypatch):
+    from adaos.services import application_launcher_events as events
+
+    emitted = []
+    monkeypatch.setattr(events, 'publish_workspace_application_layout_changed', emitted.append)
+    public = 'scenario:fixture-shared'
+    hidden, visible = 'scenario:private', 'scenario:allowed'
+    icon = {'path': '/media/files/content/fixture.png', 'mime': 'image/png', 'sha256': 'd' * 64}
+    index.set_workspace_icon_order_overlay('desk', [hidden, public, visible])
+    index.set_workspace_icon_media_item('desk', visible, icon)
+    index.set_workspace_icon_media_item('desk', hidden, icon)
+    index.set_workspace_icon_order_overlay('desk', [visible, public], visible=frozenset({visible, public}))
+
+    manifest = index.observe_workspace_manifest('desk')
+    assert manifest.icon_order_overlay == [hidden, visible, public]
+    assert manifest.pinned_applications_overlay == [hidden]
+    assert emitted == ['desk'] * 4
+    rows = desktop_applications.desktop_application_launchers('desk', pins.user)
+    assert [row['id'] for row in rows] == [visible]
+    assert rows[0]['iconMedia'] == icon
+    assert rows[0]['icon_order_position'] == 1
+
+
+def test_first_explicit_pin_preserves_current_native_defaults(pins, monkeypatch):
+    from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime
+
+    index.set_workspace_desktop_overlay('desk', {})
+    service = WebDesktopService()
+    monkeypatch.setattr(service, 'get_snapshot', lambda _: SimpleNamespace(
+        pinned_applications=[], installed=desktop.WebDesktopInstalled(apps=[], widgets=[]),
+    ))
+    monkeypatch.setattr(WebspaceScenarioRuntime, '_list_desktop_scenarios', lambda *_args, **_kwargs: [
+        (name, name, 'apps-outline', '', name, 'sha256:' + 'b' * 64) for name in ('allowed', 'private')
+    ])
+
+    choices = desktop_applications.set_desktop_application_pins('desk', [], pins.user)
+
+    assert choices[0]['pinned'] is False
+    assert index.observe_workspace_manifest('desk').pinned_applications_overlay == ['scenario:private']
+
+
 def test_pin_aliases_and_title_follow_the_exact_release_not_the_dev_definition(pins):
     frozen = pins.store.get_release('allowed', 'allowed').project_release
     frozen.catalog['title'] = 'Frozen edition'

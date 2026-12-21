@@ -14,6 +14,11 @@ from typing import Any
 
 import y_py as Y
 
+from adaos.services.applications.presentation import (
+    SHARED_WORKSPACE_LAYOUT_BRANCHES,
+    shared_workspace_launcher_catalog,
+    shared_workspace_launcher_ids,
+)
 from adaos.services.yjs.json_merge import set_map_value_if_changed
 
 
@@ -31,6 +36,14 @@ def set_effective_branch(doc: Any, txn: Any, root: str, key: str, value: Any) ->
     target, name = effective_branch_target(doc, root, key)
     if target is None:
         return False
+    redact_layout = SHARED_WORKSPACE_LAYOUT_BRANCHES.get(f"{root}.{key}")
+    if redact_layout is not None and isinstance(value, Mapping):
+        catalog = effective_branch(doc, "data", "catalog")
+        if isinstance(catalog, (Mapping, Y.YMap)) and catalog.get("applicationLaunchers") == "principal":
+            apps = catalog.get("apps")
+            if isinstance(apps, Y.YArray):
+                apps = json.loads(apps.to_json())
+            value = redact_layout(value, shared_workspace_launcher_ids({"apps": apps}))
     if name == key:
         changed, _ = set_map_value_if_changed(target, txn, name, value)
         return changed
@@ -40,21 +53,32 @@ def set_effective_branch(doc: Any, txn: Any, root: str, key: str, value: Any) ->
     return True
 
 
-def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
-    """Apply the current export rule to every generated catalog before sync."""
-    from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+def _plain_branch(value: Any) -> Any:
+    return json.loads(value.to_json()) if isinstance(value, Y.YMap) else value
 
-    data = doc.get_map("data")
-    direct = data.get("catalog")
-    if isinstance(direct, Y.YMap):
-        direct = json.loads(direct.to_json())
+
+def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
+    """Apply the current launcher and Layout export to generated branches before sync."""
+    data, ui = doc.get_map("data"), doc.get_map("ui")
+    direct = _plain_branch(data.get("catalog"))
+    direct_refs = frozenset()
     if isinstance(direct, Mapping):
         catalog = shared_workspace_launcher_catalog(direct)
+        direct_refs = shared_workspace_launcher_ids(catalog)
         if catalog != direct:
             set_map_value_if_changed(data, txn, "catalog", catalog)
     elif direct is not None:
         data.pop(txn, "catalog")
-    ui = doc.get_map("ui")
+    for path, redact in SHARED_WORKSPACE_LAYOUT_BRANCHES.items():
+        root, key = path.split(".", 1)
+        target = data if root == "data" else ui
+        value = _plain_branch(target.get(key))
+        if isinstance(value, Mapping):
+            shared = redact(value, direct_refs)
+            if shared != value:
+                set_map_value_if_changed(target, txn, key, shared)
+        elif value is not None:
+            target.pop(txn, key)
     projections = ui.get(PROJECTIONS_KEY)
     if not isinstance(projections, Y.YMap):
         return
@@ -63,20 +87,32 @@ def protect_shared_workspace_launcher_catalogs(doc: Any, txn: Any) -> None:
     for scenario_id, node in projections.items():
         if not isinstance(node, Y.YMap):
             continue
-        stored = node.get("data.catalog")
-        if stored is None:
-            continue
-        retained = decode_projection_branch(stored)
-        if isinstance(retained, Y.YMap):
-            retained = json.loads(retained.to_json())
+        changed = False
+        retained = _plain_branch(decode_projection_branch(node.get("data.catalog")))
+        retained_refs = frozenset()
         if isinstance(retained, Mapping):
             catalog = shared_workspace_launcher_catalog(retained)
-            if catalog == retained or not write_projection_branch(node, txn, "data.catalog", catalog):
-                continue
-        else:
+            retained_refs = shared_workspace_launcher_ids(catalog)
+            if catalog != retained:
+                changed = write_projection_branch(node, txn, "data.catalog", catalog)
+        elif "data.catalog" in node.keys():
             # A catalog that cannot be read within the projection decoder's
             # limits cannot be qualified for the shared first sync.
             node.pop(txn, "data.catalog")
+            changed = True
+        for path, redact in SHARED_WORKSPACE_LAYOUT_BRANCHES.items():
+            if path not in node.keys():
+                continue
+            existing = _plain_branch(decode_projection_branch(node.get(path)))
+            if isinstance(existing, Mapping):
+                shared = redact(existing, retained_refs)
+                if shared != existing and write_projection_branch(node, txn, path, shared):
+                    changed = True
+            else:
+                node.pop(txn, path)
+                changed = True
+        if not changed:
+            continue
         if scenario_id == active_scenario:
             notify_projection_write(doc, txn, node)
         else:

@@ -1387,6 +1387,7 @@ class WebspaceResolutionService:
             if overlay_has_pinned_applications
             else list(installed_with_auto.get("apps") or [])
         )
+        desktop_config.pop("iconOrderPositions", None)
         desktop_config["iconOrder"] = list(overlay_icon_order)
         desktop_config["iconMediaOverrides"] = operations.coerce_dict((inputs.overlay_snapshot or {}).get("iconMediaOverrides") or {})
         desktop_config["widgetOrder"] = list(overlay_widget_order)
@@ -1426,6 +1427,7 @@ class WebspaceResolutionService:
         desktop_next["pinnedApplications"] = list(
             desktop_config.get("pinnedApplications") or []
         )
+        desktop_next.pop("iconOrderPositions", None)
         desktop_next["iconOrder"] = list(desktop_config.get("iconOrder") or [])
         desktop_next["iconMediaOverrides"] = operations.coerce_dict(desktop_config.get("iconMediaOverrides") or {})
         desktop_next["widgetOrder"] = list(desktop_config.get("widgetOrder") or [])
@@ -1442,13 +1444,24 @@ class WebspaceResolutionService:
             "widgets": [dict(it) for it in merged_widgets],
             "resources": operations.clone_json_like(merged_resources),
         }
+        installed = {
+            "apps": list(installed_with_auto.get("apps") or []),
+            "widgets": list(installed_with_auto.get("widgets") or []),
+        }
         if source_mode == "workspace":
-            # A room participant may inspect its whole Yjs document. Resolve
-            # exact local Application launchers through the authenticated
-            # catalog view, where Application grants can be applied.
-            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+            from adaos.services.applications.presentation import (
+                shared_workspace_application_layout,
+                shared_workspace_desktop_layout,
+                shared_workspace_installed_layout,
+                shared_workspace_launcher_catalog,
+                shared_workspace_launcher_ids,
+            )
 
             shared_catalog = shared_workspace_launcher_catalog(shared_catalog)
+            shared_launchers = shared_workspace_launcher_ids(shared_catalog)
+            app_with_modals = shared_workspace_application_layout(app_with_modals, shared_launchers)
+            desktop_next = shared_workspace_desktop_layout(desktop_next, shared_launchers)
+            installed = shared_workspace_installed_layout(installed, shared_launchers)
 
         resolved = operations.resolver_outputs_type(
             webspace_id=inputs.webspace_id,
@@ -1460,10 +1473,7 @@ class WebspaceResolutionService:
                 "modals": list(merged_registry.get("modals") or []),
                 "widgets": list(merged_registry.get("widgets") or []),
             },
-            installed={
-                "apps": list(installed_with_auto.get("apps") or []),
-                "widgets": list(installed_with_auto.get("widgets") or []),
-            },
+            installed=installed,
             desktop=desktop_next,
             webio=webio_dict,
             routing=routing_dict,
