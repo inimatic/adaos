@@ -2224,7 +2224,7 @@ def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] 
             shutdown_request_id=shutdown_request_id,
             shutdown_reason=str(getattr(app.state, "shutdown_reason", "signal") or "signal"),
             shutdown_scope=str(getattr(app.state, "shutdown_lifecycle_scope", "subnet") or "subnet"),
-            verify_snapshot=False,
+            verification_budget_s=1.0,
         )
         app.state.application_registry_projection_seal_receipt = receipt
         app.state.application_registry_projection_seal_error = None

@@ -1028,6 +1028,40 @@ def test_runtime_shutdown_closes_epoch_without_scanning_or_trusting_projection(t
     assert not service.snapshot_trust_state(for_startup=True)["trusted_snapshot"]
 
 
+def test_shutdown_seal_checks_its_witness_and_defers_when_out_of_time(tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+
+    service = ApplicationRegistryProjection(tmp_path)
+    closed = service.start_epoch(runtime_instance_id="runtime.verified")
+    receipt = service.seal_epoch(closed["epoch_id"], verification_budget_s=1.0)
+    assert receipt["seal_status"] == "complete"
+    previous = service.snapshot_trust_state(for_startup=True)
+    assert previous["trusted_snapshot"] is True and previous["sqlite_seal_witness_ms"] >= 0
+    with closing(service._connect()) as con:
+        con.execute("UPDATE projection_epoch SET projection_digest=? WHERE epoch_id=?",
+                    ("sha256:" + "0" * 64, closed["epoch_id"]))
+        con.commit()
+    assert service.snapshot_trust_state(for_startup=True)["reason"] == "snapshot_seal_witness_changed"
+
+    open_epoch = service.start_epoch(runtime_instance_id="runtime.bounded")
+    original = service._source_watermark
+    clock = [time.perf_counter()]
+
+    def finish_after_deadline(con):
+        digest = original(con)
+        clock[0] += 2
+        return digest
+
+    with monkeypatch.context() as slow:
+        slow.setattr(service, "_source_watermark", finish_after_deadline)
+        slow.setattr(time, "perf_counter", lambda: clock[0])
+        receipt = service.seal_epoch(open_epoch["epoch_id"], verification_budget_s=1.0)
+    assert receipt["seal_status"] == "verification_deferred"
+    assert "projection_digest" not in receipt["timings_ms"]
+    assert service.snapshot_trust_state(for_startup=True)["reason"] == "seal_incomplete"
+
+
 def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: Path) -> None:
     state_dir = tmp_path / "state"
     db_path = state_dir / "applications" / "registry.sqlite3"

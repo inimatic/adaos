@@ -844,11 +844,14 @@ class ApplicationRegistryProjection:
         sqlite_open_ms = None
         sqlite_epoch_query_ms = None
         sqlite_quick_check_ms = None
+        sqlite_seal_witness_ms = None
         open_started = time.perf_counter()
         try:
             connection = self._open_snapshot_reader()
             sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
             with closing(connection) as con:
+                if for_startup:
+                    con.execute("BEGIN")
                 phase_started = time.perf_counter()
                 try:
                     try:
@@ -873,6 +876,12 @@ class ApplicationRegistryProjection:
                         sqlite_quick_check_ms = round(
                             (time.perf_counter() - phase_started) * 1000.0, 3
                         )
+                if for_startup and rejection is None and str(integrity) == "ok":
+                    phase_started = time.perf_counter()
+                    if ((row["source_watermark"] is not None and row["source_watermark"] != self._source_watermark(con))
+                            or (row["projection_digest"] is not None and row["projection_digest"] != self._projection_digest(con))):
+                        rejection = "snapshot_seal_witness_changed"
+                    sqlite_seal_witness_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         except sqlite3.DatabaseError as exc:
             if sqlite_open_ms is None:
                 sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
@@ -921,6 +930,7 @@ class ApplicationRegistryProjection:
             "sqlite_open_ms": sqlite_open_ms,
             "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
             "sqlite_quick_check_ms": sqlite_quick_check_ms,
+            "sqlite_seal_witness_ms": sqlite_seal_witness_ms,
             "sqlite_integrity_mode": "quick_check" if sqlite_quick_check_ms is not None else "skipped_untrusted_epoch",
         }
 
@@ -1070,6 +1080,7 @@ class ApplicationRegistryProjection:
         shutdown_scope: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         verify_snapshot: bool = True,
+        verification_budget_s: float | None = None,
     ) -> dict[str, Any]:
         lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
@@ -1086,22 +1097,10 @@ class ApplicationRegistryProjection:
                     raise ApplicationRegistryProjectionError(
                         f"projection epoch not found: {epoch_id}"
                     )
-                source_watermark = projection_digest = integrity = checkpoint = None
                 timings = {"mutation_lock_wait": mutation_lock_wait_ms, "sqlite_open": sqlite_open_ms}
-                if verify_snapshot:
-                    phase_started = time.perf_counter()
-                    source_watermark = self._source_watermark(con)
-                    timings["source_watermark"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    projection_digest = self._projection_digest(con)
-                    timings["projection_digest"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
-                    timings["integrity_check"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    timings["checkpoint"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                else:
+                verification = self._verify_epoch_seal(con, timings, verification_budget_s) if verify_snapshot else None
+                source_watermark, projection_digest, integrity, checkpoint = verification or (None, None, None, None)
+                if verification is None:
                     # The projection can be rebuilt from its owners. Commit the
                     # shutdown receipt to WAL without making a full scan or
                     # truncating the WAL a condition for exiting Core.
@@ -1110,7 +1109,7 @@ class ApplicationRegistryProjection:
                 pending_started = time.perf_counter()
                 pending_navigation = int(con.execute("SELECT count(*) FROM application_navigation_intent").fetchone()[0])
                 timings["pending_navigation"] = round((time.perf_counter() - pending_started) * 1000.0, 3)
-                if not verify_snapshot:
+                if verification is None:
                     seal_status = "navigation_pending" if pending_navigation else "verification_deferred"
                 elif str(integrity) != "ok":
                     seal_status = "integrity_failed"
@@ -1165,6 +1164,50 @@ class ApplicationRegistryProjection:
                 )
                 con.commit()
         return payload
+
+    def _verify_epoch_seal(self, con: sqlite3.Connection, timings: dict[str, float],
+                           budget_s: float | None) -> tuple[str, str, str, sqlite3.Row | None] | None:
+        deadline = time.perf_counter() + budget_s if budget_s is not None else None
+
+        def budget_expired() -> bool:
+            return deadline is not None and time.perf_counter() >= deadline
+
+        if deadline is not None:
+            # A contended checkpoint must yield to the existing deferred seal
+            # rather than wait out the connection's ordinary busy timeout.
+            con.execute("PRAGMA busy_timeout=0")
+            con.set_progress_handler(budget_expired, 1000)
+        try:
+            values = []
+            for name, observe in (
+                ("source_watermark", lambda: self._source_watermark(con)),
+                ("projection_digest", lambda: self._projection_digest(con)),
+                ("integrity_check", lambda: con.execute("PRAGMA integrity_check").fetchone()[0]),
+                ("checkpoint", lambda: con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()),
+            ):
+                if budget_expired():
+                    return None
+                started = time.perf_counter()
+                try:
+                    values.append(observe())
+                finally:
+                    timings[name] = round((time.perf_counter() - started) * 1000.0, 3)
+            if budget_expired():
+                return None
+            source_watermark, projection_digest, integrity, checkpoint = values
+            if deadline is not None and checkpoint is not None and checkpoint[0] != 0:
+                return None
+            return source_watermark, projection_digest, integrity, checkpoint
+        except sqlite3.OperationalError as exc:
+            if deadline is not None and getattr(exc, "sqlite_errorcode", 0) in {
+                sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            }:
+                return None
+            raise
+        finally:
+            if deadline is not None:
+                con.set_progress_handler(None, 0)
+                con.execute("PRAGMA busy_timeout=5000")
 
     def development_projects_ready(
         self,
