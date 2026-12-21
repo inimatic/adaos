@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections.abc import Iterable
@@ -207,20 +208,31 @@ def _resolve_webspace_id(payload: Mapping[str, Any] | None = None) -> str:
 
 NAMED_ENTITIES_V2_KEY = "namedEntitiesV2"
 NAMED_ENTITIES_V2_SCHEMA = "adaos.named-entities.projection.v2"
-NAMED_ENTITIES_PROJECTION_VERSION = 2
+NAMED_ENTITIES_PROJECTION_VERSION = 3
 NAMED_ENTITY_BROWSER_KEYS = (NAMED_ENTITIES_V2_KEY, "named_entities", "namedEntities")
 
 
-def _browser_named_entity(item: Any, reference: str = "") -> bool:
-    return isinstance(item, Mapping) and item.get("kind") not in ("app", "scenario") and not (
-        reference.startswith(("app:", "scenario:")) or str(item.get("canonical_ref") or "").startswith(("app:", "scenario:"))
-    )
+def _browser_named_entity(item: Any, *, reference: str = "", webspace_id: str | None = None) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    kind = str(item.get("kind") or "")
+    canonical_ref = str(item.get("canonical_ref") or "")
+    if reference and reference != canonical_ref:
+        return False
+    if kind == "assistant":
+        return canonical_ref.startswith("assistant:")
+    if kind == "webspace":
+        prefix, _, identity = canonical_ref.partition(":")
+        return prefix in {"webspace", "workspace"} and bool(identity) and (webspace_id is None or identity == webspace_id)
+    if kind == "node":
+        return canonical_ref.startswith("node:")
+    return (kind == "device" or kind.startswith("device.")) and canonical_ref.startswith(("device:", "browser:", "endpoint:"))
 
 
-def _browser_named_entity_conflict(value: Any) -> bool:
+def _browser_named_entity_conflict(value: Any, *, webspace_id: str | None) -> bool:
     if not isinstance(value, Mapping) or not isinstance(candidates := value.get("candidates"), list):
         return False
-    return len(candidates) >= 2 and all(_browser_named_entity(candidate) for candidate in candidates)
+    return len(candidates) >= 2 and all(_browser_named_entity(candidate, webspace_id=webspace_id) for candidate in candidates)
 
 
 def _browser_named_entity_fingerprint(items: Iterable[Mapping[str, Any]]) -> str:
@@ -233,12 +245,17 @@ def _browser_named_entity_fingerprint(items: Iterable[Mapping[str, Any]]) -> str
     return digest.hexdigest()
 
 
-def shared_workspace_named_entity_view(value: Mapping[str, Any]) -> dict[str, Any]:
+def shared_workspace_named_entity_view(value: Mapping[str, Any], *, webspace_id: str | None = None) -> dict[str, Any]:
     """Use the shared identity projection for labels and the scoped catalog for navigation."""
     entities, conflicts = value.get("entities"), value.get("conflicts")
     if isinstance(entities, Mapping):
-        shared = {ref: item for ref, item in entities.items() if isinstance(ref, str) and _browser_named_entity(item, ref)}
-        shared_conflicts = {ref: item for ref, item in conflicts.items() if _browser_named_entity_conflict(item)} if isinstance(conflicts, Mapping) else {}
+        shared = {
+            ref: item for ref, item in entities.items()
+            if isinstance(ref, str) and _browser_named_entity(item, reference=ref, webspace_id=webspace_id)
+        }
+        shared_conflicts = {
+            ref: item for ref, item in conflicts.items() if _browser_named_entity_conflict(item, webspace_id=webspace_id)
+        } if isinstance(conflicts, Mapping) else {}
         if shared == entities and shared_conflicts == conflicts:
             return dict(value)
         meta = value.get("meta")
@@ -248,8 +265,10 @@ def shared_workspace_named_entity_view(value: Mapping[str, Any]) -> dict[str, An
     items = value.get("items")
     if not isinstance(items, list):
         return {}
-    shared = [item for item in items if _browser_named_entity(item)]
-    shared_conflicts = [item for item in conflicts if _browser_named_entity_conflict(item)] if isinstance(conflicts, list) else []
+    shared = [item for item in items if _browser_named_entity(item, webspace_id=webspace_id)]
+    shared_conflicts = [
+        item for item in conflicts if _browser_named_entity_conflict(item, webspace_id=webspace_id)
+    ] if isinstance(conflicts, list) else []
     if shared == items and shared_conflicts == conflicts:
         return dict(value)
     summary = value.get("summary")
@@ -258,13 +277,13 @@ def shared_workspace_named_entity_view(value: Mapping[str, Any]) -> dict[str, An
                         "conflict_count": len(shared_conflicts), "fingerprint": _browser_named_entity_fingerprint(shared)}}
 
 
-def protect_shared_workspace_named_entities(ydoc: Any, txn: Any) -> None:
+def protect_shared_workspace_named_entities(ydoc: Any, txn: Any, *, webspace_id: str | None = None) -> None:
     registry = ydoc.get_map("registry")
     for key in NAMED_ENTITY_BROWSER_KEYS:
         current = registry.get(key)
         value = json.loads(current.to_json()) if is_y_map_value(current) else current
         if isinstance(value, Mapping):
-            shared = shared_workspace_named_entity_view(value)
+            shared = shared_workspace_named_entity_view(value, webspace_id=webspace_id)
             if shared != value:
                 # Replace the old subtree before the first sync. Editing an
                 # attached map can retain deleted named keys in its history.
@@ -304,6 +323,7 @@ def _v2_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
             "schema": NAMED_ENTITIES_V2_SCHEMA,
             "version": 2,
             "projection_version": NAMED_ENTITIES_PROJECTION_VERSION,
+            "shared_workspace": summary.get("shared_workspace") is True,
             "webspace_id": str(payload.get("webspace_id") or ""),
             "revision": int(summary.get("registry_revision") or 0),
             "fingerprint": str(summary.get("fingerprint") or ""),
@@ -445,6 +465,7 @@ def _new_reconcile_state(webspace_id: str) -> dict[str, Any]:
         "desired_fingerprint": None,
         "applied_fingerprint": None,
         "applied_room_generation": None,
+        "applied_shared_workspace": None,
         "pending": False,
         "in_flight": False,
         "refresh_required": False,
@@ -515,19 +536,31 @@ def clear_named_entity_projection_reconciler(*, webspace_id: str | None = None) 
                 room_ready_task.cancel()
 
 
+def _is_shared_workspace(webspace_id: str) -> bool:
+    from adaos.services.workspaces.index import observe_workspace_manifest
+
+    try:
+        manifest = observe_workspace_manifest(webspace_id)
+    except (OSError, sqlite3.Error):
+        return True
+    return manifest is None or manifest.effective_source_mode == "workspace"
+
+
 async def _apply_snapshot_to_live_room(
     snapshot: named_entities.NamedEntityRegistrySnapshot,
     *,
+    shared_workspace: bool,
     changed_refs: Iterable[str] | None = None,
     expected_room_generation: int | str | None = None,
 ) -> dict[str, Any]:
-    from adaos.services.workspaces.index import observe_workspace_manifest
     from adaos.services.yjs.doc import submit_live_room_mutation
 
     payload = dict(snapshot.payload)
-    manifest = await asyncio.to_thread(observe_workspace_manifest, snapshot.webspace_id)
-    if manifest is None or manifest.effective_source_mode == "workspace":
-        payload = shared_workspace_named_entity_view(payload)
+    if shared_workspace != await asyncio.to_thread(_is_shared_workspace, snapshot.webspace_id):
+        return {"accepted": False, "written": False, "command": {"reason": "workspace_projection_scope_changed"}}
+    if shared_workspace:
+        payload = shared_workspace_named_entity_view(payload, webspace_id=snapshot.webspace_id)
+    payload["summary"] = {**payload["summary"], "shared_workspace": shared_workspace}
     selected_refs = tuple(changed_refs) if changed_refs is not None else None
 
     def _apply(ydoc: Any, txn: Any) -> bool:
@@ -651,8 +684,9 @@ async def _run_reconciler(webspace_id: str) -> None:
                 state["in_flight"] = True
                 state["last_error"] = None
             build_started = time.perf_counter()
+            shared_workspace = await asyncio.to_thread(_is_shared_workspace, webspace_id)
+            registry = named_entities.get_named_entity_registry(shared_workspace=shared_workspace)
             if refresh:
-                registry = named_entities.get_named_entity_registry()
                 if (
                     not refresh_all
                     and fingerprint_hints_complete
@@ -666,7 +700,7 @@ async def _run_reconciler(webspace_id: str) -> None:
                     snapshot_mode = "fingerprint_hit"
                 else:
                     snapshot = await asyncio.to_thread(
-                        named_entities.refresh_named_entity_registry_snapshot,
+                        registry.refresh,
                         webspace_id=webspace_id,
                         dirty_sources=None if refresh_all else dirty_sources,
                         dirty_refs=None if refresh_all else dirty_refs,
@@ -674,7 +708,7 @@ async def _run_reconciler(webspace_id: str) -> None:
                     snapshot_mode = "full_refresh" if refresh_all else "source_refresh"
             else:
                 snapshot = await asyncio.to_thread(
-                    named_entities.named_entity_registry_snapshot,
+                    registry.get,
                     webspace_id=webspace_id,
                 )
                 snapshot_mode = "cache"
@@ -697,14 +731,17 @@ async def _run_reconciler(webspace_id: str) -> None:
                 state = _reconcile_state(webspace_id)
                 applied_revision = int(state.get("applied_revision") or 0)
                 applied_room_generation = state.get("applied_room_generation")
+                same_profile = state.get("applied_shared_workspace") is shared_workspace
                 already_applied = (
                     room_generation is not None
+                    and same_profile
                     and state.get("applied_fingerprint") == snapshot.fingerprint
                     and applied_room_generation == room_generation
                 )
                 incremental_refs = (
                     snapshot.changed_refs
                     if room_generation is not None
+                    and same_profile
                     and applied_room_generation == room_generation
                     and applied_revision + 1 == snapshot.revision
                     else None
@@ -714,12 +751,14 @@ async def _run_reconciler(webspace_id: str) -> None:
             else:
                 result = await _apply_snapshot_to_live_room(
                     snapshot,
+                    shared_workspace=shared_workspace,
                     changed_refs=incremental_refs,
                     expected_room_generation=room_generation,
                 )
             timings_ms["live_room_apply"] = _elapsed_ms(apply_started)
             command = result.get("command") if isinstance(result.get("command"), Mapping) else {}
             command_reason = str(command.get("reason") or "room_not_ready")
+            retry_current_room = command_reason in {"room_generation_changed", "workspace_projection_scope_changed"}
             timings_ms["command_queue"] = float(command.get("queue_ms") or 0.0)
             timings_ms["command_apply"] = float(command.get("apply_ms") or 0.0)
             timings_ms["total"] = _elapsed_ms(total_started)
@@ -755,6 +794,7 @@ async def _run_reconciler(webspace_id: str) -> None:
                     state["applied_revision"] = snapshot.revision
                     state["applied_fingerprint"] = snapshot.fingerprint
                     state["applied_room_generation"] = command.get("room_generation")
+                    state["applied_shared_workspace"] = shared_workspace
                     state["pending"] = False
                     state["last_outcome"] = (
                         "written"
@@ -769,19 +809,19 @@ async def _run_reconciler(webspace_id: str) -> None:
                     state["last_outcome"] = (
                         "pending_room"
                         if command_reason == "room_not_ready"
-                        else "room_generation_changed"
-                        if command_reason == "room_generation_changed"
+                        else command_reason
+                        if retry_current_room
                         else "command_rejected"
                     )
                     state["last_error"] = (
                         None
-                        if command_reason == "room_not_ready"
+                        if command_reason == "room_not_ready" or retry_current_room
                         else str(command.get("error") or command_reason)
                     )
                 more_work = (
                     int(state["requested_generation"]) > target_generation
                     or bool(state["refresh_required"])
-                    or command_reason == "room_generation_changed"
+                    or retry_current_room
                 )
             with _DIAGNOSTICS_LOCK:
                 _DIAGNOSTICS["reconcile_total"] = int(_DIAGNOSTICS.get("reconcile_total") or 0) + 1
@@ -790,7 +830,7 @@ async def _run_reconciler(webspace_id: str) -> None:
                 outcome=(
                     "pending" if not result["accepted"] and command_reason == "room_not_ready"
                     else "retry"
-                    if not result["accepted"] and command_reason == "room_generation_changed"
+                    if not result["accepted"] and retry_current_room
                     else "error"
                     if not result["accepted"]
                     else "already_applied"
@@ -922,6 +962,7 @@ def _persisted_registry_room_state(webspace_id: str) -> dict[str, Any] | None:
             "fingerprint": fingerprint,
             "revision": revision,
             "room_generation": generation,
+            "shared_workspace": getter("shared_workspace") is True,
         }
     except Exception:
         return None
@@ -946,6 +987,7 @@ async def notify_named_entity_room_ready(webspace_id: str) -> dict[str, Any]:
             state["applied_fingerprint"] = str(persisted["fingerprint"])
             state["desired_fingerprint"] = str(persisted["fingerprint"])
             state["applied_room_generation"] = persisted["room_generation"]
+            state["applied_shared_workspace"] = persisted["shared_workspace"]
             state["pending"] = False
             state["last_reason"] = "room_ready_persisted_projection"
             state["last_outcome"] = "persisted_projection_reused"
@@ -1015,7 +1057,12 @@ async def project_named_entity_registry(*, webspace_id: str | None = None) -> di
         wait=True,
         allow_detached_build=True,
     )
-    return dict(named_entities.named_entity_registry_snapshot(webspace_id=webspace).payload)
+    shared_workspace = await asyncio.to_thread(_is_shared_workspace, webspace)
+    registry = named_entities.get_named_entity_registry(shared_workspace=shared_workspace)
+    snapshot = await asyncio.to_thread(registry.get, webspace_id=webspace)
+    if shared_workspace:
+        return shared_workspace_named_entity_view(snapshot.payload, webspace_id=webspace)
+    return dict(snapshot.payload)
 
 
 @subscribe("sys.ready")

@@ -980,18 +980,12 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         )
 
         # The first browser registration emits an exact device-registry
-        # invalidation.  Without an in-memory baseline that exact update has
-        # to enumerate every registry source (applications, devices and NLU
-        # lookups) while the first Management datasources are competing for
-        # the same SQLite/GIL budget.  Build the bounded baseline before HTTP
-        # admission so the registration becomes an incremental device-only
-        # update instead of a 4-30 second first-paint stall.
+        # invalidation. Warm the shared identity view so registration can
+        # update one browser endpoint while Home loads its scoped catalog.
         phase_started = time.perf_counter()
-        from adaos.services.named_entities import (
-            refresh_named_entity_registry_snapshot,
-        )
+        from adaos.services.named_entities import get_named_entity_registry
 
-        named_entity_snapshot = refresh_named_entity_registry_snapshot(
+        named_entity_snapshot = get_named_entity_registry(shared_workspace=True).refresh(
             webspace_id=default_webspace_id(),
         )
         phases_ms["named_entity_registry"] = round(

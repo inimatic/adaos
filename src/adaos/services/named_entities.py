@@ -48,8 +48,9 @@ EntityMatchType = Literal[
     "fallback_label",
 ]
 EntityLabelRole = Literal["display", "registered", "observed", "draft", "alias", "fallback"]
-RegistrySource = Literal["static", "subnet", "devices", "lookups"]
+RegistrySource = Literal["static", "subnet", "devices", "lookups", "workspace_identity"]
 REGISTRY_SOURCES: tuple[RegistrySource, ...] = ("static", "subnet", "devices", "lookups")
+_WORKSPACE_REGISTRY_SOURCES: tuple[RegistrySource, ...] = ("static", "subnet", "devices", "workspace_identity")
 
 
 _SPACE_RE = re.compile(r"\s+")
@@ -996,6 +997,11 @@ class NamedEntityService:
             records = self._list_device_entities()
         elif source == "lookups":
             records = self._list_lookup_entities(webspace_id=webspace_id)
+        elif source == "workspace_identity":
+            webspace = _text(webspace_id) or self._default_webspace_id
+            records = _records_from_lookup_items(
+                "webspace_id", [{"value": webspace, "sources": ["request.webspace_id"]}], webspace_id=webspace,
+            )
         else:
             raise ValueError(f"unknown named-entity registry source: {source}")
         if kind:
@@ -2094,7 +2100,8 @@ class NamedEntityRegistrySnapshot:
 class NamedEntityRegistry:
     """Versioned canonical snapshots for resolver and projection consumers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, shared_workspace: bool = False) -> None:
+        self._sources = _WORKSPACE_REGISTRY_SOURCES if shared_workspace else REGISTRY_SOURCES
         self._lock = threading.RLock()
         self._refresh_lock = threading.Lock()
         self._snapshots: dict[str, NamedEntityRegistrySnapshot] = {}
@@ -2163,16 +2170,16 @@ class NamedEntityRegistry:
             else ()
         )
         requested_sources = (
-            set(REGISTRY_SOURCES)
-            if dirty_sources is None or any(source not in REGISTRY_SOURCES for source in raw_sources)
-            else set(raw_sources)
+            set(self._sources)
+            if dirty_sources is None or any(source not in (*REGISTRY_SOURCES, "workspace_identity") for source in raw_sources)
+            else set(raw_sources).intersection(self._sources)
         )
         if (
             previous is None
             or previous.service_identity != id(entity_service)
             or not previous.records_by_source
         ):
-            requested_sources = set(REGISTRY_SOURCES)
+            requested_sources = set(self._sources)
         records_by_source: dict[str, tuple[NamedEntityRecord, ...]] = {}
         rebuilt_sources: list[str] = []
         reused_sources: list[str] = []
@@ -2187,7 +2194,7 @@ class NamedEntityRegistry:
                 }
             )
         )
-        for source in REGISTRY_SOURCES:
+        for source in self._sources:
             source_started = time.perf_counter()
             if previous is not None and source not in requested_sources:
                 cached = previous.records_by_source.get(source)
@@ -2233,7 +2240,7 @@ class NamedEntityRegistry:
         payload_started = time.perf_counter()
         records = [
             record
-            for source in REGISTRY_SOURCES
+            for source in self._sources
             for record in records_by_source.get(source, ())
         ]
         records.sort(key=lambda item: (item.kind, item.display_label.casefold(), item.canonical_ref))
@@ -2362,10 +2369,11 @@ class NamedEntityRegistry:
 
 
 _REGISTRY = NamedEntityRegistry()
+_WORKSPACE_REGISTRY = NamedEntityRegistry(shared_workspace=True)
 
 
-def get_named_entity_registry() -> NamedEntityRegistry:
-    return _REGISTRY
+def get_named_entity_registry(*, shared_workspace: bool = False) -> NamedEntityRegistry:
+    return _WORKSPACE_REGISTRY if shared_workspace else _REGISTRY
 
 
 def refresh_named_entity_registry_snapshot(
@@ -2396,6 +2404,7 @@ def named_entity_registry_snapshot(
 
 def clear_named_entity_registry(*, webspace_id: str | None = None) -> None:
     _REGISTRY.clear(webspace_id=webspace_id)
+    _WORKSPACE_REGISTRY.clear(webspace_id=webspace_id)
 
 
 def entity_event_payload(

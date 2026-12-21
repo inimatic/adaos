@@ -601,7 +601,9 @@ def _coerce_node_webspace_id(value: Any = None) -> str:
     return coerce_webspace_id(value, fallback=default_webspace_id())
 
 
-def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool = False) -> tuple[bool, Any]:
+def _read_ydoc_json_path(
+    ydoc: Any, path: str, *, shared_workspace_catalog: bool = False, webspace_id: str | None = None,
+) -> tuple[bool, Any]:
     segments = [segment for segment in str(path or "").split("/") if segment]
     if len(segments) < 2:
         return False, None
@@ -635,7 +637,7 @@ def _read_ydoc_json_path(ydoc: Any, path: str, *, shared_workspace_catalog: bool
                 entities = _clone_json_like(current)
                 if not isinstance(entities, Mapping):
                     return False, None
-                current = shared_workspace_named_entity_view(entities)
+                current = shared_workspace_named_entity_view(entities, webspace_id=webspace_id)
     for segment in segments[2:]:
         getter = getattr(current, "get", None)
         if callable(getter):
@@ -6108,7 +6110,9 @@ async def node_named_entities_refresh(webspace_id: str | None = None) -> dict[st
         wait=True,
         allow_detached_build=True,
     )
-    snapshot = named_entities.named_entity_registry_snapshot(webspace_id=target_webspace_id)
+    snapshot = await asyncio.to_thread(
+        named_entities.get_named_entity_registry().refresh, webspace_id=target_webspace_id,
+    )
     records = list(snapshot.records_by_ref.values())
     kind_counts: dict[str, int] = {}
     for record in records:
@@ -7266,7 +7270,7 @@ async def node_yjs_webspace_materialization_snapshot(
         for key in NAMED_ENTITY_BROWSER_KEYS:
             entities = registry.pop(key, None)
             if isinstance(entities, Mapping):
-                registry[key] = shared_workspace_named_entity_view(entities)
+                registry[key] = shared_workspace_named_entity_view(entities, webspace_id=target_webspace_id)
         snapshot = {**snapshot, "data": data, "ui": ui, "registry": registry}
     result = {
         "ok": True,
@@ -7335,7 +7339,9 @@ async def node_yjs_webspace_path(
         target_webspace_id,
         prefer_live_room=True,
     ) as ydoc:
-        found, value = _read_ydoc_json_path(ydoc, normalized_path, shared_workspace_catalog=shared_catalog)
+        found, value = _read_ydoc_json_path(
+            ydoc, normalized_path, shared_workspace_catalog=shared_catalog, webspace_id=target_webspace_id,
+        )
 
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     payload_bytes = len(encoded)

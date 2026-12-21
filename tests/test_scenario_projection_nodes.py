@@ -104,12 +104,17 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
         registry = doc.get_map('registry')
         scenario_label = {'canonical_ref': 'scenario:private_fixture', 'kind': 'scenario', 'display_label': 'Private fixture'}
         assistant = {'canonical_ref': 'assistant:workspace', 'kind': 'assistant', 'display_label': 'Assistant'}
+        local_desktop = {'canonical_ref': 'webspace:desktop', 'kind': 'webspace', 'display_label': 'Home'}
+        other_desktop = {'canonical_ref': 'webspace:private_workspace', 'kind': 'webspace', 'display_label': 'Private Workspace'}
+        skill = {'canonical_ref': 'skill:private_skill', 'kind': 'skill', 'display_label': 'Private Skill'}
+        modal = {'canonical_ref': 'modal:private_modal', 'kind': 'modal', 'display_label': 'Private Modal'}
+        identity_rows = (scenario_label, assistant, local_desktop, other_desktop, skill, modal)
         conflict = {'label': 'Private fixture', 'candidates': [scenario_label, assistant]}
         registry.set(txn, 'namedEntitiesV2', Y.YMap({
-            'entities': Y.YMap({row['canonical_ref']: Y.YMap(row) for row in (scenario_label, assistant)}),
-            'meta': {'count': 2}, 'conflicts': {'fixture': conflict},
+            'entities': Y.YMap({row['canonical_ref']: Y.YMap(row) for row in identity_rows}),
+            'meta': {'count': len(identity_rows)}, 'conflicts': {'fixture': conflict},
         }))
-        registry.set(txn, 'named_entities', {'items': [scenario_label, assistant], 'conflicts': [conflict]})
+        registry.set(txn, 'named_entities', {'items': list(identity_rows), 'conflicts': [conflict]})
         ui.set(txn, 'current_scenario', 'web_desktop')
         for key, value in (('catalog', catalog), ('desktop', layout), ('installed', installed)):
             data.set(txn, key, Y.YMap({**value, 'iconMediaOverrides': Y.YMap(value['iconMediaOverrides'])}) if key == 'desktop' else value)
@@ -128,16 +133,17 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
         projection.write_projection_branch(retained, txn, 'ui.application', {'desktop': layout, 'page': 'x' * 4096})
 
     assert _read_ydoc_json_path(doc, 'data/desktop/pinnedApplications', shared_workspace_catalog=True) == (True, [public])
-    assert _read_ydoc_json_path(doc, 'registry/namedEntitiesV2/entities', shared_workspace_catalog=True) == (True, {
-        'assistant:workspace': assistant,
-    })
+    assert _read_ydoc_json_path(
+        doc, 'registry/namedEntitiesV2/entities', shared_workspace_catalog=True, webspace_id='desktop',
+    ) == (True, {'assistant:workspace': assistant, 'webspace:desktop': local_desktop})
     assert hidden.encode() in Y.encode_state_as_update(doc)
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
-        protect_shared_workspace_named_entities(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn, webspace_id='desktop')
     update = Y.encode_state_as_update(doc)
     assert hidden.encode() not in update
     assert b'scenario:private_fixture' not in update and b'Private fixture' not in update
+    assert all(value not in update for value in (b'private_skill', b'private_modal', b'private_workspace'))
     replica = Y.YDoc()
     Y.apply_update(replica, update)
     assert projection.effective_branch(replica, 'data', 'desktop') == expected_layout
@@ -147,7 +153,7 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
     with doc.begin_transaction() as txn:
         assert not projection.set_effective_branch(doc, txn, 'data', 'desktop', layout)
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
-        protect_shared_workspace_named_entities(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn, webspace_id='desktop')
     assert Y.encode_state_as_update(doc) == update
 
 
