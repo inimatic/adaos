@@ -72,6 +72,18 @@ def identities(rows):
     ) for value in rows]
 
 
+@pytest.mark.parametrize("options", [{"view": "summary"}, {"view": "full", "limit": 2},
+                                      {"view": "summary", "developed_only": True}])
+def test_serving_sdk_catalog_waits_for_its_prepared_membership(catalog, monkeypatch, options):
+    _, projection, service = catalog
+    ready(projection, 0)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(sdk, "_local_development_index", lambda: {"alpha": {"updated_at": "2026-12-01"}})
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("serving read expanded native catalog"))
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_unprepared"):
+        sdk.list_applications(**options)
+
+
 def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkeypatch):
     store, projection, service = catalog
     cases = (

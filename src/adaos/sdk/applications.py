@@ -2448,6 +2448,8 @@ def list_applications(
     offset: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
     normalized_view = str(view or "full").strip().lower()
     if normalized_view not in {"summary", "full"}:
         raise ValueError("view must be summary or full")
@@ -2471,6 +2473,8 @@ def list_applications(
             )
             if indexed is not None:
                 return indexed
+            if _application_registry_profile_required():
+                raise NavigationProjectionUnavailable("catalog_projection_unprepared")
     if developed_only and not development:
         return []
     development_page = None
@@ -2483,6 +2487,8 @@ def list_applications(
             include_projects=True, owner_application_id=None, query=None, offset=0,
             limit=len(development), candidate_ids=tuple(development), enrich=False, full_models=not compact,
         )
+        if development_page is None and _application_registry_profile_required():
+            raise NavigationProjectionUnavailable("catalog_projection_unprepared")
     models = (list(development_page.models) if development_page is not None
               else _application_models(installed_only=installed_only, summary=compact))
     owner_id = str(owner_application_id or "").strip().lower()

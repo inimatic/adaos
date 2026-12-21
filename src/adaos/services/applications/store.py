@@ -2087,6 +2087,13 @@ class ApplicationStore:
                                              require_addressed=require_addressed)
         return values
 
+    def list_latest_operations_for_ids(self, application_ids: Iterable[str]) -> tuple[ApplicationOperation, ...]:
+        requested = tuple(sorted(set(application_ids)))
+        if not requested:
+            return ()
+        values, _ = self._observe_operations(None, latest_only=True, application_ids=requested)
+        return values
+
     def recent_operations(self, application_id: str, *, limit: int,
                           require_addressed: bool = False) -> tuple[tuple[ApplicationOperation, ...], int]:
         if not application_id or type(limit) is not int or not 1 <= limit <= 200:
@@ -2097,6 +2104,7 @@ class ApplicationStore:
         self, application_id: str | None, *, statuses: Iterable[str] | None = None,
         actions: Iterable[str] | None = None, release_digest: str | None = None,
         latest_only: bool = False, require_addressed: bool = False, recent_limit: int | None = None,
+        application_ids: tuple[str, ...] | None = None,
     ) -> tuple[tuple[ApplicationOperation, ...], int]:
         from .registry_navigation import NavigationProjectionUnavailable, record_operation_inventory_fallback
         from .registry_operations import operation_summary_payload
@@ -2107,10 +2115,14 @@ class ApplicationStore:
         query = {"statuses": tuple(sorted(statuses)) if statuses is not None else None,
                  "actions": tuple(sorted(actions)) if actions is not None else None,
                  "release_digest": release_digest, "latest_only": latest_only, "recent_limit": recent_limit}
+        wanted = frozenset(application_ids) if application_ids is not None else None
+        if application_ids is not None:
+            query["application_ids"] = application_ids
         cut = navigation.operation_record_candidates(application_id, **query)
         if cut is not None:
             def matches(value: ApplicationOperation) -> bool:
                 return ((application_id is None or value.application_id == application_id)
+                        and (wanted is None or value.application_id in wanted)
                         and (statuses is None or value.status in statuses)
                         and (actions is None or value.plan.get("action") in actions)
                         and (release_digest is None or value.plan.get("release_digest") == release_digest))
@@ -2157,6 +2169,7 @@ class ApplicationStore:
         record_operation_inventory_fallback(self.state_dir, "addressed_operation")
         values = sorted((value for value in self._operation_summaries()
             if (application_id is None or value['application_id'] == application_id)
+            and (wanted is None or value['application_id'] in wanted)
             and (statuses is None or value['status'] in statuses)
             and (actions is None or value.get('action') in actions)
             and (release_digest is None or value.get('release_digest') == release_digest)),

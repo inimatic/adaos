@@ -185,9 +185,30 @@ def pending_operation_references(
     ))
 
 
+def _latest_operation_records(con: sqlite3.Connection, application_ids: Sequence[str] | None) -> OperationRecordCandidates:
+    indexed = operation_candidates(con, application_ids)
+    pending = {reference.operation_id for reference in indexed.pending}
+    summaries = []
+    for summary in indexed.summaries:
+        if summary["operation_id"] in pending:
+            # Keep the settled predecessor while the store verifies the pending
+            # latest operation at its native address.
+            predecessor = con.execute("""SELECT o.payload_json FROM application_operation_index o
+                WHERE o.application_id=? AND NOT EXISTS(SELECT 1 FROM application_navigation_intent i
+                    WHERE i.application_id=o.application_id AND i.fact='operation:'||o.operation_id)
+                ORDER BY o.created_at DESC,o.operation_id DESC LIMIT 1""", (summary["application_id"],)).fetchone()
+            if predecessor is not None:
+                summaries.append(json.loads(predecessor[0]))
+        else:
+            summaries.append(summary)
+    summaries.sort(key=lambda item: (item["created_at"], item["operation_id"]), reverse=True)
+    return OperationRecordCandidates(tuple(summaries), indexed.pending)
+
+
 def operation_record_candidates(
     con: sqlite3.Connection, application_id: str | None, *, statuses: Sequence[str] | None,
     actions: Sequence[str] | None, release_digest: str | None, latest_only: bool, recent_limit: int | None = None,
+    application_ids: Sequence[str] | None = None,
 ) -> OperationRecordCandidates:
     """Select matching current records without expanding unrelated history.
 
@@ -196,6 +217,11 @@ def operation_record_candidates(
     records directly at the caller. This also covers a change of filter
     membership, without assuming the derived summary is current.
     """
+    if latest_only and statuses is None and actions is None and release_digest is None and recent_limit is None:
+        scope_ids = (application_id,) if application_id is not None else application_ids
+        return _latest_operation_records(con, scope_ids)
+    if application_ids is not None:
+        raise ValueError("An Application operation collection requires an unfiltered latest-record read")
     if statuses == () or actions == ():
         return OperationRecordCandidates((), (), indexed_total=0)
     predicates = ["NOT EXISTS(SELECT 1 FROM application_navigation_intent i "

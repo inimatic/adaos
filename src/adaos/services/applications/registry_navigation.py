@@ -1947,6 +1947,7 @@ class ApplicationNavigationProjection:
     def operation_record_candidates(
         self, application_id: str | None, *, statuses: Sequence[str] | None, actions: Sequence[str] | None,
         release_digest: str | None, latest_only: bool, recent_limit: int | None = None,
+        application_ids: Sequence[str] | None = None,
     ):
         from .registry_operations import operation_record_candidates
 
@@ -1962,7 +1963,7 @@ class ApplicationNavigationProjection:
                     return None
                 result = operation_record_candidates(con, application_id, statuses=statuses, actions=actions,
                                                      release_digest=release_digest, latest_only=latest_only,
-                                                     recent_limit=recent_limit)
+                                                     recent_limit=recent_limit, application_ids=application_ids)
                 outcome = "indexed_with_pending" if result.pending else "indexed"
                 return result
         except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:

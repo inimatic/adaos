@@ -3319,22 +3319,28 @@ class ApplicationService:
                 legacy.setdefault(selection.application_id, []).append(selection)
             channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
                                for identity, values in legacy.items()}
+        installed_scope = None
+        if installed_only:
+            installed_scope = set(installations) | {identity for identity, snapshot in channels_by_app.items()
+                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
         operations: dict[str, Any] = {}
         if include_operations:
             if summary:
-                operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
+                scope = {"application_ids": installed_scope} if installed_scope is not None else {}
+                operations = {item["application_id"]: item for item in self.store.latest_operation_summaries(**scope)}
             else:
-                for operation in self.store.list_operations(latest_only=True):
+                scoped_operations = getattr(self.store, "list_latest_operations_for_ids", None)
+                current = (scoped_operations(installed_scope) if installed_scope is not None and callable(scoped_operations)
+                           else self.store.list_operations(latest_only=True))
+                for operation in current:
                     operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
         models: list[dict[str, Any]] = []
-        if installed_only:
+        if installed_scope is not None:
             # The installed view already has exact identities. Do not hydrate
             # every unrelated catalog/managed-project declaration first.
-            identities = set(installations) | {identity for identity, snapshot in channels_by_app.items()
-                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
             applications = []
-            for identity in sorted(identities):
+            for identity in sorted(installed_scope):
                 try:
                     applications.append(self.store.get_application(identity))
                 except FileNotFoundError:

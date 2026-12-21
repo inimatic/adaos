@@ -65,6 +65,31 @@ def test_scope_latest_operation_without_historical_walk(operations, monkeypatch)
     assert after["operation_generation"] > before["operation_generation"]
 
 
+def test_installed_rich_models_only_open_current_operations_at_their_addresses(operations, monkeypatch):
+    from adaos.services.applications.service import ApplicationService
+    from test_application_registry_navigation import installation, release
+
+    store, _, _, current = operations
+    app = store.get_application("sample")
+    presentation = app.entrypoints[0]["presentation_ref"].partition(":")[2]
+    selected = store.put_release(release(app, presentation))
+    store.save_installation(installation(selected), expected_revision=0)
+    service = ApplicationService(store)
+    expected = service.list_models(installed_only=True)
+    get_operation = store.get_operation
+    opened = []
+
+    def observe(address):
+        opened.append(address)
+        assert address == current.operation_id
+        return get_operation(address)
+
+    monkeypatch.setattr(store, "get_operation", observe)
+    monkeypatch.setattr(store, "_operation_summaries", lambda: pytest.fail("installed model opened the operation inventory"))
+    assert service.list_models(installed_only=True) == expected
+    assert opened == [current.operation_id]
+
+
 def test_operation_diagnostics_count_only_executed_inventory_fallbacks(tmp_path, monkeypatch):
     from adaos.services.applications.development import ApplicationDevelopmentCoordinator
     from adaos.services.applications.distribution_journal import DistributionOperationJournal
@@ -125,6 +150,7 @@ def test_committed_operation_status_remains_observable_when_index_apply_fails(op
     assert observed["revision"] == 2
     assert observed["recovery_reason"] == "Needs exact diagnosis"
     assert store.latest_application_operation("sample", require_addressed=True) == failed
+    assert store.list_latest_operations_for_ids(("sample",)) == (failed,)
     assert store.latest_application_operation("sample", action=current.plan["action"],
         release_digest=current.plan["release_digest"], require_addressed=True) == failed
     assert projection.diagnostics()["pending_intents"] == 1
