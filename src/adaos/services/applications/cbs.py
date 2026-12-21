@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
@@ -36,7 +36,9 @@ def _key(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: datetime) -> dict[str, Any]:
+def _retained_evidence_summary(
+    admission: Mapping[str, Any], observed_at: datetime, *, on_next_expiry: Callable[[datetime], None] | None = None,
+) -> dict[str, Any]:
     """Report declared age and retained assessments for the selected evidence pairs."""
     from .lifecycle import timestamp
 
@@ -67,6 +69,10 @@ def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: dateti
     if not observed:
         return {"status": "none_selected", "count": 0, "stale_count": 0}
     stale = sum(is_stale for _, is_stale in observed.values())
+    if on_next_expiry is not None:
+        next_expiry = min((deadline for deadline, is_stale in observed.values() if not is_stale), default=None)
+        if next_expiry is not None and next_expiry < datetime.max.replace(tzinfo=timezone.utc):
+            on_next_expiry(next_expiry + timedelta(microseconds=1))
     return {
         "status": "stale" if stale else "assessed",
         "count": len(observed),
@@ -733,6 +739,7 @@ class ApplicationCBSService:
         workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
         compatibility_application_ref: str | None = None,
         observed_at: datetime | None = None,
+        on_next_evidence_expiry: Callable[[datetime], None] | None = None,
     ) -> dict[str, Any]:
         """Build the compact read-only CBS lifecycle shown by Applications.
 
@@ -802,7 +809,8 @@ class ApplicationCBSService:
             else []
         )
         evidence = (
-            _retained_evidence_summary(admission, observed_at or datetime.now(timezone.utc))
+            _retained_evidence_summary(admission, observed_at or datetime.now(timezone.utc),
+                                       on_next_expiry=on_next_evidence_expiry)
             if resolution_admitted and admission is not None
             else {"status": "not_available"}
         )

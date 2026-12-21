@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -128,7 +130,13 @@ def cbs_browser_summary_schema() -> dict[str, Any]:
 
 def observe_cbs_browser_summary(owner: Any, store: ApplicationStore, application_id: str) -> dict[str, Any]:
     """Observe the selected edition and exact CBS record without reading Application history."""
-    state, projection = _observe_selected_release(owner, store, application_id, ApplicationCBSService.lifecycle_projection)
+    from adaos.services.application_launcher_events import schedule_application_dashboard_refresh
+
+    expiries: list[datetime] = []
+    project = partial(ApplicationCBSService.lifecycle_projection, on_next_evidence_expiry=expiries.append)
+    state, projection = _observe_selected_release(owner, store, application_id, project)
+    if state == "observed" and expiries:
+        schedule_application_dashboard_refresh(store.state_dir, application_id, expiries[0])
     return browser_cbs_summary(projection, state=state)
 
 

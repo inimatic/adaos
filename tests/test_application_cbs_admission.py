@@ -1692,12 +1692,15 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     cbs = ApplicationCBSService(tmp_path / "state")
     selection = {"source": "local_trial", "release_digest": plan.release.release_digest, "revision": 1}
     deadline = FIXED_NOW + timedelta(days=30)
-    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
+    expiries = []
+    projection = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline,
+                                          on_next_evidence_expiry=expiries.append)
     assert projection["resolution"]["status"] == "admitted"
     assert projection["resolution"]["requirements_resolved"] == 2
     assert projection["resolution"]["evidence"] == {
         "status": "assessed", "count": 2, "stale_count": 0, "declared_valid_until": deadline.isoformat(),
     }
+    assert expiries == [deadline + timedelta(microseconds=1)]
     assert projection["plan"]["status"] == "ready"
     assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
 
@@ -1711,8 +1714,10 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     ]
 
     exact_reads.clear()
+    expiries.clear()
     expired = cbs.lifecycle_projection(
         "scenario:mail_client", runtime_selection=selection, observed_at=deadline + timedelta(seconds=1),
+        on_next_evidence_expiry=expiries.append,
     )
     assert expired["resolution"]["status"] == "admitted"
     assert expired["resolution"]["evidence"] == {
@@ -1720,6 +1725,7 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     }
     assert "evidence needs revalidation" in expired["resolution"]["summary"]
     assert expired["stages"][1]["evidence"] == expired["resolution"]["evidence"]
+    assert expiries == []
     assert exact_reads == [("scenario:mail_client", plan.release.release_digest)]
 
     # Older retained admissions may lack one of the pinned assessment records.
@@ -1730,6 +1736,45 @@ def test_exact_application_release_admits_every_requirement_and_plan(
     unavailable = cbs.lifecycle_projection("scenario:mail_client", runtime_selection=selection, observed_at=deadline)
     assert unavailable["resolution"]["status"] == "admitted"
     assert unavailable["resolution"]["evidence"] == {"status": "not_available"}
+
+
+def test_observed_cbs_expiry_wakes_only_its_application(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import suppress
+
+    from adaos.services import application_launcher_events, runtime_identity
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    async def verify():
+        received = []
+        notified = asyncio.Event()
+        owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+        monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+        monkeypatch.setattr(ApplicationNavigationProjection, "catalog_wake_checkpoint", lambda *_: None)
+
+        def publish(state, application_id):
+            assert state == tmp_path
+            received.append(application_id)
+            notified.set()
+
+        monkeypatch.setattr(application_launcher_events, "publish_application_dashboard_changed", publish)
+        observer = asyncio.create_task(application_launcher_events.observe_application_catalog_events(owner))
+        try:
+            await asyncio.sleep(0)
+            deadline = datetime.now(UTC) + timedelta(milliseconds=50)
+            schedule = application_launcher_events.schedule_application_dashboard_refresh
+            schedule(tmp_path, "mail_client", deadline)
+            schedule(tmp_path, "settings", deadline + timedelta(minutes=5))
+            schedule(tmp_path, "mail_client", deadline + timedelta(minutes=1))
+            await asyncio.wait_for(notified.wait(), timeout=3.0)
+            assert received == ["mail_client"]
+        finally:
+            observer.cancel()
+            with suppress(asyncio.CancelledError):
+                await observer
+        assert tmp_path not in application_launcher_events._catalog_wakes
+
+    asyncio.run(verify())
 
 
 @pytest.mark.parametrize("stateful_provider", [False, True])

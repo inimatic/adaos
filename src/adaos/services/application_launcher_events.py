@@ -3,6 +3,8 @@
 import asyncio
 from collections.abc import Iterable
 from contextvars import Context
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
 
@@ -19,7 +21,22 @@ APPLICATION_CATALOG_CHANGED_TOPICS = {
 }
 _log = logging.getLogger(__name__)
 _CATALOG_RECHECK_SECONDS = 1.0
-_catalog_wakes: dict[Path, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+
+
+@dataclass(slots=True)
+class _ApplicationReadWake:
+    loop: asyncio.AbstractEventLoop
+    event: asyncio.Event
+    dashboard_deadlines: dict[str, datetime] = field(default_factory=dict)
+
+    def schedule_dashboard(self, application_id: str, deadline: datetime) -> None:
+        previous = self.dashboard_deadlines.get(application_id)
+        if previous is None or deadline < previous:
+            self.dashboard_deadlines[application_id] = deadline
+            self.event.set()
+
+
+_catalog_wakes: dict[Path, _ApplicationReadWake] = {}
 
 
 def publish_application_launcher_access_changed(subject_ref: str) -> None:
@@ -64,6 +81,16 @@ def publish_application_dashboard_changed(state_dir: Path, application_id: str) 
     _publish_application_change(state_dir, application_id, APPLICATION_DASHBOARD_CHANGED_TOPIC, "applications.registry")
 
 
+def schedule_application_dashboard_refresh(state_dir: Path, application_id: str, deadline: datetime) -> None:
+    """Refresh an observed Application detail when its current evidence can age."""
+    wake = _catalog_wakes.get(Path(state_dir).absolute())
+    if wake is not None:
+        try:
+            wake.loop.call_soon_threadsafe(wake.schedule_dashboard, application_id, deadline)
+        except RuntimeError:
+            pass
+
+
 def _publish_application_change(state_dir: Path, application_id: str, topic: str, source: str) -> None:
     try:
         ctx = get_ctx()
@@ -79,9 +106,8 @@ def publish_application_catalog_changed(state_dir: Path, views: Iterable[str]) -
     """Wake Desktop readers after the corresponding owner commit."""
     wake = _catalog_wakes.get(Path(state_dir).absolute())
     if wake is not None:
-        loop, event = wake
         try:
-            loop.call_soon_threadsafe(event.set)
+            wake.loop.call_soon_threadsafe(wake.event.set)
             return
         except RuntimeError:
             pass
@@ -110,8 +136,10 @@ async def observe_application_catalog_events(owner) -> None:
     navigation = ApplicationRegistryProjection(state_dir).navigation
     loop = asyncio.get_running_loop()
     event = asyncio.Event()
-    wake = loop, event
-    _catalog_wakes[state_dir] = wake
+    wake = _ApplicationReadWake(loop, event)
+    addresses = {state_dir, state_dir.resolve()}
+    for address in addresses:
+        _catalog_wakes[address] = wake
     previous = None
     try:
         while True:
@@ -129,10 +157,21 @@ async def observe_application_catalog_events(owner) -> None:
                 except Exception:
                     _log.warning("Application catalog wake could not be published", exc_info=True)
                     delay = 15.0
+                if wake.dashboard_deadlines:
+                    now = datetime.now(timezone.utc)
+                    due = tuple(application_id for application_id, deadline in wake.dashboard_deadlines.items()
+                                if deadline <= now)
+                    for application_id in due:
+                        del wake.dashboard_deadlines[application_id]
+                        publish_application_dashboard_changed(state_dir, application_id)
+                    if wake.dashboard_deadlines:
+                        next_deadline = min(wake.dashboard_deadlines.values())
+                        delay = min(delay, (next_deadline - now).total_seconds())
             try:
                 await asyncio.wait_for(event.wait(), timeout=delay)
             except TimeoutError:
                 pass
     finally:
-        if _catalog_wakes.get(state_dir) is wake:
-            _catalog_wakes.pop(state_dir, None)
+        for address in addresses:
+            if _catalog_wakes.get(address) is wake:
+                _catalog_wakes.pop(address, None)
