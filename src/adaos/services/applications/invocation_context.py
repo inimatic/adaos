@@ -30,6 +30,7 @@ from adaos.services.artifact_pipeline.packages import (
 from adaos.services.scenario.invocation_surfaces import MaterializedLauncher
 from adaos.services.yjs.projection_convergence import InvocationPublicationCut, MaterializationLaunchObservation
 from .invocation_authority import ApplicationInvocationAuthority, SelectedAuthority
+from .read_observation import observe_read, read_phase
 
 
 CONTEXT_SCHEMA = "adaos.invocation.context_ref.v1"
@@ -207,6 +208,7 @@ class InvocationContextService:
         except (OSError, PackageVerificationError, BadZipFile, ValueError, TypeError, KeyError, AttributeError) as exc:
             raise InvocationAdmissionError("binding_unavailable", "launcher_package_unavailable") from exc
 
+    @observe_read("application.invocation_context_issue")
     def issue(
         self, principal: InvocationPrincipal, *,
         webspace_id: str, generation: str, scenario_id: str,
@@ -216,16 +218,18 @@ class InvocationContextService:
         expected_publication: InvocationPublicationCut | None = None,
     ) -> IssuedInvocationContext:
         publication_scope = {"expected_publication": expected_publication} if expected_publication is not None else {}
-        observation = self.observe(
-            webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
-            **publication_scope,
-        )
+        with read_phase("launch_surface"):
+            observation = self.observe(
+                webspace_id, generation, scenario_id, modal_id=modal_id, launcher_id=launcher_id,
+                **publication_scope,
+            )
         self._check_subject(observation, principal)
         materialization = None
         if observation.launcher is not None:
             presentation = observation.launcher.presentation_ref
             selected = self.authority.presentation(webspace_id, presentation)
-            self._verify_launcher_package(selected, observation.launcher)
+            with read_phase("launcher_package"):
+                self._verify_launcher_package(selected, observation.launcher)
         else:
             presentation = f"scenario:{scenario_id}"
             if not observation.application_id or not observation.application_release_digest:
@@ -249,10 +253,11 @@ class InvocationContextService:
         launch = InvocationLaunch(principal.actor, principal.subject, principal.session_ref, selected.identity, origin)
         # A bound scenario selection has already verified the published native
         # authority digest. Recheck the resolver after native I/O in every case.
-        latest = self.observe(
-            webspace_id, generation, scenario_id, modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
-            **publication_scope,
-        )
+        with read_phase("launch_surface_recheck"):
+            latest = self.observe(
+                webspace_id, generation, scenario_id, modal_id=origin.modal_ref, launcher_id=origin.launcher_ref,
+                **publication_scope,
+            )
         if latest.materialization_digest != observation.materialization_digest:
             raise InvocationAdmissionError("context_stale", "materialization_changed")
         if materialization is None:

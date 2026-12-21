@@ -955,6 +955,8 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(
         "ingress", "authentication-queue", "authentication",
         "control-queue", "principal", "authority", "total",
         "principal-store", "principal-facts", "principal-desktop", "principal-subject",
+        "launch-surface", "launch-surface-recheck", "native-channel", "launcher-package",
+        "release-source", "release-interface", "runtime-admission",
     }
     assert attachments == ["desktop", "desktop"]
     assert result.json()["application_id"] == "modal-app"
@@ -1024,13 +1026,18 @@ def test_http_context_waits_for_the_exact_staged_navigation(
     timings = dict(item.split(";dur=", 1) for item in result.headers["server-timing"].split(", "))
     assert float(timings["publication-wait"]) >= 0
     assert float(timings["total"]) >= float(timings["publication-wait"])
+    assert float(timings["launch-surface"]) >= 0
     if outcome == "published":
         assert result.status_code == 200, result.json()
         assert result.json()["projection_generation"] == "g2"
         assert result.json()["application_id"] == world.host.application_id
+        assert {"launch-surface-recheck", "native-channel", "release-source", "release-interface",
+                "runtime-admission"} <= timings.keys()
+        assert "launcher-package" not in timings
     else:
         assert result.status_code == (403 if outcome == "revoked" else 409)
         assert "invocation_context_ref" not in result.json()
+        assert "native-channel" not in timings
 
 
 @pytest.mark.asyncio

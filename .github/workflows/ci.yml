@@ -198,6 +198,8 @@ jobs:
         tests/test_application_materialization_runtime.py
         tests/test_personalization_access_transactions.py
         tests/test_desktop_access_ingress.py
+        tests/test_invocation_context.py::test_authenticated_context_http_is_not_shared_snapshot_cache
+        tests/test_invocation_context.py::test_http_context_waits_for_the_exact_staged_navigation
         tests/test_supervisor_checkout.py
         tests/test_supervisor_recovery_component.py
         tests/test_process_resource_policy.py

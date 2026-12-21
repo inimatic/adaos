@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from adaos.domain.invocation import InvocationAdmissionError, InvocationPrincipal, normalize_idempotency_key
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 from adaos.services.applications.invocation_context import InvocationContextService
+from adaos.services.applications.read_observation import collect_read_timings
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.runtime_executor import BrowserControlBusy, run_runtime_browser_control
@@ -21,6 +22,15 @@ from adaos.services.yjs.projection_convergence import InvocationPublicationCut, 
 CONTEXT_HEADER = "X-AdaOS-Invocation-Context"
 WEBSPACE_HEADER = "X-AdaOS-Webspace-Id"
 _CONTEXT_PUBLICATION_WAIT_SECONDS = 0.45
+_CONTEXT_OWNER_TIMINGS = {
+    "context.application.invocation_context_issue.launch_surface": "launch-surface",
+    "context.application.invocation_context_issue.launch_surface_recheck": "launch-surface-recheck",
+    "context.application.invocation_context_issue.native_channel": "native-channel",
+    "context.application.invocation_context_issue.launcher_package": "launcher-package",
+    "context.application.invocation_release_authority.release_source": "release-source",
+    "context.application.invocation_release_authority.release_interface": "release-interface",
+    "context.application.invocation_release_authority.runtime_admission": "runtime-admission",
+}
 
 
 class BrowserInvocationContextRequest(BaseModel):
@@ -153,15 +163,21 @@ async def issue_browser_invocation_context(
             raise InvocationAdmissionError("not_authorized", "desktop_authority_unavailable")
         original_principal = principal
         started = time.perf_counter()
+        native_timings = {} if timings is not None else None
         try:
-            return invocation_context_service(ctx).issue(
-                principal, webspace_id=webspace_id, generation=body.projection_generation,
-                scenario_id=body.scenario_id, modal_id=body.modal_id, launcher_id=body.launcher_id,
-                claimed_application_id=body.application_id, claimed_release_digest=body.application_release_digest,
-                session_expires_at=desktop.expires_at, expected_publication=publication,
-            ).to_dict()
+            with collect_read_timings(native_timings, prefix="context"):
+                return invocation_context_service(ctx).issue(
+                    principal, webspace_id=webspace_id, generation=body.projection_generation,
+                    scenario_id=body.scenario_id, modal_id=body.modal_id, launcher_id=body.launcher_id,
+                    claimed_application_id=body.application_id, claimed_release_digest=body.application_release_digest,
+                    session_expires_at=desktop.expires_at, expected_publication=publication,
+                ).to_dict()
         finally:
             observe("authority", started)
+            if timings is not None and native_timings:
+                for field, label in _CONTEXT_OWNER_TIMINGS.items():
+                    if field in native_timings:
+                        timings[label] = timings.get(label, 0.0) + native_timings[field]
 
     async def dispatch(publication: InvocationPublicationCut | None = None) -> dict[str, Any]:
         submitted = time.perf_counter()

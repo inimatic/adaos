@@ -34,7 +34,9 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   page.emit('request', readyIssue)
   page.emit('response', response(readyIssue, 200, {}, {
     'server-timing':'control-queue;dur=2, principal;dur=8.5, principal-store;dur=1, principal-facts;dur=2, ' +
-      'principal-desktop;dur=3, principal-subject;dur=1.5, authority;dur=26, publication-wait;dur=67, total;dur=104',
+      'principal-desktop;dur=3, principal-subject;dur=1.5, authority;dur=26, publication-wait;dur=67, ' +
+      'launch-surface;dur=1.2, launch-surface-recheck;dur=0.3, native-channel;dur=2, launcher-package;dur=1.1, ' +
+      'release-source;dur=2.2, release-interface;dur=11, runtime-admission;dur=2.1, private-source;dur=7, total;dur=104',
   }))
   page.emit('request', unbound)
   page.emit('response', response(unbound, 403, {detail:{
@@ -56,7 +58,9 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   assert.equal(waiting.code,'context_stale')
   assert.deepEqual(waiting.serverTimingMs,{ingress:47,attachment:10,'publication-wait':450,total:500})
   assert.deepEqual(ready.serverTimingMs,{'control-queue':2,principal:8.5,'principal-store':1,'principal-facts':2,
-    'principal-desktop':3,'principal-subject':1.5,authority:26,'publication-wait':67,total:104})
+    'principal-desktop':3,'principal-subject':1.5,authority:26,'publication-wait':67,'launch-surface':1.2,
+    'launch-surface-recheck':0.3,'native-channel':2,'launcher-package':1.1,'release-source':2.2,'release-interface':11,
+    'runtime-admission':2.1,total:104})
   assert.equal(denied.sampleIndex,null)
   assert.equal(denied.appClaim,'different')
   assert.equal(denied.hasBodyLaunchReference,false)

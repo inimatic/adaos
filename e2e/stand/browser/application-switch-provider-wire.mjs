@@ -22,6 +22,8 @@ const timingFields = new Set([
   'application-decision-queue', 'application-decision-work', 'action-admission',
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
   'invocation-setup', 'dispatch-queue', 'local-execution', 'result-settlement',
+  'launch-surface', 'launch-surface-recheck', 'native-channel', 'launcher-package',
+  'release-source', 'release-interface', 'runtime-admission',
   'principal-store', 'principal-facts', 'principal-desktop', 'principal-subject',
   'ingress', 'authentication-queue', 'authentication', 'attachment-queue', 'attachment',
 ])

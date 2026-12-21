@@ -102,7 +102,8 @@ class ApplicationInvocationAuthority:
         try:
             # A selected runtime must have a transaction-owning channel. The
             # migration-only JSON/installed fallback cannot provide this lease.
-            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
+            with read_phase("native_channel"):
+                channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
             snapshot = channel.snapshot
             selection = snapshot.placement(webspace_id) if snapshot is not None else None
             if snapshot is None or selection is None:
@@ -258,7 +259,8 @@ class ApplicationInvocationAuthority:
         """Check the rendered host of a launcher whose declaring Application is separate."""
         try:
             owner = ApplicationRuntimeChannel(self.state_dir, application_id)
-            channel = owner.observe_snapshot()
+            with read_phase("native_channel"):
+                channel = owner.observe_snapshot()
             snapshot = channel.snapshot
             authority = snapshot.placement(webspace_id) if snapshot is not None else None
             installation = None
