@@ -81,6 +81,7 @@ from adaos.services.workspace_release_guard import (
 import ast
 
 if TYPE_CHECKING:
+    from adaos.services.applications.invocation_execution import PreparedComponentRuntime
     from adaos.services.artifact_pipeline.packages import VerifiedArtifactPackage
 
 _name_re = re.compile(r"^[a-zA-Z0-9_\-\/]+$")
@@ -3680,6 +3681,7 @@ class SkillManager:
         slot: str | None = None,
         bypass_yjs_guard: bool = False,
         on_read_execution_deadline: Callable[[float], None] | None = None,
+        prepared_runtime: PreparedComponentRuntime | None = None,
     ) -> Any:
         from adaos.services.policy.invocation import (
             bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
@@ -3687,6 +3689,10 @@ class SkillManager:
         )
 
         envelope = current_envelope()
+        if prepared_runtime is not None and (
+            envelope is None or on_read_execution_deadline is None or prepared_runtime.binding != envelope.binding
+        ):
+            raise ValueError("a prepared runtime requires the same admitted read binding")
         if on_read_execution_deadline is not None:
             from adaos.services.skill.tool_contract import side_effects_are_read_only
 
@@ -3733,7 +3739,12 @@ class SkillManager:
             else None
         )
         observed_manifest = None
-        if envelope is not None:
+        if prepared_runtime is not None:
+            # The request already verified this exact declaration. Use it for
+            # dispatch preparation, then read the live slot under the actual
+            # worker's lease before accepting or invoking the operation.
+            status, observed_manifest = prepared_runtime.status, prepared_runtime.manifest
+        elif envelope is not None:
             from adaos.services.applications.invocation_execution import _active_manifest
 
             status, observed_manifest = _active_manifest(self, name)

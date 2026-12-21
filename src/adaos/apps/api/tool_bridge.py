@@ -43,7 +43,8 @@ from adaos.domain.node_identity import node_identities_match, node_identity_toke
 from adaos.services.observe import attach_http_trace_headers
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.applications.invocation_execution import (
-    PreparedInvocation, prepare_component_binding, prepare_semantic_operation_contract, verify_component_binding,
+    PreparedInvocation, prepare_component_binding, prepare_component_runtime, prepare_semantic_operation_contract,
+    verify_component_binding,
 )
 from adaos.services.applications.invocation_execution import workspace_execution_lock as _workspace_runtime_lock
 from adaos.services.eventbus import emit
@@ -4087,7 +4088,7 @@ async def _prepare_tool_from_launch(
      skill, public_tool, logical_binding) = await asyncio.to_thread(resolve_authority)
     provider = requirement.provider.identity
     trial_runtime = None
-    manager, binding = None, None
+    manager, binding, component_runtime = None, None, None
     semantic_first = (
         logical_binding is not None and logical_binding.operation_policy is not None
         and provider.runtime_root_ref == "workspace"
@@ -4134,10 +4135,11 @@ async def _prepare_tool_from_launch(
         binding_started_at = time.perf_counter()
         selection_timings["selection_runtime_ms"] = (binding_started_at - runtime_started_at) * 1000.0
         if not semantic_first:
-            binding, contract = await asyncio.to_thread(
-                prepare_component_binding, manager, requirement, public_tool,
+            component_runtime = await asyncio.to_thread(
+                prepare_component_runtime, manager, requirement, public_tool,
                 **({"logical_binding": logical_binding} if logical_binding is not None else {}),
             )
+            binding, contract = component_runtime.binding, component_runtime.contract
             selection_timings["selection_prepare_binding_ms"] = (time.perf_counter() - binding_started_at) * 1000.0
     except InvocationAdmissionError:
         raise
@@ -4172,7 +4174,8 @@ async def _prepare_tool_from_launch(
         "tool": f"{skill}:{public_tool}", "context": context, "arguments": arguments, "invocation_context_ref": ref,
     })
     prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
-                                  deadline_at, normalized_request, logical_address, logical_binding)
+                                  deadline_at, normalized_request, logical_address, logical_binding,
+                                  component_runtime=component_runtime)
     selection_timings["runtime_selection_ms"] = (time.perf_counter() - started_at) * 1000.0
     return body, prepared, manager, trial_runtime, selection_timings
 
@@ -4906,6 +4909,7 @@ async def _execute_exact_invocation(
                         return manager.run_tool(skill, public_tool, payload, timeout=budget)
                 return manager.run_tool(
                     skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
+                    **({"prepared_runtime": prepared.component_runtime} if prepared.component_runtime is not None else {}),
                 )
         finally:
             execution_finished = time.perf_counter()

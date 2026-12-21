@@ -179,6 +179,14 @@ def _input_error_is_definite(error: Any, unresolved: frozenset[tuple[str | int, 
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedComponentRuntime:
+    binding: ComponentBinding
+    contract: dict[str, Any]
+    status: dict[str, Any]
+    manifest: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class PreparedInvocation:
     """Current launch and effect declaration, not an accepted execution."""
 
@@ -194,6 +202,7 @@ class PreparedInvocation:
     request: InvocationRequest
     logical_address: LogicalOperationAddress | None = None
     logical_binding: ActiveApplicationBindingObservation | None = None
+    component_runtime: PreparedComponentRuntime | None = None
 
 
 def _validate_logical_output_schema(schema: Any) -> None:
@@ -289,6 +298,15 @@ def prepare_component_binding(
     manager: Any, requirement: ComponentRequirement, public_tool: str, *,
     logical_binding: ActiveApplicationBindingObservation | None = None,
 ) -> tuple[ComponentBinding, dict[str, Any]]:
+    prepared = prepare_component_runtime(manager, requirement, public_tool, logical_binding=logical_binding)
+    return prepared.binding, prepared.contract
+
+
+def prepare_component_runtime(
+    manager: Any, requirement: ComponentRequirement, public_tool: str, *,
+    logical_binding: ActiveApplicationBindingObservation | None = None,
+) -> PreparedComponentRuntime:
+    """Keep the verified slot declaration with its exact request binding."""
     skill_name = requirement.component_ref.removeprefix("skill:")
     package = requirement.package
     status, manifest = _active_manifest(manager, skill_name)
@@ -332,7 +350,7 @@ def prepare_component_binding(
         package_manifest_digest=package.manifest_digest,
         resolved_manifest_digest=canonical_payload_digest(manifest),
     )
-    return binding, contract
+    return PreparedComponentRuntime(binding, contract, status, manifest)
 
 
 def validate_logical_output(binding: ActiveApplicationBindingObservation, value: Any) -> None:

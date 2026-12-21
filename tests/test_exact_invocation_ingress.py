@@ -722,18 +722,19 @@ def test_current_grant_is_rechecked_after_durable_acceptance_before_effect(execu
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
 
 
-def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch):
+@pytest.mark.parametrize("tool", ["write", "read"])
+def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch, tool):
     ref = issue_modal(executor.world).ref
     actual = executor.manager.run_tool
 
     def change_before_worker(*args, **kwargs):
         changed = json.loads(executor.slot.resolved_manifest.read_text(encoding="utf-8"))
-        changed["tools"]["write"]["side_effects"] = "read_only"
+        changed["tools"][tool]["side_effects"] = "read_only" if tool == "write" else "local_write"
         executor.manager._write_resolved_manifest(executor.slot, changed)
         return actual(*args, **kwargs)
 
     monkeypatch.setattr(executor.manager, "run_tool", change_before_worker)
-    result = call(executor, ref, tool="write", request_id="before-slot-change")
+    result = call(executor, ref, tool=tool, request_id="before-slot-change")
     assert result.status_code == 409, result.text
     assert result.json()["detail"]["code"] == "binding_mismatch"
     assert result.json()["detail"]["attempt"]["accepted"] is False
@@ -760,9 +761,10 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     from adaos.services.skill import manager as manager_module
 
     ref = issue_modal(executor.world).ref
-    dispatch_threads, handler_threads = [], []
+    dispatch_threads, handler_threads, slot_observations = [], [], []
     run_tool = executor.manager.run_tool
     execute_tool = manager_module.execute_tool
+    observe_runtime = executor.manager.observe_active_runtime
 
     def observe_dispatch(*args, **kwargs):
         dispatch_threads.append(threading.get_ident())
@@ -772,7 +774,12 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
         handler_threads.append(threading.get_ident())
         return execute_tool(*args, **kwargs)
 
+    def observe_slot(*args, **kwargs):
+        slot_observations.append(threading.get_ident())
+        return observe_runtime(*args, **kwargs)
+
     monkeypatch.setattr(executor.manager, "run_tool", observe_dispatch)
+    monkeypatch.setattr(executor.manager, "observe_active_runtime", observe_slot)
     monkeypatch.setattr(manager_module, "execute_tool", observe_handler)
     result = call(executor, ref, args={"value": 5})
 
@@ -780,6 +787,8 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     assert result.json()["attempt"]["accepted"] is True
     assert len(dispatch_threads) == 1
     assert handler_threads == dispatch_threads
+    assert len(slot_observations) == 2
+    assert slot_observations[-1] == handler_threads[0]
 
 
 @pytest.mark.parametrize("request_timeout,tool_timeout", [(2, None), (30, 2)])
