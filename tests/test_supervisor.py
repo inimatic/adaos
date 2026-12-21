@@ -9214,6 +9214,18 @@ def test_public_update_status_exports_preparation_from_the_current_runtime(monke
     assert payload["preparation"]["core"]["observed_at"] >= round(started * 1000)
     assert "phases" not in payload["preparation"]["core"]
     assert payload["runtime"]["runtime_api_ready"] is False
+
+    publish_runtime_boot_phase("ready")
+    next_payload = manager.public_update_status()
+    assert next_payload["preparation"]["core"]["phase"] == "ready"
+    assert next_payload["runtime"]["runtime_api_ready"] is False
+
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-replacement")
+    publish_runtime_boot_phase("entrypoint")
+    assert "preparation" not in manager.public_update_status()
+
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-current")
+    publish_runtime_boot_phase("ready")
     manager._status_snapshot_observed_at = started - 6
     assert "preparation" not in manager.public_update_status()
 
