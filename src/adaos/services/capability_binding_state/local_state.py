@@ -74,7 +74,6 @@ class LocalIdentityStore:
         directory = self._revision_directory(record.stable_ref, type(record))
         path = directory / f"{record.revision:020d}.json"
         with mutation_lock(self.writer_lock_path):
-            revisions = self._revision_paths(directory)
             if path.is_file():
                 value = json.loads(path.read_text(encoding="utf-8"))
                 existing = type(record).from_mapping(value)
@@ -84,13 +83,11 @@ class LocalIdentityStore:
                     )
                 self._index_revision(directory, existing, repair=True)
                 return existing
-            if not revisions:
+            latest = self._latest_revision(directory, record.stable_ref, type(record))
+            if latest is None:
                 if record.revision != 1 or record.predecessor_digest is not None:
                     raise LocalIdentityConflict("first local identity revision must be 1 without predecessor")
             else:
-                latest_path = revisions[-1]
-                value = json.loads(latest_path.read_text(encoding="utf-8"))
-                latest = type(record).from_mapping(value)
                 if record.revision != latest.revision + 1:
                     raise LocalIdentityConflict("local identity revisions must be monotonic and contiguous")
                 if record.predecessor_digest != latest.digest:
@@ -101,6 +98,7 @@ class LocalIdentityStore:
                     raise LocalIdentityConflict("state generation cannot decrease")
             atomic_write_json(path, record.to_dict())
             self._index_revision(directory, record)
+            self._index_latest_revision(directory, record)
         return record
 
     @staticmethod
@@ -126,6 +124,40 @@ class LocalIdentityStore:
 
     def latest(self, stable_ref: str, model: type[RecordT]) -> RecordT | None:
         directory = self._revision_directory(stable_ref, model)
+        return self._latest_revision(directory, stable_ref, model)
+
+    @staticmethod
+    def _directory_stamp(directory: Path) -> list[int]:
+        value = directory.stat()
+        return [value.st_dev, value.st_ino, value.st_mtime_ns, value.st_ctime_ns]
+
+    @staticmethod
+    def _index_latest_revision(directory: Path, record: RevisionRecord) -> None:
+        path = directory / "by-digest" / "latest.json"
+        try:
+            path.parent.mkdir(exist_ok=True)
+            atomic_write_json(path, {"revision": record.revision, "digest": record.digest,
+                                    "directory_stamp": LocalIdentityStore._directory_stamp(directory)})
+        except OSError:
+            _LOG.debug("Could not publish the current local identity revision", exc_info=True)
+
+    def _latest_revision(self, directory: Path, stable_ref: str, model: type[RecordT]) -> RecordT | None:
+        try:
+            address = json.loads((directory / "by-digest" / "latest.json").read_text(encoding="utf-8"))
+            if isinstance(address, dict):
+                revision = address.get("revision")
+                stamp = self._directory_stamp(directory)
+                if type(revision) is int and revision > 0 and stamp == address.get("directory_stamp"):
+                    path = directory / f"{revision:020d}.json"
+                    record = model.from_mapping(json.loads(path.read_text(encoding="utf-8")))
+                    # Check the immediate successor as well as the directory
+                    # cut so consecutive writes remain visible on coarse clocks.
+                    if (record.revision == revision and record.stable_ref == stable_ref and record.digest == address.get("digest")
+                            and not (directory / f"{revision + 1:020d}.json").exists()
+                            and self._directory_stamp(directory) == stamp):
+                        return record
+        except (OSError, ValueError):
+            pass
         revisions = self._revision_paths(directory)
         if not revisions:
             return None

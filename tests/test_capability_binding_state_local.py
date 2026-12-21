@@ -281,6 +281,7 @@ def test_exact_local_identity_revision_uses_its_native_address(tmp_path: Path, m
             addressed.setattr(LocalIdentityStore, "_revision_paths", lambda *_: pytest.fail("walked identity history"))
             assert store.by_digest(historic.stable_ref, historic.digest, model) == historic
             assert store.by_digest(latest.stable_ref, latest.digest, model) == latest
+            assert store.latest(latest.stable_ref, model) == latest
         assert store.revisions(historic.stable_ref, model) == (historic, latest)
 
 
@@ -288,6 +289,8 @@ def test_interrupted_local_identity_locator_keeps_the_committed_revision_readabl
     from adaos.services.capability_binding_state import local_state
 
     resource, store, projector, first, capability, state, definition, profile = _projection(tmp_path)
+    directory = store._revision_directory(first.state_space.stable_ref, StateSpace)
+    first_stamp = store._directory_stamp(directory)
     resource.operate(RESOURCE_TYPE, "update", record_id="one", payload={"status": "done"}, expected_revision=1)
     write = local_state.atomic_write_json
 
@@ -306,8 +309,10 @@ def test_interrupted_local_identity_locator_keeps_the_committed_revision_readabl
 
     assert current.revision == first.state_space.revision + 1
     assert store.latest(current.stable_ref, StateSpace) == current
+    with monkeypatch.context() as coarse_clock:
+        coarse_clock.setattr(LocalIdentityStore, "_directory_stamp", staticmethod(lambda *_: first_stamp))
+        assert store.latest(current.stable_ref, StateSpace) == current
     assert store.by_digest(current.stable_ref, current.digest, StateSpace) == current
-    directory = store._revision_directory(current.stable_ref, StateSpace)
     native = directory / f"{current.revision:020d}.json"
     committed = native.read_bytes()
     assert store.append(current) == current
