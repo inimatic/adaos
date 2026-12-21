@@ -1,7 +1,7 @@
 # src\adaos\api\tool_bridge.py
 import asyncio
 import copy
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 import hashlib
 import json
@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_tool_caller
+from adaos.apps.api.attachment_playback import PLAYBACK_QUERY, issue_playback, router as playback_router, same_host_origin
 from adaos.apps.api.invocation_context import (
     CONTEXT_HEADER, WEBSPACE_HEADER, invocation_context_service,
     invocation_failure_http, verified_browser_invocation_principal,
@@ -69,6 +70,7 @@ from adaos.services.yjs.webspace import default_webspace_id
 
 
 router = APIRouter()
+router.include_router(playback_router)
 _log = logging.getLogger("adaos.api.tool_bridge")
 _large_attachment_ingress = threading.Lock()
 _HUB_LOCAL_TOOL_PREFIXES: tuple[str, ...] = (
@@ -3428,7 +3430,8 @@ def _bind_tool_attachment_store(manager, status, skill_name: str, logical_name: 
     return broker, binding
 
 
-def _materialize_exact_tool_attachment(manager, envelope: InvocationEnvelope, logical_name: str, digest: str):
+@contextmanager
+def _current_tool_attachment(manager, envelope: InvocationEnvelope):
     from adaos.services.agent_context import use_ctx
     from adaos.services.applications.invocation_execution import verify_current_invocation_access
     from adaos.services.applications.runtime_selection import application_execution
@@ -3439,6 +3442,11 @@ def _materialize_exact_tool_attachment(manager, envelope: InvocationEnvelope, lo
     with use_ctx(manager.ctx), application_execution(manager.ctx, skill_name):
         verify_component_binding(manager, envelope.binding)
         verify_current_invocation_access(manager.ctx, envelope)
+        yield skill_name
+
+
+def _materialize_exact_tool_attachment(manager, envelope: InvocationEnvelope, logical_name: str, digest: str):
+    with _current_tool_attachment(manager, envelope) as skill_name:
         broker, binding = _bind_tool_attachment_store(
             manager, manager.runtime_status(skill_name), skill_name, logical_name, manager.ctx,
         )
@@ -3460,8 +3468,9 @@ async def download_tool_attachment(
     webspace_id: str = "",
     dev: bool = False,
     download: bool = False,
+    playback: str = "",
     ctx: AgentContext = Depends(get_ctx),
-) -> FileResponse:
+) -> Response:
     """Authorize a read-tool before serving one verified app-owned blob."""
 
     from adaos.services.policy.application import clear_application
@@ -3470,6 +3479,10 @@ async def download_tool_attachment(
     from adaos.services.storage.upload_context import attachment_filename
 
     webspace_id = _attachment_invocation_webspace(request, webspace_id)
+    wants_playback = playback == PLAYBACK_QUERY and not download
+    explicit_context = request.headers.get(CONTEXT_HEADER) is not None
+    if wants_playback and (not explicit_context or not same_host_origin(request)):
+        raise HTTPException(403, "attachment_playback_context_required")
     try:
         safe_filename = attachment_filename(filename)
     except ValueError as exc:
@@ -3505,8 +3518,9 @@ async def download_tool_attachment(
     authorization = _tool_attachment_result(envelope)
     if authorization.get("ref") != f"sha256:{hex_digest}" or authorization.get("ok") is False:
         raise HTTPException(status_code=403, detail="attachment read tool did not authorize this object")
+    if wants_playback and authorization.get("playback") is not True:
+        raise HTTPException(403, "attachment playback was not authorized by the read tool")
     exact_envelope = getattr(request.state, "adaos_invocation_envelope", None)
-    explicit_context = request.headers.get(CONTEXT_HEADER) is not None
     try:
         if explicit_context:
             from adaos.services.policy.invocation import admitted_invocation
@@ -3537,6 +3551,14 @@ async def download_tool_attachment(
         raise HTTPException(status_code=404, detail="attachment not found") from exc
     except (ValueError, NotImplementedError, json.JSONDecodeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if wants_playback:
+        def verify_playback():
+            with verified_caller(actor, scope), verified_invocation(
+                request_id=body.request_id, webspace_id=webspace_id,
+            ), admitted_invocation(exact_envelope), _current_tool_attachment(manager, exact_envelope):
+                pass
+
+        return issue_playback(request, path, verify_playback)
     guessed = mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
     allowed_inline = {"image/png", "image/jpeg", "image/gif", "image/webp"}
     headers = {

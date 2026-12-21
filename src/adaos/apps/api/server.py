@@ -3331,15 +3331,18 @@ app.add_middleware(
 
 @app.middleware("http")
 async def private_network_access_middleware(request: Request, call_next):
+    from adaos.apps.api.attachment_playback import playback_cors
+
     origin = str(request.headers.get("origin") or "").strip()
     requested_method = str(request.headers.get("access-control-request-method") or "").strip().upper()
     requested_headers = str(request.headers.get("access-control-request-headers") or "").strip()
     requested_private_network = str(request.headers.get("access-control-request-private-network") or "").strip().lower()
+    credentialed_playback = bool(origin) and playback_cors(request)
     if (
         origin
         and request.method.upper() == "OPTIONS"
         and requested_method
-        and requested_private_network == "true"
+        and (requested_private_network == "true" or credentialed_playback)
     ):
         response = Response(status_code=204)
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -3347,6 +3350,8 @@ async def private_network_access_middleware(request: Request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
         if requested_headers:
             response.headers["Access-Control-Allow-Headers"] = requested_headers
+        if credentialed_playback:
+            response.headers["Access-Control-Allow-Credentials"] = "true"
         response.headers["Vary"] = "Origin"
         return response
 
@@ -3355,6 +3360,8 @@ async def private_network_access_middleware(request: Request, call_next):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Private-Network"] = "true"
         response.headers["Vary"] = "Origin"
+    if credentialed_playback:
+        response.headers["Access-Control-Allow-Credentials"] = "true"
     return response
 
 
