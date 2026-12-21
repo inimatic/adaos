@@ -19,9 +19,10 @@ from adaos.services.workspaces import index
 def desktop_api(tmp_path, monkeypatch):
     access = PersonalizationAccessService(PersonalizationAccessStore(tmp_path/'access.json'), owner=SubjectRef('user','owner'))
     monkeypatch.setattr(personalization_runtime,'personalization_access_service',lambda *_:access)
-    monkeypatch.setattr(personalization_runtime,'current_user_id',lambda:'owner')
+    monkeypatch.setattr(personalization_runtime,'current_user_id',lambda *_:'owner')
     config = NodeConfig(node_id='hub', subnet_id='sn_test', role='hub', zone_id='ru')
     monkeypatch.setattr(node_api,'load_config',lambda:config)
+    monkeypatch.setattr(personalization,'load_config',lambda **_:config)
     monkeypatch.setenv('ADAOS_TOKEN','test-owner')
     for desktop in ['a','b']:
         index.ensure_workspace(desktop)
@@ -73,6 +74,7 @@ def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_durat
     )
     assert response.status_code == 200
     invite = response.json()['invite']
+    assert invite['kind'] == 'desktop_join_link'
     url = urlsplit(invite['claim_url'])
     assert (url.scheme, url.netloc, url.path) == ('https', 'inimatic.com', '/')
     assert parse_qs(url.query) == {
@@ -82,11 +84,23 @@ def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_durat
 
     invite_path = '/api/personalization/invites/' + invite['invite_id']
     preview = client.get(invite_path + '/preview').json()['preview']
+    assert preview['kind'] == 'guest_join_link'
+    assert preview['scope'] == {'kind': 'webspace', 'id': 'b'}
+    assert (preview['subnet_id'], preview['zone'], preview['hub_base']) == (
+        'sn_test', 'ru', 'https://ru.api.inimatic.com/hubs/sn_test',
+    )
     assert preview['role'] == role
     assert preview['session_ttl_seconds'] == session_seconds
+    listed = client.get('/api/personalization/invites', headers=owner).json()['invites']
+    listed_invite = next(item for item in listed if item['invite_id'] == invite['invite_id'])
+    assert listed_invite['claim_url'] == invite['claim_url']
+    assert listed_invite['kind'] == 'guest_join_link'
+    assert listed_invite['role'] == role
     response = client.post(invite_path + '/claim', json={'device_name': 'Phone'})
     assert response.status_code == 200
     claim = response.json()
+    assert claim['invite']['kind'] == preview['kind']
+    assert claim['invite']['role'] == role
     credential = claim['desktop_credential']
     assert credential['expires_at'] == pytest.approx(claim['invite']['accepted_at'] + session_seconds, abs=0.1)
     assert credential['expires_at'] > invite['expires_at']
@@ -101,7 +115,11 @@ def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_durat
     assert profile.status_code == 200
     assert profile.json()['settings']['role_status']['value'] == role
     assert client.post(invite_path + '/claim', json={}).status_code == 409
-    assert client.post(settings_path + '/revoke', json={'invite_id': invite['invite_id']}, headers=owner).status_code == 200
+    if role == 'member':
+        response = client.post(invite_path + '/guest-sessions/revoke', json={}, headers=owner)
+    else:
+        response = client.post(settings_path + '/revoke', json={'invite_id': invite['invite_id']}, headers=owner)
+    assert response.status_code == 200
     assert client.get('/api/personalization/current-user/header-settings', headers=headers).status_code == 401
 
 

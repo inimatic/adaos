@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
 
@@ -22,8 +22,12 @@ from adaos.domain.personalization_access import GrantConstraint, ScopeRef, Subje
 from adaos.sdk import navigation as sdk_navigation
 from adaos.services import personalization_runtime
 from adaos.services.agent_context import AgentContext, get_ctx
+from adaos.services.node_config import NodeConfig, load_config
 from adaos.services.personalization_access import PersonalizationAccessError
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_ROOT_BASE_URL
+from adaos.services.zone_hosts import (
+    DEFAULT_PUBLIC_APP_BASE_URL, DEFAULT_PUBLIC_ROOT_BASE_URL, RU_PUBLIC_HOST,
+    canonical_zone_id, default_zone_for_server, zone_public_base_url,
+)
 
 
 router = APIRouter(prefix="/personalization", tags=["personalization"])
@@ -361,6 +365,39 @@ def _root_hub_base(ctx: AgentContext) -> str:
     return api_base
 
 
+def desktop_invite_target(config: NodeConfig) -> dict[str, str]:
+    subnet_id = config.subnet_id_value
+    if not subnet_id:
+        raise HTTPException(status_code=409, detail="desktop_invite_subnet_unavailable")
+    zone = canonical_zone_id(config.zone_id)
+    if not zone:
+        root_host = urlsplit(config.root_settings.base_url).hostname
+        zone = default_zone_for_server("ru" if root_host == RU_PUBLIC_HOST else None)
+    return {
+        "subnet_id": subnet_id,
+        "zone": zone,
+        "hub_base": f"{zone_public_base_url(zone)}/hubs/{quote(subnet_id, safe='')}",
+    }
+
+
+def desktop_invite_url(invite_id: str, webspace_id: str, target: Mapping[str, str]) -> str:
+    query = urlencode({
+        "adaos_invite": invite_id,
+        "adaos_hub_base": target["hub_base"],
+        "subnet_id": target["subnet_id"],
+        "webspace_id": webspace_id,
+        "zone": target["zone"],
+        "try_local_hub": "0",
+    })
+    return f"{DEFAULT_PUBLIC_APP_BASE_URL}/?{query}"
+
+
+def _desktop_browser_invite(invite: Mapping[str, Any], ctx: AgentContext) -> dict[str, Any]:
+    # Published clients use this discriminator for profile-free claims. Core
+    # still issues the desktop session and role from its stored invitation.
+    return {**invite, **desktop_invite_target(load_config(ctx=ctx)), "kind": "guest_join_link"}
+
+
 def _base_join_url(request: Request, ctx: AgentContext, invite_id: str) -> str:
     app_base = _setting_text(ctx, "app_base", str(request.base_url)).rstrip("/") or str(request.base_url).rstrip("/")
     subnet_id = personalization_runtime.current_subnet_id(ctx)
@@ -532,6 +569,13 @@ def _public_invite_view(invite: Mapping[str, Any], request: Request, ctx: AgentC
     invite_id = str(invite.get("invite_id") or "").strip()
     result = dict(invite)
     result.pop('_browser_claim', None)
+    if result.get("kind") == "desktop_join_link":
+        result = _desktop_browser_invite(result, ctx)
+        result["claim_url"] = (
+            desktop_invite_url(invite_id, result["scope"]["id"], result)
+            if _invite_is_publicly_claimable(invite) else ""
+        )
+        return result
     fallback_claim_url = _base_join_url(request, ctx, invite_id)
     if not _invite_is_publicly_claimable(invite):
         result["claim_url"] = ""
@@ -1119,6 +1163,8 @@ def list_invites(request: Request, ctx: AgentContext = Depends(get_ctx)) -> dict
 def preview_invite(invite_id: str, ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
     try:
         preview = _access(ctx).preview_invite(invite_id)
+        if preview.get("kind") == "desktop_join_link":
+            preview = _desktop_browser_invite(preview, ctx)
         return {"ok": True, "preview": preview}
     except Exception as exc:
         raise _http_error(exc) from exc
@@ -1190,6 +1236,8 @@ def claim_invite(invite_id: str, body: InviteClaimRequest, ctx: AgentContext = D
                 credential = DesktopAccessService(service).issue_credential(
                     DesktopPrincipal(subject, session_id), ttl_seconds=data.get("session_ttl_seconds") or 3600,
                 )
+            if kind == "desktop_join_link":
+                data = {**data, "kind": "guest_join_link"}
             return {"ok": True, "invite": data, "session_id": session_id,
                     "device_id": claim_device_id, "desktop_credential": credential}
         if kind == "guest_join_link":

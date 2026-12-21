@@ -19,7 +19,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping, Optional
-from urllib.parse import quote, urlencode, urlsplit
 
 import anyio
 import requests
@@ -60,9 +59,6 @@ from adaos.services.bootstrap import (
 )
 from adaos.services.node_display import node_display_from_config
 from adaos.services.desktop_access import DesktopAccessService
-from adaos.services.zone_hosts import (
-    DEFAULT_PUBLIC_APP_BASE_URL, RU_PUBLIC_HOST, canonical_zone_id, default_zone_for_server, zone_public_base_url,
-)
 from adaos.services.env_policy import env_bool
 from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopService
 from adaos.services.media_library import (
@@ -6597,28 +6593,17 @@ class DesktopInviteRequest(BaseModel):
 
 @router.post("/yjs/webspaces/{webspace_id}/access/invites", dependencies=[Depends(require_desktop_caller)])
 async def node_desktop_invite(webspace_id: str, payload: DesktopInviteRequest) -> dict[str, Any]:
-    config = await asyncio.to_thread(load_config)
-    subnet_id = config.subnet_id_value
-    if not subnet_id:
-        raise HTTPException(status_code=409, detail="desktop_invite_subnet_unavailable")
-    zone = canonical_zone_id(config.zone_id)
-    if not zone:
-        root_host = urlsplit(config.root_settings.base_url).hostname
-        zone = default_zone_for_server("ru" if root_host == RU_PUBLIC_HOST else None)
+    from adaos.apps.api.personalization import desktop_invite_target, desktop_invite_url
+
+    target = desktop_invite_target(await asyncio.to_thread(load_config))
     invite = await asyncio.to_thread(
         DesktopAccessService().invite, current_desktop_principal(), webspace_id,
         ttl_seconds=payload.ttl_seconds, max_sessions=payload.max_sessions,
         role=payload.role, session_ttl_seconds=payload.session_ttl_seconds,
     )
-    query = urlencode({
-        "adaos_invite": invite["invite_id"],
-        "adaos_hub_base": f"{zone_public_base_url(zone)}/hubs/{quote(subnet_id, safe='')}",
-        "subnet_id": subnet_id,
-        "webspace_id": webspace_id,
-        "zone": zone,
-        "try_local_hub": "0",
-    })
-    return {"ok": True, "invite": {**invite, "claim_url": f"{DEFAULT_PUBLIC_APP_BASE_URL}/?{query}"}}
+    return {"ok": True, "invite": {
+        **invite, "claim_url": desktop_invite_url(invite["invite_id"], webspace_id, target),
+    }}
 
 
 @router.post("/yjs/webspaces/access-policy", dependencies=[Depends(require_desktop_caller)])

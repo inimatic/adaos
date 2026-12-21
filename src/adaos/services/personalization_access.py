@@ -1714,7 +1714,7 @@ class PersonalizationAccessService:
         invite = self.store.get_invite(invite_id)
         if invite is None:
             raise PersonalizationAccessError(f"invite not found: {invite_id}")
-        if str(invite.get("kind") or "") != "guest_join_link":
+        if invite.get("kind") not in {"guest_join_link", "desktop_join_link"}:
             raise PersonalizationAccessError(f"invite is not a guest join link: {invite_id}")
         return self.revoke_invite(invite_id, actor=actor, reason=reason, deny_access_link=deny_access_link)
 
