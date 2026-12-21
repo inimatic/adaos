@@ -281,6 +281,8 @@ jobs:
         tests/test_application_dashboard.py
         tests/test_application_catalog_presentation.py
         tests/test_application_registry_catalog.py
+        tests/test_application_registry_navigation.py::test_clean_restart_reuses_navigation_only_for_exact_native_sources
+        tests/test_application_registry_navigation.py::test_restart_reconciles_catalog_headers_only_from_a_closed_profile
         tests/test_application_registry_read_port.py
         tests/test_builder_project_catalog.py::test_project_catalog_reuses_registry_projection_for_project_queries
         tests/test_builder_project_catalog.py::test_project_picker_reads_only_matching_rows_until_the_visible_limit

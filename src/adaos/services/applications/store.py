@@ -384,6 +384,16 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("publisher_definition_page_changed")
         return tuple(applications)
 
+    def _current_definition_paths(self) -> Iterator[Path]:
+        try:
+            entries = os.scandir(self.root / "definitions")
+        except FileNotFoundError:
+            return
+        with entries:
+            for entry in entries:
+                if entry.is_dir():
+                    yield Path(entry.path) / "current.json"
+
     def read_navigation_definitions(
         self, *, prepared: Mapping[Path, tuple[str, dict[str, Any]]], preferred_applications: Iterable[str],
         check_cancelled: Callable[[], None], observed_digests: Mapping[Path, str] | None = None,
@@ -392,15 +402,7 @@ class ApplicationStore:
         digests: dict[Path, str] = {}
         definitions: dict[str, dict[str, Any]] = {}
         reused: set[str] = set()
-        if observed_digests is None:
-            try:
-                entries = os.scandir(self.root / "definitions")
-            except FileNotFoundError:
-                return definitions, digests, reused
-            with entries:
-                paths = [Path(entry.path) / "current.json" for entry in entries if entry.is_dir()]
-        else:
-            paths = list(observed_digests)
+        paths = list(self._current_definition_paths() if observed_digests is None else observed_digests)
         preferred_paths = {self._current_path("definitions", app_id) for app_id in preferred_applications}
         paths.sort(key=lambda path: path not in preferred_paths)
         for path in paths:
@@ -538,15 +540,24 @@ class ApplicationStore:
         collections = ("runtime_selections",)
         if owner_record_digests is None:
             collections = ("installations", "application_access_grants", *collections)
-        definition_paths = (set((root / "definitions").glob("*/current.json")) if definition_digests is None
-                            else definition_digests.keys())
+        if definition_digests is None:
+            definition_digests = {}
+            try:
+                for path in self._current_definition_paths():
+                    try:
+                        with path.open("rb") as source:
+                            definition_digests[path] = hashlib.file_digest(source, "sha256").hexdigest()
+                    except FileNotFoundError:
+                        # History can outlive the current definition.
+                        continue
+            except OSError:
+                return None
         paths = [path for collection in collections
                  for path in (root / collection).glob("*/current.json")]
-        paths.extend(definition_paths)
         paths.extend(channel_set_root.glob("*.json"))
         paths.extend(channels)
         releases = {self._release_path(app_id, digest): (app_id, digest) for app_id, digest in release_refs}
-        known_digests = {**(definition_digests or {}), **(owner_record_digests or {})}
+        known_digests = {**definition_digests, **(owner_record_digests or {})}
         if runtime_channel_digests:
             current_channels = {channel_root / f"{key}.sqlite3": digest for key, digest in runtime_channel_digests.items()}
             if not current_channels.keys() <= channels:
@@ -576,7 +587,7 @@ class ApplicationStore:
                 item = (path.relative_to(root).as_posix(), digest)
                 contents.append(item)
                 if observation is not None:
-                    if path in definition_paths:
+                    if path in definition_digests:
                         observed_definitions[path] = digest
                     else:
                         non_definition_contents.append(item)

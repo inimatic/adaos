@@ -806,6 +806,14 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
 
     monkeypatch.setattr(Path, "open", observe_open)
     r.projection.start_epoch(runtime_instance_id="new")
+    native_stat = Path.stat
+
+    def observe_stat(path, *args, **kwargs):
+        if path == neighbor_path:
+            pytest.fail("the current definition must be opened directly during startup verification")
+        return native_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", observe_stat)
     assert r.nav.interactive_navigation_readiness() == "preparing"
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert bool(result.get("reused")) is (not changed)
