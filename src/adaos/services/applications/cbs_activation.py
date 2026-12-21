@@ -42,6 +42,7 @@ from adaos.services.artifact_pipeline.workspace_observation import (
     WorkspaceLockObservationError, observe_workspace_lock,
 )
 from adaos.services.capability_binding_state import ResolutionPlanner
+from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
 from adaos.services.capability_binding_state.local_state import LocalIdentityStore
 from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 
@@ -832,6 +833,10 @@ class NativeApplicationCBSActivationService:
             current_instance = self.identity_store.latest(instance.stable_ref, BindingInstance)
             if current_digest != lock_digest or current_instance != instance:
                 raise CurrentCBSBindingUnavailable("binding_owner_changed_during_observation")
+            if EvidenceReviewStore(self.state_dir).has_nonadmissible_review(
+                item["claim_digest"] for item in value["evidence"]
+            ):
+                raise CurrentCBSBindingUnavailable("committed_resolution_evidence_changed")
             return ActiveApplicationBindingObservation(
                 application_ref, project_release_digest, lock_digest, lock.lock_revision,
                 str(cbs["application_resolution_digest"]), admission["admission_digest"],
@@ -1049,6 +1054,16 @@ class NativeApplicationCBSActivationService:
                 plan_set_ref=str(cbs["resolution_plan_ref"]),
                 plan_set_digest=str(cbs["resolution_plan_digest"]),
             )
+        selected_claims = {
+            entry["claim_digest"] for resolution in resolutions for entry in resolution.to_dict()["evidence"]
+        }
+        evidence_reviews = EvidenceReviewStore(self.state_dir)
+
+        def verify_evidence(phase: str) -> None:
+            if phase == "switch-lock" and evidence_reviews.has_nonadmissible_review(selected_claims):
+                raise NativeApplicationCBSActivationError("Current CBS evidence is not admissible")
+
+        verify_evidence("switch-lock")
         resolution_set, source_bytes_digest = self._compose_resolution_set(
             current=current,
             admission=admission,
@@ -1084,6 +1099,7 @@ class NativeApplicationCBSActivationService:
             health_check=health_check,
             reload_policy=skip_policy if reload_runtime is None else None,
             health_policy=skip_policy if health_check is None else None,
+            phase_hook=verify_evidence,
             permission_decision={
                 "approved": True,
                 "approved_by": str(actor_ref or "system:applications"),

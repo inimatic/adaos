@@ -27,9 +27,10 @@ _CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition"
 _PROVIDER_OBSERVATION = "provider_observation"
 _BINDING_IDENTITY = "binding_identity"
 _STATE_IDENTITY = "state_identity"
+_EVIDENCE_CLAIM = "evidence_claim"
 _LOCAL_IDENTITY_KINDS = {BINDING_INSTANCE_DIRECTORY: _BINDING_IDENTITY, STATE_SPACE_DIRECTORY: _STATE_IDENTITY}
 CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
-_DEPENDENCY_PROFILE_VERSION = 5
+_DEPENDENCY_PROFILE_VERSION = 6
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -145,6 +146,7 @@ def _member_revisions(
     # the WorkspaceLock. Use the same stable identity as the native directory.
     revisions[_BINDING_IDENTITY] = [sha256_digest(item["ref"].encode("utf-8")) for item in member["binding_instances"]]
     revisions[_STATE_IDENTITY] = [sha256_digest(item["state_space_ref"].encode("utf-8")) for item in member["state_attachments"]]
+    revisions[_EVIDENCE_CLAIM] = [item["claim_digest"] for item in member["evidence"] if "claim_digest" in item]
     return revisions
 
 
@@ -396,12 +398,14 @@ def observe_committed_cbs_member(
 def notify_local_cbs_identity_changes(
     state_dir: Path, workspace_dir: Path, addresses: set[tuple[str, str]], *, cancelled: Callable[[], bool],
     provider_addresses: set[str] | None = None,
+    evidence_claim_addresses: set[str] | None = None,
 ) -> tuple[str, ...]:
     """Wake installed consumers of a changed native identity in the current Workspace cut."""
     from adaos.services.application_launcher_events import publish_application_dashboard_changed
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
     requested = {(_LOCAL_IDENTITY_KINDS[directory], digest) for directory, digest in addresses}
+    requested.update((_EVIDENCE_CLAIM, digest) for digest in evidence_claim_addresses or ())
     if provider_addresses:
         from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
 

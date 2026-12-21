@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
@@ -29,11 +29,14 @@ from adaos.domain.capability_binding_state import (
     EnvironmentProfile,
     EvidenceAssessment,
     EvidenceClaim,
+    ExternalDependencyObservation,
     StateContract,
 )
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.capability_binding_state.evidence import EvidenceAssessmentService
+from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
 from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 from adaos.services.capability_binding_state import (
     PortableContractCatalog,
@@ -41,6 +44,9 @@ from adaos.services.capability_binding_state import (
     ResolutionPlanner,
     SemanticResolver,
 )
+
+if TYPE_CHECKING:
+    from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
 
 
 CBS_ADMISSION_SCHEMA = "adaos.application.cbs_admission.v1"
@@ -367,6 +373,111 @@ class NativeApplicationCBSAdmissionService:
         Content identity alone is not activation or execution authority.
         """
         return self.read_verified(application_ref, admission_digest).record
+
+    @staticmethod
+    def _selected_evidence_links(admission: Mapping[str, Any]) -> dict[str, str]:
+        return {
+            entry["assessment_digest"]: entry["claim_digest"]
+            for resolution in admission["resolutions"] for entry in resolution["evidence"]
+        }
+
+    def observe_evidence_reviews(
+        self, application_ref: str, admission_digest: str, *, offset: int, limit: int,
+    ) -> dict[str, Any]:
+        admission = self.get_exact(application_ref, admission_digest)
+        links = self._selected_evidence_links(admission)
+        sources = {item["assessment_digest"]: item for item in admission["evidence_assessments"]}
+        keys = sorted(links)[offset:offset + limit]
+        current = EvidenceReviewStore(self.state_dir).observe_current(links[key] for key in keys)
+        items = []
+        for key in keys:
+            claim_digest = links[key]
+            review = current.get(claim_digest)
+            assessment = review["assessment"] if review is not None else sources[key]
+            items.append({
+                "claim_digest": claim_digest, "source_assessment_digest": key,
+                "status": assessment["status"], "evaluated_at": assessment["evaluated_at"],
+                "current_review_digest": review["review_digest"] if review is not None else None,
+            })
+        return {"items": items, "total": len(links), "offset": offset}
+
+    def review_evidence(
+        self,
+        application_ref: str,
+        admission_digest: str,
+        *,
+        source_assessment_digest: str,
+        action: str,
+        reason: str,
+        actor_ref: str,
+        expected_review_digest: str | None,
+        workspace_root: Path,
+    ) -> dict[str, Any]:
+        from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
+
+        admission = self.get_exact(application_ref, admission_digest)
+        claim_digest = self._selected_evidence_links(admission).get(source_assessment_digest)
+        if claim_digest is None:
+            raise KeyError("Evidence assessment is absent from the exact Application admission")
+        claim = next(EvidenceClaim.from_mapping(item) for item in admission["evidence"]
+                     if item["claim_digest"] == claim_digest)
+        claim_record = claim.to_dict()
+        activation = WorkspaceActivationManager(
+            workspace_root=workspace_root,
+            package_store=ContentAddressedPackageStore(self.state_dir / "artifact_pipeline" / "packages"),
+        )
+        observations = (
+            self._observe_project_release_evidence(claim_record, admission["project_release_digest"], activation)
+            if action == "reassess" else {}
+        )
+        assessment = EvidenceAssessmentService(now=self.now).assess(
+            claim,
+            policy={
+                "purpose": "production",
+                "policy_ref": "evidence-policy:application-release-cbs-admission-v1",
+                "trusted_issuers": ("adaos:application-release-admission",),
+                "trusted_dependency_domains": ("application-release",),
+            },
+            environment_profile_digest=admission["environment_profile"]["profile_digest"],
+            subject_digests={item["ref"]: item["digest"] for item in claim_record["subjects"]},
+            dependency_observations=observations,
+            revoked_claim_digests=(claim.digest,) if action == "revoke" else (),
+        ).assessment
+        with mutation_lock(activation.writer_lock_path):
+            return EvidenceReviewStore(self.state_dir).record_review(
+                assessment, source_assessment_digest=source_assessment_digest, actor_ref=actor_ref,
+                action=action, reason=reason, expected_review_digest=expected_review_digest,
+            )
+
+    def _observe_project_release_evidence(
+        self, claim: Mapping[str, Any], project_release_digest: str, activation: "WorkspaceActivationManager",
+    ) -> dict[str, ExternalDependencyObservation]:
+        from adaos.services.artifact_pipeline.channels import ReleaseRepository
+
+        repository = ReleaseRepository(self.state_dir / "artifact_pipeline" / "release-cache")
+        observed_at = self.now().astimezone(UTC).isoformat()
+        result = {}
+        for dependency in claim["dependencies"]:
+            reference = dependency["ref"]
+            if not reference.startswith("project-release:"):
+                continue
+            project_id = reference.removeprefix("project-release:")
+            try:
+                release = repository.get_release(project_id, project_release_digest).release
+            except FileNotFoundError:
+                release = activation._load_release(project_release_digest)
+                if release is None:
+                    raise
+            if release.project_id != project_id:
+                raise NativeApplicationCBSAdmissionError("Evidence dependency addresses another Project")
+            result[reference] = ExternalDependencyObservation.create(
+                observation_ref=f"external-observation:project-release/{_key(reference)[:24]}",
+                dependency_ref=reference, observed_at=observed_at, observed_version=release.version,
+                fingerprint=release.release_digest or release.computed_digest(), trust_domain="application-release",
+                source={"kind": "registry", "ref": reference},
+                provenance={"observer": "adaos:application-release-admission"},
+            )
+        return result
 
     def read_verified(self, application_ref: str, admission_digest: str) -> VerifiedApplicationCBSAdmission:
         """Return the exact admission and the models verified from those bytes."""

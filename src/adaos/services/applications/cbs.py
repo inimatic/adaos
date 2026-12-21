@@ -23,6 +23,7 @@ from adaos.services.capability_binding_state import (
     SemanticResolver,
     explain_evidence_assessment,
 )
+from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
 from adaos.services.applications.cbs_admission import (
     NativeApplicationCBSAdmissionService,
 )
@@ -37,13 +38,14 @@ def _key(value: str) -> str:
 
 
 def _retained_evidence_summary(
-    admission: Mapping[str, Any], observed_at: datetime, *, on_next_expiry: Callable[[datetime], None] | None = None,
+    state_dir: Path, admission: Mapping[str, Any], observed_at: datetime,
+    *, on_next_expiry: Callable[[datetime], None] | None = None,
 ) -> dict[str, Any]:
-    """Report declared age and retained assessments for the selected evidence pairs."""
+    """Observe retained and locally reviewed assessments for the selected claim pairs."""
     from .lifecycle import timestamp
 
     unavailable = {"status": "not_available"}
-    observed: dict[tuple[str, str], tuple[datetime, bool]] = {}
+    observed: dict[tuple[str, str], tuple[datetime, str]] = {}
     try:
         claims = {item["claim_digest"]: item for item in admission["evidence"]}
         assessments = {item["assessment_digest"]: item for item in admission["evidence_assessments"]}
@@ -63,22 +65,39 @@ def _retained_evidence_summary(
                         or isinstance(maximum_age, bool) or maximum_age < 0):
                     return unavailable
                 deadline = issued_at + timedelta(seconds=maximum_age)
-                observed[claim_digest, assessment_digest] = (deadline, status == "stale" or observed_at > deadline)
-    except (KeyError, OverflowError, TypeError, ValueError):
+                observed[claim_digest, assessment_digest] = (deadline, status)
+        reviews = EvidenceReviewStore(state_dir).observe_current(claim_digest for claim_digest, _ in observed)
+    except (KeyError, OSError, OverflowError, TypeError, ValueError):
         return unavailable
     if not observed:
         return {"status": "none_selected", "count": 0, "stale_count": 0}
-    stale = sum(is_stale for _, is_stale in observed.values())
+    states = []
+    future_expiries = []
+    for (claim_digest, _), (deadline, status) in observed.items():
+        review = reviews.get(claim_digest)
+        current = review["assessment"]["status"] if review is not None else status
+        if current == "admissible":
+            if observed_at > deadline:
+                current = "stale"
+            else:
+                future_expiries.append(deadline)
+        states.append(current)
     if on_next_expiry is not None:
-        next_expiry = min((deadline for deadline, is_stale in observed.values() if not is_stale), default=None)
+        next_expiry = min(future_expiries, default=None)
         if next_expiry is not None and next_expiry < datetime.max.replace(tzinfo=timezone.utc):
             on_next_expiry(next_expiry + timedelta(microseconds=1))
-    return {
-        "status": "stale" if stale else "assessed",
+    result = {
+        "status": next((state for state in ("revoked", "incompatible", "superseded", "stale") if state in states), "assessed"),
         "count": len(observed),
-        "stale_count": stale,
+        "stale_count": states.count("stale"),
         "declared_valid_until": min(deadline for deadline, _ in observed.values()).isoformat(),
     }
+    if reviews:
+        timestamps = [timestamp(record["assessment"]["evaluated_at"]) for record in reviews.values()]
+        if any(value is None for value in timestamps):
+            return unavailable
+        result["review"] = {"count": len(reviews), "latest_reviewed_at": max(timestamps).isoformat()}
+    return result
 
 
 def _current_binding_provider_observations(state_dir: Path, admission: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -827,7 +846,7 @@ class ApplicationCBSService:
             else []
         )
         evidence = (
-            _retained_evidence_summary(admission, observed_at or datetime.now(timezone.utc),
+            _retained_evidence_summary(self.state_dir, admission, observed_at or datetime.now(timezone.utc),
                                        on_next_expiry=on_next_evidence_expiry)
             if resolution_admitted and admission is not None
             else {"status": "not_available"}
@@ -861,8 +880,8 @@ class ApplicationCBSService:
             ),
             "evidence": evidence,
         }
-        if evidence["status"] == "stale":
-            resolution["summary"] += ". Retained release evidence needs revalidation."
+        if evidence["status"] in {"stale", "revoked", "incompatible", "superseded"}:
+            resolution["summary"] += ". Current release evidence needs revalidation."
         if workspace_admission and matching_admission:
             resolution["basis"] = "workspace_lock"
         if admission_unavailable:

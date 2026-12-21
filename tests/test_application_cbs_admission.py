@@ -355,6 +355,117 @@ def test_legacy_cbs_http_projects_an_exact_native_admission(tmp_path, monkeypatc
     assert ApplicationCBSService(state).inspect_admission(application_ref) == native
 
 
+def test_current_evidence_review_reassesses_and_revokes_the_exact_committed_claim(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from jsonschema import validate
+
+    from adaos.apps.api import application_cbs
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.applications.cbs_browser import browser_cbs_summary, cbs_browser_summary_schema
+    from adaos.services.artifact_pipeline.channels import ReleaseRepository
+    from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
+
+    state, workspace = tmp_path / "state", tmp_path / "workspace"
+    plan, packages = _release(tmp_path)
+    ReleaseRepository(state / "artifact_pipeline" / "release-cache").put_release(plan)
+    application_ref = "application:mail_client"
+    compilation = _compilation()
+    compilation["application_ref"] = application_ref
+    compilation["compilation_digest"] = canonical_payload_digest(
+        {key: value for key, value in compilation.items() if key != "compilation_digest"}
+    )
+    cbs = ApplicationCBSService(state)
+    cbs.register(compilation)
+    now = [FIXED_NOW]
+    admissions = NativeApplicationCBSAdmissionService(state, now=lambda: now[0])
+    admission = admissions.admit(
+        application_ref=application_ref, compilation=compilation, release_plan=plan,
+        package_store=packages, workspace_ref="workspace:home",
+    )
+    activation = NativeApplicationCBSActivationService(state, workspace, packages, now=lambda: now[0])
+    activation_arguments = dict(
+        admission=admission, release_plan=plan, application_id="mail_client",
+        idempotency_key="exact-claim-review", actor_ref="user:fixture-owner",
+    )
+    installed = activation.activate(**activation_arguments)
+    lock_path = workspace / ".adaos" / "workspace.lock.json"
+    original_lock = lock_path.read_bytes()
+    binding = dict(application_ref=application_ref, project_release_digest=plan.release.release_digest,
+                   capability_ref="capability:mail.messages.manage", operation_id="list_messages")
+    resolved = activation.observe_current_binding(**binding)
+    link, = resolved.resolution.to_dict()["evidence"]
+    route = f"/api/v1/applications/{application_ref}/cbs/admissions/{admission['admission_digest']}/evidence"
+
+    app = FastAPI()
+    app.include_router(application_cbs.router, prefix="/api")
+    app.dependency_overrides[get_ctx] = lambda: SimpleNamespace(paths=SimpleNamespace(
+        state_dir=lambda: state, workspace_dir=lambda: workspace,
+    ))
+    monkeypatch.setattr(application_cbs, "NativeApplicationCBSAdmissionService", lambda _: admissions)
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-cbs-review-token")
+    monkeypatch.setattr("adaos.services.personalization_runtime.current_user_id", lambda: "fixture-owner")
+    headers = {"X-AdaOS-Token": "fixture-cbs-review-token"}
+    request = {"source_assessment_digest": link["assessment_digest"], "action": "reassess"}
+    now[0] += timedelta(hours=2)
+    with TestClient(app) as client:
+        assert client.post(route, json=request).status_code == 401
+        initial = client.get(route, headers=headers).json()
+        assert initial["total"] == 2 and all(row["current_review_digest"] is None for row in initial["items"])
+        assert client.post(route, headers=headers, json={
+            **request, "source_assessment_digest": sha256_digest(b"unrelated"),
+        }).status_code == 404
+        with monkeypatch.context() as missing_cache:
+            def unavailable_release_cache(*_args):
+                raise FileNotFoundError("qualification release cache unavailable")
+
+            missing_cache.setattr(ReleaseRepository, "get_release", unavailable_release_cache)
+            first = client.post(route, headers=headers, json=request)
+        assert first.status_code == 200 and first.json()["status"] == "admissible", first.text
+        assert client.post(route, headers=headers, json=request).json() == first.json()
+        assert client.post(route, headers=headers, json={
+            **request, "action": "revoke", "reason": "Private review reason",
+        }).status_code == 409
+        revoked = client.post(route, headers=headers, json={
+            **request, "action": "revoke", "reason": "Private review reason",
+            "expected_review_digest": first.json()["review_digest"],
+        })
+        assert revoked.status_code == 200 and revoked.json()["status"] == "revoked", revoked.text
+        assert client.post(route, headers=headers, json={
+            **request, "expected_review_digest": revoked.json()["review_digest"],
+        }).status_code == 409
+        rows = client.get(route, headers=headers).json()["items"]
+
+    current = {row["claim_digest"]: row for row in rows}
+    assert current[link["claim_digest"]]["current_review_digest"] == revoked.json()["review_digest"]
+    assert {row["status"] for row in rows} == {"admissible", "revoked"}
+    reviews = EvidenceReviewStore(state)
+    assert reviews.read_exact(first.json()["review_digest"])["assessment"]["status"] == "admissible"
+    assert admissions.get_exact(application_ref, admission["admission_digest"]) == admission
+    assert activation.activate(**activation_arguments).activation.idempotent_replay
+    with pytest.raises(CurrentCBSBindingUnavailable, match="committed_resolution_evidence_changed"):
+        activation.observe_current_binding(**binding)
+    fresh_workspace = tmp_path / "another-workspace"
+    fresh = NativeApplicationCBSActivationService(state, fresh_workspace, packages, now=lambda: now[0])
+    with pytest.raises(NativeApplicationCBSActivationError, match="Current CBS evidence"):
+        fresh.activate(**activation_arguments)
+    assert not (fresh_workspace / ".adaos" / "workspace.lock.json").exists()
+    assert lock_path.read_bytes() == original_lock
+
+    lifecycle = cbs.lifecycle_projection(
+        application_ref, runtime_selection={"source": "stable_installation", "release_digest": plan.release.release_digest},
+        workspace_lock=installed.activation.workspace_lock, observed_at=now[0],
+    )
+    public = browser_cbs_summary(lifecycle)
+    validate(public, cbs_browser_summary_schema())
+    assert public["stages"]["resolution"]["evidence"] == {
+        "status": "revoked", "count": 2, "stale_count": 0,
+        "review": {"count": 1, "latest_reviewed_at": now[0].isoformat()},
+    }
+    assert "Private review reason" not in json.dumps(public)
+    assert link["claim_digest"] not in json.dumps(public)
+
+
 def test_native_cbs_admits_the_portable_state_contract_without_provisioning_a_space(tmp_path):
     from adaos.domain.capability_binding_state import StateContract
     from test_capability_binding_state_contracts import _state_contract

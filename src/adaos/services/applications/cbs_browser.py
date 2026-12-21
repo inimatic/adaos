@@ -28,7 +28,7 @@ _STAGE_STATES = {
                    "blocked", "stale", "not_available"),
     "lock": ("committed", "drifted", "not_observed", "not_available"),
 }
-_EVIDENCE_STATES = ("assessed", "stale", "none_selected", "not_available")
+_EVIDENCE_STATES = ("assessed", "stale", "revoked", "incompatible", "superseded", "none_selected", "not_available")
 _READ_STATES = ("observed", "changing", "unavailable")
 _DIGEST = r"^sha256:[0-9a-f]{64}$"
 _CAPABILITY_REF = r"^capability:[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$"
@@ -106,6 +106,13 @@ def browser_cbs_summary(lifecycle: Mapping[str, Any], *, state: str = "observed"
         evidence={"status": _one_of(evidence.get("status"), _EVIDENCE_STATES),
                   "count": _count(evidence.get("count")), "stale_count": _count(evidence.get("stale_count"))},
     )
+    review = evidence.get("review")
+    if isinstance(review, Mapping):
+        reviewed_at = timestamp(review.get("latest_reviewed_at"))
+        result["resolution"]["evidence"]["review"] = {
+            "count": _count(review.get("count")),
+            "latest_reviewed_at": reviewed_at.isoformat() if reviewed_at is not None else None,
+        }
     plans = stages["plan"].get("plan_digests")
     result["plan"]["count"] = _count(len(plans)) if isinstance(plans, list) else None
     observations = stages["activation"].get("provider_observations")
@@ -130,6 +137,9 @@ def cbs_browser_summary_schema() -> dict[str, Any]:
     ))
     fields["plan"]["count"] = count
     stages = {name: _object_schema(**stage) for name, stage in fields.items()}
+    stages["resolution"]["properties"]["evidence"]["properties"]["review"] = _object_schema(
+        count=count, latest_reviewed_at={"type": ["string", "null"], "format": "date-time"},
+    )
     stages["activation"]["properties"]["provider_observations"] = _object_schema(
         status={"enum": ["observed", "not_available"]}, count=count,
         latest_observed_at={"type": ["string", "null"], "format": "date-time"},
