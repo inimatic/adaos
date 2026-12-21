@@ -1112,9 +1112,18 @@ def observe_workspace_manifest(workspace_id: str) -> Optional[WebspaceManifest]:
     request-time authorization to initialize or repair the catalog.
     """
     workspace_id = _normalize_workspace_id(workspace_id)
-    with get_ctx().sql.connect(read_only=True) as con:
-        row = con.execute(f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?",
-                          (workspace_id,)).fetchone()
+    sql = get_ctx().sql
+    statement = f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?"
+    read = getattr(sql, "fetch_readonly", None)
+    if callable(read):
+        try:
+            rows = read(statement, (workspace_id,))
+        except FileNotFoundError as exc:
+            raise sqlite3.OperationalError("workspace_catalog_unavailable") from exc
+        row = rows[0] if rows else None
+    else:
+        with sql.connect(read_only=True) as con:
+            row = con.execute(statement, (workspace_id,)).fetchone()
     return _row_from_db(row) if row is not None else None
 
 
