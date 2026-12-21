@@ -3186,7 +3186,8 @@ class ApplicationService:
         *,
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
-        _operation_summaries: Mapping[str, Any] | None = None,
+        require_addressed: bool = False,
+        _current_operations: Mapping[str, Any] | None = None,
         _release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
         _include_relationships: bool = True,
     ) -> dict[str, Any]:
@@ -3217,11 +3218,12 @@ class ApplicationService:
                 values = addressed(application_id) if callable(addressed) else [
                     item for item in self.store.list_runtime_selections() if item.application_id == application_id]
                 runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
-        if summary and _operation_summaries is not None:
-            operation = _operation_summaries.get(application_id)
+        if _current_operations is not None:
+            operation = _current_operations.get(application_id)
         else:
-            operations = (self.store.latest_operation_summaries(application_id) if summary
-                          else self.store.list_operations(application_id, latest_only=True))
+            operation_profile = {"require_addressed": True} if require_addressed else {}
+            operations = (self.store.latest_operation_summaries(application_id, **operation_profile) if summary
+                          else self.store.list_operations(application_id, latest_only=True, **operation_profile))
             operation = operations[0] if operations else None
         reader = self._read_summary_model if summary else self._read_model
         reader_options = {"channels": self.store.get_channels(application_id).get("channels", {})} if summary else {}
@@ -3261,27 +3263,34 @@ class ApplicationService:
             model["managed_projects"] = project_summaries
         return model
 
-    def list_summary_models_for_ids(
+    def list_catalog_models_for_ids(
         self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
         release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
-        include_operations: bool = True,
+        summary: bool = True, include_operations: bool = True, require_addressed: bool = False,
     ) -> list[dict[str, Any]]:
         """Hydrate only the catalog page selected before model expansion.
 
         When requested, the latest-operation observation is scoped to these
-        identities and read once for the page. A startup compatibility
-        store may still use the existing journal fallback.
+        identities and read once for the page. The rich view verifies its
+        exact native records in the same addressed observation.
         """
         if not application_ids:
             return []
-        operations = {
-            item["application_id"]: item for item in self.store.latest_operation_summaries(application_ids=frozenset(application_ids))
-        } if include_operations else {}
+        operations: dict[str, Any] = {}
+        if include_operations:
+            if summary:
+                operations = {item["application_id"]: item for item in self.store.latest_operation_summaries(
+                    application_ids=application_ids, require_addressed=require_addressed,
+                )}
+            else:
+                operations = {item.application_id: item for item in self.store.list_latest_operations_for_ids(
+                    application_ids, require_addressed=require_addressed,
+                )}
         return [
             self.get_model(
-                application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=True,
-                _operation_summaries=operations,
-                _release_summaries=release_summaries,
+                application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=summary,
+                _current_operations=operations, _release_summaries=release_summaries,
+                _include_relationships=False,
             )
             for application_id in application_ids
         ]

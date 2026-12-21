@@ -85,7 +85,15 @@ def test_serving_sdk_catalog_waits_for_its_prepared_membership(catalog, monkeypa
 
 
 def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkeypatch):
+    from test_application_registry_operations import operation
+
     store, projection, service = catalog
+    for record in (
+        operation("alpha_old", app_id="alpha"),
+        operation("alpha_current", app_id="alpha", day=2),
+        operation("beta_current", app_id="beta", day=3),
+    ):
+        store.put_operation(record)
     cases = (
         {"limit": 2},
         {"installed_only": True, "offset": 1, "limit": 2},
@@ -97,26 +105,45 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
     )
     ready(projection, 0)
     previous = [sdk.list_applications(view="full", include_development=False, **case) for case in cases]
+    exact_previous = sdk._application_models(installed_only=False, application_id="alpha")
     assert previous[3][0]["application"]["application_id"] == "alpha"
     assert previous[4][0]["application"]["application_id"] == "managed"
     assert previous[5][0]["application"]["application_id"] == "beta"
     assert previous[6][0]["application"]["aggregate_backed"] is False
     ready(projection, 1)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        sdk.list_applications(view="full", include_development=False, limit=2)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        sdk.get_application("alpha")
+    projection.navigation.rebuild_operations(store)
+    assert sdk._application_models(installed_only=False, application_id="alpha") == exact_previous
     monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("full page hydrated the whole catalog"))
     monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("full page traversed all definitions"))
+    monkeypatch.setattr(store, "list_operations", lambda **_: pytest.fail("full page loaded operations separately"))
     expanded = []
+    batches = []
     original_model = service.get_model
+    original_operations = store.list_latest_operations_for_ids
 
     def observe(application_id, **options):
         expanded.append(application_id)
         return original_model(application_id, **options)
 
+    def observe_operations(application_ids, *, require_addressed):
+        batches.append(tuple(application_ids))
+        assert require_addressed
+        return original_operations(application_ids, require_addressed=True)
+
     monkeypatch.setattr(service, "get_model", observe)
+    monkeypatch.setattr(store, "list_latest_operations_for_ids", observe_operations)
     for case, expected in zip(cases, previous):
         expanded.clear()
+        batches.clear()
         assert sdk.list_applications(view="full", include_development=False, **case) == expected
         assert expanded == [row["application"]["application_id"] for row in expected
                             if row["application"]["aggregate_backed"]]
+        assert batches == ([tuple(expanded)] if expanded else [])
 
 
 def test_full_model_reuses_its_native_channel_subscription_and_exact_release(catalog, monkeypatch):

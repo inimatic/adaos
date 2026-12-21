@@ -1173,7 +1173,22 @@ class ApplicationRegistryProjection:
         require_trusted_runtime_start: bool = False,
     ) -> bool:
         root = str(Path(projects_root).expanduser().resolve())
-        with self._connect() as con:
+        try:
+            connection = self._open_snapshot_reader()
+        except sqlite3.OperationalError as exc:
+            code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code == sqlite3.SQLITE_CANTOPEN and not self.db_path.is_file():
+                return False
+            raise
+        with closing(connection) as con:
+            con.execute("BEGIN")
+            # The preparation command initializes an empty or partial
+            # database. A catalog readiness read never enters that writer.
+            if con.execute(
+                """SELECT count(*) FROM sqlite_schema WHERE type='table'
+                   AND name IN ('application_index','projection_source','projection_journal')"""
+            ).fetchone()[0] != 3:
+                return False
             if require_trusted_runtime_start:
                 startup_payload = self._get_meta(
                     con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, None
@@ -2374,7 +2389,9 @@ class ApplicationRegistryProjection:
         params: list[Any] = [DEVELOPMENT_PROJECT_SOURCE_KIND, "valid"]
         where = ["ai.source_kind=?", "ai.validation_status=?"]
         order = "COALESCE(ps.mtime_ns, 0) DESC, ai.application_id COLLATE NOCASE"
-        with closing(self._connect()) as con:
+        # Builder candidates are consumed only after prepare_development_catalog.
+        open_catalog = self._open_snapshot_reader if literal_candidate else self._connect
+        with closing(open_catalog()) as con:
             con.execute("BEGIN")
             if query_token:
                 if literal_candidate:

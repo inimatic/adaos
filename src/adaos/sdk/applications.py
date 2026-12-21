@@ -1838,6 +1838,8 @@ def _application_models(
             read_options = {"subscriber_subnet_ref": _local_subnet_ref()}
             if summary:
                 read_options["summary"] = True
+            elif _application_registry_profile_required():
+                read_options["require_addressed"] = True
             value = service.get_model(application_id, **read_options)
         except FileNotFoundError:
             values = []
@@ -1910,15 +1912,12 @@ def _indexed_summary_page(
             return None  # unprepared migration/standalone compatibility only
         try:
             service = _service()
-            if full_models:
-                values = [service.get_model(application_id, subscriber_subnet_ref=local_ref, _include_relationships=False)
-                          for application_id in page.application_ids]
-            else:
-                values = service.list_summary_models_for_ids(
-                    page.application_ids, subscriber_subnet_ref=local_ref,
-                    release_summaries=page.release_summaries,
-                    **({} if include_operations else {"include_operations": False}),
-                )
+            values = service.list_catalog_models_for_ids(
+                page.application_ids, subscriber_subnet_ref=local_ref,
+                release_summaries=page.release_summaries, summary=not full_models,
+                include_operations=include_operations or full_models,
+                require_addressed=full_models and _application_registry_profile_required(),
+            )
         except FileNotFoundError as exc:
             if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
                                                   exact_application_id=address, **card_cut):
