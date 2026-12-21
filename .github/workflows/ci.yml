@@ -281,6 +281,7 @@ jobs:
         tests/test_application_dashboard.py
         tests/test_application_catalog_presentation.py
         tests/test_application_registry_catalog.py
+        tests/test_application_registry_read_port.py
         tests/test_builder_project_catalog.py::test_project_catalog_reuses_registry_projection_for_project_queries
         tests/test_builder_project_catalog.py::test_project_picker_reads_only_matching_rows_until_the_visible_limit
         tests/test_development_ticket_api.py::test_report_sync_retries_unlinked_feedback_and_coalesces_polling
@@ -299,6 +300,9 @@ jobs:
         tests/test_application_runtime_selection.py
         tests/test_application_runtime_placement.py
         tests/test_application_runtime_channel.py
+        tests/test_workspace_lock_observation.py
+        tests/test_application_invocation_authority.py::test_committed_dependency_binding_does_not_depend_on_provider_placement
+        tests/test_application_invocation_authority.py::test_committed_closure_never_falls_back_to_other_provider_on_package_change
         tests/test_application_switch_observation.py::test_observes_first_changed_owner_condition_without_stale_entries
         tests/test_application_switch_observation.py::test_switch_observation_distinguishes_residency_history_execution_and_preparation
         tests/test_webspace_scenario_switching_service.py

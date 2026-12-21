@@ -34,9 +34,9 @@ class WorkspaceLockObservation:
     source_digest: str
     lock_digest: str
     revision: int
-    slots: tuple[WorkspaceSlot, ...]
+    project_slots: Mapping[str, WorkspaceSlot | None]
     packages: Mapping[str, ArtifactPackageRef]
-    bindings: tuple[DependencyBinding, ...]
+    bindings_by_consumer: Mapping[str, tuple[DependencyBinding, ...]]
 
 
 def _decode(raw: bytes) -> WorkspaceLockObservation:
@@ -49,10 +49,17 @@ def _decode(raw: bytes) -> WorkspaceLockObservation:
     digest = document.get("lock_digest")
     if not isinstance(digest, str):
         raise WorkspaceLockObservationError("WorkspaceLock digest is missing")
+    project_slots: dict[str, WorkspaceSlot | None] = {}
+    for slot in lock.slots:
+        project_slots[slot.project_id] = None if slot.project_id in project_slots else slot
+    bindings_by_consumer: dict[str, list[DependencyBinding]] = {}
+    for binding in lock.bindings:
+        bindings_by_consumer.setdefault(binding.consumer, []).append(binding)
     return WorkspaceLockObservation(
-        sha256_digest(raw), digest, lock.lock_revision, lock.slots,
+        sha256_digest(raw), digest, lock.lock_revision, MappingProxyType(project_slots),
         MappingProxyType({package.key: package for package in lock.components}),
-        lock.bindings,
+        MappingProxyType({consumer: tuple(sorted(bindings, key=lambda item: item.dependency))
+                          for consumer, bindings in bindings_by_consumer.items()}),
     )
 
 

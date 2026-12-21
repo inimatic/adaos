@@ -29,6 +29,7 @@ def test_current_lock_read_is_content_bound_not_stat_or_ttl(tmp_path, monkeypatc
     first = observe_workspace_lock(path)
     assert first.lock_digest == lock.to_dict()["lock_digest"]
     assert first.packages["skill:worker"] == project.components[1]
+    assert first.project_slots[project.project_id] == lock.slots[0]
     assert observe_workspace_lock(path) is first
     with pytest.raises(TypeError):
         first.packages["skill:other"] = project.components[1]

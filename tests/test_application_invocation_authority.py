@@ -269,12 +269,20 @@ def test_committed_dependency_binding_does_not_depend_on_provider_placement(grap
     # Unrelated committed lock revisions must not invalidate this address.
     other = provider_release.project_release.components[0]
     revision = replace(closure, lock_revision=2, previous_lock_revision=1,
-                       components=(*closure.components, other))
+                       components=(*closure.components, other),
+                       bindings=(*closure.bindings, DependencyBinding(other.key, worker.key, worker.digest)))
     atomic_write_json(path, revision.to_dict())
     assert authority.component(host, "skill:worker", workspace_root=root) == requirement
     # A real package without a dependency edge is not a binding.
-    atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2, bindings=()).to_dict())
+    atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2,
+                                   bindings=revision.bindings[1:]).to_dict())
     with pytest.raises(InvocationAdmissionError, match="runtime_closure_dependency_unbound"):
+        authority.component(host, "skill:worker", workspace_root=root)
+
+    duplicate = replace(closure.slots[0], slot_id="another_host_slot")
+    atomic_write_json(path, replace(revision, lock_revision=4, previous_lock_revision=3,
+                                   slots=(*revision.slots, duplicate)).to_dict())
+    with pytest.raises(InvocationAdmissionError, match="runtime_closure_release_changed"):
         authority.component(host, "skill:worker", workspace_root=root)
 
 

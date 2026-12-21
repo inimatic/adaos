@@ -48,8 +48,8 @@ def observe_runtime_closure_dependency(
     except (OSError, ValueError, RuntimeError) as exc:
         raise InvocationAdmissionError("binding_unavailable", "runtime_closure_unavailable") from exc
 
-    slots = [slot for slot in lock.slots if slot.project_id == project.project_id]
-    if len(slots) != 1 or slots[0].release_digest != project.release_digest:
+    slot = lock.project_slots.get(project.project_id)
+    if slot is None or slot.release_digest != project.release_digest:
         raise InvocationAdmissionError("binding_mismatch", "runtime_closure_release_changed")
     owned = {item.key: (item.version, item.digest) for item in project.components}
     expected = {item.key: (item.version, item.package_digest) for item in project.resolved_dependencies}
@@ -69,14 +69,6 @@ def observe_runtime_closure_dependency(
     # Resolve an actual committed path rooted in the host release's exact
     # owned packages. A matching standalone package elsewhere in the
     # Workspace is not evidence of a binding to this invoking release.
-    edges: dict[str, list[Any]] = {}
-    for binding in lock.bindings:
-        if (
-            binding.consumer in expected and binding.dependency in expected
-            and matches(binding.consumer) and matches(binding.dependency)
-            and binding.package_digest == expected[binding.dependency][1]
-        ):
-            edges.setdefault(binding.consumer, []).append(binding)
     queue = deque((ref, ()) for ref in sorted(owned) if matches(ref))
     visited = {ref for ref, _ in queue}
     route = None
@@ -85,10 +77,12 @@ def observe_runtime_closure_dependency(
         if ref == component_ref:
             route = chain
             break
-        for binding in sorted(edges.get(ref, ()), key=lambda item: item.dependency):
-            if binding.dependency not in visited:
-                visited.add(binding.dependency)
-                queue.append((binding.dependency, (*chain, binding)))
+        for binding in lock.bindings_by_consumer.get(ref, ()):
+            dependency = binding.dependency
+            if (dependency not in visited and matches(dependency)
+                    and binding.package_digest == expected[dependency][1]):
+                visited.add(dependency)
+                queue.append((dependency, (*chain, binding)))
     if not route:
         raise InvocationAdmissionError("binding_unavailable", "runtime_closure_dependency_unbound")
 
@@ -98,8 +92,8 @@ def observe_runtime_closure_dependency(
         "consumer": identity.application_id,
         "release_digest": identity.release_digest,
         "runtime_root_ref": identity.runtime_root_ref,
-        "slot_id": slots[0].slot_id,
-        "slot": slots[0].to_dict(),
+        "slot_id": slot.slot_id,
+        "slot": slot.to_dict(),
         "package": package.to_dict(),
         "dependency_path": [item.to_dict() for item in route],
     })
