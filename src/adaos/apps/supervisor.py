@@ -7500,7 +7500,7 @@ class SupervisorManager:
         ) if self._managed_runtime_boot_pending else None
         preparation = read_active_runtime_preparation(state_dir, {
             "runtime_instance_id": self._managed_runtime_instance_id, "transition_role": self._managed_transition_role,
-            "managed_pid": proc.pid, "last_start_at": self._last_start_at,
+            "managed_pid": managed.get("managed_pid"), "last_start_at": self._last_start_at,
             "managed_alive": True, "desired_running": self._desired_running, "stopping": self._stopping,
         }, include_history=True)
         evaluation = self._recovery_policy.evaluate(
