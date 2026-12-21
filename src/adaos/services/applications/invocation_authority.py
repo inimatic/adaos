@@ -427,11 +427,15 @@ class ApplicationInvocationAuthority:
             # A Trial must use its own admitted closure; never execute a
             # production or other Trial copy just because it has the same id.
             raise InvocationAdmissionError("binding_unavailable", "trial_dependency_binding_missing")
-        try:
-            indexed = self.navigation.component_candidates(component_ref, installed_compatibility=False,
-                                                           include_placements=False)
-        except _OWNER_ERRORS as exc:
-            raise InvocationAdmissionError("binding_unavailable", "provider_index_unavailable") from exc
+
+        def observe_candidates():
+            try:
+                return self.navigation.component_candidates(component_ref, installed_compatibility=False,
+                                                            include_placements=False)
+            except _OWNER_ERRORS as exc:
+                raise InvocationAdmissionError("binding_unavailable", "provider_index_unavailable") from exc
+
+        indexed = observe_candidates()
         if indexed is None:
             raise InvocationAdmissionError("binding_unavailable", "provider_index_unprepared")
         candidates = tuple(item for item in indexed.selected_editions if item.runtime_root_ref == "workspace")
@@ -450,7 +454,15 @@ class ApplicationInvocationAuthority:
             ):
                 providers.append(provider)
         if not self.navigation.catalog_cut_current(indexed.generation, epoch_id=indexed.epoch_id):
-            raise InvocationAdmissionError("binding_unavailable", "provider_index_changed")
+            # Another Application edit or Desktop placement may have advanced
+            # the catalog while the exact Workspace editions stayed current.
+            if len(providers) == 1:
+                providers[0] = self.recheck_edition(providers[0].identity)
+            current = observe_candidates()
+            if (current is None or current.epoch_id != indexed.epoch_id
+                    or tuple(item for item in current.selected_editions
+                             if item.runtime_root_ref == "workspace") != candidates):
+                raise InvocationAdmissionError("binding_unavailable", "provider_index_changed")
         if len(providers) != 1:
             # The historical no-lock profile still requires a selected
             # exact Workspace owner; an arbitrary unplaced slot is not proof.
