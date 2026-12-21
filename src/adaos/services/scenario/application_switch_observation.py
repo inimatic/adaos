@@ -6,10 +6,9 @@ cache, or treat history as evidence of execution.
 """
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal, Mapping, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, TypedDict
 import sqlite3
 import time
 
@@ -21,57 +20,6 @@ if TYPE_CHECKING:
 SCHEMA = "adaos.webspace.application_switches.v1"
 LAUNCHER_SCHEMA = "adaos.webspace.application_launcher.v1"
 MAX_ENTRIES = 16
-
-
-class _QueuedOwnerSwitchRead:
-    def __init__(self, observe: Callable, previous: _QueuedOwnerSwitchRead | None):
-        self.started = False
-        self.waiters = 0
-        self.shared = False
-        self.task = asyncio.create_task(self._run(observe, previous))
-
-    async def _run(self, observe, previous):
-        from adaos.services.runtime_executor import run_runtime_interactive_observation
-
-        if previous is not None:
-            await asyncio.wait((previous.task,))
-        self.started = True
-        if self.waiters == 0:
-            raise asyncio.CancelledError()
-        return await run_runtime_interactive_observation(observe, shared_owner_read=self.shared)
-
-
-class OwnerApplicationSwitchReads:
-    """Share queued requests for the same owner and Workspace before observing its current facts."""
-
-    def __init__(self):
-        self.loop = asyncio.get_running_loop()
-        self._queued: dict[tuple[str, DesktopPrincipal], _QueuedOwnerSwitchRead] = {}
-
-    async def run(self, webspace_id: str, principal: DesktopPrincipal, observe: Callable):
-        key = (webspace_id, principal)
-        read = self._queued.get(key)
-        shared = read is not None and not read.started
-        if not shared:
-            read = _QueuedOwnerSwitchRead(observe, read)
-            self._queued[key] = read
-
-            def retire(task):
-                if self._queued.get(key) is read:
-                    del self._queued[key]
-                if not task.cancelled():
-                    task.exception()
-
-            read.task.add_done_callback(retire)
-        else:
-            # The first caller can cancel while another caller still waits.
-            # The observation must still read a new common attachment.
-            read.shared = True
-        read.waiters += 1
-        try:
-            return await asyncio.shield(read.task), shared
-        finally:
-            read.waiters -= 1
 
 
 class _ApplicationLauncherObservation(TypedDict):

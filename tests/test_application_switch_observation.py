@@ -1,7 +1,6 @@
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,63 +12,6 @@ from adaos.services.scenario.application_switch_observation import observe_appli
 from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
 from adaos.services.skill import service_supervisor
 from adaos.services.yjs import projection_convergence as convergence
-
-
-@pytest.mark.parametrize("cancel_first_queued_read", [False, True])
-def test_owner_switch_reads_share_only_the_next_observation_for_the_same_workspace(monkeypatch, cancel_first_queued_read):
-    from adaos.domain.personalization_access import SubjectRef
-    from adaos.services import runtime_executor
-    from adaos.services.desktop_access import DesktopPrincipal
-    from adaos.services.scenario.application_switch_observation import OwnerApplicationSwitchReads
-
-    async def verify():
-        begun = asyncio.Event()
-        finish = asyncio.Event()
-        queue = OwnerApplicationSwitchReads()
-        principal = DesktopPrincipal(SubjectRef("user", "owner"))
-        calls = []
-
-        async def dispatch(observe, *, shared_owner_read):
-            calls.append((observe.__name__, shared_owner_read))
-            result = observe()
-            if observe is first:
-                begun.set()
-                await finish.wait()
-            return result
-
-        def first():
-            return "original observation"
-
-        def next_read():
-            return "fresh observation"
-
-        def separate():
-            return "other workspace"
-
-        def unexpectedly_called():
-            pytest.fail("a concurrent duplicate performed another owner observation")
-
-        monkeypatch.setattr(runtime_executor, "run_runtime_interactive_observation", dispatch)
-        old = asyncio.create_task(queue.run("desktop", principal, first))
-        await begun.wait()
-        fresh = asyncio.create_task(queue.run("desktop", principal, next_read))
-        equivalent = asyncio.create_task(queue.run("desktop", principal, unexpectedly_called))
-        assert await queue.run("another-desktop", principal, separate) == ("other workspace", False)
-        await asyncio.sleep(0)
-        assert not fresh.done() and not equivalent.done()
-        if cancel_first_queued_read:
-            fresh.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await fresh
-        finish.set()
-        assert await old == ("original observation", False)
-        if not cancel_first_queued_read:
-            assert await fresh == ("fresh observation", False)
-        assert await equivalent == ("fresh observation", True)
-        assert await queue.run("desktop", principal, next_read) == ("fresh observation", False)
-        assert calls == [("first", False), ("separate", False), ("next_read", True), ("next_read", False)]
-
-    asyncio.run(asyncio.wait_for(verify(), timeout=5))
 
 
 @pytest.fixture
