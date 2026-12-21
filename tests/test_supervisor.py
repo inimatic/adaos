@@ -9184,6 +9184,40 @@ def test_public_update_status_reads_runtime_projection_without_probing(monkeypat
     assert payload["runtime"]["runtime_state"] == "starting"
 
 
+def test_public_update_status_exports_preparation_from_the_current_runtime(monkeypatch, tmp_path) -> None:
+    import os
+
+    from adaos.services.runtime_boot_progress import publish_runtime_boot_phase, read_active_runtime_preparation
+
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(supervisor, "current_base_dir", lambda: tmp_path)
+    monkeypatch.setenv("ADAOS_SUPERVISOR_ENABLED", "1")
+    monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+    monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-current")
+    manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")
+    started = time.time()
+    publish_runtime_boot_phase("entrypoint")
+    publish_runtime_boot_phase("api_start")
+    runtime = {"runtime_instance_id": "rt-current", "transition_role": "active", "last_start_at": started,
+               "managed_pid": os.getpid(), "managed_alive": True, "desired_running": True,
+               "runtime_api_ready": False, "runtime_port": 8777}
+    runtime["runtime_preparation"] = read_active_runtime_preparation(tmp_path / "state", runtime, include_history=True)
+    assert runtime["runtime_preparation"]["core"]["phases"]
+    manager._publish_status_snapshot(
+        runtime,
+        update_attempt={}, reason="test_runtime_observation",
+    )
+
+    payload = manager.public_update_status()
+    assert payload["preparation"]["instance_id"] == "rt-current"
+    assert payload["preparation"]["core"]["phase"] == "api_start"
+    assert payload["preparation"]["core"]["observed_at"] >= round(started * 1000)
+    assert "phases" not in payload["preparation"]["core"]
+    assert payload["runtime"]["runtime_api_ready"] is False
+    manager._status_snapshot_observed_at = started - 6
+    assert "preparation" not in manager.public_update_status()
+
+
 def test_public_memory_status_uses_compact_last_session(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
     manager = supervisor.SupervisorManager(runtime_host="127.0.0.1", runtime_port=8777, token="dev-local-token")

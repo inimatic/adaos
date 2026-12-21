@@ -9445,7 +9445,22 @@ class SupervisorManager:
         return self._local_supervisor_update_status_payload()
 
     def public_update_status(self) -> dict[str, Any]:
-        return _public_update_status_payload(self._local_supervisor_update_status_payload(runtime_api_timeout=0.1))
+        status = self._local_supervisor_update_status_payload(runtime_api_timeout=0.1)
+        public = _public_update_status_payload(status)
+        runtime = status.get("runtime") or {}
+        observed = runtime.get("runtime_preparation") or {}
+        instance = observed.get("instance_id")
+        if (instance and instance == runtime.get("runtime_instance_id")
+                and (runtime.get("status_read_model") or {}).get("stale") is False):
+            preparation: dict[str, Any] = {"instance_id": instance}
+            for name in ("core", "application_registry"):
+                if lane := observed.get(name):
+                    preparation[name] = {"phase": lane["phase"], "observed_at": round(lane["observed_at"] * 1000)}
+                    if "started_at" in lane:
+                        preparation[name]["started_at"] = round(lane["started_at"] * 1000)
+            if len(preparation) > 1:
+                public["preparation"] = preparation
+        return public
 
     def public_memory_status(self) -> dict[str, Any]:
         return self._memory_profiling.public_status(
