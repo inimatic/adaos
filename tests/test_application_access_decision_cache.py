@@ -75,7 +75,10 @@ def _reset_cache(monkeypatch, *, capacity: int = 256) -> None:
 def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
     tmp_path: Path, monkeypatch
 ) -> None:
+    from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
+
     _reset_cache(monkeypatch)
+    live_commits = live_policy_input_commit_counts()
     store = _CompatibilityStore(tmp_path)
     request = (store, "demo", "release-v1", "user:1")
 
@@ -104,6 +107,7 @@ def test_decision_input_cache_reports_hit_and_grant_signature_invalidation(
         "eviction_total": 0,
         "prepared_owner_bypass_total": 0,
         "uncacheable_store_bypass_total": 0,
+        **live_commits,
     }
     assert store.release_reads == 2
     assert store.grant_reads == 2
@@ -255,6 +259,10 @@ def test_decision_input_cache_diagnostics_endpoint_returns_snapshot(monkeypatch)
         "eviction_total": 0,
         "prepared_owner_bypass_total": 0,
         "uncacheable_store_bypass_total": 0,
+        "membership_commit_total": 1,
+        "session_commit_total": 2,
+        "approval_response_commit_total": 3,
+        "approval_grant_commit_total": 4,
     }
     monkeypatch.setattr(
         application_access_api,
@@ -308,6 +316,9 @@ def test_access_diagnostics_openapi_contracts_include_schema_and_bounded_counts(
         assert "schema" in properties
         assert "schema_version" not in properties
         assert properties["capacity"]["minimum"] == 1
+        if path.endswith("decision-input-cache"):
+            for name in ("membership", "session", "approval_response", "approval_grant"):
+                assert properties[f"{name}_commit_total"]["minimum"] == 0
         response = TestClient(app).get(path)
         assert response.status_code == 200
         assert response.json()["schema"] == expected_schema

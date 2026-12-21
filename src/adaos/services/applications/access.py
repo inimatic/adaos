@@ -24,6 +24,7 @@ from adaos.domain.application_access import (
 )
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
+from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
 
 from .service import ApplicationService, ApplicationServiceError
 from .store import _read
@@ -95,7 +96,7 @@ _DECISION_INPUT_CACHE_STATS = {
 
 
 def decision_input_cache_diagnostics_snapshot() -> dict[str, Any]:
-    """Return process-local cache counters without exposing cache identities."""
+    """Return aggregate cache and native policy-owner counters for this process."""
 
     with _DECISION_INPUT_CACHE_LOCK:
         return {
@@ -105,6 +106,7 @@ def decision_input_cache_diagnostics_snapshot() -> dict[str, Any]:
             "size": len(_DECISION_INPUT_CACHE),
             "live_policy_inputs": ["membership", "session", "approval"],
             **_DECISION_INPUT_CACHE_STATS,
+            **live_policy_input_commit_counts(),
         }
 
 

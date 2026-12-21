@@ -14,6 +14,7 @@ from typing import Any
 from adaos.domain import Event
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.pending_action_inventory import validate_legacy_publication
+from adaos.services.policy.live_input_diagnostics import record_live_policy_input_commits
 from adaos.services.root_mcp.opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
 from adaos.services.yjs.doc import async_get_ydoc, get_ydoc, read_live_maps_snapshot_sync, submit_live_room_mutation
 from adaos.services.yjs.store import ystore_write_metadata, ystore_write_metadata_sync
@@ -955,6 +956,8 @@ def _respond_in_doc(
 
 
 def _finish_response(ctx, action, snapshot, response, duplicate):
+    if not duplicate and action.get("kind") == "runtime.action_approval" and action.get("status") == "responded":
+        record_live_policy_input_commits("approval_response")
     if (not duplicate and action.get("kind") == "development_ticket.publication_permission.review"
             and action.get("status") == "responded" and response and (response.get("responder") or {}).get("verified") is True):
         from adaos.services.notifications.message_updates import permission_response_committed

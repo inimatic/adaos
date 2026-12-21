@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.policy.live_input_diagnostics import LivePolicyInput, record_live_policy_input_commits
 
 from adaos.domain.personalization_access import (
     AuditRecord,
@@ -42,6 +43,7 @@ class PersonalizationAccessError(RuntimeError):
 _AUDIT_DIAGNOSTICS_LOCK = threading.Lock()
 _ACCESS_TRANSACTIONS = threading.local()
 _ACCESS_READ_TRANSACTIONS = threading.local()
+_LIVE_POLICY_INPUTS: dict[str, LivePolicyInput] = {"memberships": "membership", "sessions": "session"}
 _AUDIT_DIAGNOSTICS: dict[str, Any] = {
     "schema": "adaos.personalization.audit_diagnostics.v1",
     "successful_read_suppressed_total": 0,
@@ -206,6 +208,7 @@ class PersonalizationAccessStore:
         self._batch_depth = 0
         self._batch_dirty = False
         self._batch_failed = False
+        self._batch_policy_before: dict[tuple[str, str], Any] = {}
         with self.read_batch():
             pass
 
@@ -290,6 +293,10 @@ class PersonalizationAccessStore:
     def save(self) -> None:
         with self.batch():
             self._batch_dirty = True
+
+    def _track_policy_input(self, bucket: str, key: str) -> None:
+        owner = _ACCESS_TRANSACTIONS.active[self._transaction_key]
+        owner._batch_policy_before.setdefault((bucket, key), self._data[bucket].get(key))
 
     def _save_now(self) -> None:
         if self.path is None:
@@ -394,6 +401,13 @@ class PersonalizationAccessStore:
                         raise PersonalizationAccessError("access transaction was aborted by a nested operation")
                     if self._batch_dirty:
                         self._save_now()
+                        changed = {
+                            _LIVE_POLICY_INPUTS[bucket]
+                            for (bucket, key), previous_value in self._batch_policy_before.items()
+                            if self._data[bucket].get(key) != previous_value
+                        }
+                        if changed:
+                            record_live_policy_input_commits(*changed)
             except BaseException:
                 self._batch_failed = True
                 if outer:
@@ -408,6 +422,7 @@ class PersonalizationAccessStore:
                 self._batch_depth -= 1
                 if outer:
                     self._batch_dirty = self._batch_failed = False
+                    self._batch_policy_before.clear()
                     active.pop(key, None)
 
     @_access_read_transaction
@@ -477,6 +492,8 @@ class PersonalizationAccessStore:
             values = self._data[bucket]
             keys = [key for key, value in values.items() if predicate(value)]
             for key in keys:
+                if bucket in _LIVE_POLICY_INPUTS:
+                    self._track_policy_input(bucket, key)
                 values.pop(key, None)
             removed[bucket] = len(keys)
 
@@ -594,6 +611,7 @@ class PersonalizationAccessStore:
     @_access_transaction
     def put_session(self, session: SessionKey) -> dict[str, Any]:
         data = session.to_dict()
+        self._track_policy_input("sessions", session.session_id)
         self._data["sessions"][session.session_id] = data
         self.save()
         return data
@@ -609,6 +627,7 @@ class PersonalizationAccessStore:
         if data is None:
             raise PersonalizationAccessError(f"session not found: {session_id}")
         data.update(dict(patch))
+        self._track_policy_input("sessions", session_id)
         self._data["sessions"][session_id] = data
         self.save()
         return data
@@ -617,6 +636,7 @@ class PersonalizationAccessStore:
     def put_membership(self, membership: Membership) -> dict[str, Any]:
         data = membership.to_dict()
         key = membership.grant_id or f"{membership.subject.ref()}@{membership.scope.ref()}"
+        self._track_policy_input("memberships", key)
         self._data["memberships"][key] = data
         self.save()
         return data

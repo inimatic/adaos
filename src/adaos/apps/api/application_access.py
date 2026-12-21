@@ -200,6 +200,10 @@ class ApplicationAccessInputCacheDiagnostics(BaseModel):
     eviction_total: int = Field(ge=0)
     prepared_owner_bypass_total: int = Field(ge=0)
     uncacheable_store_bypass_total: int = Field(ge=0)
+    membership_commit_total: int = Field(ge=0)
+    session_commit_total: int = Field(ge=0)
+    approval_response_commit_total: int = Field(ge=0)
+    approval_grant_commit_total: int = Field(ge=0)
 
 
 @router.get("/application-access/surface-contract")

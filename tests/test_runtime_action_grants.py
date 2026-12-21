@@ -8,6 +8,7 @@ from adaos.services.runtime_action_grants import (
     remember_runtime_action_grant,
     revoke_runtime_action_grant,
 )
+from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
 
 
 def _ctx(tmp_path):
@@ -16,6 +17,7 @@ def _ctx(tmp_path):
 
 def test_runtime_action_grant_is_resource_scoped_durable_and_revocable(tmp_path):
     ctx = _ctx(tmp_path)
+    baseline = live_policy_input_commit_counts()["approval_grant_commit_total"]
     grant = remember_runtime_action_grant(
         ctx,
         subject="controller:phone-1",
@@ -47,7 +49,10 @@ def test_runtime_action_grant_is_resource_scoped_durable_and_revocable(tmp_path)
 
     assert restored and restored["id"] == grant["id"]
     assert other_target is None
+    assert live_policy_input_commit_counts()["approval_grant_commit_total"] == baseline + 1
     assert revoke_runtime_action_grant(ctx, grant["id"]) is True
+    assert revoke_runtime_action_grant(ctx, grant["id"]) is False
+    assert live_policy_input_commit_counts()["approval_grant_commit_total"] == baseline + 2
     assert find_runtime_action_grant(
         ctx,
         subject="controller:phone-1",
