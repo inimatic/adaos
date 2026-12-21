@@ -3088,6 +3088,9 @@ async def _runtime_context(app: FastAPI):
         _run_post_ready_catalog_and_materialization_prewarm(app),
         name="post-ready-catalog-materialization-prewarm",
     )
+    from adaos.services.applications.federated_catalog_sync import run_root_catalog_refresh
+
+    _schedule_startup_tail(run_root_catalog_refresh(get_ctx()), name="root-application-catalog-refresh")
 
     from adaos.services.node_maintenance import from_context as maintenance_from_context
     from adaos.services.node_maintenance.worker import ensure_worker, stop_worker

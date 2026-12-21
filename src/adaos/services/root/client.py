@@ -1431,6 +1431,37 @@ class RootHttpClient:
             )
         )
 
+    def put_application_catalog_bundle(self, bundle: bytes) -> dict[str, Any]:
+        """Publish the current subnet's public signed catalog through its Hub certificate."""
+        return dict(self.request(
+            "PUT", "/v1/artifacts/application-catalog", data=bundle,
+            headers={"Content-Type": "application/vnd.adaos.application-catalog+json"},
+        ))
+
+    def get_application_catalog_bundle(self, publisher_subnet: str, *, accepted_digest: str | None = None) -> bytes | None:
+        """Read a bounded transport envelope. Only the pinned receiver may admit it."""
+        path = "/v1/artifacts/application-catalog/" + quote(publisher_subnet, safe="")
+        media = "application/vnd.adaos.application-catalog+json"
+        headers = {"Accept": media}
+        if accepted_digest is not None:
+            headers["If-None-Match"] = f'"{accepted_digest}"'
+        try:
+            with self.session() as session, session.client.stream("GET", path, headers=headers) as response:
+                if response.status_code == 304 and accepted_digest is not None:
+                    return None
+                if response.status_code != 200:
+                    raise RootHttpError("Root Application catalog request failed", status_code=response.status_code)
+                if response.headers.get("content-type", "").split(";", 1)[0].strip() != media:
+                    raise RootHttpError("Root returned an unexpected Application catalog type", status_code=502)
+                bundle = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(bundle) + len(chunk) > 16 * 1024 * 1024:
+                        raise RootHttpError("Root Application catalog exceeds the transport limit", status_code=502)
+                    bundle.extend(chunk)
+                return bytes(bundle)
+        except httpx.RequestError as exc:
+            raise RootHttpError("Root Application catalog transport unavailable", status_code=0) from exc
+
     def put_project_release(
         self,
         *,

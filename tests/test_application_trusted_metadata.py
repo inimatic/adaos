@@ -82,6 +82,53 @@ def _authority(tmp_path: Path, *, publisher_ref: str | None = None) -> TrustedMe
     )
 
 
+def test_root_catalog_subscription_requires_previously_pinned_publisher_and_refreshes_exact_input(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import federated_catalog_sync as delivery
+
+    publisher_ref = "subnet:publisher"
+    publisher = _authority(tmp_path / "producer", publisher_ref=publisher_ref)
+    pin = publisher.signers["root"].key_id
+    target = _target_with_confirmed_stable(publisher)
+    bundle = publisher.publish((target,))
+    calls = []
+
+    class Root:
+        def get_application_catalog_bundle(self, origin, *, accepted_digest=None):
+            assert origin == "publisher"
+            calls.append(accepted_digest)
+            return None if accepted_digest == canonical_payload_digest(bundle) else canonical_json_bytes(bundle)
+
+    monkeypatch.setattr(delivery, "_hub_root", lambda _: Root())
+    state = tmp_path / "receiver"
+    ctx = SimpleNamespace(config=SimpleNamespace(role="hub"), paths=SimpleNamespace(state_dir=lambda: state))
+    federation = ApplicationRegistryProjection(state).federation
+    wrong = delivery.RootCatalogSource(publisher_ref, "sha256:" + "f" * 64)
+    with pytest.raises(TrustedMetadataError, match="pinned root key"):
+        delivery.follow_root_catalog(ctx, wrong)
+    assert not calls[-1]
+    source = delivery.RootCatalogSource(publisher_ref, pin)
+    diagnostic = delivery.follow_root_catalog(ctx, source)
+    assert diagnostic["status"] == "current" and diagnostic["delivery"] == "following"
+    initial = canonical_payload_digest(bundle)
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-1] == initial
+    bundle = publisher.publish(())
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-1] == initial
+    assert federation.catalog_diagnostics(pin)["accepted_bundle_digest"] == canonical_payload_digest(bundle)
+    assert federation.observe_release(pin, target["application_id"], target["release_digest"])["state"] == "not_observed"
+
+    assert delivery.unfollow_root_catalog(ctx, source)["status"] == "unfollowed"
+    received = len(calls)
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert len(calls) == received
+
+
 def _target(authority: TrustedMetadataAuthority, *, status: str = "active"):
     application, release = _records()
     return authority.release_target(

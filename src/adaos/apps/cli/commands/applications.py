@@ -207,6 +207,49 @@ def federation_diagnostics(
         raise typer.BadParameter(str(exc), param_hint="--metadata-root-key-id") from exc
 
 
+def _catalog_delivery_command(action):
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        _print(action(_owner()))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+
+
+@app.command("publish-federated-catalog-to-root")
+def publish_federated_catalog_to_root():
+    """Deliver this Hub's exported public catalog through its registered Root."""
+    from adaos.services.applications.federated_catalog_sync import publish_root_catalog
+
+    _catalog_delivery_command(publish_root_catalog)
+
+
+@app.command("follow-federated-catalog")
+def follow_federated_catalog(
+    publisher_ref: str = typer.Option(..., "--publisher-ref", help="Exact publisher subnet, for example subnet:publisher."),
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Independently verified publisher root key digest."),
+):
+    """Accept the pinned public catalog and refresh future generations from Root."""
+    from adaos.services.applications.federated_catalog_sync import RootCatalogSource, follow_root_catalog
+
+    _catalog_delivery_command(lambda ctx: follow_root_catalog(ctx, RootCatalogSource(publisher_ref, metadata_root_key_id)))
+
+
+@app.command("unfollow-federated-catalog")
+def unfollow_federated_catalog(
+    publisher_ref: str = typer.Option(..., "--publisher-ref", help="Exact publisher subnet."),
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Root key digest used when following the publisher."),
+):
+    """Stop receiving new generations for the exact Root catalog subscription."""
+    from adaos.services.applications.federated_catalog_sync import RootCatalogSource, unfollow_root_catalog
+
+    _catalog_delivery_command(lambda ctx: unfollow_root_catalog(ctx, RootCatalogSource(publisher_ref, metadata_root_key_id)))
+
+
 @app.command("export-node-availability")
 def export_node_availability(
     application_id: str = typer.Argument(..., help="Exact Application identity at this node."),
