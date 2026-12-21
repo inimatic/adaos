@@ -16,6 +16,7 @@ from typing import Annotated, Any, Iterable, Literal, NotRequired, Required, Typ
 import uuid
 
 from adaos.domain.application import RuntimeSelection, utc_now
+from adaos.domain.application_access import PLATFORM_ROLE_PRESETS
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS,
@@ -193,6 +194,22 @@ class FederatedPermissionProfileSummary(TypedDict):
     privacy_labels: FederatedPublicPrivacyLabels
 
 
+class FederatedApplicationRoleImpact(TypedDict):
+    role_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    assignable_to: Annotated[list[Annotated[str, {"enum": sorted(PLATFORM_ROLE_PRESETS)}]],
+                             {"maxItems": len(PLATFORM_ROLE_PRESETS), "uniqueItems": True}]
+    sensitive: bool
+    grant_count: Annotated[int, {"minimum": 1}]
+    required_permission_count: Annotated[int, {"minimum": 0}]
+    optional_permission_count: Annotated[int, {"minimum": 0}]
+
+
+class FederatedRoleImpactSummary(TypedDict):
+    role_set_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    items: Annotated[list[FederatedApplicationRoleImpact], {"maxItems": MAX_REGISTRY_PAGE_ITEMS, "uniqueItems": True}]
+    count: Annotated[int, {"minimum": 0}]
+
+
 class FederatedApplicationComponent(TypedDict):
     component_ref: Annotated[str, {"pattern": PUBLIC_COMPONENT_REF_PATTERN}]
     package_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
@@ -213,6 +230,7 @@ class FederatedApplicationRelease(TypedDict):
     declared_channels: Annotated[list[str], {"maxItems": 16}]
     channel_pointers: NotRequired[Annotated[list[FederatedApplicationChannelPointer], {"minItems": 1, "maxItems": 2}]]
     permission_profile_summary: NotRequired[FederatedPermissionProfileSummary]
+    role_impact_summary: NotRequired[FederatedRoleImpactSummary]
     component_summary: NotRequired[FederatedApplicationComponentSummary]
     status: Annotated[str, {"enum": list(FEDERATED_RELEASE_STATUSES)}]
 

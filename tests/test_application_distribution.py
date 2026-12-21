@@ -495,6 +495,14 @@ def test_export_federated_catalog_keeps_the_public_stable_after_local_stabilizat
     }
     assert targets[beta.release_digest]["permission_profile_summary"] == disclosure
     assert "permission_profile_summary" not in targets[stable.release_digest]
+    viewer, = beta_release.application_roles
+    role_impact = {"role_set_digest": disclosure["role_set_digest"], "count": 1, "items": [{
+        "role_id": "viewer", "assignable_to": sorted(viewer.assignable_to),
+        "sensitive": False, "grant_count": len(viewer.grants),
+        "required_permission_count": len(viewer.requires_permissions), "optional_permission_count": 0,
+    }]}
+    assert targets[beta.release_digest]["role_impact_summary"] == role_impact
+    assert "role_impact_summary" not in targets[stable.release_digest]
     component = beta_release.project_release.components[0]
     declared_components = {"items": [{
         "component_ref": component.key, "package_digest": component.digest,
@@ -514,6 +522,7 @@ def test_export_federated_catalog_keeps_the_public_stable_after_local_stabilizat
     assert beta_observation["channel_pointers"] == [{"channel": "prerelease",
         "pointer_digest": canonical_payload_digest(native_beta_pointer), "published_at": native_beta_pointer["updated_at"]}]
     assert beta_observation["permission_profile_summary"] == disclosure
+    assert beta_observation["role_impact_summary"] == role_impact
     assert beta_observation["component_summary"] == declared_components
 
     previous_channel = remote.get_channel

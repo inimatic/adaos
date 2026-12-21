@@ -19,7 +19,7 @@ from adaos.services.artifact_pipeline.channels import ChannelError, ChannelPoint
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 
 from .federated_components import public_component_summary_matches_packages, valid_public_component_summary
-from .federated_permission_profile import valid_public_permission_profile_summary
+from .federated_permission_profile import valid_public_permission_profile_summary, valid_public_role_impact_summary
 
 
 METADATA_SCHEMA = "adaos.application.trusted_metadata.v1"
@@ -103,6 +103,10 @@ def _validate_public_permission_summaries(targets: Iterable[Mapping[str, Any]], 
             or not valid_public_permission_profile_summary(target["permission_profile_summary"])
         ):
             raise TrustedMetadataError("invalid publisher-scoped public permission profile summary")
+        if "role_impact_summary" in target and not valid_public_role_impact_summary(
+            target["role_impact_summary"], target.get("permission_profile_summary"),
+        ):
+            raise TrustedMetadataError("invalid publisher-scoped public role impact summary")
 
 
 def _validate_public_component_summaries(targets: Iterable[Mapping[str, Any]], publisher_ref: str | None) -> None:

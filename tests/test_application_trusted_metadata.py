@@ -500,6 +500,53 @@ def test_federated_catalog_keeps_only_signed_public_release_facts(tmp_path: Path
         ApplicationStore(state).get_application(public["application_id"])
 
 
+def test_signed_role_impacts_use_the_same_trust_cut_and_keep_the_original_release_fact(tmp_path: Path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    authority = _authority(tmp_path / "publisher", publisher_ref="subnet:publisher")
+    root = authority.signers["root"].key_id
+    profile = _permission_disclosure()
+    impact = {
+        "role_set_digest": profile["role_set_digest"], "count": 2, "items": [
+            {"role_id": "editor", "sensitive": True, "assignable_to": ["owner"], "grant_count": 2,
+             "required_permission_count": 1, "optional_permission_count": 1},
+            {"role_id": "viewer", "sensitive": False, "assignable_to": ["guest", "member"], "grant_count": 1,
+             "required_permission_count": 1, "optional_permission_count": 0},
+        ],
+    }
+    target = _target_with_confirmed_stable(authority) | {
+        "permission_profile_summary": profile, "role_impact_summary": impact,
+    }
+    with pytest.raises(TrustedMetadataError, match="public role impact summary"):
+        authority.publish((target | {"role_impact_summary": impact | {"role_set_digest": ATTESTATION_DIGEST}},), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="public role impact summary"):
+        authority.publish((target | {"role_impact_summary": impact | {"items": [
+            impact["items"][0] | {"optional_permission_count": 2}, impact["items"][1],
+        ]}},), now=NOW)
+    registry = ApplicationRegistryProjection(tmp_path / "receiver")
+    federation = registry.federation
+    bundle = authority.publish((target,), now=NOW)
+    address = (root, target["application_id"], target["release_digest"])
+    assert federation.import_catalog(root, bundle, now=NOW, publisher_ref="subnet:publisher") == 1
+    assert federation.observe_release(*address, now=NOW)["release"]["role_impact_summary"] == impact
+    with registry.navigation._write() as con:
+        rows = con.execute("SELECT fact_family,payload_json FROM federated_application_fact").fetchall()
+        stored = {row["fact_family"]: json.loads(row["payload_json"]) for row in rows}
+        assert stored["application_role_impact"] == impact
+        assert "role_impact_summary" not in stored["application_release"]
+        con.execute("DELETE FROM federated_application_fact WHERE fact_family='application_role_impact'")
+    assert "role_impact_summary" not in federation.observe_release(*address, now=NOW)["release"]
+    assert federation.import_catalog(root, bundle, now=NOW, publisher_ref="subnet:publisher") == 1
+    assert federation.observe_release(*address, now=NOW)["release"]["role_impact_summary"] == impact
+    assert federation.catalog_diagnostics(root, now=NOW)["projected_public_release_count"] == 1
+
+    later = NOW + timedelta(minutes=5)
+    previous_format = authority.publish(({key: value for key, value in target.items() if key != "role_impact_summary"},),
+                                        now=later)
+    assert federation.import_catalog(root, previous_format, now=later, publisher_ref="subnet:publisher") == 1
+    assert "role_impact_summary" not in federation.observe_release(*address, now=later)["release"]
+
+
 def test_invalid_confirmed_channel_cannot_advance_receiver_trust(tmp_path, monkeypatch):
     from adaos.services.applications import trusted_metadata
 
