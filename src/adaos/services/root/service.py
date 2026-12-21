@@ -3545,6 +3545,7 @@ class RootDeveloperService:
             raise RootServiceError("unsupported public Application channel")
 
         from adaos.services.applications.development import publication_stage
+        from adaos.domain.application import allows_public_application_release
 
         token = str(candidate_id or "").strip()
         if not token:
@@ -3556,8 +3557,11 @@ class RootDeveloperService:
 
         cfg = self._load_config()
         publication = self._artifact_publication_service(cfg)
-        source_verification = publication.verify_promoted_workspace_source(token)
         plan = publication.get_candidate_release(token)
+        if not allows_public_application_release(plan.release.project_id) or any(
+                not allows_public_application_release(package.artifact_id) for package in plan.release.components):
+            raise RootServiceError("Root Management releases are private-only")
+        source_verification = publication.verify_promoted_workspace_source(token)
         if plan.release.source_branch != branch_name:
             raise RootServiceError("Candidate belongs to another source release list")
         from adaos.services.applications.test_acceptance import export_candidate_test_proof
@@ -3732,6 +3736,16 @@ class RootDeveloperService:
                 continue
             self.ctx.git.sparse_add(str(workspace), path)
         commit = self.ctx.git.current_commit(str(workspace))
+        default_distribution = None
+        if application_catalog_publication is not None:
+            # Keep the distribution's source anchored even if the branch push
+            # loses a race. The public catalog appears after its bundle is ready.
+            self.ctx.git.publish_commit(str(workspace), remote="origin", commit=commit,
+                ref=f"refs/tags/catalog-snapshots/{commit}")
+            default_distribution = self._publish_default_resolved_distribution(
+                plan=plan, registry_revision=commit, semantic_projection=semantic_projection,
+                package_store=publication.package_store,
+            )
         publication_stage("publishing")
         self.ctx.git.publish_commit(str(workspace), remote="origin", commit=commit,
             ref=f"refs/heads/{branch_name}")
@@ -3754,12 +3768,11 @@ class RootDeveloperService:
                 **application_catalog_publication,
                 "registry_commit": commit,
             }
-        default_distribution = self._publish_default_resolved_distribution(
-            plan=plan,
-            registry_revision=commit,
-            semantic_projection=semantic_projection,
-            package_store=publication.package_store,
-        )
+        if default_distribution is None:
+            default_distribution = self._publish_default_resolved_distribution(
+                plan=plan, registry_revision=commit, semantic_projection=semantic_projection,
+                package_store=publication.package_store,
+            )
         return {
             "ok": True,
             "status": "published",
@@ -3780,6 +3793,7 @@ class RootDeveloperService:
     def _publish_project_prerelease_catalog(self, candidate_id: str, *, remote: str,
                                           branch: str, message: str | None, signoff: bool) -> dict[str, Any]:
         """Publish an accepted Beta through the shared catalog, retaining Stable sources."""
+        from adaos.domain.application import allows_public_application_release
         from adaos.services.applications.trial_runtime import NativeTrialRuntime
         from adaos.services.artifact_pipeline.registry_checkout import registry_metadata_checkout
         from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
@@ -3790,6 +3804,9 @@ class RootDeveloperService:
             raise RootServiceError("candidate, registry remote and branch are required")
         publication = self._artifact_publication_service(self._load_config())
         plan = publication.get_candidate_release(token)
+        if not allows_public_application_release(plan.release.project_id) or any(
+                not allows_public_application_release(package.artifact_id) for package in plan.release.components):
+            raise RootServiceError("Root Management releases are private-only")
         if plan.release.source_branch != branch:
             raise RootServiceError("prerelease source branch differs from registry destination")
         candidate = publication.candidate_store.load(token)

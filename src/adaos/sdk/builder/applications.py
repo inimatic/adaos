@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
-from adaos.domain.application import Application, utc_now
+from adaos.domain.application import Application, allows_public_application_release, utc_now
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core.authoring import _authoring_context
 from adaos.sdk.developer import compositions, projects
@@ -1043,10 +1043,12 @@ def open_trial_placement(candidate_id: str, *, webspace_id: str, scenario_id: st
     import requests
 
     from adaos.apps.cli.active_control import resolve_control_base_url, resolve_control_token
-    from adaos.services.applications.runtime_selection import selected_trial
+    from adaos.services.applications.lifecycle import trial_launcher_blocker
+    from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
 
-    runtime = selected_trial(_ctx(), webspace_id, "scenario", scenario_id)
-    if runtime is None or runtime.candidate_id != candidate_id:
+    release = addressed_scenario_release_observation(_ctx(), webspace_id, scenario_id, observe_admission=True)
+    if (release is None or release.release.accepted_candidate_id != candidate_id
+            or release.admission_fact is None or trial_launcher_blocker(release.admission_fact)):
         raise ValueError("Trial placement is not the selected Application release")
     base = resolve_control_base_url(prefer_local=True)
     with requests.Session() as session:
@@ -1054,6 +1056,8 @@ def open_trial_placement(candidate_id: str, *, webspace_id: str, scenario_id: st
         response = session.post(f"{base.rstrip('/')}/api/node/yjs/webspaces/{webspace_id}/scenario",
             headers={"X-AdaOS-Token": resolve_control_token(base_url=base)},
             json={"scenario_id": scenario_id, "set_home": False,
+                  "expected_application_id": release.authority.application_id,
+                  "expected_release_digest": release.authority.release_digest,
                   "request_source": "builder.trial.placement", "wait_for_rebuild": False}, timeout=30)
         response.raise_for_status()
         return response.json()
@@ -2281,10 +2285,8 @@ def _promote_stable_effect(
             application_id,
             candidate_id,
             publisher_ref=subnet_ref,
-            mode="prerelease" if channels.get("stable") and application.visibility == "public" else "link_only",
-            expected_prerelease_digest=(
-                str(channels.get("prerelease") or "").strip() or None
-            ),
+            mode="link_only",
+            for_stabilization=True,
         )
         runtime_reconciliation = _reconcile_promoted_project_runtime(
             distribution,
@@ -2342,30 +2344,18 @@ def _promote_stable_effect(
             f"Candidate: {project_status or project_publication.get('error')}"
         )
 
-    mode = "prerelease" if channels.get("stable") and application.visibility == "public" else "link_only"
-    trial_publication = (
-        recovery_trial_publication
-        or distribution.publish_trial(
-            application_id,
-            candidate_id,
-            publisher_ref=subnet_ref,
-            mode=mode,
-            expected_prerelease_digest=(
-                str(channels.get("prerelease") or "").strip() or None
-            ),
-        )
-    )
     promoted = distribution.promote_stable(
         application_id,
         candidate_id,
         publisher_ref=subnet_ref,
         expected_stable_digest=expected_stable_digest,
+        local_stabilization=True,
     )
     return {
         **dict(promoted),
         "publication_verification": dict(publication_verification),
         "project_publication": dict(project_publication),
-        "trial_publication": dict(trial_publication),
+        "trial_publication": recovery_trial_publication,
         "visibility_transition": None,
         "runtime_reconciliation": runtime_reconciliation,
         "access_verification_recovery": access_verification_recovery,
@@ -2461,6 +2451,8 @@ def _publish_to_registry_effect(
     channels = service.store.get_channels(application_id).get("channels") or {}
     if channels.get("stable") != release_digest:
         raise ValueError("source projection requires the exact current stable release")
+    if not allows_public_application_release(application_id, application.legacy_project_id):
+        raise ValueError("This Application is private-only")
     release = service.store.get_release(application_id, release_digest)
     if release.project_release.project_id != application.legacy_project_id:
         raise ValueError("exact Application release does not match Application identity")
@@ -2532,7 +2524,8 @@ def publish_to_registry(
     queue: bool = False,
 ) -> dict[str, Any]:
     """Publish one exact stable Application and its portable CBS projection."""
-
+    if not allows_public_application_release(application_id):
+        raise ValueError("This Application is private-only")
     if len(str(release_notes)) > 20_000:
         raise ValueError("release_notes exceeds 20000 characters")
     intent = {"release_digest": release_digest, "release_notes": str(release_notes)}

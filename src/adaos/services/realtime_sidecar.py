@@ -1114,7 +1114,7 @@ def realtime_sidecar_media_proxy_contract(*, role: str | None = None) -> dict[st
     }
 
 
-def _media_proxy_expected_token() -> str:
+def _local_runtime_token() -> str:
     raw = str(os.getenv("ADAOS_TOKEN") or "").strip()
     if raw:
         return raw
@@ -1138,7 +1138,7 @@ def _media_proxy_presented_token(*, headers: dict[str, str], query: dict[str, st
 
 
 def _media_proxy_token_ok(*, headers: dict[str, str], query: dict[str, str]) -> bool:
-    return _media_proxy_presented_token(headers=headers, query=query) == _media_proxy_expected_token()
+    return _media_proxy_presented_token(headers=headers, query=query) == _local_runtime_token()
 
 
 def _media_proxy_file_path(filename: str) -> Path:
@@ -4262,7 +4262,33 @@ class RealtimeSidecarServer:
             return raw
         return "/" + raw.lstrip("/")
 
-    async def _connect_route_tunnel_upstream(self, *, target: str) -> Any:
+    @staticmethod
+    def _routed_member_headers(websocket: Any) -> dict[str, str] | None:
+        from adaos.services.bootstrap_runtime.route_http_auth import (
+            ROUTED_MEMBER_CREDENTIAL_HEADER,
+            authenticated_root_loopback_headers,
+            local_member_link_headers,
+        )
+        headers = getattr(getattr(websocket, "request", None), "headers", None)
+        if headers is None:
+            headers = getattr(websocket, "request_headers", {})
+        if headers.get("x-adaos-route") != "root-routed":
+            return None
+        peer = getattr(websocket, "remote_address", None)
+        token = _local_runtime_token()
+        if not authenticated_root_loopback_headers(headers, peer[0] if peer else None, token):
+            raise ValueError("invalid_member_route")
+        authorization = headers.get("authorization", "")
+        if not authorization.lower().startswith("bearer "):
+            raise ValueError("invalid_member_route")
+        return local_member_link_headers({
+            ROUTED_MEMBER_CREDENTIAL_HEADER: authorization[7:],
+            "x-adaos-route-authenticated": headers.get("x-adaos-route-authenticated"),
+            "x-adaos-route-principal": headers.get("x-adaos-route-principal"),
+        }, token_local=token)
+
+    async def _connect_route_tunnel_upstream(self, *, target: str,
+                                             member_headers: Mapping[str, str] | None = None) -> Any:
         import websockets  # type: ignore
 
         # A browser is already attached to the sidecar when Core performs
@@ -4281,6 +4307,12 @@ class RealtimeSidecarServer:
             "ping_interval": None,
             "ping_timeout": None,
         }
+        if member_headers is not None:
+            from adaos.services.subnet.link_client import _connect_paired_member
+
+            if urlparse(target).hostname not in {"127.0.0.1", "::1"}:
+                raise ValueError("invalid_member_route")
+            return await _connect_paired_member(target, additional_headers=member_headers, **kwargs)
         try:
             return await websockets.connect(target, **kwargs)
         except TypeError:
@@ -4469,6 +4501,12 @@ class RealtimeSidecarServer:
         reconnect_delay_s = self._route_tunnel_reconnect_delay_s()
         handshake_timeout_s = self._route_tunnel_handshake_timeout_s()
         session_aware_reconnect = kind == "ws" and requested_path_only == "/ws/subnet"
+        try:
+            member_headers = self._routed_member_headers(websocket) if session_aware_reconnect else None
+        except Exception:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1008, reason="invalid_member_route")
+            return
         outgoing: asyncio.Queue[Any] = asyncio.Queue(maxsize=self._route_tunnel_queue_limit())
         client_done = asyncio.Event()
         bootstrap_ready = asyncio.Event()
@@ -4562,7 +4600,7 @@ class RealtimeSidecarServer:
                     if target is None:
                         break
                     target_log = target.partition("?")[0]
-                    upstream_ws = await self._connect_route_tunnel_upstream(target=target)
+                    upstream_ws = await self._connect_route_tunnel_upstream(target=target, member_headers=member_headers)
                     active_upstream = upstream_ws
                 except Exception as exc:
                     self._log(

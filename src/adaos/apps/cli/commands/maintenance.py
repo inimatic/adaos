@@ -485,6 +485,8 @@ def artifact_retention_cmd(
 
     payload = run_artifact_retention(get_ctx(), dry_run=not apply, trials_only=trials_only)
     _emit(payload, json_output=json_output)
+    if payload.get("distribution_cleanup_blocked"):
+        raise typer.Exit(1)
 
 
 @app.command("artifact-identity")

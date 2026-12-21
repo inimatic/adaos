@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
-from adaos.domain.application import ApplicationRelease, utc_now
+from adaos.domain.application import ApplicationRelease, allows_public_application_release, utc_now
 from adaos.services.artifact_pipeline.attestation_sets import ReleaseAttestationSet
 from adaos.services.artifact_pipeline.candidates import (
     GENESIS_RELEASE_DIGEST,
@@ -509,6 +509,7 @@ class ApplicationDistributionService:
         plan: ReleasePlan,
         channel: str,
         expected_release_digest: str | None,
+        local_stabilization: bool = False,
     ) -> dict[str, Any]:
         publications = operation["publications"]
         state = publications.get(channel)
@@ -565,13 +566,21 @@ class ApplicationDistributionService:
         if observed_local != plan.release.release_digest:
             if observed_local != expected_release_digest:
                 raise ApplicationDistributionError("local and Root channel generations diverged")
-            self.applications.move_channel(
-                application_id,
-                channel,
-                str(plan.release.release_digest),
-                publisher_ref=publisher_ref,
-                expected_release_digest=expected_release_digest,
-            )
+            if local_stabilization:
+                # The private cutover advances only Stable. The public catalog
+                # governs the release offered to subscribers.
+                self.applications.store.set_channel(
+                    application_id, channel, str(plan.release.release_digest),
+                    expected_release_digest=expected_release_digest,
+                )
+            else:
+                self.applications.move_channel(
+                    application_id,
+                    channel,
+                    str(plan.release.release_digest),
+                    publisher_ref=publisher_ref,
+                    expected_release_digest=expected_release_digest,
+                )
         return dict(state)
 
     def _clear_prerelease(
@@ -637,20 +646,30 @@ class ApplicationDistributionService:
         expected_prerelease_digest: str | None = None,
         addresses_report_ids: tuple[str, ...] = (),
         release_notes: str = "",
+        for_stabilization: bool = False,
     ) -> dict[str, Any]:
         if mode not in {"link_only", "prerelease"}:
             raise ApplicationDistributionError("Trial publication mode must be link_only or prerelease")
         with mutation_lock(self.applications.store.lock_path, timeout_s=30.0):
             application = self.applications.store.get_application(application_id)
             channels = self.applications.store.get_channels(application_id).get("channels") or {}
-            if mode == "link_only" and channels.get("stable") and application.visibility == "public":
+            if mode == "link_only" and channels.get("stable") and application.visibility == "public" and not for_stabilization:
                 raise ApplicationDistributionError("public post-stable Trial must use prerelease")
             if mode == "prerelease":
+                if not allows_public_application_release(application_id, application.legacy_project_id):
+                    raise ApplicationDistributionError("This Application is private-only")
                 if application.visibility != "public":
                     raise ApplicationDistributionError("private or link Application Trial requires a capability link")
                 if not channels.get("stable"):
                     raise ApplicationDistributionError("public prerelease requires the first stable release")
             candidate, plan = self._candidate_plan(application_id, candidate_id, publisher_ref)
+            if for_stabilization:
+                try:
+                    addresses_report_ids = self.applications.store.get_release(
+                        application_id, candidate.release_digest,
+                    ).addresses_report_ids
+                except FileNotFoundError:
+                    pass
             bounded_report_ids = tuple(
                 sorted({str(item).strip() for item in addresses_report_ids if str(item).strip()})
             )
@@ -712,11 +731,12 @@ class ApplicationDistributionService:
                     channel="prerelease",
                     expected_release_digest=expected_prerelease_digest,
                 )
-            operation["trial_publication"] = {
-                "status": "completed",
-                "mode": mode,
-                "completed_at": self.clock(),
-            }
+            if not for_stabilization or "trial_publication" not in operation:
+                operation["trial_publication"] = {
+                    "status": "completed",
+                    "mode": mode,
+                    "completed_at": self.clock(),
+                }
             operation["updated_at"] = self.clock()
             self._save_operation(operation)
             announcement = self._announce_addressed_reports(
@@ -741,6 +761,7 @@ class ApplicationDistributionService:
         *,
         publisher_ref: str,
         expected_stable_digest: str | None,
+        local_stabilization: bool = False,
     ) -> dict[str, Any]:
         with mutation_lock(self.applications.store.lock_path, timeout_s=30.0):
             candidate, plan = self._candidate_plan(
@@ -774,22 +795,23 @@ class ApplicationDistributionService:
                     "report_announcement": announcement,
                     "operation": operation,
                 }
-            if not isinstance(trial, Mapping) or trial.get("status") != "completed":
-                raise ApplicationDistributionError("stable promotion requires a completed Trial publication")
             stable_state = (operation.get("publications") or {}).get("stable")
             stable_already_moved = (
                 channels.get("stable") == candidate.release_digest
                 and isinstance(stable_state, Mapping)
                 and stable_state.get("status") == "completed"
             )
-            if not stable_already_moved:
-                if channels.get("stable") is None and trial.get("mode") != "link_only":
-                    raise ApplicationDistributionError("first stable must bootstrap from an exact link-only Trial")
-                application = self.applications.store.get_application(application_id)
-                if channels.get("stable") is not None and application.visibility == "public":
-                    if trial.get("mode") != "prerelease" or channels.get("prerelease") != candidate.release_digest:
-                        raise ApplicationDistributionError("later stable must promote the exact current prerelease")
-            retire_prerelease = trial.get("mode") == "prerelease"
+            if not local_stabilization:
+                if not isinstance(trial, Mapping) or trial.get("status") != "completed":
+                    raise ApplicationDistributionError("stable promotion requires a completed Trial publication")
+                if not stable_already_moved:
+                    if channels.get("stable") is None and trial.get("mode") != "link_only":
+                        raise ApplicationDistributionError("first stable must bootstrap from an exact link-only Trial")
+                    application = self.applications.store.get_application(application_id)
+                    if channels.get("stable") is not None and application.visibility == "public":
+                        if trial.get("mode") != "prerelease" or channels.get("prerelease") != candidate.release_digest:
+                            raise ApplicationDistributionError("later stable must promote the exact current prerelease")
+            retire_prerelease = not local_stabilization and trial.get("mode") == "prerelease"
             self._ensure_uploaded(operation, plan)
             operation["test_acceptance"] = self._require_candidate_tests(candidate)
             try:
@@ -818,6 +840,7 @@ class ApplicationDistributionService:
                 plan=plan,
                 channel="stable",
                 expected_release_digest=expected_stable_digest,
+                local_stabilization=local_stabilization,
             )
             if retire_prerelease:
                 self._clear_prerelease(

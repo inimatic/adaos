@@ -194,6 +194,28 @@ def test_archives_only_reviewed_history_and_resumes_after_partial_removal(rotati
     assert owner.review()["archived_point_count"] == 1
 
 
+def test_automatic_rotation_drains_reviewed_history_over_multiple_slices(rotation):
+    owner, _ = rotation
+    retired = [publish(owner, f"older-{index}", "a") for index in range(17)]
+    for point in retired:
+        (point / "snapshot").unlink()
+    live = publish(owner, "current", "b")
+    review = owner.review()
+    assert len(review["archive_candidates"]) == 17
+    assert not owner.tick()
+    assert all(point.exists() for point in retired)
+
+    owner.set_automatic(True)
+    assert owner.tick()
+    assert sum(point.exists() for point in retired) == 1
+
+    restarted = RecoveryRotation(owner.storage.private, clock=owner.clock)
+    assert restarted.tick()
+    assert not restarted.tick()
+    assert not any(point.exists() for point in retired) and live.is_dir()
+    assert restarted.status()["last_review"]["plan_digest"] == review["plan_digest"]
+
+
 def test_running_legacy_core_blocks_archive(rotation, monkeypatch):
     from adaos.services.node_maintenance import worker
 

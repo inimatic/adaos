@@ -3124,8 +3124,7 @@ def _with_application_runtime_facts(model: dict[str, Any], token: str, webspace_
     local_subnet = _local_subnet_ref() if (model.get("application") or {}).get("publisher_ref") else ""
     public_channels = None
     if local_subnet and (model.get("application") or {}).get("publisher_ref") == local_subnet:
-        project_id = model["application"].get("legacy_project_id") or _service().store.get_application(token).legacy_project_id
-        public_channels = _publisher_channels(project_id)
+        public_channels = _publisher_channels(model["application"])
     model["dashboard"] = project_application_dashboard(
         model, local_subnet_ref=local_subnet, public_channels=public_channels)
     return model
@@ -3139,15 +3138,23 @@ def _publisher_registry():
     return RootDeveloperService(ctx=owner).artifact_release_repository(role="hub")
 
 
-def _publisher_channels(project_id, *, reuse_recent=True):
-    from adaos.services.applications.public_editions import observe_public_channels
+def _publisher_channels(application, *, reuse_recent=True):
+    from adaos.domain.application import allows_public_application_release
+    from adaos.services.applications.public_editions import observe_public_channels, public_catalog_reader, read_public_stable
 
+    if (application.get("visibility") != "public" or not allows_public_application_release(
+            application["application_id"], application.get("legacy_project_id"))):
+        return {key: {"state": "absent"} for key in ("stable", "prerelease")}
     try:
         registry = _publisher_registry()
+        ctx = require_ctx("sdk.applications")
+        owner = getattr(ctx, "authority_context", None) or ctx
     except (OSError, RuntimeError, ValueError):
         return {key: {"state": "unavailable"} for key in ("stable", "prerelease")}
-    return observe_public_channels(project_id, registry, scope=(_service().store.state_dir, _local_subnet_ref()),
-                                   reuse_recent=reuse_recent)
+    return observe_public_channels(application, registry,
+        read_stable=lambda: read_public_stable(application, registry.source_branch,
+            read_file=public_catalog_reader(owner, registry.source_branch)),
+        scope=(_service().store.state_dir, _local_subnet_ref()), reuse_recent=reuse_recent)
 
 
 def _publisher_application(application_id: str):
@@ -3175,16 +3182,26 @@ def get_edition_facts(application_id: str, *, webspace_id: str = "desktop", hist
 
 def _source_alignment(application_id):
     from functools import partial
+    from adaos.domain.application import allows_public_application_release
     from adaos.sdk.developer import compositions
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.public_editions import public_catalog_reader, read_public_stable
     from adaos.services.applications.source_alignment import SourceAlignment
     from adaos.services.root.service import RootDeveloperService
+    from adaos.services.source_policy import source_policy
 
     store, app = _publisher_application(application_id)
     ctx = require_ctx("sdk.applications")
     owner = getattr(ctx, "authority_context", None) or ctx
     root = RootDeveloperService(ctx=owner)
-    releases = root.artifact_release_repository(role="hub")
+    branch = str(source_policy(owner.config)["branch"])
+
+    def published_digest():
+        if app.visibility != "public" or not allows_public_application_release(app.application_id, app.legacy_project_id):
+            return None
+        stable = read_public_stable(app.to_dict(), branch, read_file=public_catalog_reader(owner, branch))
+        return stable["release_digest"] if stable else None
+
     refresh = partial(
         ApplicationRegistryProjection(store.state_dir).refresh_development_manifest,
         parser=compositions._parse_project,
@@ -3192,7 +3209,7 @@ def _source_alignment(application_id):
     )
     return SourceAlignment(
         store, app, root.project_source_sync(),
-        lambda: releases.get_channel(app.legacy_project_id, "stable").release_digest,
+        published_digest,
         refresh_catalog=refresh,
     )
 
@@ -3226,7 +3243,7 @@ def _publisher_edition_positions(application_id: str, lifecycle: Mapping, *, req
     alpha = observe_development_alpha(owner, app.legacy_project_id)
     if alpha and alpha.get("status") == "mutable_source":
         positions["alpha"] = alpha.get("version")
-    observed = _publisher_channels(app.legacy_project_id, reuse_recent=not require_public)
+    observed = _publisher_channels(app.to_dict(), reuse_recent=not require_public)
     if require_public and any(item["state"] == "unavailable" for item in observed.values()):
         raise ValueError("Public release channels could not be verified. Reconnect to the registry and refresh editions")
     stable = observed["stable"].get("release")

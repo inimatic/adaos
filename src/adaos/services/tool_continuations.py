@@ -41,6 +41,19 @@ def is_replay() -> bool:
     return _REPLAY.get() is not None
 
 
+def is_admitted_development_mutation(skill: str) -> bool:
+    """Whether Core admitted this skill's authenticated DEV tool mutation."""
+    admission = _ADMITTED.get()
+    return bool(
+        admission
+        and admission["mutating"]
+        and admission["actor"] is not None
+        and admission["envelope"] is None
+        and admission["body"].dev
+        and admission["skill"] == skill
+    )
+
+
 def _database(ctx: Any) -> Path:
     return Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir()) / "tool-continuations.sqlite3"
 

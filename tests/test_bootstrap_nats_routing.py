@@ -992,6 +992,16 @@ def test_navigation_admission_budget_preserves_at_most_once_mutation():
     assert _hub_route_proxy._hub_route_local_http_timeout('/api/node/yjs/webspaces/test_cold_room/runtime') == (1.5, 2.5)
 
 
+def test_home_launcher_catalog_route_honors_the_client_budget():
+    path = '/api/node/yjs/webspaces/desktop/catalog/apps'
+    timeout = _hub_route_proxy._hub_route_local_http_timeout
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '25000'}) == (1.5, 20.0)
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '900000'}) == (1.5, 20.0)
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '10000'}) == (1.5, 5.0)
+    assert timeout(path) == (1.5, 2.5)
+    assert timeout('/api/node/yjs/webspaces/desktop/catalog/widgets', {'X-AdaOS-Timeout-Ms': '25000'}) == (1.5, 2.5)
+
+
 def test_failed_routed_http_mutation_returns_json_with_unknown_outcome():
     import base64
     import json

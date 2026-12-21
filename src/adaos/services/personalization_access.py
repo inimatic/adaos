@@ -18,6 +18,7 @@ from adaos.services.policy.live_input_diagnostics import LivePolicyInput, record
 from adaos.domain.personalization_access import (
     AuditRecord,
     DATA_ZONE_RULES,
+    DesktopInviteRole,
     DeviceKey,
     Grant,
     GrantConstraint,
@@ -1238,6 +1239,32 @@ class PersonalizationAccessService:
             )
         )
 
+    def create_desktop_join_link(
+        self,
+        *,
+        invite_id: str,
+        scope: ScopeRef,
+        role: DesktopInviteRole,
+        issued_by: SubjectRef,
+        expires_at: float,
+        max_sessions: int,
+        session_ttl_seconds: int,
+    ) -> dict[str, Any]:
+        self._check_invite_rate(issued_by, "desktop_join_link", 5)
+        return self.put_invite(
+            Invite(
+                invite_id=invite_id,
+                kind="desktop_join_link",
+                scope=scope,
+                role=role,
+                issued_by=issued_by,
+                expires_at=expires_at,
+                single_use=False,
+                max_sessions=max_sessions,
+                session_ttl_seconds=session_ttl_seconds,
+            )
+        )
+
     def create_device_pairing_link(
         self,
         *,
@@ -1508,7 +1535,7 @@ class PersonalizationAccessService:
             raise PersonalizationAccessError(f"invite scope mismatch: {invite_id}")
         status = _record_status(invite)
         can_accept = status == "pending" and _not_expired(invite, now=_now_ts())
-        return {
+        preview = {
             "invite_id": invite_id,
             "kind": invite.get("kind"),
             "scope": scope.to_dict(),
@@ -1526,6 +1553,9 @@ class PersonalizationAccessService:
             "claim_count": int(invite.get("claim_count") or 0),
             "max_sessions": int(invite.get("max_sessions") or 1),
         }
+        if "session_ttl_seconds" in invite:
+            preview["session_ttl_seconds"] = invite["session_ttl_seconds"]
+        return preview
 
     def claim_invite(
         self,
@@ -1557,6 +1587,10 @@ class PersonalizationAccessService:
         kind = str(invite.get("kind") or "")
         if kind == "guest_join_link" and accepted_by.kind == "user":
             raise PersonalizationAccessError("guest_join_link cannot bind a personal profile")
+        if kind == "desktop_join_link" and (
+            accepted_by.kind != "session" or accepted_by.id != session_id
+        ):
+            raise PersonalizationAccessError("desktop_join_link requires a participation session")
         claim = {
             "subject": accepted_by.to_dict(),
             "accepted_at": now,
@@ -1579,7 +1613,9 @@ class PersonalizationAccessService:
         )
         grant_id: str | None = None
         if create_grant:
-            grant_id = self._issue_invite_grant(data, accepted_by=accepted_by, actor=actor or accepted_by, session_id=clean_session_id)
+            grant_id = self._issue_invite_grant(
+                data, accepted_by=accepted_by, actor=actor or accepted_by, session_id=clean_session_id, accepted_at=now,
+            )
         self._audit(
             "invite.accepted",
             actor=actor or accepted_by,
@@ -1705,13 +1741,19 @@ class PersonalizationAccessService:
         accepted_by: SubjectRef,
         actor: SubjectRef,
         session_id: str | None,
+        accepted_at: float,
     ) -> str:
         invite_id = str(invite.get("invite_id") or "")
         kind = str(invite.get("kind") or "")
         role = str(invite.get("role") or "guest")
         scope = _scope_from_dict(_dict(invite.get("scope")))
         grant_id = f"invite:{invite_id}:{accepted_by.ref()}"
-        constraints = _grant_constraint_from_dict(_dict(invite.get("constraints")), fallback_expires_at=invite.get("expires_at"))
+        session_expires_at = invite.get("expires_at")
+        if kind == "desktop_join_link" and invite.get("session_ttl_seconds") is not None:
+            session_expires_at = accepted_at + invite["session_ttl_seconds"]
+        constraints = _grant_constraint_from_dict(
+            _dict(invite.get("constraints")), fallback_expires_at=session_expires_at,
+        )
         grant = Grant(
             grant_id=grant_id,
             subject=accepted_by,
@@ -1722,17 +1764,15 @@ class PersonalizationAccessService:
             issued_by=actor,
         )
         self.put_grant(grant, actor=actor)
-        self.store.update_grant(
-            grant_id,
-            {
-                "metadata": {
-                    "invite_id": invite_id,
-                    "invite_kind": kind,
-                    "session_id": session_id,
-                    "desktop_participation_only": scope.kind == "webspace",
-                }
-            },
-        )
+        metadata = {
+            "invite_id": invite_id,
+            "invite_kind": kind,
+            "session_id": session_id,
+            "desktop_participation_only": scope.kind == "webspace",
+        }
+        if kind == "desktop_join_link":
+            metadata["desktop_role"] = role
+        self.store.update_grant(grant_id, {"metadata": metadata})
         if accepted_by.kind == "user" and scope.kind != "webspace":
             self.put_user(accepted_by, actor=actor)
             self.put_membership(
@@ -1756,7 +1796,7 @@ class PersonalizationAccessService:
                         key_id=f"invite:{invite_id}",
                         subject=accepted_by,
                         device_id=session_id if scope.kind != "webspace" else None,
-                        expires_at=invite.get("expires_at"),
+                        expires_at=session_expires_at,
                     )
                 )
             else:

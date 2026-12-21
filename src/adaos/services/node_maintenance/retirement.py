@@ -110,12 +110,36 @@ class StorageRetirement:
         record["updated_at"] = now()
         atomic_write_json(self.folder(record["job_id"]) / "job.json", record)
 
+    def _destination(self, job, settings):
+        placement = settings["roles"][job["role"]]
+        target = Path(job["destination"])
+        if placement["active_path"] == str(target):
+            return target, job
+        if job["role"] != "application_recovery" or job["node_id"] != settings["node_id"]:
+            raise ValueError("Placement or compatibility path changed; no deletion is admitted")
+
+        from adaos.services.applications.recovery_path_binding import destination_matches
+        from adaos.services.applications.recovery_storage import ApplicationRecoveryStorage
+
+        storage = ApplicationRecoveryStorage(self.locations.base)
+        target, placement, marker, active_job = storage._observe_external_placement(settings)
+        gate, _ = storage._gate()
+        admission = read(gate, {})
+        if (job["source"] != str(storage.logical_root)
+                or admission.get("status") != "completed"
+                or admission.get("job_id") != marker["job_id"]
+                or active_job.get("job_id") != marker["job_id"]
+                or not destination_matches(storage.state, settings, placement, target, marker, active_job)):
+            raise ValueError("The current Application recovery destination has no verified migration binding")
+        return target, active_job
+
     def _validate(self, record):
         from .migration import _plain
         job = read(self.migrations._path(record["job_id"]) / "job.json")
         settings = self.locations.settings()
         placement = settings["roles"][job["role"]]
-        source, target, alias = Path(job["retained_source"]), Path(job["destination"]), Path(job["source"])
+        source, alias = Path(job["retained_source"]), Path(job["source"])
+        target, active_job = self._destination(job, settings)
         expected = alias.with_name(alias.name + ".retained-" + job["job_id"][:16])
         if (job["status"] != "completed" or source != expected or source.absolute() != source.resolve()
                 or source == target or source.is_relative_to(target) or target.is_relative_to(source)
@@ -127,10 +151,12 @@ class StorageRetirement:
                 or placement.get("active_path") != str(target)
                 or placement.get("retained_source") != str(source)
                 or placement.get("compatibility_path") != str(alias)
+                or record.get("target_path", job["destination"]) != str(target)
+                or record.get("target_job_id", job["job_id"]) != active_job["job_id"]
                 or alias.absolute() == alias.resolve() or alias.resolve() != target):
             raise ValueError("Placement or compatibility path changed; no deletion is admitted")
-        if (volume(source)["id"] != job["source_volume_id"] or volume(target)["id"] != job["volume_id"]
-                or read(target / ".adaos-migration-owner.json", {}).get("job_id") != job["job_id"]
+        if (volume(source)["id"] != job["source_volume_id"] or volume(target)["id"] != active_job["volume_id"]
+                or read(target / ".adaos-migration-owner.json", {}).get("job_id") != active_job["job_id"]
                 or (source.stat().st_dev, source.stat().st_ino) != tuple(record["source_identity"])
                 or (target.stat().st_dev, target.stat().st_ino) != tuple(record["target_identity"])):
             raise ValueError("Retirement storage identity changed")
@@ -139,8 +165,13 @@ class StorageRetirement:
             raise ValueError("Completed migration ledger changed")
         return job, source, target
 
+    @staticmethod
+    def _unapplied_review(record):
+        return record.get("phase") in {"scan", "verify", "reviewed"} and not record.get("applied_at")
+
     def review(self, job_id):
         from .migration import _plain
+        parent = self.migrations._path(job_id)
         folder = self.folder(job_id)
         with mutation_lock(self._lock(job_id), timeout_s=2):
             previous = self.snapshot(job_id)
@@ -149,32 +180,34 @@ class StorageRetirement:
                     if saved.execute("SELECT 1 FROM sqlite_master WHERE name='progress'").fetchone():
                         checkpoint = saved.execute("SELECT body FROM progress WHERE id=1").fetchone()
                         if checkpoint:
-                            recovered = json.loads(checkpoint[0])
-                            self._save(recovered)
-                            return recovered
-            if previous and (previous["status"] != "completed" or not previous.get("preserved_files")):
-                return previous
-            parent = self.migrations._path(job_id)
+                            previous = json.loads(checkpoint[0])
+                            self._save(previous)
+            settings = self.locations.settings()
+            history = None
             if previous:
-                self._validate(previous)
-                history = parent / ("retirement-history-" + previous["plan_digest"])
-                if (folder.resolve().parent != parent.resolve() or history.resolve().parent != parent.resolve()
+                stale = self._unapplied_review(previous) and previous["expected_revision"] != settings["revision"]
+                if not stale and (previous["status"] != "completed" or not previous.get("preserved_files")):
+                    return previous
+                name = ("retirement-superseded-" + digest(previous) if stale
+                        else "retirement-history-" + previous["plan_digest"])
+                history = parent / name
+                if (folder.resolve() != folder or history.resolve().parent != parent.resolve()
                         or history.exists()):
                     raise ValueError("Retirement history must be a new contained authority directory")
                 _plain(folder, directory=True)
-                folder.rename(history)
             else:
-                # A crash after the archive rename must not reset cumulative
-                # deletion counters or lose the prior immutable receipt.
-                histories = sorted(parent.glob("retirement-history-*/job.json"), key=lambda p:p.stat().st_mtime)
+                # A crash after an archive rename must preserve prior counters and receipts.
+                histories = [*parent.glob("retirement-history-*/job.json"),
+                             *parent.glob("retirement-superseded-*/job.json")]
                 if histories:
-                    previous = read(histories[-1])
-                    if previous.get("status") != "completed":
-                        raise ValueError("Only a completed retirement attempt may be superseded")
-            job = read(self.migrations._path(job_id) / "job.json", {})
+                    previous = read(max(histories, key=lambda path: path.stat().st_mtime))
+                    if previous.get("status") != "completed" and not self._unapplied_review(previous):
+                        raise ValueError("An applied, unfinished retirement cannot be superseded")
+            job = read(parent / "job.json", {})
             if job.get("status") != "completed":
                 raise ValueError("Complete migration before reviewing original retirement")
-            source, target = Path(job["retained_source"]), Path(job["destination"])
+            source = Path(job["retained_source"])
+            target, active_job = self._destination(job, settings)
             _plain(source, directory=True)
             _plain(target, directory=True)
             ledger_path = self.migrations._path(job_id) / "entries.sqlite"
@@ -188,7 +221,8 @@ class StorageRetirement:
                 raise ValueError("Migration verification receipt does not match the chunk ledger")
             ledger_info = ledger_path.stat()
             record = {"schema": "adaos.node.retirement.v1", "job_id": job_id,
-                      "expected_revision": self.locations.settings()["revision"],
+                      "expected_revision": settings["revision"],
+                      "target_path": str(target), "target_job_id": active_job["job_id"],
                       "source_identity": [source.stat().st_dev, source.stat().st_ino],
                       "target_identity": [target.stat().st_dev, target.stat().st_ino],
                       "ledger_identity": [ledger_info.st_size, ledger_info.st_mtime_ns],
@@ -206,6 +240,10 @@ class StorageRetirement:
                       "preserved_bytes": 0, "error": None,
                       "effect": "delete_verified_duplicates_preserve_changed_directories"}
             self._validate(record)
+            if previous and any(previous.get(key) != record[key] for key in ("source_identity", "ledger_identity")):
+                raise ValueError("Retained originals or their migration ledger changed since the previous review")
+            if history is not None:
+                folder.rename(history)
             folder.mkdir(parents=True, exist_ok=True)
             with closing(sqlite3.connect(folder / "entries.sqlite")) as db, db:
                 db.execute("CREATE TABLE IF NOT EXISTS entries(path TEXT UNIQUE,kind TEXT,size INTEGER,mtime INTEGER,identity TEXT,state TEXT)")
@@ -395,6 +433,7 @@ class StorageRetirement:
                         "job_id": record["job_id"], "revision": record["expected_revision"],
                         "attempt": record.get("attempt", 1),
                         "source": record["source_identity"], "target": record["target_identity"],
+                        "target_path": record.get("target_path"), "target_job_id": record.get("target_job_id"),
                         "entries": summary.hexdigest(), "preserved": groups}))
                 self._summary(record, db)
                 return

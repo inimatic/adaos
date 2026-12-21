@@ -209,13 +209,28 @@ class RecoveryRotation:
         if (not latest or self.clock() >= _time(latest["reviewed_at"]) + timedelta(days=1)
                 or transition and _time(transition) > _time(latest["reviewed_at"])):
             latest = self.review(continue_work=continue_work)
-            if read(self.folder / "settings.json", {}).get("automatic"):
-                actor = "core:recovery-rotation"
-                if latest["candidates"]:
-                    self.apply(latest["plan_digest"], actor=actor, continue_work=continue_work)
-                if latest["archive_candidates"] and self._history_ready():
-                    self.archive_history(latest["plan_digest"], actor=actor, continue_work=continue_work)
-            return True
+            progressed = True
+        if not read(self.folder / "settings.json", {}).get("automatic"):
+            return progressed
+
+        actor = "core:recovery-rotation"
+        plan_digest = latest["plan_digest"]
+        if not POINT_ID.fullmatch(plan_digest):
+            raise ValueError("The exact reviewed recovery rotation plan is required")
+        receipt = self.folder / "receipts" / f"{plan_digest}.json"
+        if latest["candidates"] and read(receipt, {}).get("plan_digest") != plan_digest:
+            self.apply(plan_digest, actor=actor, continue_work=continue_work)
+            progressed = True
+
+        # A reviewed plan can have more history points than one bounded batch.
+        archive_checkpoint = self.folder / "automatic-history.json"
+        if (latest.get("archive_candidates") and read(archive_checkpoint, {}).get("plan_digest") != plan_digest
+                and self._history_ready()):
+            batch = self.archive_history(plan_digest, actor=actor, continue_work=continue_work)
+            if not batch["remaining"]:
+                _ensure_owner(continue_work)
+                atomic_write_json(archive_checkpoint, {"plan_digest": plan_digest})
+            progressed = progressed or bool(batch["archived"])
         return progressed
 
     def hold(self, point, *, actor, reason, until=None):

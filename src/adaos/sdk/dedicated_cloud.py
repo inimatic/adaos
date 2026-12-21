@@ -80,7 +80,8 @@ def _require_desktop_write() -> None:
 
 
 def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
-           offer_id: str | None = None, confirmed_hourly_kopecks: int | None = None) -> dict:
+           offer_id: str | None = None, confirmed_hourly_kopecks: int | None = None,
+           expected_incarnation: int | None = None) -> dict:
     _require_desktop_write()
     _require_operator()
     request = access.invocation() or {}
@@ -92,6 +93,10 @@ def change(*, subnet_id: str, cloud_node_id: str, member_id: str, action: str,
     body = {"action": action, "subnet_id": subnet_id, "expected_cloud_node_id": cloud_node_id,
             "expected_member_id": member_id,
             "operation_id": str(uuid5(NAMESPACE_URL, f"adaos:infra-cloud:{cloud_node_id}:{member_id}:{action}:{intent}"))}
+    if expected_incarnation is not None:
+        if type(expected_incarnation) is not int or expected_incarnation < 0:
+            raise ValueError("A valid Dedicated incarnation is required")
+        body["expected_incarnation"] = expected_incarnation
     if action == "start":
         if (not offer_id or not re.fullmatch(r"(cpu|gpu)\.(small|medium|large)", offer_id)
                 or type(confirmed_hourly_kopecks) is not int or not 0 < confirmed_hourly_kopecks <= 99_999_999):

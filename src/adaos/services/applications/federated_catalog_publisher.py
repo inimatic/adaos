@@ -1,12 +1,13 @@
-"""Export signed observations of the publisher's already committed Root channels."""
+"""Export signed observations of the publisher's public releases."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from adaos.domain.application import Application
+from adaos.domain.application import Application, allows_public_application_release
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.artifact_pipeline.channels import ChannelPointer
@@ -18,25 +19,36 @@ from .distribution import ApplicationDistributionError, ApplicationDistributionS
 from .distribution_journal import DistributionOperationJournal
 from .federated_components import public_component_summary
 from .federated_permission_profile import public_permission_profile_summary
-from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataAuthority, TrustedMetadataError
+from .trusted_metadata import TrustedMetadataAuthority, TrustedMetadataError
 from .trusted_metadata_delta import build_catalog_delta
 
 
-def _published_channels(distribution: ApplicationDistributionService, project_id: str) -> tuple[ChannelPointer, ...]:
-    current = []
-    for channel in PUBLIC_CATALOG_CHANNELS:
-        try:
-            pointer = distribution.remote.get_channel(project_id, channel)
-        except FileNotFoundError:
-            continue
-        except RootHttpError as exc:
-            if exc.status_code == 404 and exc.error_code in {"channel_not_found", "errors.channel_not_found"}:
-                continue
-            raise
-        if pointer.project_id != project_id or pointer.channel != channel:
-            raise ApplicationDistributionError("Root returned a different public channel")
-        current.append(pointer)
-    return tuple(current)
+def _published_channels(
+    distribution: ApplicationDistributionService, journal: DistributionOperationJournal,
+    application: Application, public_stable: Mapping[str, Any] | None,
+) -> tuple[ChannelPointer, ...]:
+    if public_stable is None:
+        return ()
+    project_id = application.legacy_project_id
+    release = distribution.applications.store.get_release(application.application_id, public_stable["release_digest"])
+    operation = journal.get(release.accepted_candidate_id)
+    receipt = (operation.get("publications") or {}).get("stable") or {}
+    stable = ChannelPointer.from_mapping(receipt.get("pointer") or {})
+    if (receipt.get("status") != "completed" or stable.channel != "stable"
+            or stable.project_id != project_id or stable.release_digest != release.release_digest
+            or stable.source_revision != public_stable["source_commit"]):
+        raise ApplicationDistributionError("stable publisher receipt differs from the public catalog")
+    try:
+        beta = distribution.remote.get_channel(project_id, "prerelease")
+    except FileNotFoundError:
+        return (stable,)
+    except RootHttpError as exc:
+        if exc.status_code == 404 and exc.error_code in {"channel_not_found", "errors.channel_not_found"}:
+            return (stable,)
+        raise
+    if beta.project_id != project_id or beta.channel != "prerelease":
+        raise ApplicationDistributionError("Root returned a different public channel")
+    return (stable,) if beta.release_digest == stable.release_digest else (stable, beta)
 
 
 def _release_target(
@@ -94,6 +106,7 @@ def _release_target(
 
 def export_federated_catalog(
     distribution: ApplicationDistributionService, *, publisher_ref: str, bundle_path: Path,
+    read_stable: Callable[[Application], Mapping[str, Any] | None],
     now: datetime | None = None, delta_from_generation: int | None = None,
 ) -> dict[str, Any]:
     """Sign the local publisher's public catalog and export a complete bundle or delta."""
@@ -117,8 +130,10 @@ def export_federated_catalog(
             if (application.revision != revision or application.publisher_ref != publisher_ref or
                     application.kind != "application" or application.lifecycle != "active" or application.visibility != "public"):
                 raise ApplicationDistributionError("publisher catalog changed during export")
-            pointers = _published_channels(distribution, application.legacy_project_id)
-            channels[application.legacy_project_id] = pointers
+            if not allows_public_application_release(application_id, application.legacy_project_id):
+                continue
+            pointers = _published_channels(distribution, journal, application, read_stable(application))
+            channels[application_id] = (application, pointers)
             by_release: dict[str, list[ChannelPointer]] = {}
             for pointer in pointers:
                 by_release.setdefault(pointer.release_digest, []).append(pointer)
@@ -127,7 +142,8 @@ def export_federated_catalog(
                 targets.append(target)
                 receipts[candidate_id] = receipt
 
-        if any(_published_channels(distribution, project_id) != pointers for project_id, pointers in channels.items()):
+        if any(_published_channels(distribution, journal, application, read_stable(application)) != pointers
+               for application, pointers in channels.values()):
             raise ApplicationDistributionError("Root public channels changed during export")
         with mutation_lock(store.lock_path, timeout_s=30.0):
             if (projection.public_publisher_catalog(publisher_ref) != members or

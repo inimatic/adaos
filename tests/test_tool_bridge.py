@@ -546,6 +546,102 @@ def test_binary_attachment_upload_rejects_a_forged_tool_receipt(monkeypatch) -> 
     assert error.value.status_code == 409
 
 
+@pytest.mark.parametrize(
+    ("grant_allowed", "maximum", "blob_permission", "expected_status"),
+    [(True, 16, True, 200), (False, 16, True, 403), (True, 8, True, 413), (True, 16, False, 413)],
+    ids=["private-beta", "grant-denied", "tool-limit", "blob-not-declared"],
+)
+def test_large_application_attachment_checks_launch_and_grant_before_streaming(
+    tmp_path, monkeypatch, grant_allowed, maximum, blob_permission, expected_status,
+):
+    from hashlib import sha256
+
+    from adaos.services.skill import data_paths
+    from adaos.services.storage import upload_context
+
+    content = b"recording"
+    events = []
+
+    class ObservedRequest(_BinaryRequest):
+        async def stream(self):
+            events.append("stream")
+            yield content[:3]
+            yield content[3:]
+
+    request = ObservedRequest(content, content_type="audio/wav")
+    request.headers[tool_bridge_module.CONTEXT_HEADER] = "test-launch"
+    request.headers["idempotency-key"] = "test-upload"
+    permissions = ["workspace.write", "storage.blob"] if blob_permission else ["workspace.write"]
+    manifest = {"source": str(tmp_path), "tools": {"upload_media": {
+        "schema": {"input": {"properties": {"size_bytes": {"maximum": maximum}}}},
+        "permissions": {"required": permissions},
+    }}}
+    runtime_ctx = object()
+    manager = SimpleNamespace(ctx=runtime_ctx, observe_active_runtime=lambda _skill: ({"ready": True}, manifest))
+    binding = object()
+    prepared = SimpleNamespace(binding=binding, contract={"side_effects": "local_write", "permissions": permissions},
+                               request=SimpleNamespace(idempotency_key="test-upload"))
+
+    async def resolve(body, source, _ctx, ref):
+        assert source is request and body.context["webspace_id"] == "desktop"
+        assert ref == "test-launch" and body.arguments["size_bytes"] == len(content)
+        assert "digest" not in body.arguments
+        events.append("launch")
+        return body, prepared, manager, None, {}
+
+    async def authorize(**kwargs):
+        assert kwargs["prepared_invocation"] is prepared and kwargs["manager"] is manager
+        events.append("grant")
+        return kwargs["body"], {
+            "decision": {"decision": "allow" if grant_allowed else "deny", "grant_id": "test-grant"},
+            "context": {"grant_revision": 1, "grant_set_digest": "test-revision"},
+        }
+
+    def verify(active, exact_binding, *, status, manifest):
+        assert active is manager and exact_binding is binding and status["ready"]
+        assert manifest["source"] == str(tmp_path)
+        events.append("binding")
+
+    def data_root(active, current_skill):
+        assert active is runtime_ctx and current_skill.name == "meeting_skill"
+        return tmp_path / "trial-data"
+
+    async def execute(body, _request, _response, _ctx):
+        verified = upload_context.consume_verified_tool_upload()
+        assert verified.content.path.read_bytes() == content
+        assert body.arguments["digest"] == f"sha256:{sha256(content).hexdigest()}"
+        events.append("tool")
+        return {"result": {
+            "owner_ref": "skill:meeting_skill", "logical_name": "recordings", **verified.metadata(),
+            "ref": f"adaos-blob:binding:{verified.digest}",
+        }}
+
+    monkeypatch.setattr(upload_context, "MAX_TOOL_ATTACHMENT_BYTES", 8)
+    monkeypatch.setattr(tool_bridge_module, "_prepare_tool_from_launch", resolve)
+    monkeypatch.setattr(tool_bridge_module, "_authorize_application_tool_call", authorize)
+    monkeypatch.setattr(tool_bridge_module, "verify_component_binding", verify)
+    monkeypatch.setattr(data_paths, "resolve_skill_data_root", data_root)
+    monkeypatch.setattr(tool_bridge_module, "_call_tool_with_identity", execute)
+    monkeypatch.setattr(tool_bridge_module.shutil, "disk_usage", lambda _stage: SimpleNamespace(free=10 * 1024**3))
+
+    async def upload():
+        return await tool_bridge_module.upload_tool_attachment(
+            "meeting_skill", "upload_media", request, Response(), field_id="attachment",
+            filename="recording.wav", read_tool="read_media", webspace_id="desktop", ctx=_fake_ctx(),
+        )
+
+    if expected_status == 200:
+        result = asyncio.run(upload())
+        assert result["size_bytes"] == len(content)
+        assert events == ["launch", "grant", "binding", "stream", "tool"]
+    else:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(upload())
+        assert error.value.status_code == expected_status
+        assert events == (["launch", "grant", "binding"] if grant_allowed else ["launch", "grant"])
+    assert not list((tmp_path / "trial-data" / "attachment_ingress").glob("*.part"))
+
+
 @pytest.mark.parametrize('download', [False,True])
 def test_binary_attachment_download_retains_runtime_provenance(tmp_path, monkeypatch, download) -> None:
     content = tmp_path / "photo.png"

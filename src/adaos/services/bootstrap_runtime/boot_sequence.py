@@ -9,6 +9,7 @@ from typing import Any
 
 from adaos.domain import Event
 from adaos.domain.node_identity import node_identities_match
+from adaos.services.execution.local import LocalProcessExecutor
 
 
 def _service_skills_block_boot() -> bool:
@@ -644,6 +645,18 @@ class BootstrapBootCoordinator:
             await operations.start_scheduler()
         except Exception:
             service._log.warning("failed to start scheduler", exc_info=True)
+
+        execution_provider = getattr(service.ctx, "execution_provider", None)
+        if isinstance(execution_provider, LocalProcessExecutor):
+            async def _reconcile_local_executions() -> None:
+                while True:
+                    try:
+                        await asyncio.to_thread(execution_provider.reconcile_registered_attempts)
+                    except Exception:
+                        service._log.warning("local execution reconciliation failed", exc_info=True)
+                    await asyncio.sleep(10)
+
+            service._start_boot_task_once("adaos-local-execution-reconciliation", _reconcile_local_executions)
 
         try:
             from adaos.services.tool_continuations import start as start_continuations

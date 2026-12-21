@@ -20,8 +20,12 @@ ScopeKind = Literal[
 ]
 SubjectKind = Literal["user", "device", "session", "service", "skill", "agent", "external", "anonymous"]
 RolePreset = Literal["owner", "co_owner", "admin", "member", "child", "guest"]
+DesktopInviteRole = Literal["guest", "member"]
+MAX_DESKTOP_SESSION_SECONDS = 24 * 3600
 GrantStatus = Literal["active", "pending", "expired", "revoked"]
-InviteKind = Literal["guest_join_link", "targeted_invite_link", "device_pairing_link", "admin_recovery_link"]
+InviteKind = Literal[
+    "guest_join_link", "desktop_join_link", "targeted_invite_link", "device_pairing_link", "admin_recovery_link"
+]
 InviteStatus = Literal["pending", "accepted", "expired", "revoked"]
 DeviceTrustLevel = Literal["trusted", "limited", "guest"]
 KeyStatus = Literal["active", "rotating", "revoked", "lost"]
@@ -37,7 +41,7 @@ ALLOWED_SUBJECT_KINDS: frozenset[str] = frozenset(
 ALLOWED_ROLE_PRESETS: frozenset[str] = frozenset(("owner", "co_owner", "admin", "member", "child", "guest"))
 ALLOWED_GRANT_STATUSES: frozenset[str] = frozenset(("active", "pending", "expired", "revoked"))
 ALLOWED_INVITE_KINDS: frozenset[str] = frozenset(
-    ("guest_join_link", "targeted_invite_link", "device_pairing_link", "admin_recovery_link")
+    ("guest_join_link", "desktop_join_link", "targeted_invite_link", "device_pairing_link", "admin_recovery_link")
 )
 ALLOWED_INVITE_STATUSES: frozenset[str] = frozenset(("pending", "accepted", "expired", "revoked"))
 ALLOWED_KEY_STATUSES: frozenset[str] = frozenset(("active", "rotating", "revoked", "lost"))
@@ -173,6 +177,12 @@ ROLE_PRESET_CAPABILITIES: Mapping[str, tuple[str, ...]] = {
 
 JOIN_FLOW_CONTRACTS: Mapping[str, Mapping[str, Any]] = {
     "guest_join_link": {
+        "public": True,
+        "profile_binding_allowed": False,
+        "single_use_default": False,
+        "requires_acceptance": True,
+    },
+    "desktop_join_link": {
         "public": True,
         "profile_binding_allowed": False,
         "single_use_default": False,
@@ -556,6 +566,7 @@ class Invite:
     created_at: float | None = None
     accepted_by: SubjectRef | None = None
     schema_version: str = PERSONALIZATION_ACCESS_CONTRACT_VERSION
+    session_ttl_seconds: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "invite_id", _require_id(self.invite_id, "invite_id"))
@@ -568,6 +579,14 @@ class Invite:
             raise PersonalizationAccessContractError("guest_join_link cannot bind or hint a personal profile")
         if kind == "guest_join_link" and self.role != "guest":
             raise PersonalizationAccessContractError("guest_join_link must use guest role")
+        if kind == "desktop_join_link" and (
+            self.scope.kind != "webspace" or self.role not in ("guest", "member") or self.profile_hint
+        ):
+            raise PersonalizationAccessContractError("desktop_join_link requires a desktop and a guest or member role")
+        if self.session_ttl_seconds is not None and (
+            kind != "desktop_join_link" or not 1 <= self.session_ttl_seconds <= MAX_DESKTOP_SESSION_SECONDS
+        ):
+            raise PersonalizationAccessContractError("invalid desktop session duration")
         if self.max_sessions < 1:
             raise PersonalizationAccessContractError("invite.max_sessions must be positive")
         if self.single_use and self.max_sessions != 1:

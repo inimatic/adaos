@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 from packaging.version import InvalidVersion, Version
+from adaos.domain.application import allows_public_application_release
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_operation_projection import DASHBOARD_OPERATION_KINDS
 from .release_contract import installation_plan_kind
@@ -59,6 +60,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     local = model.get("local_development") or {}
     channels = model.get("channels") or {}
     publisher = bool(local_subnet_ref and application.get("publisher_ref") == local_subnet_ref)
+    can_publish = allows_public_application_release(application.get("application_id"), application.get("legacy_project_id"))
     selected = runtime.get("release_digest")
     stable_digest = (lifecycle.get("installation") or {}).get("stable_release_digest") or channels.get("stable")
     prerelease_digest = channels.get("prerelease")
@@ -179,7 +181,11 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     receipt = local.get("source_registry") or {}
     catalog_receipt = receipt.get("application_catalog_publication") or {}
     stable_known = beta_known = True
-    if public_channels is not None:
+    if not can_publish:
+        public_stable = None
+        prerelease = {}
+        public_channels = {name: {"state": "absent"} for name in ("stable", "prerelease")}
+    elif public_channels is not None:
         stable_known = public_channels["stable"]["state"] != "unavailable"
         beta_known = public_channels["prerelease"]["state"] != "unavailable"
         public_stable = public_channels["stable"].get("release")
@@ -201,7 +207,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
     # Removing/advancing a registry channel does not uninstall its previously
     # delivered Beta. Keep that exact selected installation observable without
     # claiming it is still offered to other recipients.
-    if (not publisher and application.get("visibility") == "public" and selected_beta
+    if (can_publish and not publisher and application.get("visibility") == "public" and selected_beta
             and runtime.get("source") == "stable_installation"
             and not any(row["id"] == "public_beta" for row in positions)):
         installed_beta = find(selected)
@@ -244,7 +250,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                         "application_id": application["application_id"], "release_digest": digest,
                         "stage": row["stage"], "expected_revision": application.get("revision")})
                 row["actions"]["share_release"]["host_target"] = "applications.release_link.share"
-        if row["id"] == "private_beta":
+        if can_publish and row["id"] == "private_beta":
             publication_reason = (
                 busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known or not beta_known else
@@ -263,7 +269,7 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
                 capability="applications.publish", reason=publication_reason or "ExactReviewedBetaPublicationRequired",
                 tool="applications.development.publish_prerelease", arguments={"candidate_id": row.get("candidate_id"),
                     "expected_prerelease_digest": prerelease_digest})
-        if row["id"] == "private_stable":
+        if can_publish and row["id"] == "private_stable":
             row["publication_reason"] = (busy_reason if busy else
                 "PublicChannelUnavailable" if not stable_known else
                 str((exact_stable.get("publication_blocker") or {}).get("error")) if exact_stable.get("publication_blocker") else
@@ -294,17 +300,14 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             row["actions"]["select_release"] = action(row.get("distribution_status") != "installed_only",
                 reason="InstalledPrereleaseNoLongerOffered" if row.get("distribution_status") == "installed_only" else "ExactReviewedOperationRequired",
                 capability="applications.read", tool="applications.list_releases")
-            if row["stage"] == "beta" and publisher:
-                row["actions"]["promote_public_stable"] = action(stable_known and publishable and digest == stable_digest,
-                    capability="applications.publish", reason="ExactAcceptedPublicationDigestRequired" if stable_known else "PublicChannelUnavailable",
-                    tool="applications.development.publish_to_registry", arguments={"release_digest": digest})
 
-    # Prefer public availability for a shared artifact. A selected local Trial
-    # still owns its separate lifecycle commands and data adoption.
+    # Keep the Private Stable that can be published even when the same release
+    # already has a Public Beta. A selected Trial still owns its local commands.
     public_digests = {row["release_digest"] for row in positions
                       if row["scope"] == "public" and row.get("release_digest")}
     positions = [row for row in positions if row["scope"] == "public"
                  or row.get("release_digest") not in public_digests
+                 or (row["id"] == "private_stable" and row.get("release_digest") != (public_stable or {}).get("release_digest"))
                  or (row["id"] == "private_beta" and (accepting_beta or
                      row["active"] and runtime.get("source") == "local_trial"))]
     active_id = None

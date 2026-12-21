@@ -38,6 +38,10 @@ class ArtifactRetentionError(RuntimeError):
     pass
 
 
+class _PackageReferencesUnavailable(ArtifactRetentionError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class ArtifactRetentionPolicy:
     orphan_grace_seconds: float = 24 * 60 * 60
@@ -498,15 +502,15 @@ class ArtifactPipelineRetentionManager:
         }
 
     def _distribution_actions(self, *, now: float) -> tuple[list[dict[str, Any]], set[str]]:
-        packages = self._package_inventory()
         protected = self._lock_digests(self.activation.load_lock())
         if self.protected_digests_provider is not None:
             try:
                 protected.update(str(item) for item in self.protected_digests_provider())
             except Exception as exc:
-                raise ArtifactRetentionError(
+                raise _PackageReferencesUnavailable(
                     f"Application reference projection failed; CAS GC is blocked: {exc}"
                 ) from exc
+        packages = self._package_inventory()
         history, actions = self._history_records(now=now)
         for _path, payload in history:
             protected.update(_digests(payload))
@@ -544,10 +548,13 @@ class ArtifactPipelineRetentionManager:
         return actions, protected_packages
 
     def _plan_locked(self, *, now: float, trials_only: bool) -> dict[str, Any]:
-        if trials_only:
-            actions, protected_packages = [], set()
-        else:
-            actions, protected_packages = self._distribution_actions(now=now)
+        actions, protected_packages = [], set()
+        distribution_blocked = None
+        if not trials_only:
+            try:
+                actions, protected_packages = self._distribution_actions(now=now)
+            except _PackageReferencesUnavailable as exc:
+                distribution_blocked = str(exc)
         actions.extend(self._terminal_trial_actions(now=now))
         unique: dict[str, dict[str, Any]] = {}
         for action in actions:
@@ -568,6 +575,7 @@ class ArtifactPipelineRetentionManager:
                 "keep_trials_per_project": self.policy.keep_trials_per_project,
             },
             "protected_package_digests": sorted(protected_packages),
+            "distribution_cleanup_blocked": distribution_blocked,
             "actions": ordered,
             "candidate_count": len(ordered),
             "candidate_bytes": sum(int(item.get("bytes") or 0) for item in ordered),
@@ -665,13 +673,14 @@ class ArtifactPipelineRetentionManager:
             with mutation_lock(self.retention_lock_path):
                 with mutation_lock(self.activation.writer_lock_path):
                     plan = self._plan_locked(now=observed_at, trials_only=trials_only)
+                    distribution_ready = not plan["distribution_cleanup_blocked"]
                     if dry_run:
-                        return {**plan, "ok": True, "dry_run": True, "results": []}
-                    results, cleanup_job = self._apply_plan_with_quarantine(plan)
+                        return {**plan, "ok": distribution_ready, "dry_run": True, "results": []}
+                    results, cleanup_job = self._apply_plan_with_quarantine(plan) if plan["actions"] else ([], None)
                     removed_statuses = {"quarantined", "deleting", "complete"}
                     return {
                         **plan,
-                        "ok": not any(item["status"] in {"error", "deferred"} for item in results),
+                        "ok": distribution_ready and not any(item["status"] in {"error", "deferred"} for item in results),
                         "dry_run": False,
                         "results": results,
                         "deleted_count": sum(1 for item in results if item["status"] in removed_statuses),

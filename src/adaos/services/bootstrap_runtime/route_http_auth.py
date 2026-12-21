@@ -56,8 +56,11 @@ def local_member_link_headers(headers: dict[str, Any], *, token_local: str | Non
 def is_authenticated_root_loopback(connection: Any, token_local: str | None) -> bool:
     """Recognize the authenticated inner hop from the Root route bridge."""
     client = connection.client
-    headers = connection.headers
-    return bool(client and client.host in {"127.0.0.1", "::1"} and token_local
+    return authenticated_root_loopback_headers(connection.headers, client.host if client else None, token_local)
+
+
+def authenticated_root_loopback_headers(headers: Any, peer: str | None, token_local: str | None) -> bool:
+    return bool(peer in {"127.0.0.1", "::1"} and token_local
                 and headers.get("x-adaos-route") == "root-routed"
                 and headers.get("x-adaos-route-authenticated") == "1"
                 and headers.get("x-adaos-route-principal") == "verified"

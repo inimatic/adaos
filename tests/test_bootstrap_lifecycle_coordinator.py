@@ -307,9 +307,10 @@ async def test_lifecycle_coordinator_observes_process_wide_named_owner() -> None
     await first_lifecycle.stop()
 
 
-async def test_boot_coordinator_uses_agent_context_bus() -> None:
+async def test_boot_coordinator_uses_agent_context_bus(tmp_path) -> None:
     class _ContextBus:
-        pass
+        def subscribe(self, event_type, handler) -> None:
+            pass
 
     class _StopAfterBusSelection(RuntimeError):
         pass
@@ -333,7 +334,7 @@ async def test_boot_coordinator_uses_agent_context_bus() -> None:
         _log=SimpleNamespace(debug=lambda *args, **kwargs: None),
         _prepare_environment=lambda: None,
         _nats_policy=SimpleNamespace(runtime_candidate_mode=lambda: False),
-        ctx=SimpleNamespace(bus=context_bus, config=config),
+        ctx=SimpleNamespace(bus=context_bus, config=config, paths=SimpleNamespace(state_dir=lambda: tmp_path)),
     )
     operations = SimpleNamespace(
         load_config=lambda **kwargs: config,

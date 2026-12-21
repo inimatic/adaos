@@ -201,6 +201,13 @@ def verify_sqlite_schema(path: Path, migrations: Sequence[RelationalMigration]) 
         return {'schema_version': max(declared, default=0)}
 
 
+def _ordered_sqlite_migrations(migrations: Sequence[RelationalMigration]) -> list[RelationalMigration]:
+    ordered = sorted(migrations, key=lambda item: item.version)
+    if len({item.version for item in ordered}) != len(ordered) or any("sqlite" not in item.dialects for item in ordered):
+        raise ValueError("Migration versions must be unique and support SQLite")
+    return ordered
+
+
 def _apply_migrations(connection: sqlite3.Connection, ordered: Sequence[RelationalMigration], *, allow_existing: bool,
                       deadline: float | None = None) -> dict:
     deadline = deadline if deadline is not None else time.monotonic() + DEFAULT_POLICY.operation_timeout_seconds
@@ -285,9 +292,7 @@ class SQLiteDataTransition:
         snapshot, destination = self._path(snapshot), self._path(destination)
         if snapshot == destination or _hash(snapshot) != snapshot_digest:
             raise ValueError("Migration snapshot identity mismatch")
-        ordered = sorted(migrations, key=lambda item: item.version)
-        if len({item.version for item in ordered}) != len(ordered) or any("sqlite" not in item.dialects for item in ordered):
-            raise ValueError("Migration versions must be unique and support SQLite")
+        ordered = _ordered_sqlite_migrations(migrations)
         identity = {"kind": "forward_migration", "operation_key": operation_key,
                     "snapshot_digest": snapshot_digest, "migrations": [item.checksum for item in ordered]}
 
@@ -314,6 +319,49 @@ class SQLiteDataTransition:
             if self.admit_write is not None:
                 self.admit_write(target, 0)
         return self._build(destination, identity, build)
+
+    @recovery_access
+    def stage_migration(self, snapshot: Path, destination: Path, *, snapshot_digest: str,
+                        migrations: Sequence[RelationalMigration], operation_key: str) -> tuple[Path, dict]:
+        """Reuse a sealed snapshot when its exact migration chain is already installed."""
+        snapshot, destination = self._path(snapshot), self._path(destination)
+        if snapshot == destination or not operation_key or len(operation_key) > 256:
+            raise ValueError("Migration requires a distinct destination and a bounded operation key")
+        if not migrations:
+            return snapshot, self.verify_unmigrated_snapshot(snapshot, snapshot_digest=snapshot_digest)
+
+        ordered = _ordered_sqlite_migrations(migrations)
+        declared = {migration.version: migration.checksum for migration in ordered}
+        metadata = destination.with_suffix(destination.suffix + ".receipt.json")
+        with mutation_lock(metadata.with_suffix(".lock")):
+            # Preserve the effect identity of a staging operation that already started.
+            if not any(path.exists() for path in (destination, metadata, metadata.with_suffix(".pending.json"))):
+                proof = self._reusable_snapshot(snapshot, snapshot_digest, declared)
+                if proof is not None:
+                    return snapshot, proof
+            return destination, self.migrate(snapshot, destination, snapshot_digest=snapshot_digest,
+                                             migrations=ordered, operation_key=operation_key)
+
+    def _reusable_snapshot(self, snapshot: Path, snapshot_digest: str, declared: dict[int, str]) -> dict | None:
+        receipt = snapshot.with_suffix(snapshot.suffix + ".receipt.json")
+        sidecars = (Path(f"{snapshot}{suffix}") for suffix in ("-wal", "-shm", "-journal"))
+        if not receipt.is_file() or any(sidecar.exists() for sidecar in sidecars):
+            return None
+        proof = json.loads(receipt.read_text(encoding="utf-8"))
+        if (proof["identity"]["kind"] != "snapshot" or proof["digest"] != snapshot_digest
+                or proof["bytes"] != snapshot.stat().st_size):
+            return None
+        with _read(snapshot) as connection:
+            if not connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='adaos_schema_migrations'"
+            ).fetchone():
+                return None
+            if dict(connection.execute("SELECT version, checksum FROM adaos_schema_migrations")) != declared:
+                return None
+        if _hash(snapshot) != snapshot_digest:
+            raise ValueError("Migration snapshot identity mismatch")
+        return {"ok": True, "digest": snapshot_digest, "bytes": proof["bytes"],
+                "mode": "verified_installed_migration_chain"}
 
     def verify_unmigrated_snapshot(self, snapshot: Path, *, snapshot_digest: str) -> dict:
         """Reuse an immutable snapshot only for an explicitly empty migration chain.

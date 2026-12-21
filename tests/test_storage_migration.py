@@ -344,6 +344,77 @@ def finish(service, job):
     pytest.fail("Migration did not complete in bounded slices")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Retirement requires Windows sharing locks")
+@pytest.mark.parametrize("rebind", [True, False])
+def test_application_retirement_checks_current_verified_destination(tmp_path, rebind):
+    from adaos.services.applications.recovery_path_binding import RecoveryPathBinding
+    from adaos.services.node_maintenance.storage import read
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    service = NodeMaintenanceService(workspace=workspace, base=workspace / ".adaos", node_id="retirement-test")
+    source = service.locations.resolve("application_recovery")
+    payload = source / "legacy" / "data.bin"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"original recovery data")
+    previous, current = tmp_path / "old-placement", tmp_path / "new-placement"
+    plan = service.locations.plan(role="application_recovery", desired_path=str(previous),
+                                  expected_revision=0, min_free_bytes=0)
+    service.locations.apply(plan["plan_digest"])
+    service.advance_inventory("application_recovery")
+    plan = service.migrations.plan("application_recovery", 1)
+    assert plan["admitted"], plan["reasons"]
+    job = finish(service, service.migrations.start(plan["plan_digest"]))
+    old_job_path = service.migrations._path(job["job_id"]) / "job.json"
+    old_job_bytes = old_job_path.read_bytes()
+    original = Path(job["retained_source"]) / "legacy" / "data.bin"
+    cleanup = service.migrations.retirement
+    cleanup.review(job["job_id"])
+    prior_review = retirement_until(service, job, "ready")
+
+    source.rmdir()  # Remove only the compatibility junction.
+    assert previous.resolve().parent == current.resolve().parent == tmp_path.resolve()
+    previous.rename(current)
+    migration._link(source, current)
+    settings = service.locations.settings()
+    settings["roles"]["application_recovery"]["active_path"] = str(current)
+    settings["revision"] += 1
+    service.locations.settings_path.write_text(json.dumps(settings), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="verified migration binding"):
+        cleanup.review(job["job_id"])
+    if rebind:
+        binding = RecoveryPathBinding(service.locations.base)
+        reviewed = binding.plan(confirmed_path=str(current), expected_revision=settings["revision"],
+                                actor_ref="user:test", reason="storage moved on the same volume")
+        binding.apply(reviewed["plan_digest"])
+        active_id = job["job_id"]
+    else:
+        active_id = "c" * 64
+        active_job = {**json.loads(old_job_bytes), "job_id": active_id, "destination": str(current)}
+        new_job_path = service.migrations._path(active_id) / "job.json"
+        new_job_path.parent.mkdir()
+        new_job_path.write_text(json.dumps(active_job), encoding="utf-8")
+        marker_path = current / ".adaos-migration-owner.json"
+        marker = read(marker_path, {})
+        marker_path.write_text(json.dumps({**marker, "job_id": active_id}), encoding="utf-8")
+        gate, _ = migration.gate_paths(source)
+        gate.write_text(json.dumps({"job_id": active_id, "destination": str(current), "status": "completed"}),
+                        encoding="utf-8")
+
+    record = cleanup.review(job["job_id"])
+    assert record["target_path"] == str(current) and record["target_job_id"] == active_id
+    reviewed = retirement_until(service, job, "ready")
+    assert original.is_file() and reviewed["plan_digest"] != prior_review["plan_digest"]
+    with pytest.raises(ValueError, match="exact reviewed"):
+        cleanup.apply(job["job_id"], prior_review["plan_digest"])
+    cleanup.apply(job["job_id"], reviewed["plan_digest"])
+    result = retirement_until(service, job, "completed")
+    assert result["deleted_files"] == 1 and not original.exists()
+    assert payload.read_bytes() == b"original recovery data"
+    assert old_job_path.read_bytes() == old_job_bytes
+
+
 def test_review_has_no_copy_or_writer_effects_and_requires_complete_measurement(setup):
     service, source, target = setup
     plan = service.migrations.plan("e2e_evidence", 1)

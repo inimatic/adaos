@@ -5,6 +5,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import math
 import os
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import psutil
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from adaos.domain.execution import (
     ExecutionAttempt,
@@ -26,6 +28,10 @@ from adaos.domain.execution import (
 )
 from adaos.domain.ownership import OwnershipIsolationError, validate_owner_ref
 from adaos.domain.runtime_bindings import ContentRef
+from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+
+_log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -354,7 +360,6 @@ class LocalProcessExecutor:
                     creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0),
                     start_new_session=(os.name != "nt"),
                 )
-                process_create_time = psutil.Process(process.pid).create_time()
             except Exception as exc:
                 failed = replace(
                     attempt,
@@ -366,6 +371,12 @@ class LocalProcessExecutor:
                 )
                 self._write_attempt(failed)
                 return failed
+
+            try:
+                process_create_time = psutil.Process(process.pid).create_time()
+            except psutil.Error:
+                # The worker may already have registered itself or written a receipt.
+                return self.reconcile(attempt_id, owner_ref=owner_ref)
 
             running = replace(
                 attempt,
@@ -403,12 +414,8 @@ class LocalProcessExecutor:
         return attempt
 
     @staticmethod
-    def _process_alive(attempt: ExecutionAttempt) -> bool:
-        return LocalProcessExecutor._identified_process(attempt.pid, attempt.process_create_time) is not None
-
-    @staticmethod
     def _identified_process(pid: int | None, created: float | None) -> psutil.Process | None:
-        if pid is None or created is None:
+        if pid is None or pid <= 0 or created is None or not math.isfinite(created):
             return None
         try:
             process = psutil.Process(pid)
@@ -418,83 +425,88 @@ class LocalProcessExecutor:
         except psutil.NoSuchProcess:
             return None
 
-    @classmethod
-    def _read_process(cls, path: Path) -> psutil.Process | None:
+    @staticmethod
+    def _read_process_identity(path: Path) -> tuple[int, float] | None:
         try:
             record = _load_json(path)
         except FileNotFoundError:
             return None
-        return cls._identified_process(int(record["pid"]), float(record["created"]))
+        return int(record["pid"]), float(record["created"])
 
     @classmethod
-    def _payload_alive(cls, attempt_dir: Path) -> bool:
-        if cls._read_process(attempt_dir / "payload-process.json") is not None:
-            return True
-        try:
-            processes = _load_json(attempt_dir / "heartbeat.json").get("payload_processes") or ()
-        except FileNotFoundError:
-            return False
-        return any(cls._identified_process(int(item["pid"]), float(item["created"])) is not None for item in processes)
+    def _payload_processes(cls, attempt_dir: Path) -> list[psutil.Process]:
+        identities = []
+        payload = cls._read_process_identity(attempt_dir / "payload-process.json")
+        if payload is not None:
+            identities.append(payload)
+        for filename, field in (("heartbeat.json", "payload_processes"), ("cleanup-processes.json", "processes")):
+            try:
+                records = _load_json(attempt_dir / filename).get(field) or ()
+            except FileNotFoundError:
+                continue
+            identities.extend((int(item["pid"]), float(item["created"])) for item in records)
+        return [
+            process for identity in dict.fromkeys(identities)
+            if (process := cls._identified_process(*identity)) is not None
+        ]
+
+    def _record_receipt(
+        self, attempt: ExecutionAttempt, attempt_dir: Path, receipt: dict[str, Any],
+    ) -> ExecutionAttempt:
+        status = str(receipt.get("status") or "unknown").strip().lower()
+        if status not in {"succeeded", "failed", "cancelled"}:
+            status = "unknown"
+        failure = receipt.get("failure")
+        history = attempt.status_history
+        if not history or history[-1].get("status") != status:
+            reason = str((failure or {}).get("reason") or "") or None
+            history = (*history, _history(status, reason=reason))
+        cancellation = attempt.cancellation
+        if status == "cancelled":
+            cancellation = {**(cancellation or {}), "acknowledged_at": str(receipt.get("finished_at") or _now())}
+        result = replace(
+            attempt,
+            status=status,
+            updated_at=_now(),
+            started_at=str(receipt.get("started_at") or attempt.started_at or _now()),
+            finished_at=str(receipt.get("finished_at") or _now()) if status != "unknown" else None,
+            exit_code=receipt.get("exit_code"),
+            failure=dict(failure) if failure is not None else None,
+            stdout=_content_ref(attempt_dir / "stdout.log", attempt=attempt, stream="stdout"),
+            stderr=_content_ref(attempt_dir / "stderr.log", attempt=attempt, stream="stderr"),
+            last_heartbeat_at=str(receipt.get("last_heartbeat_at") or attempt.last_heartbeat_at or _now()),
+            resource_observations=tuple(dict(item) for item in receipt.get("resource_observations") or ()),
+            outputs=tuple(_output_ref(item, attempt=attempt) for item in receipt.get("outputs") or ()),
+            cancellation=cancellation,
+            status_history=history,
+        )
+        self._write_attempt(result)
+        return result
 
     def reconcile(self, attempt_id: str, *, owner_ref: str) -> ExecutionAttempt:
         with self._lock:
             attempt = self._load_attempt(attempt_id, owner_ref)
             if attempt.terminal:
                 return attempt
+            if attempt.cancellation is not None:
+                return self._mark_cancelling(attempt)
             attempt_dir = self._attempt_dir(attempt_id)
-            if attempt.pid is None:
-                worker = self._read_process(attempt_dir / "executor-process.json")
-                if worker is not None:
-                    attempt = replace(attempt, pid=worker.pid, process_create_time=worker.create_time())
+            previous = attempt
+            executor_identity = self._read_process_identity(attempt_dir / "executor-process.json")
+            worker = self._identified_process(*(executor_identity or (attempt.pid, attempt.process_create_time)))
+            if attempt.pid is None and worker is not None:
+                attempt = replace(attempt, pid=worker.pid, process_create_time=worker.create_time())
             receipt_path = attempt_dir / "receipt.json"
-            if not receipt_path.exists() and not self._process_alive(attempt):
+            if not receipt_path.exists() and worker is None:
                 for _ in range(10):
                     time.sleep(0.02)
                     if receipt_path.exists():
                         break
             if receipt_path.exists():
-                receipt = _load_json(receipt_path)
-                status = str(receipt.get("status") or "unknown").strip().lower()
-                if status not in {"succeeded", "failed", "cancelled"}:
-                    status = "unknown"
-                terminal = replace(
-                    attempt,
-                    status=status,
-                    updated_at=_now(),
-                    started_at=str(receipt.get("started_at") or attempt.started_at or _now()),
-                    finished_at=str(receipt.get("finished_at") or _now()) if status != "unknown" else None,
-                    exit_code=receipt.get("exit_code"),
-                    failure=dict(receipt.get("failure") or {}) if receipt.get("failure") is not None else None,
-                    stdout=_content_ref(attempt_dir / "stdout.log", attempt=attempt, stream="stdout"),
-                    stderr=_content_ref(attempt_dir / "stderr.log", attempt=attempt, stream="stderr"),
-                    last_heartbeat_at=str(receipt.get("last_heartbeat_at") or attempt.last_heartbeat_at or _now()),
-                    resource_observations=tuple(
-                        dict(item) for item in receipt.get("resource_observations") or ()
-                    ),
-                    outputs=tuple(
-                        _output_ref(item, attempt=attempt)
-                        for item in receipt.get("outputs") or ()
-                    ),
-                    cancellation=(
-                        {
-                            **dict(attempt.cancellation or {}),
-                            "acknowledged_at": str(receipt.get("finished_at") or _now()),
-                        }
-                        if status == "cancelled"
-                        else attempt.cancellation
-                    ),
-                    status_history=(
-                        *attempt.status_history,
-                        *(
-                            (_history(status, reason=str((receipt.get("failure") or {}).get("reason") or "") or None),)
-                            if not attempt.status_history or attempt.status_history[-1].get("status") != status
-                            else ()
-                        ),
-                    ),
-                )
-                self._write_attempt(terminal)
-                return terminal
-            if self._process_alive(attempt):
+                if (attempt_dir / "cleanup-processes.json").is_file() and self._attempt_processes(attempt, attempt_dir):
+                    return attempt
+                return self._record_receipt(attempt, attempt_dir, _load_json(receipt_path))
+            if worker is not None:
                 heartbeat_path = attempt_dir / "heartbeat.json"
                 if heartbeat_path.exists():
                     heartbeat = _load_json(heartbeat_path)
@@ -507,34 +519,27 @@ class LocalProcessExecutor:
                             dict(item) for item in heartbeat.get("resource_observations") or ()
                         ),
                     )
-                    if _heartbeat_stale(heartbeat_at):
-                        if attempt.status != "unknown":
-                            attempt = replace(
-                                attempt,
-                                status="unknown",
-                                updated_at=_now(),
-                                failure={"reason": "heartbeat_lease_expired"},
-                                status_history=(
-                                    *attempt.status_history,
-                                    _history("unknown", reason="heartbeat_lease_expired"),
-                                ),
-                            )
-                        self._write_attempt(attempt)
-                        return attempt
-                if attempt.status != "running":
+                if attempt.last_heartbeat_at and _heartbeat_stale(attempt.last_heartbeat_at):
+                    if attempt.status != "unknown":
+                        attempt = replace(
+                            attempt,
+                            status="unknown",
+                            updated_at=_now(),
+                            failure={"reason": "heartbeat_lease_expired"},
+                            status_history=(*attempt.status_history, _history("unknown", reason="heartbeat_lease_expired")),
+                        )
+                elif attempt.status != "running":
                     attempt = replace(
                         attempt,
                         status="running",
                         updated_at=_now(),
+                        failure=None,
                         status_history=(*attempt.status_history, _history("running")),
                     )
-                self._write_attempt(attempt)
+                if attempt != previous:
+                    self._write_attempt(attempt)
                 return attempt
-            launch_deadline = (_load_json(attempt_dir / "spec.json").get("runtime") or {}).get("launch_deadline")
-            unresolved_launch = attempt.pid is None and launch_deadline is not None and time.time() < float(launch_deadline)
-            if attempt.status != "unknown" or unresolved_launch or self._payload_alive(attempt_dir):
-                if attempt.status == "unknown":
-                    return attempt
+            if attempt.status != "unknown":
                 unknown = replace(
                     attempt,
                     status="unknown",
@@ -547,6 +552,12 @@ class LocalProcessExecutor:
                 )
                 self._write_attempt(unknown)
                 return unknown
+            if executor_identity is None:
+                launch_deadline = (_load_json(attempt_dir / "spec.json").get("runtime") or {}).get("launch_deadline")
+                if launch_deadline is not None and time.time() < float(launch_deadline):
+                    return attempt
+            if self._attempt_processes(attempt, attempt_dir):
+                return attempt
             lost = replace(
                 attempt,
                 status="lost",
@@ -563,68 +574,124 @@ class LocalProcessExecutor:
             self._write_attempt(lost)
             return lost
 
+    def _mark_cancelling(self, attempt: ExecutionAttempt) -> ExecutionAttempt:
+        if attempt.status == "cancelling" and attempt.cancellation is not None:
+            return attempt
+        requested_at = _now()
+        cancelling = replace(
+            attempt,
+            status="cancelling",
+            updated_at=requested_at,
+            cancellation=attempt.cancellation or {"requested_at": requested_at, "acknowledged_at": None},
+            status_history=(*attempt.status_history, _history("cancelling")),
+        )
+        self._write_attempt(cancelling)
+        return cancelling
+
+    def _attempt_processes(self, attempt: ExecutionAttempt, attempt_dir: Path) -> list[psutil.Process]:
+        processes = []
+        executor = self._read_process_identity(attempt_dir / "executor-process.json")
+        for identity in (executor, (attempt.pid, attempt.process_create_time)):
+            if identity is not None and (process := self._identified_process(*identity)) is not None:
+                processes.append(process)
+        return [*processes, *self._payload_processes(attempt_dir)]
+
+    def _stop_attempt_processes(self, attempt: ExecutionAttempt, attempt_dir: Path) -> bool:
+        targets = {process.pid: process for process in self._attempt_processes(attempt, attempt_dir)}
+        for process in tuple(targets.values()):
+            try:
+                for child in process.children(recursive=True):
+                    targets.setdefault(child.pid, child)
+            except psutil.NoSuchProcess:
+                continue
+        if not targets:
+            return True
+        # Retain descendants even if the Core exits after stopping their parent.
+        records = []
+        for process in targets.values():
+            try:
+                records.append({"pid": process.pid, "created": process.create_time()})
+            except psutil.NoSuchProcess:
+                continue
+        _atomic_json(attempt_dir / "cleanup-processes.json", {"processes": records})
+        for process in targets.values():
+            try:
+                process.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        psutil.wait_procs(targets.values(), timeout=1.0)
+        return not self._attempt_processes(attempt, attempt_dir)
+
+    def _finish_cancellation(self, attempt: ExecutionAttempt, attempt_dir: Path) -> ExecutionAttempt:
+        try:
+            stopped = self._stop_attempt_processes(attempt, attempt_dir)
+        except psutil.AccessDenied:
+            return attempt
+        if not stopped:
+            return attempt
+        receipt_path = attempt_dir / "receipt.json"
+        try:
+            previous = _load_json(receipt_path)
+        except FileNotFoundError:
+            previous = {}
+        if previous.get("status") == "cancelled":
+            return self._record_receipt(attempt, attempt_dir, previous)
+        receipt = {
+            "status": "cancelled",
+            "started_at": attempt.started_at,
+            "finished_at": _now(),
+            "exit_code": None,
+            "failure": {"reason": "cancelled_by_owner"},
+            "last_heartbeat_at": attempt.last_heartbeat_at,
+            "resource_observations": list(attempt.resource_observations),
+            "outputs": [],
+        }
+        _atomic_json(receipt_path, receipt)
+        return self._record_receipt(attempt, attempt_dir, receipt)
+
     def cancel(self, attempt_id: str, *, owner_ref: str) -> ExecutionAttempt:
         with self._lock:
             attempt = self.reconcile(attempt_id, owner_ref=owner_ref)
             if attempt.terminal:
                 return attempt
-            requested_at = _now()
-            cancelling = replace(
-                attempt,
-                status="cancelling",
-                updated_at=requested_at,
-                cancellation={"requested_at": requested_at, "acknowledged_at": None},
-                status_history=(*attempt.status_history, _history("cancelling")),
-            )
-            self._write_attempt(cancelling)
-            if attempt.pid is not None and self._process_alive(attempt):
-                try:
-                    process = psutil.Process(attempt.pid)
-                    children = process.children(recursive=True)
-                except psutil.Error:
-                    children = []
-                    process = None
-                for child in reversed(children):
-                    try:
-                        child.kill()
-                    except psutil.Error:
-                        pass
-                if process is not None:
-                    try:
-                        process.kill()
-                        process.wait(timeout=5.0)
-                    except psutil.Error:
-                        pass
-            attempt_dir = self._attempt_dir(attempt_id)
-            payload = self._read_process(attempt_dir / "payload-process.json")
-            if payload is not None:
-                try:
-                    payload.kill()
-                    payload.wait(timeout=5.0)
-                except psutil.NoSuchProcess:
-                    pass
-                except psutil.Error:
-                    return cancelling
-            if cancelling.pid is None:
-                # A detached launcher may still be starting. Its committed
-                # cancellation intent fences payload launch in the worker.
-                worker = self._read_process(attempt_dir / "executor-process.json")
-                if worker is not None:
-                    return cancelling
-            if self._payload_alive(attempt_dir):
-                return cancelling
-            receipt = {
-                "status": "cancelled",
-                "started_at": attempt.started_at,
-                "finished_at": _now(),
-                "exit_code": None,
-                "failure": {"reason": "cancelled_by_owner"},
-                "last_heartbeat_at": attempt.last_heartbeat_at,
-                "resource_observations": list(attempt.resource_observations),
-                "outputs": [],
-            }
-            _atomic_json(attempt_dir / "receipt.json", receipt)
-            return self.reconcile(attempt_id, owner_ref=owner_ref)
+            cancelling = self._mark_cancelling(attempt)
+            return self._finish_cancellation(cancelling, self._attempt_dir(attempt_id))
+
+    def reconcile_registered_attempts(self) -> None:
+        """Refresh local attempts and reap payloads whose registered executor has exited."""
+        if not runtime_shared_state_write_authorized():
+            return
+        for path in self._root.glob("attempt.*/attempt.json"):
+            try:
+                with self._lock.acquire(timeout=0):
+                    if not runtime_shared_state_write_authorized():
+                        return
+                    attempt_dir = self._attempt_dir(path.parent.name)
+                    attempt = ExecutionAttempt.from_dict(_load_json(attempt_dir / "attempt.json"))
+                    if (
+                        attempt.attempt_id != path.parent.name
+                        or attempt.provider_id != self.provider_id
+                        or attempt.terminal
+                        or not self._owns_attempt_data(attempt_dir)
+                    ):
+                        continue
+                    attempt = self.reconcile(attempt.attempt_id, owner_ref=attempt.owner_ref)
+                    if attempt.cancellation is not None and not attempt.terminal:
+                        self._finish_cancellation(attempt, attempt_dir)
+                    elif attempt.status == "unknown":
+                        executor = self._read_process_identity(attempt_dir / "executor-process.json")
+                        if (
+                            executor is not None
+                            and self._identified_process(*executor) is None
+                            and self._stop_attempt_processes(attempt, attempt_dir)
+                        ):
+                            self.reconcile(attempt.attempt_id, owner_ref=attempt.owner_ref)
+            except Timeout:
+                return
+            except FileNotFoundError:
+                continue
+            except (OSError, KeyError, TypeError, ValueError, psutil.Error):
+                _log.warning("Could not reconcile local execution attempt %s", path.parent.name, exc_info=True)
 
 
 __all__ = ["LocalProcessExecutor"]

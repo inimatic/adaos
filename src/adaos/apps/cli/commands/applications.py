@@ -164,17 +164,29 @@ def export_federated_catalog(
                                                        help="Use this published generation as a base for compact exchange."),
 ):
     """Export the local publisher's verified public Root channels."""
+    from functools import cache
     from adaos.services.applications.federated_catalog_publisher import export_federated_catalog as export
+    from adaos.services.applications.public_editions import public_catalog_reader, read_public_stable
     from adaos.services.applications.runtime import resolve_application_distribution_service
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.source_policy import source_policy
 
     if not runtime_shared_state_write_authorized():
         _print({"status": "denied", "reason_code": "application_registry_owner_required"})
         raise typer.Exit(1)
     try:
         publisher_ref = _authority("applications.publish")["subnet_ref"]
-        distribution = resolve_application_distribution_service(_owner())
+        owner = _owner()
+        distribution = resolve_application_distribution_service(owner)
+        branch = str(source_policy(owner.config)["branch"])
+
+        @cache
+        def registry_reader():
+            return public_catalog_reader(owner, branch)
+
         receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path,
+                         read_stable=lambda application: read_public_stable(
+                             application.to_dict(), branch, read_file=registry_reader()),
                          delta_from_generation=delta_from_generation)
     except (OSError, RuntimeError, ValueError) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})

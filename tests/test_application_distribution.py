@@ -428,7 +428,7 @@ def test_link_trial_bootstraps_first_stable_without_rebuild(tmp_path: Path) -> N
     assert prepared == [candidate.candidate_id]
 
 
-def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: Path, monkeypatch):
+def test_export_federated_catalog_keeps_the_public_stable_after_local_stabilization(tmp_path: Path, monkeypatch):
     from dataclasses import replace
     import json
     from types import SimpleNamespace
@@ -437,7 +437,7 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     from adaos.apps.cli.commands import applications as cli
     from adaos.domain.artifact_release import canonical_payload_digest
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
-    from adaos.services.applications import runtime
+    from adaos.services.applications import public_editions, runtime
     from adaos.services.applications.federated_catalog_publisher import export_federated_catalog
     from adaos.services.applications.trusted_metadata import TrustedMetadataError
 
@@ -451,7 +451,12 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
         candidates=candidates, releases=releases, packages=packages, admission=admission, access_aware=True)
     _verify_access_release(distribution, beta, scope="publication")
     distribution.publish_trial("app_recipes", beta.candidate_id, publisher_ref=publisher, mode="prerelease")
+    public_stable_pointer = remote.get_channel("recipes", "stable").to_dict()
+    distribution.promote_stable("app_recipes", beta.candidate_id, publisher_ref=publisher,
+        expected_stable_digest=stable.release_digest, local_stabilization=True)
+    assert remote.get_channel("recipes", "stable").release_digest == beta.release_digest
     store = distribution.applications.store
+    assert store.get_channels("app_recipes")["channels"]["prerelease"] == beta.release_digest
     private = replace(_application(), application_id="private_recipes", slug="private-recipes",
                       legacy_project_id="private_recipes", visibility="private")
     store.save_application(private, expected_revision=0)
@@ -459,6 +464,9 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     monkeypatch.setattr(cli, "_owner", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
     monkeypatch.setattr(cli, "_authority", lambda _capability: {"subnet_ref": publisher})
     monkeypatch.setattr(runtime, "resolve_application_distribution_service", lambda _ctx: distribution)
+    public_stable = {"release_digest": stable.release_digest, "source_commit": stable_plan.release.source_ref.revision}
+    monkeypatch.setattr(public_editions, "public_catalog_reader", lambda *_args: None)
+    monkeypatch.setattr(public_editions, "read_public_stable", lambda *_args, **_kwargs: public_stable)
     bundle_path = tmp_path / "catalog.json"
     writes_before = (remote.upload_writes, remote.channel_writes)
     installs_before = store.list_installations()
@@ -474,7 +482,7 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
     }
     native_beta_pointer = remote.get_channel("recipes", "prerelease").to_dict()
     assert targets[beta.release_digest]["channel_pointers"] == [native_beta_pointer]
-    assert targets[stable.release_digest]["channel_pointers"] == [remote.get_channel("recipes", "stable").to_dict()]
+    assert targets[stable.release_digest]["channel_pointers"] == [public_stable_pointer]
     beta_release = store.get_release("app_recipes", beta.release_digest)
     disclosure = {
         "profile_digest": beta_release.permission_profile.digest,
@@ -513,7 +521,8 @@ def test_export_federated_catalog_signs_only_committed_root_channels(tmp_path: P
         mismatch.setattr(remote, "get_channel", lambda project_id, channel: replace(previous_channel(project_id, channel),
             source_revision="f" * 40))
         with pytest.raises(ApplicationDistributionError, match="publisher receipt differs"):
-            export_federated_catalog(distribution, publisher_ref=publisher, bundle_path=bundle_path)
+            export_federated_catalog(distribution, publisher_ref=publisher, bundle_path=bundle_path,
+                                     read_stable=lambda _app: public_stable)
     assert json.loads(bundle_path.read_bytes()) == bundle
 
     remote.clear_channel(stable_plan.release.project_id, "prerelease", expected_release_digest=beta.release_digest)

@@ -77,7 +77,7 @@ def test_dashboard_projection_does_not_expand_development_history_and_keeps_targ
     assert result['local_development']['builder'] == {'selected_object_type':'scenario','selected_object_id':'one'}
 
 
-def test_dashboard_uses_the_publishers_project_channel_and_does_not_resurrect_a_cleared_release(monkeypatch):
+def test_dashboard_uses_the_publishers_public_catalog_and_does_not_resurrect_a_cleared_release(monkeypatch):
     digest = "sha256:" + "a" * 64
     release = {"release_digest": digest, "version": "1.0.0"}
     model = {"application": {"application_id": "one", "legacy_project_id": "project-one", "publisher_ref": "subnet:home"},
@@ -91,8 +91,8 @@ def test_dashboard_uses_the_publishers_project_channel_and_does_not_resurrect_a_
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
     observed = {"stable": {"state": "published", "release": {**release, "published_at": "2026-11-04"}},
                 "prerelease": {"state": "absent"}}
-    def public_channels(project_id):
-        assert project_id == "project-one"
+    def public_channels(application):
+        assert application["legacy_project_id"] == "project-one"
         return observed
     monkeypatch.setattr(applications, "_publisher_channels", public_channels)
     result = applications._with_application_runtime_facts(dict(model), "one", "desktop")

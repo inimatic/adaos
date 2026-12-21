@@ -577,6 +577,10 @@ def _hub_route_local_http_timeout(path: str, headers: Any | None = None) -> tupl
         # The Core status read has a bounded 3s member observation wait.
         # Leave enough time to return its explicit unavailable response.
         return (0.5, 4.5)
+    if path_norm == "/api/node/join":
+        # A first pairing commits the device registry and its credential.
+        # Allow that write to finish within the joining client's 10s deadline.
+        return (1.5, 8.0)
     if re.match(r"^/api/skills/[^/]+/files/", path_norm):
         return (3.0, 300.0)
     if re.match(r"^/api/builder/projects/skill/[^/]+/artifacts/[^/]+/[^/]+/content$", path_norm):
@@ -598,6 +602,12 @@ def _hub_route_local_http_timeout(path: str, headers: Any | None = None) -> tupl
         # for the upstream result to arrive before Root's explicit deadline.
         requested_timeout_s = _hub_route_requested_timeout_s(headers)
         return (1.5, max(1.0, requested_timeout_s - 5.0) if requested_timeout_s else 55.0)
+    if re.fullmatch(r"/api/node/yjs/webspaces/[A-Za-z0-9_-]{1,128}/catalog/apps", path_norm):
+        # Home can spend part of its request budget reading the launcher catalog
+        # during Core startup. Leave time for Root to forward the reply.
+        requested_timeout_s = _hub_route_requested_timeout_s(headers)
+        if requested_timeout_s is not None:
+            return (1.5, min(20.0, max(1.0, requested_timeout_s - 5.0)))
     if re.fullmatch(r"/api/node/yjs/webspaces/[A-Za-z0-9_-]{1,128}/(?:go-home|scenario)", path_norm):
         # These calls admit a background rebuild, but manifest validation and
         # durable pointer writes can exceed 2.5s on a cold/busy workstation.

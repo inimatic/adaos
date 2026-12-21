@@ -63,6 +63,7 @@ from adaos.services.skill.tool_contract import (
     declared_tool_permissions as _declared_tool_permissions,
     declared_tool_side_effects as _declared_tool_side_effects,
     side_effects_are_read_only as _declared_side_effects_are_read_only,
+    tool_contract_from_manifest,
     tool_spec_from_manifest,
 )
 from adaos.adapters.db import SqliteSkillRegistry
@@ -3185,9 +3186,28 @@ async def _read_tool_attachment_body(request: Request) -> bytes:
     return bytes(content)
 
 
-def _development_attachment_stage(ctx, manager, skill: str, tool: str, size: int) -> Path | None:
+def _tool_attachment_stage(ctx, manager, manifest, skill: str, tool: str, size: int) -> Path | None:
     from adaos.services.skill.data_paths import resolve_skill_data_root
 
+    spec = tool_spec_from_manifest(manifest, tool)
+    size_field = (spec.get("schema") or {}).get("input", {}).get("properties", {}).get("size_bytes", {})
+    maximum = size_field.get("maximum")
+    if type(maximum) is not int or size > maximum:
+        return None
+    if "storage.blob" not in tool_contract_from_manifest(manifest, tool)["permissions"]:
+        return None
+    source_path = manifest.get("source")
+    if not source_path:
+        return None
+    source = Path(source_path).resolve()
+    if not source.is_dir():
+        return None
+    data = resolve_skill_data_root(getattr(manager, "ctx", ctx), SimpleNamespace(name=skill, path=source)).resolve()
+    stage = data / "attachment_ingress"
+    return stage if stage.resolve() == stage else None
+
+
+def _development_attachment_stage(ctx, manager, skill: str, tool: str, size: int) -> Path | None:
     try:
         status = manager.dev_runtime_status(skill)
     except (OSError, RuntimeError, ValueError):
@@ -3196,21 +3216,56 @@ def _development_attachment_stage(ctx, manager, skill: str, tool: str, size: int
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    spec = tool_spec_from_manifest(manifest, tool)
-    size_field = (spec.get("schema") or {}).get("input", {}).get("properties", {}).get("size_bytes", {})
-    maximum = size_field.get("maximum")
-    if type(maximum) is not int or size > maximum or "storage.blob" not in (spec.get("permissions") or []):
-        return None
-    source = Path(str(manifest.get("source") or "")).resolve()
-    if not source.is_dir():
-        return None
-    data = resolve_skill_data_root(getattr(manager, "ctx", ctx), SimpleNamespace(name=skill, path=source)).resolve()
-    stage = data / "attachment_ingress"
-    return stage if stage.resolve() == stage else None
+    return _tool_attachment_stage(ctx, manager, manifest, skill, tool, size)
+
+
+async def _application_attachment_stage(
+    body: ToolCall, request: Request, ctx: AgentContext, size: int,
+) -> Path | None:
+    from adaos.services.policy.application import clear_application
+
+    try:
+        ref = _requested_invocation_context_ref(body, request)
+        if ref is None:
+            raise InvocationAdmissionError("context_missing", "attachment_launch_reference_required")
+        body, prepared, manager, _, _ = await _prepare_tool_from_launch(body, request, ctx, ref)
+        if prepared.request.idempotency_key is None:
+            raise InvocationAdmissionError("authority_invalid", "mutation_idempotency_required")
+        if prepared.binding is None or manager is None:
+            raise InvocationAdmissionError("binding_unavailable", "local_executor_witness_missing")
+        skill, _, tool = body.tool.partition(":")
+        contract = prepared.contract
+        _, access = await _authorize_application_tool_call(
+            body=body, request=request, ctx=ctx, skill_name=skill, public_tool=tool, manager=manager,
+            declared_side_effects=contract["side_effects"],
+            component_capabilities=tuple(contract["permissions"]),
+            application_contract=_mapping(contract.get("application_access")),
+            prepared_invocation=prepared,
+        )
+        _require_exact_application_access(access)
+
+        def staging_path():
+            status, manifest = manager.observe_active_runtime(skill)
+            if not isinstance(status, dict) or not isinstance(manifest, dict):
+                raise InvocationAdmissionError("binding_unavailable", "resolved_manifest_unavailable")
+            verify_component_binding(manager, prepared.binding, status=status, manifest=manifest)
+            return _tool_attachment_stage(ctx, manager, manifest, skill, tool, size)
+
+        # Stage only. Normal ingress will admit the tool again with the
+        # actual content digest and the still-current launch.
+        return await asyncio.to_thread(staging_path)
+    except InvocationAdmissionError as exc:
+        raise invocation_failure_http(exc) from exc
+    except InvocationContractError as exc:
+        raise invocation_failure_http(InvocationAdmissionError(
+            "authority_invalid", "invocation_contract_invalid",
+        )) from exc
+    finally:
+        clear_application()
 
 
 @asynccontextmanager
-async def _admit_tool_attachment(request, ctx, skill, tool, webspace, filename, field_id):
+async def _admit_tool_attachment(request, ctx, skill, tool, webspace, filename, field_id, *, dev=False):
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.storage.upload_context import (
         MAX_STREAMED_TOOL_ATTACHMENT_BYTES, MAX_TOOL_ATTACHMENT_BYTES, StagedToolUpload,
@@ -3234,21 +3289,30 @@ async def _admit_tool_attachment(request, ctx, skill, tool, webspace, filename, 
     if length > MAX_STREAMED_TOOL_ATTACHMENT_BYTES:
         raise HTTPException(status_code=413, detail="attachment exceeds 3 GB")
 
-    state = request.state
-    if not getattr(state, "adaos_owner_node_credential", False):
-        principal = getattr(state, "adaos_desktop_principal", None)
-        if principal is None:
-            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
-        policy = DesktopAccessService()
-        subject, _ = await asyncio.to_thread(policy.invocation_subject, principal)
-        if subject != policy.access.owner:
-            raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
-    if not webspace or not await asyncio.to_thread(_webspace_uses_dev_runtime, {"webspace_id": webspace}):
-        raise HTTPException(status_code=413, detail="attachment exceeds 64 MiB")
-    manager = await _skill_manager_for_context(ctx)
-    stage = await asyncio.to_thread(_development_attachment_stage, ctx, manager, skill, tool, length)
+    if request.headers.get(CONTEXT_HEADER) is not None:
+        body = ToolCall(
+            tool=f"{skill}:{tool}", intent="mutation", dev=dev,
+            context={"webspace_id": webspace, "binary_ingress": "attachment"},
+            arguments={"webspace_id": webspace, "filename": filename, "field_id": field_id,
+                       "media_type": media_type, "size_bytes": length},
+        )
+        stage = await _application_attachment_stage(body, request, ctx, length)
+    else:
+        state = request.state
+        if not getattr(state, "adaos_owner_node_credential", False):
+            principal = getattr(state, "adaos_desktop_principal", None)
+            if principal is None:
+                raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+            policy = DesktopAccessService()
+            subject, _ = await asyncio.to_thread(policy.invocation_subject, principal)
+            if subject != policy.access.owner:
+                raise HTTPException(status_code=403, detail="development attachment requires desktop owner access")
+        if not webspace or not await asyncio.to_thread(_webspace_uses_dev_runtime, {"webspace_id": webspace}):
+            raise HTTPException(status_code=413, detail="attachment exceeds 64 MiB")
+        manager = await _skill_manager_for_context(ctx)
+        stage = await asyncio.to_thread(_development_attachment_stage, ctx, manager, skill, tool, length)
     if stage is None:
-        raise HTTPException(status_code=413, detail="attachment exceeds the development tool's declared limit")
+        raise HTTPException(status_code=413, detail="attachment exceeds the tool's declared limit")
     if not _large_attachment_ingress.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="another large attachment is being received", headers={"Retry-After": "3"})
     partial = stage / f"{uuid4().hex}.part"
@@ -3314,27 +3378,28 @@ async def upload_tool_attachment(
     read = str(read_tool or "").strip()
     if not skill or not upload or not read or any(":" in item for item in (skill, upload, read)):
         raise HTTPException(status_code=400, detail="invalid attachment tool identity")
-    async with _admit_tool_attachment(request, ctx, skill, upload, webspace_id, filename, field_id) as admitted:
-        arguments = {**admitted.metadata(), "webspace_id": webspace_id}
-        body = ToolCall(
-            tool=f"{skill}:{upload}",
-            arguments=arguments,
-            context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
-            intent="mutation",
-            dev=dev,
-        )
-        state = getattr(request, "state", None)
-        actor = getattr(state, "adaos_verified_caller", None)
-        scope = getattr(state, "adaos_verified_caller_scope", None)
-        with verified_caller(actor, scope), verified_invocation(
-            request_id=body.request_id,
-            idempotency_key=_tool_call_idempotency_key(body, request) or None,
-            webspace_id=_resolve_tool_webspace_id(arguments, context=body.context),
-        ), verified_tool_upload(admitted):
-            try:
-                envelope = await _call_tool_with_identity(body, request, response, ctx)
-            finally:
-                clear_application()
+    body = ToolCall(
+        tool=f"{skill}:{upload}", arguments={"webspace_id": webspace_id},
+        context={"webspace_id": webspace_id, "binary_ingress": "attachment"},
+        intent="mutation", dev=dev,
+    )
+    state = getattr(request, "state", None)
+    actor = getattr(state, "adaos_verified_caller", None)
+    scope = getattr(state, "adaos_verified_caller_scope", None)
+    with verified_caller(actor, scope), verified_invocation(
+        request_id=body.request_id,
+        idempotency_key=_tool_call_idempotency_key(body, request) or None,
+        webspace_id=_resolve_tool_webspace_id(body.arguments, context=body.context),
+    ):
+        try:
+            async with _admit_tool_attachment(
+                request, ctx, skill, upload, webspace_id, filename, field_id, dev=dev,
+            ) as admitted:
+                body = body.model_copy(update={"arguments": {**admitted.metadata(), "webspace_id": webspace_id}})
+                with verified_tool_upload(admitted):
+                    envelope = await _call_tool_with_identity(body, request, response, ctx)
+        finally:
+            clear_application()
 
     receipt = _tool_attachment_result(envelope)
     if (
@@ -3918,8 +3983,8 @@ def _requested_invocation_context_ref(body: ToolCall, request: Request) -> str |
     return values[0]
 
 
-async def _call_tool_from_launch(
-    body: ToolCall, request: Request, response: Response, ctx: AgentContext, ref: str,
+async def _prepare_tool_from_launch(
+    body: ToolCall, request: Request, ctx: AgentContext, ref: str,
     *, logical_address: LogicalOperationAddress | None = None,
 ):
     """Resolve one explicit Core launch before entering the common action gate."""
@@ -4109,6 +4174,16 @@ async def _call_tool_from_launch(
     prepared = PreparedInvocation(launch, principal, selected, requirement, binding, contract,
                                   deadline_at, normalized_request, logical_address, logical_binding)
     selection_timings["runtime_selection_ms"] = (time.perf_counter() - started_at) * 1000.0
+    return body, prepared, manager, trial_runtime, selection_timings
+
+
+async def _call_tool_from_launch(
+    body: ToolCall, request: Request, response: Response, ctx: AgentContext, ref: str,
+    *, logical_address: LogicalOperationAddress | None = None,
+):
+    body, prepared, manager, trial_runtime, selection_timings = await _prepare_tool_from_launch(
+        body, request, ctx, ref, logical_address=logical_address,
+    )
     return await _call_tool_impl(
         body, request, response, ctx, trial_runtime=trial_runtime, resolved_manager=manager,
         implicit_dev_webspace=False, prepared_invocation=prepared,
@@ -4567,6 +4642,16 @@ async def _durable_invocation_replay(journal, observation, response: Response, *
     raise error
 
 
+def _require_exact_application_access(application_access):
+    decision = _mapping(_mapping(application_access).get("decision"))
+    verified = _mapping(_mapping(application_access).get("context"))
+    if decision.get("decision") != "allow" or not decision.get("grant_id"):
+        raise InvocationAdmissionError("not_authorized", "current_application_grant_required")
+    if not verified.get("grant_revision") or not verified.get("grant_set_digest"):
+        raise InvocationAdmissionError("authority_invalid", "current_grant_witness_missing")
+    return decision, verified
+
+
 async def _execute_exact_invocation(
     body: ToolCall, request: Request, response: Response, ctx: AgentContext,
     manager: Any, prepared: PreparedInvocation, *,
@@ -4588,12 +4673,7 @@ async def _execute_exact_invocation(
     from adaos.services.tool_continuations import admitted_tool
     from adaos.sdk.data.preview_binding import _bind_preview_data_binding
 
-    decision = _mapping(_mapping(application_access).get("decision"))
-    verified = _mapping(_mapping(application_access).get("context"))
-    if decision.get("decision") != "allow" or not decision.get("grant_id"):
-        raise InvocationAdmissionError("not_authorized", "current_application_grant_required")
-    if not verified.get("grant_revision") or not verified.get("grant_set_digest"):
-        raise InvocationAdmissionError("authority_invalid", "current_grant_witness_missing")
+    decision, verified = _require_exact_application_access(application_access)
     chain = _mapping(decision.get("actor_chain"))
     principal = InvocationPrincipal(
         prepared.principal.actor, prepared.principal.subject, prepared.principal.session_ref,

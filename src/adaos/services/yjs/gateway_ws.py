@@ -8478,6 +8478,7 @@ def _publish_current_workspace_checkpoint(
         return False
     if not expectation.runtime_authority_digest or not _verify_expected_scenario_release(
         webspace_id, contract["scenario_id"], expectation, expectation.runtime_authority_digest,
+        open_destination=False,
     ):
         return False
     with runtime_refresh_status_write(webspace_id, selection.previous_basis["navigation_fence"]) as same_fence:
@@ -8511,6 +8512,7 @@ def _publish_workspace_selection_projection(
         expectation = ApplicationReleaseExpectation(identity["application_id"], identity["application_release_digest"])
         if not _verify_expected_scenario_release(
             webspace_id, contract["scenario_id"], expectation, identity.get("runtime_authority_digest"),
+            open_destination=False,
         ):
             raise ApplicationReleaseChanged()
     with runtime_refresh_status_write(webspace_id, selection.previous_basis["navigation_fence"]) as same_fence:

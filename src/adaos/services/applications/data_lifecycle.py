@@ -1240,15 +1240,10 @@ class LocalApplicationDataLifecycle:
                         base = self._root(component, "beta_source") / name
                         snapshot = self.data.snapshot(component.beta_source_root / name, base,
                             operation_key=key + ":beta-source:" + name)
-                    if migrations:
-                        staged = self._root(component, "migrated") / name
-                        migrated = self.data.migrate(base, staged, snapshot_digest=snapshot["digest"],
-                            migrations=migrations, operation_key=key + ":migrate:" + name)
-                    else:
-                        # No schema effect needs a third retained full copy.
-                        # Install still makes an independent writable database.
-                        staged = base
-                        migrated = self.data.verify_unmigrated_snapshot(base, snapshot_digest=snapshot["digest"])
+                    staged, migrated = self.data.stage_migration(
+                        base, self._root(component, "migrated") / name,
+                        snapshot_digest=snapshot["digest"], migrations=migrations, operation_key=key + ":migrate:" + name,
+                    )
                     self._install_new(component, "beta", name, staged, migrated["digest"], component.beta_root / name)
                 for name, contract in state_files.items():
                     source = component.stable_root / name if component.stable_root else None

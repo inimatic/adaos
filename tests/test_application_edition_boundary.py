@@ -8,27 +8,36 @@ from adaos.services.applications.edition_facts import edition_facts
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot
 
 
-def test_registry_channel_absence_is_distinct_from_a_transport_or_scope_error():
+def test_catalog_stable_and_root_beta_absence_are_observed_independently():
     from adaos.services.applications.public_editions import observe_public_channels
     from adaos.services.root.client import RootHttpError
 
-    pointer = SimpleNamespace(release="project@1.2.3", release_digest="approved", source_revision="commit",
-                              updated_at="2026-12-05T00:00:00Z")
+    application = {"application_id": "project", "visibility": "public"}
+    stable = {"version": "1.2.3", "release_digest": "approved"}
     def get_channel(project, name, *, timeout):
         assert project == "project" and 0 < timeout < 10
-        if name == "stable":
-            return pointer
+        assert name == "prerelease"
         raise RootHttpError("errors.channel_not_found", status_code=404, error_code="errors.channel_not_found")
-    result = observe_public_channels("project", SimpleNamespace(get_channel=get_channel))
+    registry = SimpleNamespace(get_channel=get_channel)
+    result = observe_public_channels(application, registry, read_stable=lambda: stable)
     assert result["stable"]["release"]["release_digest"] == "approved"
     assert result["stable"]["release"]["version"] == "1.2.3"
     assert result["prerelease"] == {"state": "absent"}
     for error in (TimeoutError(), RootHttpError("other endpoint", status_code=404),
                   RootHttpError("permission denied", status_code=403)):
-        def unavailable(*args, **kwargs):
+        def unavailable(*_args, **_kwargs):
             raise error
-        failed = observe_public_channels("project", SimpleNamespace(get_channel=unavailable))
-        assert all(value == {"state": "unavailable"} for value in failed.values())
+        failed_beta = observe_public_channels(application, SimpleNamespace(get_channel=unavailable),
+                                              read_stable=lambda: stable)
+        assert failed_beta["stable"] == result["stable"]
+        assert failed_beta["prerelease"] == {"state": "unavailable"}
+    def unavailable_catalog():
+        raise TimeoutError
+    failed_catalog = observe_public_channels(application, registry, read_stable=unavailable_catalog)
+    assert all(value == {"state": "unavailable"} for value in failed_catalog.values())
+    assert observe_public_channels(application, registry, read_stable=lambda: None) == {
+        "stable": {"state": "absent"}, "prerelease": {"state": "absent"},
+    }
 
 
 def test_mcp_keeps_explicit_absent_editions_and_nullable_history_cursor():
@@ -52,14 +61,18 @@ def test_adjacent_views_reuse_a_verified_observation_and_refresh_can_clear_it():
         raise RootHttpError("errors.channel_not_found", status_code=404, error_code="channel_not_found")
     registry = SimpleNamespace(client=SimpleNamespace(base_url="https://registry.test"), source_branch="main", get_channel=missing)
     scope = ("state", "subnet:publisher")
-    first = observe_public_channels("forecast", registry, scope=scope)
-    assert observe_public_channels("forecast", registry, scope=scope, reuse_recent=True) == first
+    application = {"application_id": "forecast", "visibility": "public"}
+    def stable():
+        calls.append("stable")
+        return {"release_digest": "published"}
+    first = observe_public_channels(application, registry, read_stable=stable, scope=scope)
+    assert observe_public_channels(application, registry, read_stable=stable, scope=scope, reuse_recent=True) == first
     assert calls == ["stable", "prerelease"]
     def offline(*args, **kwargs):
         raise TimeoutError
-    registry.get_channel = offline
-    assert observe_public_channels("forecast", registry, scope=scope)["stable"]["state"] == "unavailable"
-    assert observe_public_channels("forecast", registry, scope=scope, reuse_recent=True)["stable"]["state"] == "unavailable"
+    assert observe_public_channels(application, registry, read_stable=offline, scope=scope)["stable"]["state"] == "unavailable"
+    assert observe_public_channels(application, registry, read_stable=offline, scope=scope,
+                                   reuse_recent=True)["stable"]["state"] == "unavailable"
 
 
 def test_facts_keep_exact_channels_selection_and_revision_bound_history_without_ui():

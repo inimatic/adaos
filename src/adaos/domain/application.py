@@ -50,6 +50,12 @@ class ApplicationContractError(ValueError):
     pass
 
 
+def allows_public_application_release(application_id: str | None, project_id: str | None = None) -> bool:
+    """Root Management is distributed only to its operators."""
+    private_ids = {"root_mgmnt", "root_mgmnt_ops", "root_mgmnt_scenario"}
+    return application_id not in private_ids and project_id not in private_ids
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 

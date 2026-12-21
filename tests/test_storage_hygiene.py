@@ -398,6 +398,66 @@ def test_apply_quarantines_and_resumes_bounded_readonly_deletion(tmp_path: Path)
     assert Path(job["items"][0]["quarantine_path"]).exists() is False
 
 
+def test_resume_preserves_replaced_quarantine_even_on_the_same_volume(tmp_path):
+    workspace, base = _workspace(tmp_path)
+    run = base / "tmp" / "completed"
+    run.mkdir(parents=True)
+    for index in range(6):
+        (run / f"{index}.txt").write_text("approved old bytes", encoding="utf-8")
+    storage_hygiene.write_storage_manifest(run, owner="test", status="complete", retain_seconds=0)
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base)
+    job = storage_hygiene.apply_storage_cleanup_plan(
+        plan["plan_digest"], workspace_root=workspace, base_dir=base, max_seconds=1, max_entries=1,
+    )
+    quarantine = Path(job["items"][0]["quarantine_path"])
+    moved = quarantine.with_name("preserved-original")
+    assert quarantine.resolve().is_relative_to(base.resolve()) and moved.resolve().is_relative_to(base.resolve())
+    quarantine.rename(moved)
+    quarantine.mkdir()
+    unrelated = quarantine / "new.txt"
+    unrelated.write_text("unrelated data", encoding="utf-8")
+
+    result = storage_hygiene.resume_storage_cleanup(job["job_id"], workspace_root=workspace, base_dir=base)
+
+    assert result["status"] == "paused"
+    assert result["items"][0]["error"] == "Quarantined entry identity changed"
+    assert unrelated.read_text(encoding="utf-8") == "unrelated data"
+    assert moved.is_dir()
+
+
+@pytest.mark.parametrize("after_move", [False, True])
+def test_cleanup_resumes_only_a_quarantine_committed_before_interruption(tmp_path, monkeypatch, after_move):
+    workspace, base = _workspace(tmp_path)
+    run = base / "tmp" / "old-run"
+    run.mkdir(parents=True)
+    (run / "sample.txt").write_text("approved old bytes", encoding="utf-8")
+    storage_hygiene.write_storage_manifest(run, owner="test", status="complete", retain_seconds=0)
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base)
+    write_job = storage_hygiene._write_job
+
+    def interrupt(base, job):
+        stage = "quarantined" if after_move else "quarantining"
+        if not after_move or not any(item["status"] == stage for item in job["items"]):
+            write_job(base, job)
+        if any(item["status"] == stage for item in job["items"]):
+            raise RuntimeError("interrupted quarantine")
+
+    monkeypatch.setattr(storage_hygiene, "_write_job", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted quarantine"):
+        storage_hygiene.apply_storage_cleanup_plan(plan["plan_digest"], workspace_root=workspace, base_dir=base)
+    assert run.exists() != after_move
+    monkeypatch.setattr(storage_hygiene, "_write_job", write_job)
+
+    result = storage_hygiene.resume_pending_storage_jobs(workspace_root=workspace, base_dir=base)
+
+    assert result["resumed"][0]["status"] == "complete"
+    job = storage_hygiene._read_json(base / "state/maintenance/jobs" / f"{result['resumed'][0]['job_id']}.json")
+    assert job["items"][0]["status"] == ("complete" if after_move else "skipped")
+    assert run.exists() != after_move
+    if not after_move:
+        assert (run / "sample.txt").read_text(encoding="utf-8") == "approved old bytes"
+
+
 def test_periodic_cleanup_prunes_only_empty_owned_quarantine(tmp_path):
     workspace, base = _workspace(tmp_path)
     quarantine = base / "gc" / "quarantine"

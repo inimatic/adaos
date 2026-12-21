@@ -17,7 +17,7 @@ from typing import Any, Iterable, Mapping
 
 from jsonschema import Draft202012Validator
 
-from adaos.domain.application import Application, ApplicationRelease
+from adaos.domain.application import Application, ApplicationRelease, allows_public_application_release
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
     BINDING_DEFINITION_SCHEMA,
@@ -143,7 +143,7 @@ def _empty_application_catalog() -> dict[str, Any]:
     return value
 
 
-def _validate_application_catalog(value: Mapping[str, Any]) -> dict[str, Any]:
+def validate_application_catalog(value: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(value)
     if result.get("schema") != PUBLIC_APPLICATION_CATALOG_SCHEMA:
         raise SemanticRegistryProjectionError("unsupported public Application catalog")
@@ -248,7 +248,7 @@ class SemanticRegistryProjection:
             raise SemanticRegistryProjectionError(
                 "public Application catalog must be an object"
             )
-        return _validate_application_catalog(value)
+        return validate_application_catalog(value)
 
     def query(
         self,
@@ -441,6 +441,8 @@ class SemanticRegistryProjection:
             raise SemanticRegistryProjectionError(
                 "only public Applications may enter the shared catalog"
             )
+        if not allows_public_application_release(app.application_id, app.legacy_project_id):
+            raise SemanticRegistryProjectionError("This Application is private-only")
         if (
             app.application_id != app_release.application_id
             or app.publisher_ref != app_release.publisher_ref

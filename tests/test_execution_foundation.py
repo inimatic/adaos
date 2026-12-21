@@ -48,6 +48,18 @@ def _wait_terminal(
     raise AssertionError(f"attempt did not become terminal: {attempt_id}")
 
 
+def _wait_registered_process(path: Path) -> psutil.Process:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            identity = local_execution._load_json(path)
+        except FileNotFoundError:
+            time.sleep(0.03)
+            continue
+        return psutil.Process(identity["pid"])
+    raise AssertionError(f"process identity was not written: {path}")
+
+
 def _spec(tmp_path: Path, *command: str, wall_time_s: float | None = None) -> ExecutionSpec:
     return ExecutionSpec(
         spec_id="fixture.echo.v1",
@@ -335,6 +347,27 @@ def test_local_execution_is_idempotent_and_restart_reconcilable(tmp_path) -> Non
     assert terminal.stdout.size_bytes > 0
 
 
+def test_registered_reconciliation_keeps_live_worker_when_launcher_identity_is_stale(tmp_path) -> None:
+    executor = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = _spec(tmp_path, sys.executable, "-c", "import time; time.sleep(60)")
+    submitted = executor.submit(spec, idempotency_key="live-after-restart")
+    attempt_dir = executor._attempt_dir(submitted.attempt_id)
+    try:
+        worker = _wait_registered_process(attempt_dir / "executor-process.json")
+        _wait_registered_process(attempt_dir / "payload-process.json")
+        executor._write_attempt(replace(submitted, process_create_time=submitted.process_create_time - 60))
+
+        restarted = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+        restarted.reconcile_registered_attempts()
+
+        active = restarted._load_attempt(submitted.attempt_id, spec.owner_ref)
+        assert active.status == "running"
+        assert worker.is_running()
+        assert restarted.submit(spec, idempotency_key="live-after-restart").attempt_id == submitted.attempt_id
+    finally:
+        executor.cancel(submitted.attempt_id, owner_ref=spec.owner_ref)
+
+
 def test_idempotency_key_cannot_be_reused_for_another_spec(tmp_path) -> None:
     executor = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
     first = _spec(tmp_path, sys.executable, "-c", "print('one')")
@@ -495,12 +528,18 @@ def test_unknown_outcome_must_be_reconciled_before_same_run_retry(tmp_path) -> N
         budget=ExecutionBudget(max_attempts=2),
     )
     attempt = executor.submit(spec, idempotency_key="unknown-1")
-    ps = __import__("psutil").Process(attempt.pid)
-    for child in ps.children(recursive=True):
-        child.kill()
-    ps.kill()
-    ps.wait(timeout=5)
-    attempt_dir = tmp_path / "state" / "executions" / "local" / attempt.attempt_id
+    attempt_dir = executor._attempt_dir(attempt.attempt_id)
+    _wait_registered_process(attempt_dir / "payload-process.json")
+    worker = _wait_registered_process(attempt_dir / "executor-process.json")
+    children = worker.children(recursive=True)
+    worker.kill()
+    worker.wait(timeout=5)
+    for child in reversed(children):
+        try:
+            child.kill()
+        except psutil.NoSuchProcess:
+            pass
+    psutil.wait_procs(children, timeout=5)
     (attempt_dir / "receipt.json").unlink(missing_ok=True)
     unknown = executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref)
     assert unknown.status == "unknown"
@@ -517,30 +556,82 @@ def test_unknown_outcome_must_be_reconciled_before_same_run_retry(tmp_path) -> N
         executor.cancel(retry.attempt_id, owner_ref=spec.owner_ref)
 
 
-def test_missing_executor_does_not_admit_a_duplicate_while_payload_is_alive(tmp_path):
-    import psutil
-
+def test_registered_reconciliation_reaps_orphaned_payload_before_retry(tmp_path):
     executor = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
-    spec = replace(_spec(tmp_path, sys.executable, "-c", "import time; time.sleep(30)"),
-                   run_id="detached-payload", budget=ExecutionBudget(max_attempts=2))
+    payload_script = (
+        "import json, subprocess, sys, time; from pathlib import Path; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        "marker = Path('child-process.starting'); "
+        "marker.write_text(json.dumps({'pid': child.pid})); "
+        "marker.replace('child-process.json'); "
+        "time.sleep(60)"
+    )
+    spec = replace(
+        _spec(tmp_path, sys.executable, "-c", payload_script),
+        run_id="detached-payload",
+        budget=ExecutionBudget(max_attempts=2),
+    )
     attempt = executor.submit(spec, idempotency_key="first")
-    identity = executor._attempt_dir(attempt.attempt_id) / "payload-process.json"
-    deadline = time.monotonic() + 10
-    while not identity.is_file() and time.monotonic() < deadline:
-        time.sleep(0.03)
-    payload = psutil.Process(json.loads(identity.read_text(encoding="utf-8"))["pid"])
-    worker = psutil.Process(attempt.pid)
+    attempt_dir = executor._attempt_dir(attempt.attempt_id)
     try:
+        worker = _wait_registered_process(attempt_dir / "executor-process.json")
+        payload = _wait_registered_process(attempt_dir / "payload-process.json")
+        child = _wait_registered_process(tmp_path / "child-process.json")
+        payload_identities = [(process.pid, process.create_time()) for process in (payload, child)]
         worker.kill()
         worker.wait(timeout=5)
         for _ in range(2):
             assert executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref).status == "unknown"
         with pytest.raises(ExecutionContractError, match="unknown provider outcome"):
             executor.submit(spec, idempotency_key="premature")
+
+        restarted = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+        restarted.reconcile_registered_attempts()
+
+        assert restarted._load_attempt(attempt.attempt_id, spec.owner_ref).status == "lost"
+        assert all(restarted._identified_process(*identity) is None for identity in payload_identities)
+        retry = restarted.submit(spec, idempotency_key="after-recovery")
+        try:
+            assert retry.attempt_number == 2
+        finally:
+            restarted.cancel(retry.attempt_id, owner_ref=spec.owner_ref)
     finally:
-        payload.kill()
-        payload.wait(timeout=5)
-    assert executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref).status == "lost"
+        executor.cancel(attempt.attempt_id, owner_ref=spec.owner_ref)
+
+
+def test_registered_reconciliation_resumes_cancellation_only_with_active_authority(tmp_path, monkeypatch):
+    executor = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+    spec = _spec(tmp_path, sys.executable, "-c", "import time; time.sleep(60)")
+    attempt = executor.submit(spec, idempotency_key="interrupted-cancellation")
+    attempt_dir = executor._attempt_dir(attempt.attempt_id)
+    try:
+        payload = _wait_registered_process(attempt_dir / "payload-process.json")
+        payload_identity = (payload.pid, payload.create_time())
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(executor, "_stop_attempt_processes", lambda *_: False)
+            pending = executor.cancel(attempt.attempt_id, owner_ref=spec.owner_ref)
+        assert pending.status == "cancelling"
+        assert executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref).status == "cancelling"
+
+        restarted = LocalProcessExecutor(state_root=tmp_path / "state", allowed_roots=(tmp_path,))
+        monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "candidate")
+        monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+        restarted.reconcile_registered_attempts()
+        monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
+        monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "0")
+        restarted.reconcile_registered_attempts()
+        assert restarted._load_attempt(attempt.attempt_id, spec.owner_ref).status == "cancelling"
+        assert payload.is_running()
+
+        monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+        restarted.reconcile_registered_attempts()
+        final = restarted._load_attempt(attempt.attempt_id, spec.owner_ref)
+        assert final.status == "cancelled"
+        assert final.cancellation["requested_at"] == pending.cancellation["requested_at"]
+        assert final.cancellation["acknowledged_at"]
+        assert restarted._identified_process(*payload_identity) is None
+    finally:
+        executor.cancel(attempt.attempt_id, owner_ref=spec.owner_ref)
 
 
 def test_lost_heartbeat_enters_unknown_until_provider_recovers(tmp_path, monkeypatch) -> None:
@@ -568,6 +659,9 @@ def test_lost_heartbeat_enters_unknown_until_provider_recovers(tmp_path, monkeyp
         unknown = executor.reconcile(attempt.attempt_id, owner_ref=spec.owner_ref)
         assert unknown.status == "unknown"
         assert unknown.failure == {"reason": "heartbeat_lease_expired"}
+        executor.reconcile_registered_attempts()
+        assert executor._load_attempt(attempt.attempt_id, spec.owner_ref).status == "unknown"
+        assert worker.is_running()
     finally:
         worker.resume()
         executor.cancel(attempt.attempt_id, owner_ref=spec.owner_ref)

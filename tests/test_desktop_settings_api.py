@@ -1,14 +1,16 @@
 import time
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from adaos.apps.api import node_api
-from adaos.domain.personalization_access import SessionKey, SubjectRef
+from adaos.apps.api import node_api, personalization
+from adaos.domain.personalization_access import ScopeRef, SessionKey, SubjectRef
 from adaos.services import desktop_applications, personalization_runtime
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+from adaos.services.node_config import NodeConfig
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessStore
 from adaos.services.workspaces import index
 
@@ -18,10 +20,9 @@ def desktop_api(tmp_path, monkeypatch):
     access = PersonalizationAccessService(PersonalizationAccessStore(tmp_path/'access.json'), owner=SubjectRef('user','owner'))
     monkeypatch.setattr(personalization_runtime,'personalization_access_service',lambda *_:access)
     monkeypatch.setattr(personalization_runtime,'current_user_id',lambda:'owner')
-    monkeypatch.setattr(node_api,'load_config',lambda:SimpleNamespace(role='hub'))
+    config = NodeConfig(node_id='hub', subnet_id='sn_test', role='hub', zone_id='ru')
+    monkeypatch.setattr(node_api,'load_config',lambda:config)
     monkeypatch.setenv('ADAOS_TOKEN','test-owner')
-    from adaos.apps.api import personalization
-    monkeypatch.setattr(personalization,'_public_invite_view',lambda value,*_:dict(value,claim_url='https://fixture.test/invite'))
     for desktop in ['a','b']:
         index.ensure_workspace(desktop)
     policy = DesktopAccessService(access)
@@ -31,6 +32,7 @@ def desktop_api(tmp_path, monkeypatch):
     credential=policy.issue_credential(DesktopPrincipal(SubjectRef('session','visitor-session'),'visitor-session'))['access_token']
     app=FastAPI()
     app.include_router(node_api.router,prefix='/api/node')
+    app.include_router(personalization.router,prefix='/api')
     with TestClient(app) as client:
         yield client,policy,{'X-AdaOS-Token':'test-owner'},{'X-AdaOS-Desktop-Credential':credential}
 
@@ -58,6 +60,57 @@ def test_desktop_access_inventory_and_revoke_stay_within_target_scope(desktop_ap
     assert any(item['invite_id']==invite['invite_id'] for item in listed)
     assert client.post('/api/node/yjs/webspaces/b/access/invites/revoke',json={'invite_id':invite['invite_id']},headers=owner).status_code==200
     assert policy.access.store.get_invite(invite['invite_id'])['status']=='revoked'
+
+
+@pytest.mark.parametrize(('role', 'session_seconds'), [('guest', 900), ('member', 14400)])
+def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_duration(desktop_api, role, session_seconds):
+    client, policy, owner, _ = desktop_api
+    settings_path = '/api/node/yjs/webspaces/b/access/invites'
+    response = client.post(
+        'http://localhost:8777' + settings_path + '?zone=lo',
+        json={'role': role, 'ttl_seconds': 60, 'session_ttl_seconds': session_seconds},
+        headers={**owner, 'Origin': 'http://localhost:8100', 'X-AdaOS-Zone': 'lo'},
+    )
+    assert response.status_code == 200
+    invite = response.json()['invite']
+    url = urlsplit(invite['claim_url'])
+    assert (url.scheme, url.netloc, url.path) == ('https', 'inimatic.com', '/')
+    assert parse_qs(url.query) == {
+        'adaos_invite': [invite['invite_id']], 'adaos_hub_base': ['https://ru.api.inimatic.com/hubs/sn_test'],
+        'subnet_id': ['sn_test'], 'webspace_id': ['b'], 'zone': ['ru'], 'try_local_hub': ['0'],
+    }
+
+    invite_path = '/api/personalization/invites/' + invite['invite_id']
+    preview = client.get(invite_path + '/preview').json()['preview']
+    assert preview['role'] == role
+    assert preview['session_ttl_seconds'] == session_seconds
+    response = client.post(invite_path + '/claim', json={'device_name': 'Phone'})
+    assert response.status_code == 200
+    claim = response.json()
+    credential = claim['desktop_credential']
+    assert credential['expires_at'] == pytest.approx(claim['invite']['accepted_at'] + session_seconds, abs=0.1)
+    assert credential['expires_at'] > invite['expires_at']
+    principal = policy.authenticate(credential['access_token'])
+    assert policy.allowed(principal, 'b')
+    assert not policy.allowed(principal, 'a')
+    assert not policy.allowed(principal, 'b', administer=True)
+    assert policy.access.evaluate(actor=principal.actor, action='devices.add.self',
+                                  scope=ScopeRef('webspace', 'b')).decision == 'deny'
+    headers = {'X-AdaOS-Desktop-Credential': credential['access_token']}
+    profile = client.get('/api/personalization/current-user/header-settings', headers=headers)
+    assert profile.status_code == 200
+    assert profile.json()['settings']['role_status']['value'] == role
+    assert client.post(invite_path + '/claim', json={}).status_code == 409
+    assert client.post(settings_path + '/revoke', json={'invite_id': invite['invite_id']}, headers=owner).status_code == 200
+    assert client.get('/api/personalization/current-user/header-settings', headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize('payload', [{'role': 'admin'}, {'session_ttl_seconds': 0}, {'session_ttl_seconds': 86401}])
+def test_rejects_unsupported_desktop_invite_roles_and_durations(desktop_api, payload):
+    client, policy, owner, _ = desktop_api
+    response = client.post('/api/node/yjs/webspaces/b/access/invites', json=payload, headers=owner)
+    assert response.status_code == 422
+    assert not policy.access.store.iter_invites()
 
 
 def test_home_choices_use_subnet_installation_identity_not_node_inventory(monkeypatch):

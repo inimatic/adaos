@@ -13,6 +13,7 @@ from adaos.services.applications.recovery_history import HISTORY_VERSION
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.mutation_lock import MutationLockTimeout, mutation_lock
 from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+from adaos.services.storage_hygiene import resume_pending_storage_jobs
 from .storage import ROLES, now, read
 
 log = logging.getLogger("adaos.node_maintenance.worker")
@@ -39,8 +40,8 @@ class MaintenanceWorker:
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
         self.identity = uuid.uuid4().hex
-        self.rotation_check = 0.0
-        self.rotation_thread = None
+        self.retention_check = 0.0
+        self.retention_thread = None
         self.thread = threading.Thread(target=self.run, name="node-maintenance", daemon=True)
 
     def pulse(self, *, status="running", task=None, error=None):
@@ -92,21 +93,35 @@ class MaintenanceWorker:
                 self.service.inventory.pause(role, f"{type(exc).__name__}: {exc}")
             progressed = True
             self.pulse(task=task)
-        if (time.monotonic() >= self.rotation_check and self._owns_rotation()
-                and (self.rotation_thread is None or not self.rotation_thread.is_alive())):
-            self.rotation_check = time.monotonic() + 60
-            self.rotation_thread = threading.Thread(target=self._rotate, name="application-recovery-rotation", daemon=True)
-            self.rotation_thread.start()
+        if (time.monotonic() >= self.retention_check and self._owns_retention()
+                and (self.retention_thread is None or not self.retention_thread.is_alive())):
+            self.retention_check = time.monotonic() + 60
+            self.retention_thread = threading.Thread(target=self._retain, name="node-storage-retention", daemon=True)
+            self.retention_thread.start()
         return progressed
 
-    def _owns_rotation(self):
+    def _owns_retention(self):
         return not self.stop_event.is_set() and runtime_shared_state_write_authorized()
 
-    def _rotate(self):
+    def _retain(self):
         from adaos.services.applications.recovery_rotation import RotationInterrupted
+
         try:
-            if self._owns_rotation() and self.service.recovery_rotation.tick(continue_work=self._owns_rotation):
-                self.rotation_check = time.monotonic() + 1
+            if self._owns_retention():
+                result = resume_pending_storage_jobs(
+                    workspace_root=self.service.locations.workspace, base_dir=self.service.locations.base,
+                    max_jobs=2, max_seconds=.5, max_entries=1000, continue_work=self._owns_retention,
+                )
+                if result["resumed_count"]:
+                    self.retention_check = time.monotonic() + 1
+        except MutationLockTimeout:
+            self.retention_check = time.monotonic() + 1
+        except Exception:
+            log.exception("approved storage cleanup paused at its durable checkpoint")
+
+        try:
+            if self._owns_retention() and self.service.recovery_rotation.tick(continue_work=self._owns_retention):
+                self.retention_check = time.monotonic() + 1
         except (MutationLockTimeout, RotationInterrupted):
             pass
         except Exception:

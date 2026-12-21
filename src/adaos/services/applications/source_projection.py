@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import allows_public_application_release, utc_now
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
@@ -170,6 +170,8 @@ class StableSourceProjectionService:
         application = self.applications.store.get_application(application_id)
         if application.publisher_ref != publisher_ref:
             raise StableSourceProjectionError("only the Application publisher may project stable source")
+        if not allows_public_application_release(application_id, application.legacy_project_id):
+            raise StableSourceProjectionError("This Application is private-only")
         if application.visibility != "public":
             raise StableSourceProjectionError("stable source projection is limited to public Applications")
         channels = self.applications.store.get_channels(application_id).get("channels") or {}

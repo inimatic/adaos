@@ -848,9 +848,22 @@ def _safe_destination_name(candidate: dict[str, Any]) -> str:
     return f"{normalized}-{suffix}"
 
 
+def _quarantine_destination(base: Path, job_id: str, item: dict[str, Any], external) -> Path:
+    root = base / "gc" / "quarantine" / job_id
+    if external:
+        active_root = external[0]
+        root = active_root.parent / f".{active_root.name}.adaos-quarantine" / job_id
+    destination = root / str(item["spec_id"]) / _safe_destination_name(item)
+    if not destination.is_relative_to(root) or destination.resolve() != destination:
+        raise ValueError("unsafe_quarantine_path")
+    return destination
+
+
 def _write_job(base: Path, job: dict[str, Any]) -> Path:
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
     path = _maintenance_state(base) / "jobs" / f"{job['job_id']}.json"
-    _atomic_write_json(path, job)
+    atomic_write_json(path, job)
     return path
 
 
@@ -1013,6 +1026,48 @@ def resume_storage_cleanup(
         return _resume_storage_cleanup(workspace, base, job_id, max_seconds=max_seconds, max_entries=max_entries)
 
 
+def _owned_quarantine(workspace: Path, base: Path, job_id: str, item: dict[str, Any]) -> Path:
+    quarantine = Path(str(item.get("quarantine_path", "")))
+    source = Path(str(item.get("source_path", "")))
+    external = _external_storage_root(source, workspace, base)
+    if (source in {workspace, base}
+            or not (source.is_relative_to(workspace) or source.is_relative_to(base) or external)
+            or quarantine != _quarantine_destination(base, job_id, item, external)):
+        raise ValueError("Quarantine path no longer matches the cleanup job")
+    if item.get("quarantine_volume_id"):
+        from adaos.services.node_maintenance.storage import volume
+        if volume(quarantine)["id"] != item["quarantine_volume_id"]:
+            raise ValueError("Quarantine volume identity changed")
+    if item.get("quarantine_identity") and os.path.lexists(quarantine):
+        info = quarantine.lstat()
+        if [info.st_dev, info.st_ino] != item["quarantine_identity"]:
+            raise ValueError("Quarantined entry identity changed")
+    return quarantine
+
+
+def _reconcile_quarantine(workspace: Path, base: Path, job: dict[str, Any]) -> None:
+    for item in job["items"]:
+        if item["status"] == "pending":
+            item.update(status="skipped", reason="interrupted_before_quarantine")
+        elif item.get("quarantine_pending"):
+            try:
+                quarantine = _owned_quarantine(workspace, base, job["job_id"], item)
+                if quarantine.exists():
+                    item.update(status="quarantined", quarantined_at=_utc_now())
+                else:
+                    info = Path(item["source_path"]).lstat()
+                    if [info.st_dev, info.st_ino] != item["quarantine_identity"]:
+                        raise ValueError("Cleanup source identity changed before quarantine")
+                    item.update(status="skipped", reason="interrupted_before_quarantine")
+            except (OSError, ValueError) as exc:
+                item.update(status="paused", error=str(exc), updated_at=_utc_now())
+            else:
+                item.pop("quarantine_pending")
+                item.pop("error", None)
+    job["status"] = _job_status(job)
+    _write_job(base, job)
+
+
 def _resume_storage_cleanup(workspace: Path, base: Path, job_id: str, *, max_seconds: float, max_entries: int) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
         raise FileNotFoundError("invalid storage cleanup job id")
@@ -1020,26 +1075,26 @@ def _resume_storage_cleanup(workspace: Path, base: Path, job_id: str, *, max_sec
     job = _read_json(job_path)
     if not job or job.get("schema") != JOB_SCHEMA:
         raise FileNotFoundError(f"cleanup job not found: {job_id}")
-    if Path(str(job.get("workspace_root"))).resolve() != workspace:
-        raise ValueError("cleanup job belongs to another workspace")
-    if job.get("status") == "preparing":
+    if (job.get("job_id") != job_id or Path(str(job.get("workspace_root"))).resolve() != workspace
+            or (job.get("base_dir") and Path(job["base_dir"]).resolve() != base)):
+        raise ValueError("cleanup job belongs to another workspace or node")
+    preparing = job.get("status") == "preparing"
+    if preparing and not job.get("quarantine_intents"):
         raise ValueError("cleanup job preparation requires reconciliation")
+    if preparing or any(item.get("quarantine_pending") for item in job["items"]):
+        _reconcile_quarantine(workspace, base, job)
     budget = _DeleteBudget(max_entries=max(1, int(max_entries)), deadline=time.monotonic() + max(0.05, float(max_seconds)))
     for item in job.get("items", []):
         if budget.exhausted():
             break
-        if item.get("status") not in {"quarantined", "deleting", "paused"}:
+        if item.get("quarantine_pending") or item.get("status") not in {"quarantined", "deleting", "paused"}:
             continue
-        quarantine = Path(str(item["quarantine_path"]))
-        if item.get("quarantine_volume_id"):
-            from adaos.services.node_maintenance.storage import volume
-            try:
-                if volume(quarantine)["id"] != item["quarantine_volume_id"]:
-                    raise ValueError("Quarantine volume identity changed")
-            except (OSError, ValueError) as exc:
-                item.update(status="paused", error=str(exc), updated_at=_utc_now())
-                _write_job(base, job)
-                continue
+        try:
+            quarantine = _owned_quarantine(workspace, base, job_id, item)
+        except (OSError, ValueError) as exc:
+            item.update(status="paused", error=str(exc), updated_at=_utc_now())
+            _write_job(base, job)
+            continue
         item.pop("error", None)
         item["status"] = "deleting"
         before_entries = budget.entries
@@ -1076,20 +1131,27 @@ def list_storage_cleanup_jobs(
     workspace_root: str | os.PathLike[str] | None = None,
     base_dir: str | os.PathLike[str] | None = None,
     limit: int = 100,
+    statuses: set[str] | None = None,
+    oldest_first: bool = False,
 ) -> dict[str, Any]:
     workspace, base = _resolve_roots(workspace_root=workspace_root, base_dir=base_dir)
     jobs_root = _maintenance_state(base) / "jobs"
     jobs: list[dict[str, Any]] = []
     if jobs_root.is_dir():
-        paths = sorted(jobs_root.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
-        for path in paths[: max(1, int(limit))]:
+        paths = sorted(jobs_root.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=not oldest_first)
+        for path in paths:
+            if len(jobs) >= max(1, int(limit)):
+                break
             payload = _read_json(path)
             if not payload or payload.get("schema") != JOB_SCHEMA:
+                continue
+            if statuses is not None and payload.get("status") not in statuses:
                 continue
             jobs.append(
                 {
                     "job_id": payload.get("job_id"),
                     "status": payload.get("status"),
+                    "recoverable_preparation": payload.get("status") == "preparing" and bool(payload.get("quarantine_intents")),
                     "plan_digest": payload.get("plan_digest"),
                     "workspace_root": payload.get("workspace_root"),
                     "created_at": payload.get("created_at"),
@@ -1115,46 +1177,42 @@ def resume_pending_storage_jobs(
     max_jobs: int = 3,
     max_seconds: float = 2.0,
     max_entries: int = 500,
+    continue_work=None,
 ) -> dict[str, Any]:
     workspace, base = _resolve_roots(workspace_root=workspace_root, base_dir=base_dir)
-    inventory = list_storage_cleanup_jobs(workspace_root=workspace, base_dir=base, limit=1000)
-    owned = [item for item in inventory["jobs"] if item.get("workspace_root") and Path(item["workspace_root"]).resolve() == workspace]
-    active = [item for item in owned if item.get("status") in {"pending", "running"}]
+    inventory = list_storage_cleanup_jobs(workspace_root=workspace, base_dir=base, limit=1000,
+                                          statuses={"pending", "running", "preparing"}, oldest_first=True)
+    active = [item for item in inventory["jobs"]
+              if (item.get("workspace_root") and Path(item["workspace_root"]).resolve() == workspace
+                  and (item["status"] != "preparing" or item["recoverable_preparation"]))]
     results = []
     deadline = time.monotonic() + max(0.05, float(max_seconds))
     remaining_entries = max(1, int(max_entries))
-    for item in active[: max(1, int(max_jobs))]:
-        remaining_seconds = deadline - time.monotonic()
-        if remaining_seconds <= 0 or remaining_entries <= 0:
-            break
-        result = resume_storage_cleanup(
-            str(item["job_id"]),
-            workspace_root=workspace,
-            base_dir=base,
-            max_seconds=remaining_seconds,
-            max_entries=remaining_entries,
-        )
-        last_slice = result.get("last_slice") if isinstance(result.get("last_slice"), dict) else {}
-        removed = int(last_slice.get("entries") or 0)
-        remaining_entries -= removed
-        results.append(
-            {
-                "job_id": result["job_id"],
-                "status": result["status"],
-                "last_slice": result.get("last_slice"),
-            }
-        )
-    pruned = _DeleteBudget(max_entries=remaining_entries, deadline=deadline)
-    if not pruned.exhausted():
-        terminal = {str(item["job_id"]) for item in owned if item.get("status") in {"complete", "blocked"}}
+    lock = _maintenance_state(base) / "storage-worker.lock"
+    with mutation_lock(lock, timeout_s=max(0.0, deadline - time.monotonic())):
+        for item in active[: max(1, int(max_jobs))]:
+            remaining_seconds = deadline - time.monotonic()
+            if remaining_seconds <= 0 or remaining_entries <= 0 or (continue_work and not continue_work()):
+                break
+            result = _resume_storage_cleanup(workspace, base, str(item["job_id"]),
+                                             max_seconds=remaining_seconds, max_entries=remaining_entries)
+            last_slice = result.get("last_slice") or {}
+            remaining_entries -= int(last_slice.get("entries") or 0)
+            results.append({"job_id": result["job_id"], "status": result["status"], "last_slice": last_slice})
+
+        pruned = _DeleteBudget(max_entries=remaining_entries, deadline=deadline)
         root = base / "gc" / "quarantine"
-        with mutation_lock(_maintenance_state(base) / "storage-worker.lock"):
-            if root.resolve() == root and root.is_dir():
-                for directory in root.iterdir():
-                    if pruned.exhausted():
-                        break
-                    if directory.name in terminal:
-                        _prune_empty_quarantine(base, directory.name, pruned)
+        if not pruned.exhausted() and root.resolve() == root and root.is_dir():
+            for directory in root.iterdir():
+                if pruned.exhausted() or (continue_work and not continue_work()):
+                    break
+                if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
+                    continue
+                job = _read_json(_maintenance_state(base) / "jobs" / f"{directory.name}.json") or {}
+                if (job.get("schema") == JOB_SCHEMA and job.get("job_id") == directory.name
+                        and job.get("workspace_root") == str(workspace)
+                        and job.get("status") in {"complete", "blocked"}):
+                    _prune_empty_quarantine(base, directory.name, pruned)
     return {
         "ok": True,
         "workspace_root": str(workspace),
@@ -1182,14 +1240,20 @@ def apply_storage_cleanup_plan(
     _validate_plan(plan, digest=plan_digest)
     if Path(str(plan.get("workspace_root"))).resolve() != workspace or Path(str(plan.get("base_dir"))).resolve() != base:
         raise ValueError("cleanup plan belongs to another workspace")
+    with mutation_lock(_maintenance_state(base) / "storage-worker.lock"):
+        job_id = _quarantine_cleanup_plan(workspace, base, plan)
+        return _resume_storage_cleanup(workspace, base, job_id, max_seconds=max_seconds, max_entries=max_entries)
+
+
+def _quarantine_cleanup_plan(workspace: Path, base: Path, plan: dict[str, Any]) -> str:
     job_id = uuid.uuid4().hex
-    quarantine_root = base / "gc" / "quarantine" / job_id
     job: dict[str, Any] = {
         "schema": JOB_SCHEMA,
         "job_id": job_id,
-        "plan_digest": plan_digest,
+        "plan_digest": plan["plan_digest"],
         "workspace_root": str(workspace),
         "base_dir": str(base),
+        "quarantine_intents": True,
         "created_at": _utc_now(),
         "updated_at": _utc_now(),
         "status": "preparing",
@@ -1272,45 +1336,33 @@ def apply_storage_cleanup_plan(
                 item["reason"] = protected
                 _write_job(base, job)
                 continue
-        selected_quarantine = quarantine_root
-        if external:
-            active_root = external[0]
-            selected_quarantine = active_root.parent / f".{active_root.name}.adaos-quarantine" / job_id
-            if selected_quarantine.resolve() != selected_quarantine.absolute():
-                item.update(status="error", error="linked_quarantine_root")
-                _write_job(base, job)
-                continue
-        destination = selected_quarantine / str(candidate["spec_id"]) / _safe_destination_name(candidate)
-        if selected_quarantine.resolve() != selected_quarantine or not destination.resolve().is_relative_to(selected_quarantine):
-            item.update(status="error", error="unsafe_quarantine_path")
-            _write_job(base, job)
-            continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if source.stat().st_dev != destination.parent.stat().st_dev:
-                raise ValueError("Quarantine must reside on the source volume")
+            destination = _quarantine_destination(base, job_id, candidate, external)
+            destination.parent.mkdir(parents=True, exist_ok=True)
             from adaos.services.node_maintenance.migration import producer_admission
             with producer_admission(source):
-                item["quarantine_volume_id"] = str(source.stat().st_dev)
+                info = source.lstat()
+                if info.st_dev != destination.parent.stat().st_dev:
+                    raise ValueError("Quarantine must reside on the source volume")
+                if os.path.lexists(destination):
+                    raise ValueError("Quarantine destination is already occupied")
+                item.update(quarantine_path=str(destination), quarantine_volume_id=str(info.st_dev),
+                            quarantine_identity=[info.st_dev, info.st_ino], quarantine_pending=True,
+                            status="quarantining")
+                _write_job(base, job)
                 os.replace(_native_path(source), _native_path(destination))
         except (OSError, ValueError) as exc:
-            item["status"] = "error"
+            item["status"] = "paused" if item.get("quarantine_pending") else "error"
             item["error"] = str(exc)
             _write_job(base, job)
             continue
-        item["quarantine_path"] = str(destination)
+        item.pop("quarantine_pending")
         item["status"] = "quarantined"
         item["quarantined_at"] = _utc_now()
         _write_job(base, job)
     job["status"] = _job_status(job)
     _write_job(base, job)
-    return resume_storage_cleanup(
-        job_id,
-        workspace_root=workspace,
-        base_dir=base,
-        max_seconds=max_seconds,
-        max_entries=max_entries,
-    )
+    return job_id
 
 
 def explain_storage_path(

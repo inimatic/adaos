@@ -805,9 +805,9 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         ),
         RootMcpToolContract(
             id="applications.development.promote_stable",
-            title="Promote Application stable",
+            title="Stabilize Private Beta",
             surface=RootMcpSurface.DEVELOPMENT,
-            summary="Promote the exact accepted Trial or prerelease digest to stable.",
+            summary="Stabilize the exact accepted Beta as Private Stable.",
             input_schema=schema_object(
                 properties={
                     **mutation,
@@ -823,11 +823,11 @@ def _builder_contracts() -> list[RootMcpToolContract]:
         ),
         RootMcpToolContract(
             id="applications.development.publish_to_registry",
-            title="Publish Application to registry",
+            title="Publish Private Stable",
             surface=RootMcpSurface.DEVELOPMENT,
             summary=(
-                "Make the exact stable Application public and publish its source "
-                "and portable CBS projection to the configured shared registry."
+                "Publish the exact Private Stable release as Public Stable with its source "
+                "and portable CBS projection."
             ),
             input_schema=schema_object(
                 properties={
@@ -921,9 +921,9 @@ def _lifecycle_contracts() -> list[RootMcpToolContract]:
          ["application_id", "action", "expected_revision", "idempotency_key"], "applications.plan", True),
         ("applications.lifecycle.apply", "Apply reviewed Core lifecycle transition", operation,
          list(operation), "applications.apply", True),
-        ("applications.lifecycle.publish", "Publish exact user-reviewed Beta into Stable", {
+        ("applications.lifecycle.publish", "Stabilize reviewed Private Beta", {
             **operation, "recover": {"type": "boolean"}}, list(operation), "applications.publish", True),
-        ("applications.lifecycle.finalize", "Confirm exact local Beta once; Core completes Stable adoption", {
+        ("applications.lifecycle.finalize", "Stabilize Private Beta", {
             **identity, "candidate_id": {"type": "string", "minLength": 1}, "release_digest": digest,
             "expected_revision": digest, "idempotency_key": {"type": "string", "minLength": 1}},
          ["application_id", "candidate_id", "release_digest", "expected_revision", "idempotency_key"], "applications.publish", True),
