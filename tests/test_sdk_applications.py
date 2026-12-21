@@ -658,6 +658,36 @@ def test_sdk_application_mutations_forward_complete_review_context(monkeypatch) 
     )
 
 
+def test_component_inventory_uses_the_unplaced_edition_without_dashboard_reads(tmp_path, monkeypatch):
+    from adaos.services.applications import ApplicationService, ApplicationStore
+    from test_application_invocation_authority import add_selected
+    from test_application_registry_navigation import release, selection
+
+    store = ApplicationStore(tmp_path)
+    application, stable = add_selected(store, "recipes", presentation="recipes", supporting=("skill:timer",))
+    store.set_channel(application.application_id, "stable", stable.release_digest, expected_release_digest=None)
+    beta = release(application, "beta_recipes", supporting=("skill:trial_timer",), version="2.0.0-beta.1")
+    store.put_release(beta)
+    placed = store.save_runtime_selection(selection(beta, revision=2), expected_revision=1)
+    assert store.detach_runtime_placement(placed) == "detached"
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "_service", lambda: ApplicationService(store))
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:consumer")
+    model = applications.get_application("recipes", webspace_id="new-desktop")
+    assert model["component_inventory"]
+    assert {row["component_ref"] for row in model["component_inventory"]} == {"scenario:beta_recipes", "skill:trial_timer"}
+
+    def forbid(*args, **kwargs):
+        pytest.fail("the addressed component read expanded unrelated detail")
+
+    monkeypatch.setattr(applications, "get_application", forbid)
+    monkeypatch.setattr(applications, "_enrich_application_models", forbid)
+    monkeypatch.setattr(applications, "_with_application_runtime_facts", forbid)
+    monkeypatch.setattr(ApplicationStore, "list_operations", forbid)
+    monkeypatch.setattr(ApplicationStore, "list_managed_applications", forbid)
+    assert applications.list_application_components(" recipes ", webspace_id="new-desktop") == model["component_inventory"]
+
+
 def test_component_application_owners_use_bounded_reference_index(monkeypatch) -> None:
     calls = {"references": 0}
     class Store:

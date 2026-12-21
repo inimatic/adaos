@@ -3626,16 +3626,34 @@ def get_application(
     raise FileNotFoundError(f"Application not found: {token}")
 
 
+@observe_read("application_components")
 def list_application_components(
     application_id: str, *, webspace_id: str | None = None
 ) -> list[dict[str, Any]]:
     """Return the bounded component and placement projection for one Application."""
 
-    return list(
-        get_application(application_id, webspace_id=webspace_id).get(
-            "component_inventory", ()
+    token = str(application_id or "").strip()
+    with read_phase("application_model"):
+        try:
+            (model,) = _service().list_catalog_models_for_ids(
+                (token,), subscriber_subnet_ref=_local_subnet_ref(), summary=False, include_operations=False,
+            )
+        except FileNotFoundError:
+            projects = _workspace_project_read_models((), application_id=token)
+            if not projects:
+                raise FileNotFoundError(f"Application not found: {token}") from None
+            model = projects[0]
+            model["active_release"] = _active_release_for_webspace(model, webspace_id=webspace_id) or None
+        else:
+            model["active_release"] = _active_release_for_webspace(model, webspace_id=webspace_id) or None
+            for field in ("active_release", "installed_release", "marketplace_release"):
+                if isinstance(release := model.get(field), Mapping):
+                    model[field] = _release_read_model(release)
+    with read_phase("deployment"):
+        model["execution_placement"] = _execution_placement_index([token]).get(
+            token, _empty_execution_placement(token, status="not_materialized", managed=False, partial=False),
         )
-    )
+    return _application_component_inventory(model)
 
 
 def get_component_application_owner_index(
