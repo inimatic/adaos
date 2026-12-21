@@ -125,14 +125,19 @@ def _erase_retired_profile(ctx: Any, node: dict) -> dict:
 
 
 def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected_member_id: str | None = None,
-           expected_incarnation: int | None = None, offer_id: str | None = None) -> dict:
+           expected_incarnation: int | None = None, offer_id: str | None = None, idle_stop_enabled: bool | None = None) -> dict:
     """Submit a reviewed operation on the displayed Dedicated node incarnation."""
     ctx = require_ctx()
     _require_desktop_admin(ctx)
     request = access.invocation() or {}
     request_id = request.get("idempotency_key") or request.get("request_id")
-    if not request_id or action not in {"create", "start", "stop", "delete"}:
+    if not request_id or action not in {"create", "start", "stop", "force_stop", "idle_policy", "delete"}:
         raise ValueError("a supported cloud node operation requires an invocation identity")
+    if action in {"force_stop", "idle_policy"} and (not expected_member_id or expected_incarnation is None):
+        return {"ok": False, "error": "cloud_node_state_conflict"}
+    if (action == "idle_policy" and type(idle_stop_enabled) is not bool
+            or action != "idle_policy" and idle_stop_enabled is not None):
+        return {"ok": False, "error": "cloud_idle_policy_invalid"}
     subnet_id = str(ctx.config.subnet_id)
     operation_id = str(uuid5(NAMESPACE_URL, f"adaos:dedicated-cpu:{subnet_id}:{action}:{request_id}"))
     try:
@@ -152,6 +157,8 @@ def change(action: str, *, confirmed_hourly_kopecks: int | None = None, expected
         body = {"action": action, "operation_id": operation_id}
         if action != "create":
             body.update(_reviewed_node(node))
+        if action == "idle_policy":
+            body["idle_stop_enabled"] = idle_stop_enabled
         if action in {"create", "start"}:
             if not snapshot.get("controller_online"):
                 return {"ok": False, "error": "cloud_controller_unavailable"}

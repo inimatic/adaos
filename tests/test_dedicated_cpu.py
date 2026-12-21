@@ -119,6 +119,25 @@ def test_dedicated_power_request_fences_the_provider_incarnation(dedicated_conte
     }
 
 
+def test_force_stop_and_idle_policy_require_the_reviewed_incarnation(dedicated_context, monkeypatch):
+    monkeypatch.setattr(dedicated_cpu, "_require_desktop_admin", lambda ctx: None)
+    monkeypatch.setattr(dedicated_cpu.access, "invocation", lambda: {"request_id": "change"})
+    node = {"cloud_node_id": "cloud", "member_id": "member", "incarnation": 2, "phase": "ready"}
+    monkeypatch.setattr(dedicated_cpu, "_status", lambda ctx: {"node": node})
+    calls = []
+    monkeypatch.setattr(dedicated_cpu, "_client", lambda _: SimpleNamespace(request=lambda *args, **kwargs:
+                        calls.append(kwargs["json"]) or {"ok": True}))
+    reviewed = {"expected_member_id": "member", "expected_incarnation": 2}
+    assert not dedicated_cpu.change("force_stop")["ok"]
+    assert not dedicated_cpu.change("idle_policy", **reviewed)["ok"]
+    assert not dedicated_cpu.change("idle_policy", idle_stop_enabled=True, **{**reviewed, "expected_incarnation": 1})["ok"]
+    assert not calls
+    assert dedicated_cpu.change("force_stop", **reviewed)["ok"]
+    assert dedicated_cpu.change("idle_policy", idle_stop_enabled=False, **reviewed)["ok"]
+    assert calls[0]["action"] == "force_stop" and calls[0]["expected_incarnation"] == 2
+    assert calls[1]["action"] == "idle_policy" and calls[1]["idle_stop_enabled"] is False
+
+
 def test_profile_erase_waits_for_terminal_departure_receipt(dedicated_context, monkeypatch):
     from adaos.services import access_links, node_departure
 
