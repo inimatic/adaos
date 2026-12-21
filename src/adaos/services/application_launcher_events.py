@@ -55,15 +55,24 @@ def publish_application_dashboard_pin_changed(application_id: str, webspace_id: 
 
 
 def publish_application_access_changed(state_dir: Path, application_id: str) -> None:
+    _publish_application_change(state_dir, application_id, APPLICATION_ACCESS_CHANGED_TOPIC, "applications.access")
+
+
+def publish_application_dashboard_changed(state_dir: Path, application_id: str) -> None:
+    from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
+
+    _publish_application_change(state_dir, application_id, APPLICATION_DASHBOARD_CHANGED_TOPIC, "applications.registry")
+
+
+def _publish_application_change(state_dir: Path, application_id: str, topic: str, source: str) -> None:
     try:
         ctx = get_ctx()
         owner = getattr(ctx, "authority_context", None) or ctx
         if Path(owner.paths.state_dir()).resolve() != state_dir.resolve():
             return
-        Context().run(emit, owner.bus, APPLICATION_ACCESS_CHANGED_TOPIC,
-                      {"application_id": application_id}, "applications.access")
+        Context().run(emit, owner.bus, topic, {"application_id": application_id}, source)
     except Exception:
-        _log.debug("Could not notify the Application access reader of a committed grant", exc_info=True)
+        _log.debug("Could not notify the Desktop reader of a committed Application change topic=%s", topic, exc_info=True)
 
 
 def publish_application_catalog_changed(state_dir: Path, views: Iterable[str]) -> None:

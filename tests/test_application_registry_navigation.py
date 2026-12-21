@@ -2700,13 +2700,21 @@ async def test_native_installation_notification_reconciles_the_exact_address(reg
 
 
 def test_publisher_channel_watch_bounds_missed_notifications_and_rejects_replayed_revision(registry, monkeypatch):
-    from adaos.services import runtime_identity
+    from adaos.services import application_launcher_events, runtime_identity
     from adaos.services.applications import registry_definition_watch
     from adaos.services.applications.registry_channel_set_watch import ChannelSetSourceWatch
 
     r = registry
     app_id = r.app.application_id
     sibling = r.store.save_application(application("zz-sibling", "sibling"), expected_revision=0)
+    notifications = []
+
+    def observe_committed_revision(state_dir, application_id):
+        assert state_dir == r.state
+        cut = r.nav.lifecycle_runtime_cut((application_id,), include_publisher_channels=True)
+        notifications.append((application_id, cut.publisher_channel_revisions[application_id]))
+
+    monkeypatch.setattr(application_launcher_events, "publish_application_dashboard_changed", observe_committed_revision)
     former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
     candidate = release(r.app, "editor", version="9.0.0")
     store_module.atomic_write_json(r.store._release_path(app_id, candidate.release_digest), candidate.to_dict())
@@ -2744,6 +2752,7 @@ def test_publisher_channel_watch_bounds_missed_notifications_and_rejects_replaye
         app_id: former["revision"] + 1,
     }
     assert watch.observe(r.store, notified_paths=(path,), budget_s=2)["reconciled"] == 1
+    assert notifications == [(app_id, former["revision"] + offset) for offset in (0, 1, 3)]
 
 
 @pytest.mark.asyncio

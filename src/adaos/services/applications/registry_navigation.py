@@ -780,6 +780,10 @@ class ApplicationNavigationProjection:
             from adaos.services.application_launcher_events import publish_application_catalog_changed
 
             publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        if intent.fact == "channels":
+            from adaos.services.application_launcher_events import publish_application_dashboard_changed
+
+            publish_application_dashboard_changed(self.registry.state_dir, intent.application_id)
         return True
 
     def begin_definition(self, application_id: str, value: Application | None, *,
@@ -1616,7 +1620,9 @@ class ApplicationNavigationProjection:
         verified_releases: Sequence[tuple[ApplicationRelease, str]], *, epoch_id: str | None,
     ) -> str:
         """Publish current native publisher pointers under the existing owner lock."""
-        from adaos.services.application_launcher_events import publish_application_catalog_changed
+        from adaos.services.application_launcher_events import (
+            publish_application_catalog_changed, publish_application_dashboard_changed,
+        )
         from .registry_definition_watch import native_record_digest
         from .store import ApplicationStore
 
@@ -1682,6 +1688,7 @@ class ApplicationNavigationProjection:
             self._advance(con, "channels", committed=True)
         if catalog_views:
             publish_application_catalog_changed(self.registry.state_dir, catalog_views)
+        publish_application_dashboard_changed(self.registry.state_dir, application_id)
         return "reconciled"
 
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
