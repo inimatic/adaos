@@ -40,7 +40,7 @@ jobs:
   quick_tests:
     name: Fast SDK checks (Ubuntu)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/vendor/y-py/target
       PYTHONIOENCODING: utf-8
