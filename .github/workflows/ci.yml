@@ -193,6 +193,8 @@ jobs:
         tests/test_runtime_pressure.py
         tests/test_runtime_work_budget.py
         tests/test_runtime_lifecycle.py
+        tests/test_bootstrap_lifecycle_coordinator.py::test_boot_prepares_one_workspace_source_after_a_success
+        tests/test_bootstrap_lifecycle_coordinator.py::test_boot_environment_keeps_ownership_until_native_preparation_finishes
         tests/test_application_materialization_runtime.py
         tests/test_personalization_access_transactions.py
         tests/test_desktop_access_ingress.py

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from adaos.services.bootstrap_runtime import BootstrapBootCoordinator, Bootstrap
 from adaos.services.bootstrap_runtime.boot_sequence import (
     _deferred_service_skills_delay_s,
     _deferred_service_skills_max_wait_s,
+    _prepare_boot_environment,
     _service_skills_block_boot,
     _start_services_before_managed_nlu,
     _wait_for_first_paint_before_services,
@@ -16,6 +18,77 @@ from adaos.services.bootstrap_runtime.boot_sequence import (
 
 
 pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize(
+    "scenario_url,scenario_branch,fail,expected",
+    [
+        ("https://registry.example/repo", "main", False, ["skill"]),
+        ("https://registry.example/other", "main", False, ["skill", "scenario"]),
+        ("https://registry.example/repo", "dev", False, ["skill", "scenario"]),
+        ("https://registry.example/repo", "main", True, ["skill", "scenario"]),
+    ],
+)
+def test_boot_prepares_one_workspace_source_after_a_success(
+    tmp_path, monkeypatch, scenario_url, scenario_branch, fail, expected,
+) -> None:
+    from adaos.services import bootstrap
+
+    calls = []
+
+    def prepare_skill(_repo) -> None:
+        calls.append("skill")
+        if fail:
+            raise RuntimeError("interrupted workspace source preparation")
+
+    paths = SimpleNamespace(
+        skills_dir=tmp_path / "workspace/skills",
+        scenarios_dir=tmp_path / "workspace/scenarios",
+        state_dir=tmp_path / "state",
+        cache_dir=tmp_path / "cache",
+        logs_dir=tmp_path / "logs",
+        base_dir=tmp_path,
+    )
+    settings = SimpleNamespace(
+        skills_monorepo_url="https://registry.example/repo",
+        skills_monorepo_branch="main",
+        scenarios_monorepo_url=scenario_url,
+        scenarios_monorepo_branch=scenario_branch,
+    )
+    owner = SimpleNamespace(ctx=SimpleNamespace(paths=paths, settings=settings, sql=object(), git=object()))
+    monkeypatch.delenv("ADAOS_TESTING", raising=False)
+    monkeypatch.setattr(bootstrap, "ensure_schema", lambda _sql: None)
+    monkeypatch.setattr(bootstrap.GitSkillRepository, "ensure", prepare_skill)
+    monkeypatch.setattr(bootstrap.GitScenarioRepository, "ensure", lambda _repo: calls.append("scenario"))
+
+    bootstrap.BootstrapService._prepare_environment(owner)
+    assert calls == expected
+
+
+async def test_boot_environment_keeps_ownership_until_native_preparation_finishes() -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = Event()
+    finished = Event()
+
+    def prepare() -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        finished.set()
+
+    boot = asyncio.create_task(_prepare_boot_environment(SimpleNamespace(_prepare_environment=prepare)))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        for _attempt in range(2):
+            boot.cancel("boot retired")
+            await asyncio.sleep(0)
+            assert not boot.done()
+        assert not finished.is_set()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="boot retired"):
+            await asyncio.wait_for(boot, timeout=5)
+    assert finished.is_set()
 
 
 async def test_service_skills_do_not_block_boot_unless_explicitly_enabled(monkeypatch) -> None:

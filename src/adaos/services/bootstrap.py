@@ -697,27 +697,35 @@ class BootstrapService:
         except Exception:
             pass
 
-        # монорепо навыков
+        skills_source = (getattr(ctx.settings, "skills_monorepo_url", None),
+                         getattr(ctx.settings, "skills_monorepo_branch", None))
+        scenarios_source = (getattr(ctx.settings, "scenarios_monorepo_url", None),
+                            getattr(ctx.settings, "scenarios_monorepo_branch", None))
+        prepared_source = None
+
         try:
-            if ctx.settings.skills_monorepo_url and not (skills_root / ".git").exists():
+            if skills_source[0] and not (skills_root / ".git").exists():
                 GitSkillRepository(
                     paths=ctx.paths,
                     git=ctx.git,
-                    monorepo_url=getattr(ctx.settings, "skills_monorepo_url", None),
-                    monorepo_branch=getattr(ctx.settings, "skills_monorepo_branch", None),
+                    monorepo_url=skills_source[0],
+                    monorepo_branch=skills_source[1],
                 ).ensure()
+                prepared_source = skills_source
         except Exception:
             # не блокируем бут при сбое ensure; логирование можно добавить позже
             pass
 
-        # монорепо сценариев (поддержим оба возможных конструктора)
+        # Both adapters prepare the same Workspace checkout. A failed
+        # preparation still gives the scenario source its existing retry.
         try:
-            if ctx.settings.scenarios_monorepo_url and not (scenarios_root / ".git").exists():
+            if (scenarios_source[0] and scenarios_source != prepared_source
+                    and not (scenarios_root / ".git").exists()):
                 GitScenarioRepository(
                     paths=ctx.paths,
                     git=ctx.git,
-                    url=getattr(ctx.settings, "scenarios_monorepo_url", None),
-                    branch=getattr(ctx.settings, "scenarios_monorepo_branch", None),
+                    url=scenarios_source[0],
+                    branch=scenarios_source[1],
                 ).ensure()
 
         except Exception:
