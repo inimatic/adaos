@@ -102,6 +102,7 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
         {"owner_application_id": "alpha", "limit": 1},
         {"query": "claimed_legacy"},
         {"query": "legacy_z"},
+        {"owner_application_id": "alpha"},
     )
     ready(projection, 0)
     previous = [sdk.list_applications(view="full", include_development=False, **case) for case in cases]
@@ -144,6 +145,33 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
         assert expanded == [row["application"]["application_id"] for row in expected
                             if row["application"]["aggregate_backed"]]
         assert batches == ([tuple(expanded)] if expanded else [])
+
+
+def test_full_catalog_page_reads_only_the_requested_authoring_states(catalog, monkeypatch):
+    from adaos.services.applications.development import ApplicationDevelopmentCoordinator
+    from test_application_registry_owner_operations import _publish
+
+    store, projection, _ = catalog
+    development = ApplicationDevelopmentCoordinator(store.state_dir)
+    _publish(development, "alpha", "known-alpha", subnet="subnet:publisher")
+    other = _publish(development, "beta", "unrelated-beta", subnet="subnet:publisher")
+    projection.navigation.rebuild_operations(store)
+    projection.navigation.rebuild_owner_operations(store, "authoring")
+    expected = sdk._local_development_index()["alpha"]
+    projection.navigation.begin_owner_operation("authoring", other)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(ApplicationDevelopmentCoordinator, "summaries",
+                        lambda *_, **__: pytest.fail("a pending unrelated record rebuilt the authoring view"))
+    opened = []
+
+    def enrich(models, *, development, **options):
+        opened.append(development)
+        return models
+
+    monkeypatch.setattr(sdk, "_enrich_application_models", enrich)
+    rows = sdk.list_applications(view="full", limit=1)
+    assert [item["application"]["application_id"] for item in rows] == ["alpha"]
+    assert opened == [{"alpha": expected}]
 
 
 def test_full_model_reuses_its_native_channel_subscription_and_exact_release(catalog, monkeypatch):

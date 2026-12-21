@@ -1807,7 +1807,15 @@ def get_current_builder_application(
     }
 
 
-def _local_development_index(application_id: str | None = None) -> dict[str, dict[str, Any]]:
+def _local_development_index(
+    application_id: str | None = None, *, application_ids: tuple[str, ...] | None = None,
+) -> dict[str, dict[str, Any]]:
+    if application_id is not None:
+        if application_ids is not None:
+            raise ValueError("choose a single Application or a set of Applications")
+        application_ids = (application_id,)
+    if application_ids == ():
+        return {}
     local_subnet = _local_subnet_ref().lower()
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
     try:
@@ -1816,12 +1824,14 @@ def _local_development_index(application_id: str | None = None) -> dict[str, dic
     except SdkRuntimeNotInitialized:
         owner = None
     state = _state_dir()
-    current = ApplicationRegistryProjection(state).navigation.authoring_development_states(local_subnet, application_id)
+    current = ApplicationRegistryProjection(state).navigation.authoring_development_states(
+        local_subnet, application_ids=application_ids,
+    )
     if current is not None:
         return current
     operations = ApplicationDevelopmentCoordinator(state,
         require_addressed=bool(getattr(owner, "application_registry_profile_required", False))).summaries(
-            application_id, subnet_ref=local_subnet)
+            subnet_ref=local_subnet, application_ids=application_ids)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for operation in operations:
         if str(operation.get("subnet_ref") or "").lower() != local_subnet:
@@ -1961,7 +1971,7 @@ def _indexed_summary_page(
     catalog_cards_only: bool = False,
     include_home_pin_digest: bool = False,
     full_models: bool = False,
-    development: Mapping[str, Any] | None = None,
+    include_development: bool = False,
 ):
     """One current Application membership cut, reused by SDK and registry port."""
     from adaos.services.applications.registry_catalog import CatalogSummaryPage
@@ -2044,7 +2054,10 @@ def _indexed_summary_page(
             _enrich_application_catalog_icons(models)
             models = [_compact_catalog_output(model) for model in models]
         elif models and enrich:
-            models = _enrich_application_models(models, development=development or {}, webspace_id=webspace_id,
+            development = (_local_development_index(application_ids=tuple(
+                model["application"]["application_id"] for model in models
+            )) if include_development else {})
+            models = _enrich_application_models(models, development=development, webspace_id=webspace_id,
                                                 compact=not full_models, catalog_cards_only=catalog_cards_only, **home_options)
         if projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
                                           exact_application_id=address, **card_cut):
@@ -2544,12 +2557,9 @@ def list_applications(
         raise ValueError("view must be summary or full")
     compact = normalized_view == "summary"
     normalized_query = str(query or "").strip().casefold()
-    development = (
-        _local_development_index()
-        if include_development and (not compact or developed_only)
-        else {}
-    )
-    if not developed_only and (compact or limit is not None or normalized_query):
+    owner_id = str(owner_application_id or "").strip().lower()
+    development = _local_development_index() if include_development and developed_only else {}
+    if not developed_only and (compact or limit is not None or normalized_query or owner_id):
         page_limit = max(1, int(limit)) if limit is not None else None
         page_offset = max(0, int(offset))
         if page_offset <= 2**63 - 1:
@@ -2558,7 +2568,7 @@ def list_applications(
                 available_only=available_only, include_projects=include_projects,
                 owner_application_id=owner_application_id, query=query,
                 offset=page_offset, limit=page_limit, webspace_id=webspace_id,
-                full_models=not compact, development=development,
+                full_models=not compact, include_development=include_development and not compact,
             )
             if indexed is not None:
                 return indexed
@@ -2580,7 +2590,6 @@ def list_applications(
             raise NavigationProjectionUnavailable("catalog_projection_unprepared")
     models = (list(development_page.models) if development_page is not None
               else _application_models(installed_only=installed_only, summary=compact))
-    owner_id = str(owner_application_id or "").strip().lower()
     if owner_id:
         models = [
             item
@@ -2660,6 +2669,10 @@ def list_applications(
         models = models[normalized_offset : normalized_offset + normalized_limit]
     elif normalized_offset:
         models = models[normalized_offset:]
+    if include_development and not compact and not developed_only and models:
+        development = _local_development_index(application_ids=tuple(
+            model["application"]["application_id"] for model in models
+        ))
     models = _enrich_application_models(
         models,
         development=development,

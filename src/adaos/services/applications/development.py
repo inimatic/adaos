@@ -274,8 +274,12 @@ class ApplicationDevelopmentCoordinator:
 
     def summaries(self, application_id: str | None = None, *,
                   actions: tuple[str, ...] | None = None, statuses: tuple[str, ...] | None = None,
-                  subnet_ref: str | None = None) -> list[dict[str, Any]]:
-        query = OwnerOperationQuery(application_ids=None if application_id is None else (application_id,),
+                  subnet_ref: str | None = None, application_ids: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
+        if application_id is not None:
+            if application_ids is not None:
+                raise ValueError("choose a single Application or a set of Applications")
+            application_ids = (application_id,)
+        query = OwnerOperationQuery(application_ids=application_ids,
                                     actions=actions, statuses=statuses, subnet_ref=subnet_ref)
         current = self._indexed(query, hydrate=False)
         if current is not None:

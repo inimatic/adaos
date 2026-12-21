@@ -1878,12 +1878,16 @@ class ApplicationNavigationProjection:
 
     @observe_read("application_registry.authoring_development_states")
     def authoring_development_states(
-        self, subnet_ref: str, application_id: str | None = None,
+        self, subnet_ref: str, application_id: str | None = None, *, application_ids: tuple[str, ...] | None = None,
     ) -> dict[str, dict[str, Any]] | None:
+        if application_id is not None:
+            if application_ids is not None:
+                raise ValueError("choose a single Application or a set of Applications")
+            application_ids = (application_id,)
         with self._read() as con:
             if con is None or not navigation_schema_current(con) or not owner_operation_ready(con, "authoring"):
                 return None
-            return authoring_development_states(con, subnet_ref, application_id)
+            return authoring_development_states(con, subnet_ref, application_ids)
 
     def begin_access_grant(self, value: ApplicationAccessGrant) -> NavigationIntent:
         return self._begin(

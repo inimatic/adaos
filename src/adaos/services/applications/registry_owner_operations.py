@@ -296,12 +296,15 @@ def apply_owner_operation(
 
 
 def authoring_development_states(
-    con: sqlite3.Connection, subnet_ref: str, application_id: str | None,
+    con: sqlite3.Connection, subnet_ref: str, application_ids: tuple[str, ...] | None,
 ) -> dict[str, dict[str, Any]] | None:
     """Count committed operations and read the newest display and source facts."""
-    scope = " AND application_id=:application" if application_id is not None else ""
-    count_scope = " AND c.application_id=:application" if application_id is not None else ""
-    params = {"subnet": subnet_ref, "application": application_id}
+    if application_ids == ():
+        return {}
+    address_predicate = " IN (SELECT value FROM json_each(:applications))"
+    scope = " AND application_id" + address_predicate if application_ids is not None else ""
+    count_scope = " AND c.application_id" + address_predicate if application_ids is not None else ""
+    params = {"subnet": subnet_ref, "applications": json.dumps(application_ids)}
     if con.execute(
         "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'authoring:%'" + scope + " LIMIT 1",
         params,
