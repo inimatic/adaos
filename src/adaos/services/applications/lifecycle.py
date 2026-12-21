@@ -89,6 +89,11 @@ def workspace_release_kind(store, application_id: str, digest: str, *, verified_
 _INSTALLATION_UNOBSERVED = object()
 
 
+def matches_active_installation(installation: Any, release_digest: str) -> bool:
+    return bool(installation is not None and installation.status == "active"
+                and installation.installed_release_digest == release_digest)
+
+
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                               store=None, transition_pending: bool | None = None,
                               installation: Any = _INSTALLATION_UNOBSERVED,
@@ -160,8 +165,7 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
                 installation = actual_store.get_installation(selected.application_id)
             except FileNotFoundError:
                 installation = None
-        if (installation is None or installation.status != "active"
-                or installation.installed_release_digest != selected.release_digest):
+        if not matches_active_installation(installation, selected.release_digest):
             return {"admission": "unavailable", "reason": "SelectedInstallationChanged",
                     "expires_at": None, "remaining_seconds": None, "admission_kind": None,
                     "trial_expires_at": None}

@@ -142,6 +142,8 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
 
     monkeypatch.setattr(store, "get_application", observe_application)
     monkeypatch.setattr(store, "_release_record_bytes", observe_release)
+    monkeypatch.setattr(store, "get_channels", prohibit_scan)
+    monkeypatch.setattr(store, "get_release_link_stage", prohibit_scan)
 
     selected = authority.selected("desktop", app.application_id)
     assert selected.identity.release_digest == value.release_digest
@@ -153,6 +155,7 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
     prefix = "invocation.application.invocation_release_authority."
     assert timings[prefix + "total"] >= timings[prefix + "release_interface"] >= 0
     assert timings[prefix + "thread_cpu.runtime_admission"] >= 0
+    assert timings[prefix + "workspace_application_definition"] >= 0
 
     store._current_path("definitions", app.application_id).unlink()
     with pytest.raises(InvocationAdmissionError, match="owner_read_unavailable"):

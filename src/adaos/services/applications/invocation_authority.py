@@ -18,7 +18,7 @@ from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
-from .lifecycle import observe_runtime_admission, workspace_release_kind
+from .lifecycle import matches_active_installation, observe_runtime_admission
 from .read_observation import observe_read, read_phase
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelObservation, RuntimeChannelSnapshot
 from .runtime_selection import (
@@ -153,7 +153,7 @@ class ApplicationInvocationAuthority:
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
         workspace = selection.runtime_root_ref == "workspace"
-        # The Workspace channel-set read below validates the current definition.
+        # A Trial verifies its own exact current definition before the release.
         if not workspace:
             with read_phase("trial_application_definition", measure_thread_cpu=True):
                 if self.store.get_application(application_id).application_id != application_id:
@@ -188,23 +188,24 @@ class ApplicationInvocationAuthority:
                 installation = self.store.get_installation(application_id)
         except FileNotFoundError:
             installation = None
-        exact_installation = (
-            installation if installation is not None and installation.status == "active"
-            and installation.installed_release_digest == selection.release_digest else None
-        )
+        exact_installation = installation if matches_active_installation(installation, selection.release_digest) else None
         if selection.source == "stable_installation" and exact_installation is None:
             raise InvocationAdmissionError("context_stale", "installation_changed")
-        workspace_kind = None
         if workspace and exact_installation is not None:
-            with read_phase("workspace_release_channel", measure_thread_cpu=True):
-                workspace_kind = workspace_release_kind(self.store, application_id, selection.release_digest,
-                                                        verified_lifecycle=release.lifecycle)
+            with read_phase("workspace_application_definition", measure_thread_cpu=True):
+                self.store.get_application(application_id)
         with read_phase("runtime_admission", measure_thread_cpu=True):
-            admission = observe_runtime_admission(
-                self.state_dir, selection, store=self.store, installation=installation,
-                workspace_kind=workspace_kind, transition_pending=transition_pending,
-            )
-        if admission.get("admission") not in {"admitted", "expiring"}:
+            if workspace:
+                # The exact installation and channel fence admit this runtime.
+                # Publication channels classify its release on lifecycle surfaces.
+                admitted = exact_installation is not None and not transition_pending
+            else:
+                admission = observe_runtime_admission(
+                    self.state_dir, selection, store=self.store, installation=installation,
+                    transition_pending=transition_pending,
+                )
+                admitted = admission.get("admission") in {"admitted", "expiring"}
+        if not admitted:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         if materialization is not None:
             channel, _, materialized_digest = materialization
