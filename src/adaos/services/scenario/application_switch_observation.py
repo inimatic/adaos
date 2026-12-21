@@ -249,10 +249,6 @@ def observe_delegated_application_switches(
     return _ready_application_switches(webspace_id, entries, truncated=False) if entries else unavailable
 
 
-def _projection_marker(snapshot: Mapping[str, Any]) -> tuple[Any, ...]:
-    return tuple(snapshot.get(key) for key in ("generation", "scenario_id", "navigation_id", "complete", "payload_hash"))
-
-
 def _status_marker(status: Mapping[str, Any]) -> tuple[Any, ...]:
     return tuple(status.get(key) for key in ("request_id", "scenario_id", "status", "pending"))
 
@@ -267,7 +263,7 @@ def _navigation_change_condition(
     # Report only the first failed witness, never owner records or extra reads.
     if convergence.current_navigation_fence(webspace_id) != fence:
         return "navigation_fence_changed"
-    if _projection_marker(convergence.snapshot(webspace_id)) != _projection_marker(projected):
+    if not convergence.projection_matches_observation(webspace_id, projected):
         return "projection_changed"
     if _status_marker(runtime.describe_webspace_rebuild_state(webspace_id)) != _status_marker(status):
         return "rebuild_changed"
@@ -333,6 +329,19 @@ def observe_application_switches(
     resident = cache.resident_payload_identities(webspace_id, limit=MAX_ENTRIES)
     recent = convergence.recent_confirmed_navigation_targets(webspace_id, limit=8)
     mark("projection_and_residency", stage_started)
+
+    def superseded_observation() -> dict[str, Any] | None:
+        started = time.perf_counter()
+        try:
+            changed = _navigation_change_condition(webspace_id, fence=fence, projected=projected, status=status)
+        except (sqlite3.Error, OSError, RuntimeError, ValueError):
+            changed = "owner_observation_unavailable"
+        finally:
+            mark("candidate_navigation_recheck", started)
+        if changed is None:
+            return None
+        return unavailable_application_switches(webspace_id, "observation_changed", state="changing", condition=changed)
+
     services = None if eligible_placements is None else ()
     service_truncated = False
     local_evidence = (
@@ -456,20 +465,12 @@ def observe_application_switches(
             )
         finally:
             mark("candidate_discovery_batch", stage_started)
-        # A newer navigation can land while the addressed registry read runs.
-        # Detect it before resolving these candidates' native release and view facts.
-        stage_started = time.perf_counter()
-        try:
-            changed = _navigation_change_condition(webspace_id, fence=fence, projected=projected, status=status)
-        except (sqlite3.Error, OSError, RuntimeError, ValueError):
-            changed = "owner_observation_unavailable"
-        mark("candidate_navigation_recheck", stage_started)
-        if changed is not None:
-            return unavailable_application_switches(
-                webspace_id, "observation_changed", state="changing", condition=changed,
-            )
     unqualified = 0
     for scenario in candidates:
+        # Native candidate reads can overlap a new navigation. Stop before
+        # expanding another release once this read can no longer be used.
+        if superseded := superseded_observation():
+            return superseded
         candidate = candidate_reads.get(f"scenario:{scenario}")
         if candidate is None:
             unqualified += 1
@@ -612,6 +613,9 @@ def observe_application_switches(
             "observed_service_count": len(states), "recent": scenario in recent,
             "selectable": view_state not in {"foreground", "preparing"},
         })
+
+    if candidates and (superseded := superseded_observation()):
+        return superseded
 
     # A read spanning a changed authority or intent is not a coherent switch
     # observation. Actual Open still goes through normal admission.

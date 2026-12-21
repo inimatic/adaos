@@ -1033,6 +1033,14 @@ def snapshot(webspace: str) -> dict[str, Any]:
     return value
 
 
+def projection_matches_observation(webspace: str, observed: Mapping[str, Any]) -> bool:
+    """Compare the published identity without copying client observations."""
+    with _lock:
+        current = _projections.get(webspace) or {}
+        return all(current.get(field) == observed.get(field) for field in
+                   ("generation", "scenario_id", "navigation_id", "complete", "payload_hash"))
+
+
 def invocation_surface(
     webspace: str, generation: str, scenario_id: str, *,
     modal_id: str | None = None, launcher_id: str | None = None,

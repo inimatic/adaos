@@ -1216,12 +1216,14 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
     fixture = observation_fixture
     resolve = runtime._scenario_switch_materialization_identity
     changed = False
+    resolved = []
 
     def unavailable(*args, **kwargs):
         raise OSError("private owner diagnostic")
 
     def resolve_during_change(**kwargs):
         nonlocal changed
+        resolved.append(kwargs["scenario_id"])
         result = resolve(**kwargs)
         if changed:
             return result
@@ -1235,8 +1237,8 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
         elif condition == "navigation_fence_changed":
             monkeypatch.setattr(convergence, "current_navigation_fence", lambda _: "nav:new")
         elif condition == "projection_changed":
-            projected = convergence.snapshot(fixture.webspace)
-            monkeypatch.setattr(convergence, "snapshot", lambda _: {**projected, "generation": "new"})
+            projected = convergence._projections[fixture.webspace]
+            monkeypatch.setitem(convergence._projections, fixture.webspace, {**projected, "generation": "new"})
         elif condition == "rebuild_changed":
             fixture.status.update(status="running", pending=True)
         else:
@@ -1250,6 +1252,9 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
     assert result["condition"] == condition
     assert result["entries"] == []
     assert "private owner diagnostic" not in repr(result)
+    if condition in {"navigation_fence_changed", "projection_changed", "rebuild_changed"}:
+        assert resolved == ["active"]
+        assert fixture.workspace_reads == [fixture.webspace]
 
 
 def test_candidate_cut_unavailable_is_diagnosed_without_expansion(observation_fixture, monkeypatch):
