@@ -9,7 +9,10 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { chromium } from './node_modules/playwright/index.mjs'
 import { observeSwitchProviderWire } from './application-switch-provider-wire.mjs'
-import { installSwitchInputObservation, switchPresentationQualification, warmUsefulDataQualification } from './browser-data-readiness.mjs'
+import {
+  installSwitchInputObservation, switchPresentationQualification,
+  switchPresentationSnapshot, warmUsefulDataQualification,
+} from './browser-data-readiness.mjs'
 
 const api = process.env.ADAOS_E2E_API || 'http://127.0.0.1:8777'
 const client = process.env.ADAOS_E2E_CLIENT || 'http://127.0.0.1:8100'
@@ -324,55 +327,26 @@ const visibleWidgetIds = () => page.locator('ada-desktop [data-webui-widget-id]:
 const ids = new Map()
 let lastSwitchInputSequence = 0
 
-// Observe the production widget-host readiness contract. No business text,
-// credentials or data contents are collected. A visible layout shell alone
-// does not prove that its dynamic renderer or runtime data is usable.
-function presentationSnapshot({scenario,wantedIds,requireReady=false}) {
-  const button=document.querySelector('ada-application-switcher .scenario-badge')
-  const current=button?.getAttribute('data-scenario-id')===scenario &&
-    new URL(location.href).searchParams.get('scenario_id')===scenario
-  const visible=element=>{
-    const bounds=element.getBoundingClientRect(),style=getComputedStyle(element)
-    return bounds.width>0 && bounds.height>0 && style.visibility!=='hidden' && style.display!=='none'
-  }
-  const all=[...document.querySelectorAll('ada-desktop [data-webui-widget-id]')].filter(visible)
-  const selected=all.filter(el=>!wantedIds.length || wantedIds.includes(el.getAttribute('data-webui-widget-id')))
-  const widgets=selected.slice(0,64).map(el=>({
-    id:el.getAttribute('data-webui-widget-id'),render:el.getAttribute('data-webui-render-state'),
-    dataKind:el.getAttribute('data-webui-data-kind'),dataState:el.getAttribute('data-webui-data-state'),
-    hasValue:el.getAttribute('data-webui-data-has-value')==='true',
-  }))
-  const runtime=widgets.filter(widget=>widget.dataKind && widget.dataKind!=='static')
-  const requiredPresent=wantedIds.every(id=>widgets.some(widget=>widget.id===id))
-  const rendererReady=current && widgets.length>0 && selected.length===widgets.length && requiredPresent &&
-    widgets.every(widget=>widget.render==='ready')
-  const currentDataReady=runtime.length>0 && runtime.every(widget=>widget.dataState==='ready' && widget.hasValue)
-  const retainedDataUsable=runtime.length>0 && runtime.every(widget=>['ready','refreshing'].includes(widget.dataState) && widget.hasValue)
-  const snapshot={current,visibleHosts:all.length,targetHosts:selected.length,requiredPresent,widgets,
-    rendererReady,runtimeDataSources:runtime.length,currentDataReady,retainedDataUsable,
-    state:!current?'target_lost':!rendererReady?'renderer_incomplete':
-      !runtime.length?'renderer_only':currentDataReady?'current_data_ready':'data_incomplete'}
-  const input = window.__adaosE2eSwitchInput
-  if (current && input?.scenario === scenario) snapshot.switchInput = {...input, observationMs:performance.now()}
-  return requireReady && !['renderer_only','current_data_ready'].includes(snapshot.state) ? false : snapshot
-}
-
 async function capturePresentation(input,started) {
-  const snapshot=await page.evaluate(presentationSnapshot,input)
+  const snapshot=await page.evaluate(switchPresentationSnapshot,input)
   return {snapshot,observedMs:performance.now()-started}
 }
 
-async function observePresentation(scenario,wantedIds,started,initial=null) {
+async function waitForPresentation(input,started,timeout) {
+  const handle=await page.waitForFunction(switchPresentationSnapshot,{...input,requireReady:true},{timeout})
+  try { return {snapshot:await handle.jsonValue(),observedMs:performance.now()-started} }
+  finally { await handle.dispose() }
+}
+
+async function observePresentation(scenario,wantedIds,started,initial=null,early=null) {
   const input={scenario,wantedIds}
   const first=initial||await capturePresentation(input,started)
   let final=first,timedOut=false
-  if(qualifyPresentation && !['renderer_only','current_data_ready'].includes(first.snapshot.state)) {
+  if(early || (qualifyPresentation && !['renderer_only','current_data_ready'].includes(first.snapshot.state))) {
     try {
       // Same production host predicate, entirely in the Client. No extra
       // Core reads or replay of the navigation effect.
-      const handle=await page.waitForFunction(presentationSnapshot,{...input,requireReady:true},{timeout:12000})
-      try { final={snapshot:await handle.jsonValue(),observedMs:performance.now()-started} }
-      finally { await handle.dispose() }
+      final=await (early||waitForPresentation(input,started,12000))
     } catch {
       timedOut=true
       final=await capturePresentation(input,started)
@@ -457,6 +431,13 @@ async function switchTo(target, warmup, index) {
     const wanted=(ids.get(target.scenario_id)||[]).filter(id=>!(ids.get(oldScenario)||[]).includes(id))
     if (!warmup) assert.ok(wanted.length,'no target-specific visible widget witness')
     const started=performance.now()
+    // Sample renderer and data readiness from input. The final observation
+    // also requires the switch menu to have cleared the selected content.
+    const earlyPresentation=qualifyPresentation ? waitForPresentation({
+      scenario:target.scenario_id, wantedIds:wanted, afterInputSequence:lastSwitchInputSequence,
+      requireMenuClosed:true,
+    },started,82000) : null
+    earlyPresentation?.catch(()=>{})
     await entry.click()
     row.clickActionCompletedMs=performance.now()-started
     await visibleTarget(target.scenario_id,wanted)
@@ -468,12 +449,16 @@ async function switchTo(target, warmup, index) {
     // closes its dropdown. Do not toggle that still-open dropdown again.
     await menu.waitFor({state:'hidden',timeout:10000})
     row.selectionSettledMs=performance.now()-started
-    row.presentation=await observePresentation(target.scenario_id,wanted,started,await firstPresentation)
+    row.presentation=await observePresentation(target.scenario_id,wanted,started,await firstPresentation,earlyPresentation)
     const input=row.presentation.final.switchInput
     assert.ok(input?.sequence>lastSwitchInputSequence && input.inputMs<=input.dispatchMs &&
       input.dispatchMs<=input.observationMs, 'Expected a new trusted click in the selected browser document')
     lastSwitchInputSequence=input.sequence
     row.browserInputTiming={inputDispatchMs:input.dispatchMs-input.inputMs,
+      selectionMs:input.selectionMs === undefined ? null : input.selectionMs-input.inputMs,
+      rendererReadyMs:input.rendererReadyMs === undefined ? null : input.rendererReadyMs-input.inputMs,
+      skillDataReadyMs:input.skillDataReadyMs === undefined ? null : input.skillDataReadyMs-input.inputMs,
+      firstCurrentDataReadyMs:input.firstCurrentDataReadyMs === undefined ? null : input.firstCurrentDataReadyMs-input.inputMs,
       currentDataReadyMs:row.presentation.final.state==='current_data_ready'?input.observationMs-input.inputMs:null}
     row.widgetIds=await visibleWidgetIds()
     if (warmup) ids.set(target.scenario_id,row.widgetIds)
@@ -789,6 +774,10 @@ try {
     liveUpdateBytes:distribution(rows.map(row=>row.liveUpdateBytes)),
     currentDataReadyMs:distribution(rows.map(row=>row.presentation?.currentDataReadyMs)),
     browserInputDispatchMs:distribution(rows.map(row=>row.browserInputTiming?.inputDispatchMs)),
+    browserInputToSelectionMs:distribution(rows.map(row=>row.browserInputTiming?.selectionMs)),
+    browserInputToRendererReadyMs:distribution(rows.map(row=>row.browserInputTiming?.rendererReadyMs)),
+    browserInputToSkillDataReadyMs:distribution(rows.map(row=>row.browserInputTiming?.skillDataReadyMs)),
+    browserInputToFirstCurrentDataReadyMs:distribution(rows.map(row=>row.browserInputTiming?.firstCurrentDataReadyMs)),
     browserInputToCurrentDataReadyMs:distribution(rows.map(row=>row.browserInputTiming?.currentDataReadyMs)),
     presentationStates:Object.fromEntries([...new Set(rows.map(row=>row.presentation?.final?.state||'unobserved'))]
       .map(state=>[state,rows.filter(row=>(row.presentation?.final?.state||'unobserved')===state).length])),
