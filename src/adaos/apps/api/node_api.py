@@ -6606,10 +6606,26 @@ async def node_desktop_access_policy(payload: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/yjs/home-applications", dependencies=[Depends(require_desktop_caller)])
 async def node_home_applications(webspace_id: str | None = None) -> dict[str, Any]:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.desktop_applications import home_applications
-    await asyncio.to_thread(DesktopAccessService().require, current_desktop_principal(), webspace_id, administer=True)
-    return {"ok": True, "items": await asyncio.to_thread(home_applications)}
+
+    principal = current_desktop_principal()
+
+    def observe():
+        policy = DesktopAccessService()
+        policy.require(principal, webspace_id, administer=True)
+        items = home_applications()
+        policy.require(principal, webspace_id, administer=True)
+        return items
+
+    try:
+        return {"ok": True, "items": await asyncio.to_thread(observe)}
+    except NavigationProjectionUnavailable as exc:
+        raise HTTPException(
+            status_code=409, detail={"error": "home_application_catalog_unavailable",
+                                     "reason_code": exc.reason_code, "retryable": True},
+        ) from exc
 
 
 @router.post("/yjs/webspaces", dependencies=[Depends(require_desktop_caller)])

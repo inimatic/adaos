@@ -831,6 +831,7 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
 def installation_facts(
     con: sqlite3.Connection, *, application_id: str | None = None,
     application_ids: tuple[str, ...] | None = None, include_removed: bool = True,
+    statuses: tuple[str, ...] | None = None,
 ) -> tuple[DesktopInstallationFact, ...]:
     scope, params = "", ()
     if application_ids is not None:
@@ -839,10 +840,48 @@ def installation_facts(
         scope, params = " WHERE application_id=?", (application_id,)
     if not include_removed:
         scope += (" AND " if scope else " WHERE ") + "status!='removed'"
+    if statuses is not None:
+        scope += (" AND " if scope else " WHERE ") + "status IN (SELECT value FROM json_each(?))"
+        params += (json.dumps(statuses),)
     return tuple(DesktopInstallationFact(*row) for row in con.execute(
         f"SELECT application_id,release_digest,revision,status FROM application_installation_index{scope} ORDER BY application_id",
         params,
     ))
+
+
+def installed_home_entries(con: sqlite3.Connection) -> tuple[dict[str, str], ...]:
+    """Observe choices for a Desktop's Home setting in one prepared read."""
+    from .presentation import HOME_INSTALLATION_STATUSES, installed_home_entry
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    pending = con.execute(
+        """SELECT 1 FROM application_navigation_intent n
+           WHERE n.fact='installation' OR EXISTS (
+               SELECT 1 FROM application_installation_index i
+               WHERE i.application_id=n.application_id
+                 AND i.status IN (SELECT value FROM json_each(?))
+                 AND (n.fact='definition' OR n.fact='release:'||i.release_digest))
+           LIMIT 1""", (json.dumps(HOME_INSTALLATION_STATUSES),),
+    ).fetchone()
+    if pending is not None:
+        raise NavigationProjectionUnavailable("home_application_catalog_pending")
+
+    installations = installation_facts(con, statuses=HOME_INSTALLATION_STATUSES)
+    definitions = _desktop_definitions(con, {item.application_id for item in installations})
+    releases = _desktop_releases(con, {
+        (item.application_id, item.installed_release_digest) for item in installations
+    })
+    entries = []
+    for installation in installations:
+        app = definitions.get(installation.application_id)
+        release = releases.get((installation.application_id, installation.installed_release_digest))
+        if app is None or release is None:
+            continue
+        entry = installed_home_entry(app.application_id, app.display.get("title") or app.slug,
+                                     app.entrypoints, release)
+        if entry is not None:
+            entries.append(entry)
+    return tuple(entries)
 
 
 def desktop_launcher_basis(

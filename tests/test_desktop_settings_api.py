@@ -95,6 +95,70 @@ def test_home_choices_use_subnet_installation_identity_not_node_inventory(monkey
         desktop_applications.resolve_home_application('removed')
 
 
+def test_serving_home_choices_follow_prepared_installed_editions(desktop_api, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, installation, release, selection
+
+    client, _, owner, guest = desktop_api
+    state = tmp_path / "home-applications"
+    store = ApplicationStore(state)
+    navigation = ApplicationRegistryProjection(state).navigation
+    path = "/api/node/yjs/home-applications?webspace_id=b"
+    monkeypatch.setattr(get_ctx(), "application_registry_profile_required", True, raising=False)
+    monkeypatch.setattr(desktop_applications, "_application_state_dir", lambda _: state)
+    monkeypatch.setattr(ApplicationStore, "list_installations",
+                        lambda *_: pytest.fail("Serving Home must not scan native installation records"))
+
+    unavailable = client.get(path, headers=owner)
+    assert unavailable.status_code == 409
+    assert unavailable.json()["detail"]["reason_code"] == "home_application_catalog_preparing"
+    assert client.get(path, headers=guest).status_code == 403
+
+    current_app = store.save_application(application("current", "mutable_dev"), expected_revision=0)
+    legacy_app = store.save_application(application("legacy", "legacy_home"), expected_revision=0)
+    removed_app = store.save_application(application("removed", "retired_home"), expected_revision=0)
+    stable = store.put_release(release(current_app, "stable_home"))
+    beta = store.put_release(release(current_app, "beta_home", version="2.0.0"))
+    legacy = store.put_release(release(legacy_app, "legacy_home", declared=False))
+    removed = store.put_release(release(removed_app, "retired_home"))
+    native_installation = installation(stable, status="degraded")
+    store.save_installation(native_installation, expected_revision=0)
+    store.save_installation(installation(legacy, status="updating"), expected_revision=0)
+    store.save_installation(installation(removed, status="removed"), expected_revision=0)
+    store.save_runtime_selection(selection(beta, room="b"), expected_revision=0)
+    assert navigation.rebuild(store)["status"] == "ready"
+
+    unpublished = application("unpublished")
+    navigation.begin_definition(unpublished.application_id, unpublished)
+    with monkeypatch.context() as no_native_models:
+        def unexpected(*_args, **_kwargs):
+            pytest.fail("Serving Home must read prepared display declarations")
+
+        no_native_models.setattr(ApplicationStore, "get_application", unexpected)
+        no_native_models.setattr(ApplicationStore, "get_verified_release_projection", unexpected)
+        response = client.get(path, headers=owner)
+        assert response.status_code == 200
+        assert response.json()["items"] == [
+            {"application_id": "core:desktop", "scenario_id": "web_desktop", "title": "Desktop"},
+            {"application_id": "current", "scenario_id": "stable_home", "title": "Current"},
+            {"application_id": "legacy", "scenario_id": "legacy_home", "title": "Legacy"},
+        ]
+
+    retirement = replace(native_installation, status="removed", revision=2)
+    navigation.begin_installation(retirement)
+    pending = client.get(path, headers=owner)
+    assert pending.status_code == 409
+    assert pending.json()["detail"]["reason_code"] == "home_application_catalog_pending"
+    store.save_installation(retirement, expected_revision=1)
+    assert [item["application_id"] for item in client.get(path, headers=owner).json()["items"]] == [
+        "core:desktop", "legacy",
+    ]
+
+
 def test_creation_cannot_reuse_a_deleted_identity(desktop_api):
     client,_,owner,_=desktop_api
     index.delete_workspace('b')

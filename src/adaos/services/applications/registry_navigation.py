@@ -2318,6 +2318,26 @@ class ApplicationNavigationProjection:
         return self._desktop_launcher_view(space=space, webspace_id=webspace_id, include_inventory=False,
                                            application_id=application_id)
 
+    @observe_read("application_registry.home_application_catalog")
+    def home_application_catalog(self) -> tuple[dict[str, str], ...] | None:
+        """Read the exact installed Home choices without unrelated owners."""
+        from .registry_catalog import installed_home_entries
+
+        outcome = "unavailable"
+        try:
+            with self._read() as con:
+                if self._current_state(con) is None:
+                    outcome = "profile_unprepared"
+                    return None
+                result = installed_home_entries(con)
+                outcome = "indexed"
+                return result
+        except (sqlite3.DatabaseError, ValueError, KeyError, TypeError) as exc:
+            raise NavigationProjectionUnavailable("home_application_catalog_inconsistent") from exc
+        finally:
+            with _LOOKUP_LOCK:
+                _LOOKUP_COUNTS[(str(self.registry.db_path), "home_application_catalog", outcome)] += 1
+
     def lifecycle_definition_facts(self):
         view = self.lifecycle_definition_view()
         return view.facts if view is not None else None

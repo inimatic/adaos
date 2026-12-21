@@ -33,10 +33,10 @@ def _home_application_store() -> ApplicationStore:
 
 
 def _home_application_entry(store: ApplicationStore, installation: ApplicationInstallation) -> dict | None:
-    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.presentation import HOME_INSTALLATION_STATUSES, installed_home_entry
     from adaos.services.applications.store import ApplicationStoreError
 
-    if installation.status not in {'active', 'updating', 'degraded'}:
+    if installation.status not in HOME_INSTALLATION_STATUSES:
         return None
     try:
         app = store.get_application(installation.application_id)
@@ -45,23 +45,24 @@ def _home_application_entry(store: ApplicationStore, installation: ApplicationIn
         )
     except (FileNotFoundError, ApplicationStoreError, ValueError):
         return None
-    entry = primary_scenario_entrypoint(effective_release_entrypoints(
-        app.entrypoints, status=release.get('entrypoint_status', 'legacy'),
-        release_entrypoints=release.get('entrypoints', ()),
-    ))
-    if entry is None:
-        return None
-    scenario_id = entry['presentation_ref'].split(':', 1)[1]
-    if ('scenario', scenario_id) not in release['component_keys']:
-        return None
-    return {'application_id': app.application_id,
-            'title': str((release.get('catalog') or {}).get('title') or app.display.get('title') or app.slug),
-            'scenario_id': scenario_id}
+    return installed_home_entry(app.application_id, app.display.get('title') or app.slug, app.entrypoints, release)
 
 
 def home_applications() -> list[dict]:
-    store = _home_application_store()
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    ctx = get_ctx()
+    owner = getattr(ctx, 'authority_context', None) or ctx
+    navigation = ApplicationRegistryProjection(_application_state_dir(ctx)).navigation
     items = [_CORE_DESKTOP_HOME.copy()]
+    prepared = navigation.home_application_catalog()
+    if prepared is not None:
+        return [*items, *prepared]
+    if getattr(owner, 'application_registry_profile_required', False):
+        raise NavigationProjectionUnavailable('home_application_catalog_preparing')
+
+    store = _home_application_store()
     for installation in sorted(store.list_installations(), key=lambda item: item.application_id):
         entry = _home_application_entry(store, installation)
         if entry is not None:

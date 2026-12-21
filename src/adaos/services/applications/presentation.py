@@ -5,6 +5,9 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
+HOME_INSTALLATION_STATUSES = ("active", "updating", "degraded")
+
+
 def browser_application_card(model: Mapping[str, Any], *, include_development: bool = False) -> dict[str, Any]:
     """Return the catalog fields needed by the Desktop list renderer."""
     def fields(source: Mapping[str, Any] | None, *names: str) -> dict[str, Any]:
@@ -53,6 +56,28 @@ def primary_scenario_entrypoint(entrypoints: Iterable[Mapping[str, Any]]) -> Map
                  if entry.get('default') is True
                  or entry.get('entrypoint_id') in {'main', 'default', 'primary'}),
                 scenarios[0] if scenarios else None)
+
+
+def installed_home_entry(
+    application_id: str, display_title: str, definition_entrypoints: Iterable[Mapping[str, Any]],
+    release: Mapping[str, Any],
+) -> dict[str, str] | None:
+    """Describe the primary Home scenario of the exact installed edition."""
+    entries = effective_release_entrypoints(
+        definition_entrypoints, status=release.get("entrypoint_status", "legacy"),
+        release_entrypoints=release.get("entrypoints", ()),
+    )
+    primary = primary_scenario_entrypoint(entries)
+    if primary is None:
+        return None
+    scenario_id = primary["presentation_ref"].removeprefix("scenario:")
+    if ("scenario", scenario_id) not in release["component_keys"]:
+        return None
+    return {
+        "application_id": application_id,
+        "title": str((release.get("catalog") or {}).get("title") or display_title),
+        "scenario_id": scenario_id,
+    }
 
 
 def home_pin_entrypoint(entrypoints: tuple[Mapping[str, Any], ...]) -> Mapping[str, Any] | None:
