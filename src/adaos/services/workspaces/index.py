@@ -1559,11 +1559,12 @@ def _emit_application_pin_change(before: WebspaceManifest, after: WebspaceManife
     if before.ui_overlay_json == after.ui_overlay_json:
         return
     old_layout, new_layout = before.desktop_overlay, after.desktop_overlay
-    if set(effective_application_pins(old_layout)) != set(effective_application_pins(new_layout)):
+    pins_changed = set(effective_application_pins(old_layout)) != set(effective_application_pins(new_layout))
+    if pins_changed:
         from adaos.services.application_launcher_events import publish_workspace_application_pins_changed
 
         publish_workspace_application_pins_changed(after.workspace_id)
-    elif any(old_layout.get(key) != new_layout.get(key) for key in ("iconOrder", "iconMediaOverrides")):
+    if pins_changed or any(old_layout.get(key) != new_layout.get(key) for key in ("iconOrder", "iconMediaOverrides")):
         from adaos.services.application_launcher_events import publish_workspace_application_layout_changed
 
         publish_workspace_application_layout_changed(after.workspace_id)

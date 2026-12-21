@@ -117,6 +117,20 @@ def test_launcher_layout_reads_current_grants_and_retains_hidden_order_on_edit(p
     assert rows[0]['icon_order_position'] == 1
 
 
+def test_layout_wake_requires_attachment_and_exports_only_the_room(pins):
+    from adaos.services.application_launcher_events import (
+        WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC, WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
+    )
+    from adaos.services.desktop_access import desktop_event_message
+
+    message = {'kind': WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC,
+               'payload': {'webspace_id': 'desk', 'internal': 'fixture-only'}}
+    assert desktop_event_message(pins.user, message) == {**message, 'payload': {'webspace_id': 'desk'}}
+    assert desktop_event_message(pins.user, {**message, 'kind': WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC}) is None
+    index.ensure_workspace('other-layout')
+    assert desktop_event_message(pins.user, {**message, 'payload': {'webspace_id': 'other-layout'}}) is None
+
+
 def test_first_explicit_pin_preserves_current_native_defaults(pins, monkeypatch):
     from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime
 
