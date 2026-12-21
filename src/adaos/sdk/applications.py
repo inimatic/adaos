@@ -1826,7 +1826,7 @@ def _application_models(
 ) -> list[dict[str, Any]]:
     service = _service()
     if application_id is None:
-        profile = {"require_addressed": True} if installed_only and _application_registry_profile_required() else {}
+        profile = {"require_addressed": True} if _application_registry_profile_required() else {}
         values = service.list_models(
             installed_only=installed_only,
             subscriber_subnet_ref=_local_subnet_ref(),

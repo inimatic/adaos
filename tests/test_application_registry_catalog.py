@@ -220,6 +220,30 @@ def test_serving_full_installed_catalog_uses_verified_current_installation_membe
     assert projection.navigation.diagnostics()["process_lookup_counts"]["installed_catalog.unprepared_fallback"] == 1
 
 
+def test_serving_full_catalog_preserves_all_models_without_opening_retired_installations(catalog, monkeypatch):
+    store, projection, _ = catalog
+    options = {"view": "full", "include_development": False, "include_projects": True}
+    expected = sdk.list_applications(**options)
+    assert {row["application"]["application_id"] for row in expected} >= {"alpha", "beta", "managed", "trial_app"}
+    assert any(row["local_beta_active"] for row in expected if row["application"]["application_id"] == "trial_app")
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("full catalog opened retired records"))
+    opened = []
+    get_installation = store.get_installation
+
+    def observe(application_id):
+        opened.append(application_id)
+        return get_installation(application_id)
+
+    monkeypatch.setattr(store, "get_installation", observe)
+    assert sdk.list_applications(**options) == expected
+    assert opened == ["alpha"]
+
+    ready(projection, 0)
+    with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
+        sdk.list_applications(**options)
+
+
 def test_serving_installed_catalog_distinguishes_changed_native_record_from_absence(catalog, monkeypatch):
     from adaos.services.artifact_pipeline.storage import atomic_write_json
 

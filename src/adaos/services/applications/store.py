@@ -1988,7 +1988,7 @@ class ApplicationStore:
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
     def observe_installed_catalog(
-        self, *, pending_application_ids: set[str], require_addressed: bool = False,
+        self, *, pending_application_ids: set[str], require_addressed: bool = False, include_all_channels: bool = False,
     ) -> tuple[tuple[ApplicationInstallation, ...], tuple[RuntimeChannelSnapshot, ...]]:
         """Verify native installations and their live channels in one prepared catalog cut."""
         from .registry_navigation import NavigationProjectionUnavailable, record_application_inventory_fallback
@@ -2010,10 +2010,14 @@ class ApplicationStore:
                        for fact, value in zip(cut.installations, installations, strict=True)):
                     reason = "installation_catalog_source_changed"
                     continue
-                identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
                 pending: set[str] = set()
-                snapshots, _ = self.runtime_channel_catalog_snapshot(include_pending=False, pending_application_ids=pending,
-                    channel_record_keys={runtime_channel_record_key(identity) for identity in identities})
+                channel_options = {}
+                if not include_all_channels:
+                    identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
+                    channel_options["channel_record_keys"] = {runtime_channel_record_key(identity) for identity in identities}
+                snapshots, _ = self.runtime_channel_catalog_snapshot(
+                    include_pending=False, pending_application_ids=pending, **channel_options,
+                )
                 if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
                     pending_application_ids.update(pending)
                     return installations, snapshots

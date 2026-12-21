@@ -3303,11 +3303,13 @@ class ApplicationService:
                                    else None)
         channel_options = ({"pending_application_ids": pending_application_ids}
                            if pending_application_ids is not None else {})
-        if installed_only and callable(read_installed_catalog):
+        if (installed_only or require_addressed) and callable(read_installed_catalog):
             if pending_application_ids is None:
                 pending_application_ids = set()
-            installation_records, snapshots = read_installed_catalog(pending_application_ids=pending_application_ids,
-                                                                     require_addressed=require_addressed)
+            channel_scope = {} if installed_only else {"include_all_channels": True}
+            installation_records, snapshots = read_installed_catalog(
+                pending_application_ids=pending_application_ids, require_addressed=require_addressed, **channel_scope,
+            )
             channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
         else:
             installation_records = self.store.list_installations()
