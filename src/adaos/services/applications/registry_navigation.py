@@ -52,7 +52,11 @@ from .release_interface import (
     valid_prepared_interface,
 )
 from .read_observation import observe_read, read_phase
-from .runtime_channel import RuntimeChannelConflict, RuntimeChannelSnapshot
+from .runtime_channel import RuntimeChannelConflict, RuntimeChannelSnapshot, runtime_channel_record_key
+from .registry_channel_set_sources import (
+    ChannelSetSource, ensure_channel_set_source_schema, prepared_channel_set_sources,
+    prune_channel_set_sources, publish_channel_set_sources,
+)
 from .registry_grants import (
     AccessGrantReference, GrantReferenceSource, apply_grant_reference, ensure_grant_schema,
     grant_references, grant_references_by_application, prepared_grant_sources,
@@ -77,6 +81,10 @@ from .registry_owner_operations import (
 )
 from .registry_source_validation import (
     CURRENT_VALIDATION_REPORT_JOIN, ApplicationRecordFact, InstallationProjectionRecord, NativeSourceValidation,
+)
+from .registry_runtime_channel_sources import (
+    RuntimeChannelCatalogPreparation, ensure_runtime_channel_source_schema, publish_runtime_channel_sources,
+    reuse_runtime_channel_sources,
 )
 
 if TYPE_CHECKING:
@@ -362,6 +370,8 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
     ensure_owner_operations_schema(con)
     ensure_change_schema(con)
     ensure_grant_schema(con)
+    ensure_channel_set_source_schema(con)
+    ensure_runtime_channel_source_schema(con)
     if not con.execute("SELECT 1 FROM application_navigation_state WHERE singleton=1").fetchone():
         con.execute(
             """INSERT OR IGNORE INTO application_navigation_state(
@@ -393,6 +403,8 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
                       (SELECT 1 FROM application_owner_operation_source LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
                       (SELECT 1 FROM application_installation_source LIMIT 0),
+                      (SELECT 1 FROM application_runtime_channel_source LIMIT 0),
+                      (SELECT 1 FROM application_channel_set_source LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_title LIMIT 0),
                       (SELECT 1 FROM application_catalog_card_change_project LIMIT 0)
                FROM application_navigation_state WHERE singleton=1
@@ -475,6 +487,8 @@ class ApplicationNavigationProjection:
         if not closed_profile:
             con.execute("DELETE FROM application_operation_source")
             con.execute("DELETE FROM application_access_grant_source")
+            con.execute("DELETE FROM application_runtime_channel_source")
+            con.execute("DELETE FROM application_channel_set_source")
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
@@ -1571,14 +1585,20 @@ class ApplicationNavigationProjection:
         return self._begin(application_id, "channels")
 
     def finish_channels(self, intent: NavigationIntent, value: Mapping[str, Any],
-                        descriptors: Sequence[Mapping[str, Any]] = ()) -> None:
+                        descriptors: Sequence[Mapping[str, Any]] = (), source_digest: str | None = None) -> None:
+        self._finish(intent, lambda con: self._apply_channels(con, intent.application_id, value, descriptors, source_digest))
+
+    def _apply_channels(
+        self, con: sqlite3.Connection, application_id: str, value: Mapping[str, Any],
+        descriptors: Sequence[Mapping[str, Any]], source_digest: str | None,
+    ) -> None:
         from .registry_catalog import update_catalog_fact
 
-        def apply(con):
-            for descriptor in descriptors:
-                self._put_interface(con, descriptor)
-            update_catalog_fact(self.registry, con, intent.application_id, "channels", dict(value.get("channels") or {}))
-        self._finish(intent, apply)
+        for descriptor in descriptors:
+            self._put_interface(con, descriptor)
+        update_catalog_fact(self.registry, con, application_id, "channels", dict(value.get("channels") or {}))
+        if source_digest is not None:
+            publish_channel_set_sources(con, (ChannelSetSource.observe(value, source_digest),))
 
     def begin_operation(self, value: ApplicationOperation) -> NavigationIntent:
         return self._begin(value.application_id, "operation:" + value.operation_id)
@@ -3018,6 +3038,8 @@ class ApplicationNavigationProjection:
             verified_definitions = None
             observed_installations = None
             observed_grants = None
+            observed_channel_sets = None
+            runtime_preparation = RuntimeChannelCatalogPreparation()
             if reusable:
                 observation = NavigationSourceObservation()
                 source_digest = store.navigation_source_digest(witness["release_refs"], observation=observation)
@@ -3025,6 +3047,8 @@ class ApplicationNavigationProjection:
                     observed_definitions = observation.definition_digests
                     observed_installations = observation.installation_digests
                     observed_grants = observation.grant_digests
+                    observed_channel_sets = observation.channel_set_digests
+                    runtime_preparation.observed_digests = observation.runtime_channel_digests
                 phase = finish_phase("source_witness_verification", phase)
                 reuse_mode = None
                 definition_updates = {}
@@ -3076,11 +3100,19 @@ class ApplicationNavigationProjection:
                             "definitions_reused": definitions_reused}
             prepared_grants = ()
             prepared_installations = {}
+            prepared_channels = ()
+            preferred_channels = set()
             if reconcile_catalog:
                 with self._read() as con:
                     if con is not None:
                         prepared_grants = prepared_grant_sources(con)
                         prepared_installations = self._reconciled_installation_sources(con, check_cancelled)
+                        runtime_preparation.prepared_sources = reuse_runtime_channel_sources(con, check_cancelled)
+                        prepared_channels = prepared_channel_set_sources(con)
+                        preferred_channels.update(row[0] for row in con.execute("""
+                            SELECT application_id FROM application_selected_edition_index
+                            WHERE payload_json IS NOT NULL OR transition_pending=1
+                        """))
             native_sources_started = phase
             owners = store.read_navigation_installations_and_grants(
                 prepared_installations=prepared_installations, observed_installations=observed_installations,
@@ -3099,12 +3131,18 @@ class ApplicationNavigationProjection:
                         or source["content_digest"] != current.source_bytes_digest):
                     raise NavigationProjectionUnavailable("installation_source_changed_during_rebuild")
             phase = finish_phase("installation_and_grant_reads", phase)
-            channel_sets = store.list_channel_sets()
+            preferred_channels.update(item.application_id for item in installations if item.status != "removed")
+            runtime_preparation.preferred_keys = frozenset(runtime_channel_record_key(app_id) for app_id in preferred_channels)
+            channel_sets, channel_set_digests, reused_channel_sets = store.read_navigation_channel_sets(
+                prepared_sources=prepared_channels, observed_digests=observed_channel_sets,
+                preferred_applications=preferred_channels, check_cancelled=check_cancelled,
+            )
             check_cancelled()
             try:
                 pending_runtime_fences: set[str] = set()
                 snapshots, _ = store.runtime_channel_catalog_snapshot(
                     include_pending=False, pending_application_ids=pending_runtime_fences,
+                    preparation=runtime_preparation,
                 )
             except RuntimeChannelConflict as exc:
                 raise NavigationProjectionUnavailable("selection_authority_unavailable") from exc
@@ -3137,7 +3175,7 @@ class ApplicationNavigationProjection:
                                     for item in installations if item.status != "removed")
             pending_releases.extend(
                 (app_id, release_digest) for app_id, channel_set in channel_sets.items()
-                for release_digest in (channel_set.get("channels") or {}).values() if release_digest
+                for release_digest in channel_set.channels.values() if release_digest
             )
             release_refs = sorted(set(pending_releases))
             release_record_digests = {}
@@ -3169,8 +3207,12 @@ class ApplicationNavigationProjection:
             phase = finish_phase("release_and_interface_reads", phase)
             observation = NavigationSourceObservation()
             source_digest = store.navigation_source_digest(
-                release_refs, definition_digests=definition_digests, owner_record_digests=owners.digests,
+                release_refs, definition_digests=definition_digests, owner_record_digests=owners.digests | channel_set_digests,
                 release_record_digests=release_record_digests, observation=observation,
+                runtime_channel_digests={
+                    key: value.content_digest.removeprefix("sha256:")
+                    for key, value in runtime_preparation.current_sources.items()
+                },
             )
             for app_id in external_definitions:
                 check_cancelled()
@@ -3185,6 +3227,9 @@ class ApplicationNavigationProjection:
                 if installation_by_id[app_id].status == "removed"
             }
             retained_installation_ids = _json(sorted(retained_installations))
+            retained_empty_channels = {
+                app_id for app_id in runtime_preparation.reused if grouped[app_id].selected_edition is None
+            }
             with self._write() as con:
                 phase = finish_phase("projection_write_wait", phase)
                 check_cancelled()
@@ -3196,7 +3241,12 @@ class ApplicationNavigationProjection:
                 )
                 con.execute("DELETE FROM application_selected_entrypoint_index")
                 con.execute("DELETE FROM application_selected_release_index")
-                con.execute("DELETE FROM application_selected_edition_index")
+                if retained_empty_channels:
+                    con.execute("""DELETE FROM application_selected_edition_index
+                                   WHERE application_id NOT IN (SELECT value FROM json_each(?))""",
+                                (_json(sorted(retained_empty_channels)),))
+                else:
+                    con.execute("DELETE FROM application_selected_edition_index")
                 con.execute("DELETE FROM application_active_delivery_index")
                 con.execute("DELETE FROM application_selected_placement_index")
                 if retained_installations:
@@ -3268,18 +3318,19 @@ class ApplicationNavigationProjection:
                     check_cancelled()
                     pending = snapshot.application_id in pending_runtime_fences
                     if snapshot.selected_edition is None:
-                        # The rebuild has already cleared the derived tables.
-                        # An empty channel contributes only its revisions and fence.
-                        empty_channels.append((snapshot.application_id, snapshot.edition_revision,
-                                               snapshot.placements_revision, None, int(pending)))
+                        if snapshot.application_id not in retained_empty_channels:
+                            empty_channels.append((snapshot.application_id, snapshot.edition_revision,
+                                                   snapshot.placements_revision, None, int(pending)))
                     else:
                         self._apply_selection(con, snapshot, None, update_catalog=False, transition_pending=pending)
                 con.executemany(_UPSERT_SELECTED_EDITION, empty_channels)
+                publish_runtime_channel_sources(con, runtime_preparation.current_sources, runtime_preparation.reused)
                 catalog_writes = 0
                 for app_id, payload in definitions.items():
                     check_cancelled()
                     installation_value = installation_by_id.get(app_id)
                     snapshot = grouped.get(app_id)
+                    channel_set = channel_sets.get(app_id)
                     if write_catalog_header(
                         self.registry, con, payload,
                         installation=installation_value.payload if installation_value else None,
@@ -3288,11 +3339,14 @@ class ApplicationNavigationProjection:
                                           if snapshot and snapshot.selected_edition else None),
                         edition_revision=snapshot.edition_revision if snapshot else 0,
                         placements_revision=snapshot.placements_revision if snapshot else 0,
-                        channels=(channel_sets.get(app_id) or {}).get("channels"),
+                        channels=channel_set.channels if channel_set is not None else None,
                         catalog_cleared=not reconcile_catalog,
                         verify_existing=app_id not in reused_definitions,
                     ):
                         catalog_writes += 1
+                prune_channel_set_sources(con, channel_sets)
+                publish_channel_set_sources(con, (source for app_id, source in channel_sets.items()
+                                                  if app_id not in reused_channel_sets))
                 check_cancelled()
                 if not reconcile_catalog:
                     index_catalog_search(self.registry, con)
@@ -3314,6 +3368,11 @@ class ApplicationNavigationProjection:
                                  "installations_validated": len(installations) - len(owners.reused_installations),
                                  "installations_reused": len(owners.reused_installations),
                                  "installation_rows_retained": len(retained_installations),
+                                 "runtime_channels_validated": runtime_preparation.validated,
+                                 "runtime_channels_reused": len(runtime_preparation.reused),
+                                 "runtime_channel_rows_retained": len(retained_empty_channels),
+                                 "channel_sets_validated": len(channel_sets) - len(reused_channel_sets),
+                                 "channel_sets_reused": len(reused_channel_sets),
                                  "grants_validated": len(grants) - len(owners.reused_grants),
                                  "grants_reused": len(owners.reused_grants),
                                  "reused_release_interfaces": len(reconciled_interfaces),
@@ -3332,6 +3391,11 @@ class ApplicationNavigationProjection:
                 "access_grants": len(grants),
                 "grants_validated": len(grants) - len(owners.reused_grants),
                 "grants_reused": len(owners.reused_grants),
+                "runtime_channels_validated": runtime_preparation.validated,
+                "runtime_channels_reused": len(runtime_preparation.reused),
+                "runtime_channel_rows_retained": len(retained_empty_channels),
+                "channel_sets_validated": len(channel_sets) - len(reused_channel_sets),
+                "channel_sets_reused": len(reused_channel_sets),
                 "catalog_headers_written": catalog_writes,
                 "reused_release_interfaces": len(reconciled_interfaces),
                 "prepared_selected_releases": sum(
@@ -3550,9 +3614,9 @@ class ApplicationNavigationProjection:
                                 self._apply_selection(con, snapshot, descriptor,
                                                       transition_pending=observed.transition_pending)
                     elif intent.fact == "channels":
-                        from .registry_catalog import update_catalog_fact
+                        digests = {}
                         try:
-                            channel_set = store.get_channels(app_id)
+                            channel_set = store._read_channel_set(app_id, source_digests=digests)
                         except FileNotFoundError:
                             channel_set = {}
                         channels = dict(channel_set.get("channels") or {})
@@ -3560,10 +3624,10 @@ class ApplicationNavigationProjection:
                             descriptor for release_digest in set(channels.values()) if release_digest
                             if (descriptor := self.prepare_release_reference(app_id, release_digest)) is not None
                         ]
+                        digest = "sha256:" + next(iter(digests.values())) if digests else None
+
                         def apply(con):
-                            for descriptor in descriptors:
-                                self._put_interface(con, descriptor)
-                            update_catalog_fact(self.registry, con, app_id, "channels", channels)
+                            self._apply_channels(con, app_id, channel_set, descriptors, digest)
                     elif intent.fact.startswith("operation:"):
                         from .registry_operations import apply_operation_summary, operation_summary_payload
                         operation_id = intent.fact.removeprefix("operation:")

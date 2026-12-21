@@ -37,8 +37,10 @@ from .read_observation import observe_read, read_phase
 from .registry_source_validation import ApplicationRecordFact, InstallationProjectionRecord, NativeSourceValidation
 
 if TYPE_CHECKING:
+    from .registry_channel_set_sources import ChannelSetSource
     from .registry_grants import AccessGrantReference, GrantReferenceSource
     from .registry_owner_operations import OperationSource, PreparedOperationSource
+    from .registry_runtime_channel_sources import RuntimeChannelCatalogPreparation
     from .runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot, RuntimePlacementReceipt
 
 
@@ -264,6 +266,8 @@ class NavigationSourceObservation:
     definition_digests: dict[Path, str] = field(default_factory=dict)
     installation_digests: dict[Path, str] = field(default_factory=dict)
     grant_digests: dict[Path, str] = field(default_factory=dict)
+    channel_set_digests: dict[Path, str] = field(default_factory=dict)
+    runtime_channel_digests: dict[str, str] = field(default_factory=dict)
     non_definition_digest: str | None = None
 
 
@@ -474,6 +478,7 @@ class ApplicationStore:
         definition_digests: Mapping[Path, str] | None = None,
         owner_record_digests: Mapping[Path, str] | None = None,
         release_record_digests: Mapping[tuple[str, str], str] | None = None,
+        runtime_channel_digests: Mapping[str, str] | None = None,
         observation: NavigationSourceObservation | None = None,
     ) -> str | None:
         """Fingerprint the exact sources of a prepared navigation generation."""
@@ -481,6 +486,7 @@ class ApplicationStore:
         channel_root = root / "runtime_channels"
         installation_root = root / "installations"
         grant_root = root / "application_access_grants"
+        channel_set_root = root / "channels"
 
         def channel_files() -> frozenset[Path] | None:
             try:
@@ -506,10 +512,15 @@ class ApplicationStore:
         paths = [path for collection in collections
                  for path in (root / collection).glob("*/current.json")]
         paths.extend(definition_paths)
-        paths.extend((root / "channels").glob("*.json"))
+        paths.extend(channel_set_root.glob("*.json"))
         paths.extend(channels)
         releases = {self._release_path(app_id, digest): (app_id, digest) for app_id, digest in release_refs}
         known_digests = {**(definition_digests or {}), **(owner_record_digests or {})}
+        if runtime_channel_digests:
+            current_channels = {channel_root / f"{key}.sqlite3": digest for key, digest in runtime_channel_digests.items()}
+            if not current_channels.keys() <= channels:
+                return None
+            known_digests.update(current_channels)
         if release_record_digests:
             known_digests.update({path: release_record_digests[ref].removeprefix("sha256:")
                                   for path, ref in releases.items() if ref in release_record_digests})
@@ -517,6 +528,8 @@ class ApplicationStore:
         observed_definitions = {}
         observed_installations = {}
         observed_grants = {}
+        observed_channel_sets = {}
+        observed_runtime_channels = {}
         non_definition_contents = []
         try:
             for path in sorted(set(paths) | releases.keys() | known_digests.keys()):
@@ -540,6 +553,10 @@ class ApplicationStore:
                             observed_installations[path] = digest
                         elif path.parent.parent == grant_root and digest is not None:
                             observed_grants[path] = digest
+                        elif path.parent == channel_set_root and digest is not None:
+                            observed_channel_sets[path] = digest
+                        elif path in channels and digest is not None:
+                            observed_runtime_channels[path.stem] = digest
         except OSError:
             return None
         if channel_files() != channels:
@@ -548,6 +565,8 @@ class ApplicationStore:
             observation.definition_digests = observed_definitions
             observation.installation_digests = observed_installations
             observation.grant_digests = observed_grants
+            observation.channel_set_digests = observed_channel_sets
+            observation.runtime_channel_digests = observed_runtime_channels
             observation.non_definition_digest = hashlib.sha256(
                 json.dumps(non_definition_contents, separators=(",", ":")).encode(),
             ).hexdigest()
@@ -1533,11 +1552,57 @@ class ApplicationStore:
             result[application_id] = payload
         return result
 
+    def read_navigation_channel_sets(
+        self, *, prepared_sources: Iterable[ChannelSetSource] = (),
+        observed_digests: Mapping[Path, str] | None = None, preferred_applications: Iterable[str] = (),
+        check_cancelled: Callable[[], None] = lambda: None,
+    ) -> tuple[dict[str, ChannelSetSource], dict[Path, str], set[str]]:
+        from .registry_channel_set_sources import ChannelSetSource
+
+        prepared = {self._channel_path(source.application_id): source for source in prepared_sources}
+        paths = (list(observed_digests) if observed_digests is not None else (self.root / "channels").glob("*.json"))
+        preferred = {self._channel_path(app_id) for app_id in preferred_applications}
+        if preferred:
+            paths = sorted(paths, key=lambda path: path not in preferred)
+        observed = observed_digests or {}
+        sources = {}
+        digests = {}
+        reused = set()
+        for path in paths:
+            check_cancelled()
+            previous = prepared.get(path)
+            digest = observed.get(path)
+            content = None
+            if previous is None or digest != previous.content_digest.removeprefix("sha256:"):
+                try:
+                    content = path.read_bytes()
+                except OSError as exc:
+                    raise ApplicationStoreError("cannot read Application channel set") from exc
+                digest = hashlib.sha256(content).hexdigest()
+            if previous is not None and digest == previous.content_digest.removeprefix("sha256:"):
+                source = previous
+                reused.add(source.application_id)
+            else:
+                assert content is not None
+                payload = self._validate_channel_set(_read(path, source=content))
+                source = ChannelSetSource.observe(payload, "sha256:" + digest)
+                if self._channel_path(source.application_id) != path:
+                    raise ApplicationStoreError("Application channel set path identity mismatch")
+            sources[source.application_id] = source
+            digests[path] = digest
+        return sources, digests, reused
+
     def get_channels(self, application_id: str) -> dict[str, Any]:
+        return self._read_channel_set(application_id)
+
+    def _read_channel_set(
+        self, application_id: str, *, source_digests: dict[Path, str] | None = None,
+    ) -> dict[str, Any]:
         self.get_application(application_id)
         path = self._channel_path(application_id)
         try:
-            value = _read(path, missing_message=f"Application channel set not found: {application_id}")
+            value = _read(path, missing_message=f"Application channel set not found: {application_id}",
+                          source_digests=source_digests)
         except FileNotFoundError:
             return {"schema": "adaos.application.channel_set.v1", "application_id": application_id, "revision": 0, "channels": {}}
         return self._validate_channel_set(value, application_id=application_id)
@@ -1550,8 +1615,10 @@ class ApplicationStore:
             if (descriptor := projection.prepare_release_reference(application_id, release_digest)) is not None
         ]
         intent = projection.begin_channels(application_id)
-        atomic_write_json(path, value)
-        projection.finish_channels(intent, value, descriptors)
+        digest = atomic_write_json(path, value, content_digest=True)
+        if digest is None:
+            raise ApplicationStoreError("Application channel source digest was not recorded")
+        projection.finish_channels(intent, value, descriptors, digest)
 
     def set_channel(
         self,
@@ -1875,6 +1942,7 @@ class ApplicationStore:
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
         channel_record_keys: set[str] | None = None,
+        preparation: RuntimeChannelCatalogPreparation | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot, runtime_channel_record_key
@@ -1884,6 +1952,7 @@ class ApplicationStore:
             **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}),
             **({"channel_snapshots": channel_snapshots} if channel_snapshots is not None else {}),
             **({"record_keys": channel_record_keys} if channel_record_keys is not None else {}),
+            **({"preparation": preparation} if preparation is not None else {}),
         )
         # An empty channel is an authoritative removal tombstone and must mask
         # legacy JSON projections just as a selected channel does.
@@ -1906,6 +1975,7 @@ class ApplicationStore:
     def runtime_channel_catalog_snapshot(
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
         channel_record_keys: set[str] | None = None,
+        preparation: RuntimeChannelCatalogPreparation | None = None,
     ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
         snapshots: dict[str, RuntimeChannelSnapshot] = {}
@@ -1913,6 +1983,7 @@ class ApplicationStore:
             include_pending=include_pending, pending_application_ids=pending_application_ids,
             channel_snapshots=snapshots,
             channel_record_keys=channel_record_keys,
+            preparation=preparation,
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 

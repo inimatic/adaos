@@ -14,12 +14,15 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence
 
 from adaos.domain.application import (
     RuntimeSelection, SelectedRuntimeEdition, SELECTED_RUNTIME_EDITION_SCHEMA, utc_now,
 )
 from adaos.domain.application_access import canonical_payload_digest
+
+if TYPE_CHECKING:
+    from .registry_runtime_channel_sources import RuntimeChannelCatalogPreparation
 
 
 class RuntimeChannelConflict(RuntimeError):
@@ -430,6 +433,7 @@ class ApplicationRuntimeChannel:
         pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
         record_keys: set[str] | None = None,
+        preparation: RuntimeChannelCatalogPreparation | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
@@ -443,6 +447,16 @@ class ApplicationRuntimeChannel:
             pending_application_ids.clear()
         if channel_snapshots is not None:
             channel_snapshots.clear()
+        if preparation is not None:
+            from .registry_runtime_channel_sources import (
+                capture_runtime_channel_source, channel_file_identity, observe_unchanged_channel_bytes,
+            )
+
+            if include_pending or pending_application_ids is None or channel_snapshots is None:
+                raise ValueError("Registry channel preparation requires the current edition and transition fence")
+            preparation.current_sources.clear()
+            preparation.reused.clear()
+            preparation.validated = 0
         # The channel root is local authority, not an untrusted path.  Resolve
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
@@ -454,11 +468,33 @@ class ApplicationRuntimeChannel:
             paths = root.glob("*.sqlite3")
         else:
             paths = (root / f"{key}.sqlite3" for key in sorted(record_keys))
+        if preparation is not None and preparation.preferred_keys:
+            paths = sorted(paths, key=lambda path: path.stem not in preparation.preferred_keys)
         read_channel = ("""SELECT document, EXISTS(SELECT 1 FROM sqlite_master
                               WHERE type='table' AND name='transitions') FROM channel WHERE id=1"""
                         if include_pending or pending_application_ids is not None
                         else "SELECT document, 0 FROM channel WHERE id=1")
         for path in paths:
+            file_identity = None
+            if preparation is not None:
+                key = path.stem
+                previous = preparation.prepared_sources.get(key)
+                digest = None
+                if previous is not None:
+                    observed = preparation.observed_digests.get(key)
+                    digest = "sha256:" + observed if observed is not None else observe_unchanged_channel_bytes(path)
+                if previous is not None and digest == previous.content_digest:
+                    snapshot = previous.snapshot
+                    identity = snapshot.application_id
+                    values.extend(snapshot.placements)
+                    channel_snapshots[identity] = snapshot
+                    identities.add(identity)
+                    if previous.transition_pending:
+                        pending_application_ids.add(identity)
+                    preparation.current_sources[key] = previous
+                    preparation.reused.add(identity)
+                    continue
+                file_identity = channel_file_identity(path)
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as connection:
                     connection.execute("BEGIN")
@@ -509,6 +545,13 @@ class ApplicationRuntimeChannel:
                             if target.application_id != identity:
                                 raise RuntimeChannelConflict("Transition target owner differs from its channel")
                             targets.append(target)
+                    if preparation is not None:
+                        preparation.validated += 1
+                        observed = capture_runtime_channel_source(
+                            path, file_identity, connection, snapshot, transition_pending=identity in pending_application_ids,
+                        )
+                        if observed is not None:
+                            preparation.current_sources[key] = observed
             except sqlite3.OperationalError as exc:
                 code = getattr(exc, "sqlite_errorcode", None)
                 if (record_keys is not None and code == sqlite3.SQLITE_CANTOPEN

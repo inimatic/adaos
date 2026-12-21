@@ -1034,6 +1034,88 @@ def test_full_rebuild_keeps_empty_channel_revisions_and_pending_fence(registry):
                                (former.application_id,)).fetchone()
 
 
+@pytest.mark.parametrize("cut", ["sealed", "unsealed", "damaged_fence"])
+def test_runtime_channel_rebuild_checks_native_bytes_and_preserves_a_retired_fence(registry, monkeypatch, cut):
+    r = registry
+    before = r.projection.start_epoch(runtime_instance_id="previous-native-channels")
+    former = r.store.save_application(application("former", "former_screen"), expected_revision=0)
+    prior_release = r.store.put_release(release(former, "former_screen"))
+    prior_placement = selection(prior_release)
+    r.store.save_runtime_selection(prior_placement, expected_revision=0)
+    retired = ApplicationRuntimeChannel(r.state, former.application_id)
+    retired.retire()
+    identity = r.store._selection_identity(prior_placement.webspace_id, former.application_id)
+    store_module.atomic_write_json(r.store._current_path("runtime_selections", identity), prior_placement.to_dict())
+    with closing(sqlite3.connect(retired.path)) as con, con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending-retirement"}),))
+    expected_retired = retired.read_snapshot()
+    assert r.nav.rebuild(r.store)["runtime_channels_validated"] == 2
+    if cut == "damaged_fence":
+        with r.nav._write() as con:
+            con.execute("""UPDATE application_selected_edition_index SET transition_pending=0
+                           WHERE application_id=?""", (former.application_id,))
+    if cut != "unsealed":
+        r.projection.seal_epoch(before["epoch_id"], verify_snapshot=False)
+
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    first = channel.read_snapshot()
+    moved = replace(first.placements[0], webspace_id="new-native-room")
+    newer = replace(first, placements=(moved,), placements_revision=first.placements_revision + 1,
+                    placement_generations=((moved.webspace_id, first.placements_revision + 1),))
+    with closing(sqlite3.connect(channel.path)) as con, con:
+        con.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(newer),))
+    r.projection.start_epoch(runtime_instance_id="restart-native-channels")
+
+    native_connect = sqlite3.connect
+    opened = []
+
+    def observe_connect(database, *args, **kwargs):
+        if "/runtime_channels/" in str(database).replace("\\", "/"):
+            opened.append(database)
+        return native_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as native:
+        native.setattr(sqlite3, "connect", observe_connect)
+        result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(opened) == result["runtime_channels_validated"] == (1 if cut == "sealed" else 2)
+    assert any(channel.path.name in str(address) for address in opened)
+    assert result["runtime_channel_rows_retained"] == result["runtime_channels_reused"] == int(cut == "sealed")
+    assert result["pending_runtime_fences"] == 1
+    assert r.nav.selections_for_application(r.app.application_id) == (moved,)
+    assert r.nav.selections_for_application(former.application_id) == ()
+    with r.nav._read() as con:
+        row = con.execute("""SELECT edition_revision,placements_revision,payload_json,transition_pending
+                             FROM application_selected_edition_index WHERE application_id=?""",
+                          (former.application_id,)).fetchone()
+    assert tuple(row) == (expected_retired.edition_revision, expected_retired.placements_revision, None, 1)
+
+
+def test_runtime_channel_rebuild_observes_wal_state_instead_of_reusing_the_main_file(registry):
+    r = registry
+    before = r.projection.start_epoch(runtime_instance_id="rollback-channel")
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    original = channel.read_snapshot()
+    moved = replace(original.placements[0], webspace_id="wal-room")
+    newer = replace(original, placements=(moved,), placements_revision=original.placements_revision + 1,
+                    placement_generations=((moved.webspace_id, original.placements_revision + 1),))
+    assert r.nav.rebuild(r.store)["runtime_channels_validated"] == 1
+    r.projection.seal_epoch(before["epoch_id"], verify_snapshot=False)
+
+    with closing(sqlite3.connect(channel.path)) as owner:
+        assert owner.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        owner.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(newer),))
+        owner.commit()
+        assert channel.path.with_suffix(".sqlite3-wal").is_file()
+        r.projection.start_epoch(runtime_instance_id="wal-channel")
+        observed = r.nav.rebuild(r.store, only_if_unprepared=True)
+        assert observed["runtime_channels_reused"] == 0
+        assert observed["runtime_channels_validated"] == 1
+        assert r.nav.selections_for_application(r.app.application_id) == (moved,)
+        with r.nav._read() as con:
+            assert con.execute("SELECT COUNT(*) FROM application_runtime_channel_source").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("new_file", ["another.sqlite3", "journal"], ids=["new-channel", "new-sidecar"])
 def test_navigation_source_digest_rejects_a_moving_channel_directory(registry, monkeypatch, new_file):
     r = registry
@@ -1052,6 +1134,91 @@ def test_navigation_source_digest_rejects_a_moving_channel_directory(registry, m
     monkeypatch.setattr(Path, "open", open_with_directory_change)
     assert r.store.navigation_source_digest(((r.app.application_id, r.beta.release_digest),)) is None
     assert changed_path.is_file()
+
+
+@pytest.mark.parametrize("cut", ["external", "native_commit", "unsealed"])
+def test_catalog_rebuild_reuses_validated_native_channel_pointers(registry, monkeypatch, cut):
+    r = registry
+    store = r.store
+    prior = r.projection.start_epoch(runtime_instance_id="previous-channel-pointers")
+    upcoming = store.put_release(release(r.app, "editor", version="8.0.0"))
+    former = store.set_channel(r.app.application_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    sibling = store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    other_release = store.put_release(release(sibling, "neighbor_screen"))
+    store.set_channel(sibling.application_id, "stable", other_release.release_digest, expected_release_digest=None)
+    assert r.nav.rebuild(store)["channel_sets_validated"] == 2
+    if cut == "native_commit":
+        store.set_channel(r.app.application_id, "stable", upcoming.release_digest,
+                          expected_release_digest=r.beta.release_digest)
+    if cut != "unsealed":
+        r.projection.seal_epoch(prior["epoch_id"], verify_snapshot=False)
+    if cut != "native_commit":
+        store_module.atomic_write_json(store._channel_path(r.app.application_id), {
+            **former, "revision": former["revision"] + 1, "channels": {"stable": upcoming.release_digest},
+        })
+
+    r.projection.start_epoch(runtime_instance_id="restarted-channel-pointers")
+    validated = []
+    validate = ApplicationStore._validate_channel_set
+
+    def observe_validation(payload, **options):
+        validated.append(payload["application_id"])
+        return validate(payload, **options)
+
+    monkeypatch.setattr(ApplicationStore, "_validate_channel_set", staticmethod(observe_validation))
+    result = r.nav.rebuild(store, only_if_unprepared=True)
+    expected = {"external": {r.app.application_id}, "native_commit": set(),
+                "unsealed": {r.app.application_id, sibling.application_id}}[cut]
+    assert set(validated) == expected
+    assert len(validated) == result["channel_sets_validated"] == len(expected)
+    assert result["channel_sets_reused"] == 2 - len(expected)
+    with r.nav._read() as con:
+        rows = con.execute("""SELECT application_id,stable_release_digest FROM application_index
+                             WHERE source_kind=? ORDER BY application_id""", (APPLICATION_STORE_SOURCE_KIND,)).fetchall()
+    assert dict(rows) == {sibling.application_id: other_release.release_digest, r.app.application_id: upcoming.release_digest}
+
+
+def test_native_channel_preparation_checks_installed_applications_first(registry, monkeypatch):
+    r = registry
+    store = r.store
+    store.save_installation(installation(r.beta), expected_revision=0)
+    store.set_channel(r.app.application_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    former = store.save_application(application("former", "former_screen"), expected_revision=0)
+    former_release = store.put_release(release(former, "former_screen"))
+    store.set_channel(former.application_id, "stable", former_release.release_digest, expected_release_digest=None)
+    store.save_runtime_selection(selection(former_release), expected_revision=0)
+    ApplicationRuntimeChannel(r.state, former.application_id).retire()
+    runtime = ApplicationRuntimeChannel(r.state, r.app.application_id).path
+    publisher = store._channel_path(r.app.application_id)
+    preferred = {runtime, publisher}
+    native_glob = Path.glob
+    native_connect = sqlite3.connect
+    native_validate = ApplicationStore._validate_channel_set
+    runtime_opens = []
+    publisher_reads = []
+
+    def directory_order(path, pattern):
+        entries = native_glob(path, pattern)
+        if path in {runtime.parent, publisher.parent}:
+            return iter(sorted(entries, key=lambda record: record in preferred))
+        return entries
+
+    def observe_connect(database, *args, **kwargs):
+        if "/runtime_channels/" in str(database).replace("\\", "/"):
+            runtime_opens.append(str(database))
+        return native_connect(database, *args, **kwargs)
+
+    def observe_validation(payload, **options):
+        publisher_reads.append(payload["application_id"])
+        return native_validate(payload, **options)
+
+    monkeypatch.setattr(Path, "glob", directory_order)
+    monkeypatch.setattr(sqlite3, "connect", observe_connect)
+    monkeypatch.setattr(ApplicationStore, "_validate_channel_set", staticmethod(observe_validation))
+    result = r.nav.rebuild(store)
+    assert result["runtime_channels_validated"] == result["channel_sets_validated"] == 2
+    assert runtime.name in runtime_opens[0]
+    assert publisher_reads == [r.app.application_id, former.application_id]
 
 
 def test_catalog_card_checkpoint_schema_upgrades_an_existing_navigation_projection(registry):
