@@ -157,6 +157,50 @@ def test_shared_layout_projects_only_currently_shared_launcher_references():
     assert Y.encode_state_as_update(doc) == update
 
 
+def test_cached_workspace_materialization_projects_overlay_against_the_current_shared_catalog():
+    from adaos.services.scenario.webspace_runtime import (
+        WebspaceResolverInputs,
+        WebspaceResolverOutputs,
+        _apply_webspace_overlay_to_resolved,
+    )
+
+    hidden = "scenario:restricted_application"
+    shared = "scenario:public_workspace"
+    visible_icon = {"path": "/media/files/content/public.png", "mime": "image/png", "sha256": "c" * 64}
+    hidden_icon = {"path": "/media/files/content/restricted.png", "mime": "image/png", "sha256": "d" * 64}
+    native_overlay = {
+        "installed": {"apps": [shared, hidden]},
+        "pinnedApplications": [hidden, shared],
+        "iconOrder": [hidden, shared],
+        "iconMediaOverrides": {hidden: hidden_icon, shared: visible_icon},
+    }
+    core = WebspaceResolverOutputs(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+        application={"desktop": {"iconOrderPositions": {shared: 9}}},
+        desktop={"iconOrderPositions": {shared: 9}},
+        catalog={"apps": [{"id": shared}, {
+            "id": hidden, "application_id": "restricted_application",
+            "application_release_digest": "sha256:" + "e" * 64,
+        }]},
+    )
+    result = _apply_webspace_overlay_to_resolved(
+        core, WebspaceResolverInputs(
+            webspace_id="desktop", scenario_id="web_desktop",
+            source_mode="workspace", overlay_snapshot=native_overlay,
+        ),
+    )
+    assert result.catalog["apps"] == [{"id": shared}]
+    assert result.installed["apps"] == [shared]
+    assert result.desktop["installed"]["apps"] == [shared]
+    for layout in (result.application["desktop"], result.desktop):
+        assert layout["pinnedApplications"] == [shared]
+        assert layout["iconOrder"] == [shared]
+        assert layout["iconOrderPositions"] == {shared: 1}
+        assert layout["iconMediaOverrides"] == {shared: visible_icon}
+    assert native_overlay["pinnedApplications"] == [hidden, shared]
+    assert core.application["desktop"]["iconOrderPositions"] == {shared: 9}
+
+
 def test_workspace_first_sync_omits_unreadable_catalogs_without_losing_valid_branches():
     from adaos.apps.api.node_api import _read_ydoc_json_path
     from adaos.services.yjs import scenario_projection as projection

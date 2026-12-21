@@ -3753,9 +3753,13 @@ def _apply_webspace_overlay_to_resolved(
         if key in overlay:
             raw = overlay.get(key)
             application_desktop[key] = normalizer(raw or [])
+    if "iconOrder" in overlay:
+        application_desktop.pop("iconOrderPositions", None)
     application["desktop"] = application_desktop
 
     desktop = _coerce_dict(_clone_json_like(core.desktop))
+    if "iconOrder" in overlay:
+        desktop.pop("iconOrderPositions", None)
     desktop["installed"] = _clone_json_like(installed)
     for key in (
         "topbar",
@@ -3769,12 +3773,28 @@ def _apply_webspace_overlay_to_resolved(
     ):
         desktop[key] = _clone_json_like(application_desktop.get(key))
 
+    catalog = _coerce_dict(_clone_json_like(core.catalog))
+    if core.source_mode == "workspace":
+        from adaos.services.applications.presentation import (
+            shared_workspace_application_layout,
+            shared_workspace_desktop_layout,
+            shared_workspace_installed_layout,
+            shared_workspace_launcher_catalog,
+            shared_workspace_launcher_ids,
+        )
+
+        catalog = shared_workspace_launcher_catalog(catalog)
+        launchers = shared_workspace_launcher_ids(catalog)
+        application = shared_workspace_application_layout(application, launchers)
+        desktop = shared_workspace_desktop_layout(desktop, launchers)
+        installed = shared_workspace_installed_layout(installed, launchers)
+
     return WebspaceResolverOutputs(
         webspace_id=inputs.webspace_id,
         scenario_id=core.scenario_id,
         source_mode=core.source_mode,
         application=application,
-        catalog=_coerce_dict(_clone_json_like(core.catalog)),
+        catalog=catalog,
         registry=_coerce_dict(_clone_json_like(core.registry)),
         installed=installed,
         desktop=desktop,
