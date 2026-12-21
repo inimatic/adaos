@@ -1544,6 +1544,7 @@ def test_applications_contract_descriptor_and_capability_profile_are_published()
         "trial_and_prerelease",
     } == set(groups)
     assert "applications.list" in groups["catalog_and_detail"]["tool_ids"]
+    assert "applications.observe_tool_interface" in groups["catalog_and_detail"]["tool_ids"]
     assert "applications.apply" in groups["lifecycle"]["tool_ids"]
     assert "applications.access.grant" in groups["access"]["tool_ids"]
     assert {

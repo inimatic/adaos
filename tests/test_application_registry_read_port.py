@@ -981,7 +981,9 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     from adaos.services.root_mcp import tokens
     from adaos.apps.api import root_endpoints
     from adaos.services.applications.registry_read import application_registry_read_profile
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
     from test_application_trusted_metadata import _authority, _records, _target
+    from test_application_registry_navigation import release_with_tool, tool_package
 
     store, projection, _service = catalog
     # The shared candidate fixture deliberately bypasses model enrichment.
@@ -1007,6 +1009,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
                           "applications.observe_federated_release", "applications.observe_cbs",
+                          "applications.observe_tool_interface",
                           "applications.list_cbs_requirements", "applications.list_package_impact",
                           "applications.list_cbs_dependency_impact"}
     for name, definition in tools.items():
@@ -1076,6 +1079,15 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     })
     assert dependency["applications"] == [] and dependency["page"]["has_more"] is False
     assert dependency["page"]["cut"]["collection_ref"] == "applications:installed_cbs_dependency_impact"
+    built = tool_package(tmp_path / "jsonrpc-skill")
+    ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages").put(built.archive_bytes)
+    exact_release = store.put_release(release_with_tool(store.get_application("alpha"), built.ref))
+    interface = read("applications.observe_tool_interface", {
+        "application_id": exact_release.application_id, "release_digest": exact_release.release_digest,
+        "component_ref": built.ref.key, "tool_name": "inspect",
+    })
+    assert interface["observation"]["package_digest"] == built.ref.digest
+    assert interface["registry"]["cut"]["collection_ref"] == "applications:release_tool_interface"
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -1095,7 +1107,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 10 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 11 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_package_impact_pages_only_current_installed_exact_package_relationships(reader, monkeypatch):
