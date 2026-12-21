@@ -29,7 +29,7 @@ from adaos.ports.resource_registry import (
 
 from .node_availability import (
     NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_RESOURCE_KIND,
-    NodeAvailabilityAddress, NodeAvailabilityFact, NodeAvailabilityUnavailable,
+    NodeAvailabilityFact, NodeAvailabilityUnavailable,
 )
 from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
@@ -130,7 +130,8 @@ def node_availability_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind=NODE_AVAILABILITY_RESOURCE_KIND, capability=NODE_AVAILABILITY_CAPABILITY,
         collection=_NODE_AVAILABILITY_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=True, cut_binding="same_application_node_actor_visibility_and_availability",
-        covers=("current_node_installation", "selected_edition", "runtime_admission", "declared_delivery_counts"),
+        covers=("current_node_installation", "selected_edition", "runtime_admission", "declared_delivery_counts",
+                "signed_federated_node_availability"),
         excludes=("execution_authority", "workspace_placement", "member_credentials", "live_skill_health"),
         supports_at_least=False, supports_query=False,
     )
@@ -232,7 +233,7 @@ class ApplicationRegistryReadProvider:
         cursor_codec: RegistryCursorCodec | None = None,
         read_page: Callable[..., CatalogSummaryPage | None] = _read_current_page,
         read_changes: Callable[..., CatalogChangeSlice | None] = _read_catalog_changes,
-        read_node_availability: Callable[[NodeAvailabilityAddress], NodeAvailabilityFact] | None = None,
+        read_node_availability: Callable[[str], tuple[NodeAvailabilityFact, str | None]] | None = None,
     ) -> None:
         if not authority_ref.strip() or not callable(authorize):
             raise ValueError("registry authority and policy delegate are required")
@@ -979,21 +980,21 @@ class ApplicationRegistryReadProvider:
         observe_fact = self.read_node_availability
         if observe_fact is None or scope.kind != "subnet":
             return self._failure("unsupported", "node_availability_ingress_required")
-        try:
-            address = NodeAvailabilityAddress.from_resource_ref(resource_ref)
-        except ValueError:
-            return self._failure("invalid", "invalid_application_node_address")
-
         def observe(_offset: int) -> _AddressedPage | RegistryPage:
             try:
-                fact = observe_fact(address)
+                fact, metadata_root_revision = observe_fact(resource_ref)
+            except FileNotFoundError:
+                return self._failure("not_found", "signed_node_availability_not_observed")
             except NodeAvailabilityUnavailable as exc:
-                status = "unsupported" if str(exc) == "application_availability_member_unsupported" else "unavailable"
-                return self._failure(status, str(exc))
-            if (fact.application_id, fact.subnet_id, fact.node_id) != (address.application_id, scope.id, address.node_id):
-                return self._failure("unavailable", "application_availability_reply_mismatch")
+                reason = str(exc)
+                status = {"application_availability_member_unsupported": "unsupported", "signed_node_availability_stale": "stale",
+                          "application_availability_scope_mismatch": "denied"}.get(reason, "unavailable")
+                return self._failure(status, reason)
             value = fact.model_dump(by_alias=True)
-            revision = canonical_payload_digest({key: value[key] for key in value if key not in {"observed_at", "expires_at"}})
+            content = {key: value[key] for key in value if key not in {"observed_at", "expires_at"}}
+            revision = canonical_payload_digest(content if metadata_root_revision is None else {
+                "fact": content, "metadata_root_revision": metadata_root_revision,
+            })
             return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
 
         return self._read_addressed_page(

@@ -2811,12 +2811,14 @@ def read_federated_application_release(
 def read_node_application_availability(
     application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
     node_id: Annotated[str, {"minLength": 1, "maxLength": 300, "pattern": "^[A-Za-z0-9_.:@-]+$"}],
-    *, read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+    *, metadata_root_key_id: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
 ) -> NodeApplicationAvailabilityEnvelope:
-    """Observe an exact local or paired node's Application installation and effective edition."""
-    address = NodeAvailabilityAddress(application_id=application_id, node_id=node_id)
+    """Observe an exact node through its live local scope or an admitted signed statement."""
+    address = NodeAvailabilityAddress(application_id=application_id, node_id=node_id,
+                                      metadata_root_key_id=metadata_root_key_id)
     return call_skill_registry_tool(
-        NODE_AVAILABILITY_TOOL, arguments={**address.model_dump(), "read": _registry_read_payload(read)},
+        NODE_AVAILABILITY_TOOL, arguments={**address.model_dump(exclude_none=True), "read": _registry_read_payload(read)},
         capability=NODE_AVAILABILITY_CAPABILITY, capability_profile="ApplicationsAvailabilityObserver",
         context_name="sdk.applications", context_loader=require_ctx, capability_checker=require_skill_capability,
     )

@@ -23,6 +23,11 @@ from .trusted_metadata import TrustedMetadataAuthority, TrustedMetadataError
 from .trusted_metadata_delta import build_catalog_delta
 
 
+def publisher_metadata_directory(store, publisher_ref: str) -> Path:
+    authority_key = canonical_payload_digest({"publisher_ref": publisher_ref}).removeprefix("sha256:")
+    return store.root / "federated-publisher" / authority_key
+
+
 def _published_channels(
     distribution: ApplicationDistributionService, journal: DistributionOperationJournal,
     application: Application, public_stable: Mapping[str, Any] | None,
@@ -116,8 +121,7 @@ def export_federated_catalog(
     store = distribution.applications.store
     journal = DistributionOperationJournal(store.state_dir)
     projection = ApplicationRegistryProjection(store.state_dir).navigation
-    authority_key = canonical_payload_digest({"publisher_ref": publisher_ref}).removeprefix("sha256:")
-    authority_path = store.root / "federated-publisher" / authority_key
+    authority_path = publisher_metadata_directory(store, publisher_ref)
     destination = bundle_path.expanduser().resolve()
     if destination.is_relative_to(authority_path.resolve()):
         raise TrustedMetadataError("export destination is inside the metadata authority")

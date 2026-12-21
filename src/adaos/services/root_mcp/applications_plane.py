@@ -70,7 +70,7 @@ def _node_availability_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
     return RootMcpToolContract(
         id=NODE_AVAILABILITY_TOOL, title="Observe Application availability on a node",
         surface=RootMcpSurface.OPERATIONS, stability="experimental",
-        summary="Read the exact installation, selected edition and admission on one node in the scoped subnet.",
+        summary="Read the exact installation and edition on a local or paired node, or one signed remote node observation.",
         required_capability=NODE_AVAILABILITY_CAPABILITY, input_schema=address, output_schema=response,
         metadata={**metadata, "handler": "applications_observe_node_availability", "registry_provider": "applications",
                   "registry_read_profile": node_availability_read_profile()},
@@ -4136,7 +4136,8 @@ def _handle_observe_node_availability(arguments: dict[str, Any], *, dry_run: boo
     if binding is None:
         raise _registry_read_error("unsupported", "verified_registry_ingress_required")
     try:
-        address = NodeAvailabilityAddress(application_id=arguments.get("application_id"), node_id=arguments.get("node_id"))
+        address = NodeAvailabilityAddress(application_id=arguments.get("application_id"), node_id=arguments.get("node_id"),
+                                          metadata_root_key_id=arguments.get("metadata_root_key_id"))
     except ValueError as exc:
         raise _registry_read_error("invalid", "invalid_application_node_address") from exc
     read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))

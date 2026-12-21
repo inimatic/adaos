@@ -342,7 +342,9 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
     from adaos.sdk.applications import _local_subnet_ref
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
     from adaos.services.agent_context import get_ctx
-    from adaos.services.applications.node_availability import observe_node_application_availability
+    from adaos.services.applications.node_availability import (
+        NodeAvailabilityAddress, NodeAvailabilityUnavailable, observe_node_application_availability,
+    )
     from .opaque_cursor import decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor
 
     try:
@@ -358,10 +360,32 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
             ingress, actor, requested_scope, scope, require_explicit_subnet=node_availability,
         )
 
-    def observe_node(address):
+    def observe_node(resource_ref: str):
+        from pathlib import Path
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from adaos.services.applications.federated_node_availability import observe_signed_node_availability
+        from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
+        address = NodeAvailabilityAddress(
+            application_id=ingress.arguments.get("application_id"),
+            node_id=ingress.arguments.get("node_id"),
+            metadata_root_key_id=ingress.arguments.get("metadata_root_key_id"),
+        )
+        if address.resource_ref != resource_ref:
+            raise NodeAvailabilityUnavailable("application_availability_scope_mismatch")
         context = get_ctx()
         owner = getattr(context, "authority_context", None) or context
-        return observe_node_application_availability(owner, address.application_id, address.node_id)
+        if address.metadata_root_key_id is not None:
+            federation = ApplicationRegistryProjection(Path(owner.paths.state_dir())).federation
+            try:
+                remote = observe_signed_node_availability(federation, address.metadata_root_key_id, address)
+                return remote.fact, remote.root_digest
+            except TrustedMetadataError as exc:
+                raise NodeAvailabilityUnavailable("signed_node_availability_trust_unavailable") from exc
+        fact = observe_node_application_availability(owner, address.application_id, address.node_id)
+        if (fact.application_id, fact.subnet_id, fact.node_id) != (address.application_id, scope.id, address.node_id):
+            raise NodeAvailabilityUnavailable("application_availability_reply_mismatch")
+        return fact, None
 
     provider = ApplicationRegistryReadProvider(
         authority_ref=f"subnet:{local_id}", authorize=authorize,

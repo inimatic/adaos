@@ -205,3 +205,47 @@ def federation_diagnostics(
         _print(_federation().catalog_diagnostics(metadata_root_key_id))
     except TrustedMetadataError as exc:
         raise typer.BadParameter(str(exc), param_hint="--metadata-root-key-id") from exc
+
+
+@app.command("export-node-availability")
+def export_node_availability(
+    application_id: str = typer.Argument(..., help="Exact Application identity at this node."),
+    statement: Path = typer.Option(..., "--statement", dir_okay=False, help="Destination for the signed observation."),
+):
+    """Export a signed observation from the current node for operator exchange."""
+    from adaos.services.applications.federated_node_availability import export_local_node_availability
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        _print(export_local_node_availability(_owner(), application_id, statement))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+
+
+@app.command("import-node-availability")
+def import_node_availability(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Previously admitted root key digest."),
+    statement: Path = typer.Option(..., "--statement", exists=True, dir_okay=False, readable=True,
+                                   help="Signed availability observation from the producing subnet."),
+):
+    """Admit an observation at an existing trusted metadata root."""
+    from adaos.services.applications.federated_node_availability import import_node_availability as admit
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        with statement.open(encoding="utf-8-sig") as stream:
+            contents = stream.read(32769)
+        if len(contents) > 32768:
+            raise ValueError("The signed node availability statement exceeds its size limit.")
+        fact = admit(_federation(), metadata_root_key_id, json.loads(contents))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    _print({"status": "current", "observation": fact.model_dump(by_alias=True)})

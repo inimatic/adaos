@@ -11,7 +11,7 @@ from adaos.ports.resource_registry import DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGIS
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications.node_availability import (
-    ApplicationAddressId, NodeAddressId, NodeAvailabilityFact, NodeAvailabilityUnavailable,
+    ApplicationAddressId, MetadataRootId, NodeAddressId, NodeAvailabilityAddress, NodeAvailabilityFact, NodeAvailabilityUnavailable,
     observe_node_application_availability,
 )
 
@@ -57,14 +57,27 @@ def get_application_node_availability(
     request: Request,
     response: Response,
     node_id: NodeAddressId | None = None,
+    metadata_root_key_id: MetadataRootId | None = None,
     ctx: AgentContext = Depends(get_ctx),
 ) -> NodeAvailabilityFact:
+    from adaos.services.applications.federated_node_availability import observe_signed_node_availability
+    from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
     if getattr(request.state, "adaos_owner_node_credential", False) is not True:
         raise HTTPException(status_code=403, detail="node_owner_required")
     try:
-        fact = observe_node_application_availability(ctx, application_id, node_id)
+        if metadata_root_key_id is None:
+            fact = observe_node_application_availability(ctx, application_id, node_id)
+        else:
+            address = NodeAvailabilityAddress(application_id=application_id, node_id=node_id,
+                                              metadata_root_key_id=metadata_root_key_id)
+            fact = observe_signed_node_availability(_service(ctx).federation, metadata_root_key_id, address).fact
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="signed_node_availability_not_observed") from exc
     except NodeAvailabilityUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except TrustedMetadataError as exc:
+        raise HTTPException(status_code=503, detail="signed_node_availability_trust_unavailable") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="application_availability_address_invalid") from exc
     response.headers["Cache-Control"] = "no-store"
