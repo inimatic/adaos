@@ -52,6 +52,10 @@ from adaos.services.yjs.doc import apply_update_to_live_room
 from adaos.services.yjs.store import add_ystore_write_listener, get_ystore_for_webspace, suppress_ystore_write_notifications
 
 _log = logging.getLogger("adaos.subnet.client")
+_LINK_BOUND_RPC_METHODS = frozenset({
+    "distributed.service.observe_executor", "execution.dedicated.workload", MEMBER_DISPATCH_CHECK_METHOD,
+    MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD, NODE_AVAILABILITY_METHOD,
+})
 
 
 def _deployment_inventory_payload() -> dict[str, Any]:
@@ -2260,12 +2264,7 @@ class MemberLinkClient:
             "distributed.topology.phase",
             "distributed.topology.transfer",
             "distributed.service.invoke",
-            "distributed.service.observe_executor",
-            "execution.dedicated.workload",
-            MEMBER_DISPATCH_CHECK_METHOD,
-            MEMBER_EXECUTION_METHOD,
-            MEMBER_OUTCOME_METHOD,
-            NODE_AVAILABILITY_METHOD,
+            *_LINK_BOUND_RPC_METHODS,
         }
         if method not in allowed_methods:
             await self._send_ws_message(
@@ -2431,8 +2430,7 @@ class MemberLinkClient:
         params = (msg.get("params") or {}) if isinstance(msg.get("params"), dict) else {}
         rpc_name = str(params.get("tool") or msg.get("method") or "unknown")
         witness_args = ({"executor_link_witness": (self._hub_node_id, self._hello_ack_at, self._connected_at)}
-                        if msg.get("method") in ("distributed.service.observe_executor", "execution.dedicated.workload", MEMBER_DISPATCH_CHECK_METHOD,
-                                                 MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD)
+                        if msg.get("method") in _LINK_BOUND_RPC_METHODS
                         else {})
         task = asyncio.create_task(
             self._on_rpc(ws, msg, **witness_args),
