@@ -51,7 +51,8 @@ def _hub_root(ctx) -> RootHttpClient:
     config = ctx.config
     if str(config.role or "").lower() != "hub":
         raise TrustedMetadataError("Root catalog exchange belongs to the registered Hub")
-    client = RootHttpClient.from_hub_config(config, fallback_base_url=zone_public_base_url(config.zone_id))
+    fallback = None if config.root_settings.base_url else zone_public_base_url(config.zone_id)
+    client = RootHttpClient.from_hub_config(config, fallback_base_url=fallback)
     if client is None:
         raise TrustedMetadataError("Root catalog exchange requires the Hub certificate")
     return client
