@@ -612,6 +612,10 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.data.blob.store",
     "adaos.sdk.data.lifecycle.ensure_database",
     "adaos.sdk.data.preview_binding.preview_data_binding",
+    "adaos.sdk.data.projects.export_project",
+    "adaos.sdk.data.projects.import_project",
+    "adaos.sdk.data.projects.read_attachment",
+    "adaos.sdk.data.projects.stage_import",
     "adaos.sdk.data.skill_env.skill_data_root",
     "adaos.sdk.llm.content.generate",
     "adaos.sdk.llm.media.image_input",
@@ -698,6 +702,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
     """Return the bounded baseline shared by isolated implementation workers."""
     from adaos.sdk.applications import operation_activity_contract
     from adaos.services.ai.contracts import connection_status_contract
+    from adaos.services.application_project_archive import ARCHIVE_MEDIA_TYPE, ARCHIVE_SCHEMA, MAX_ARCHIVE_BYTES
     from adaos.services.applications.data_lifecycle import automation_data_contract
     from adaos.services.skill.data_route_contract import automation_stream_contract
     from adaos.services.conversational_communication_contract import automation_contract
@@ -733,6 +738,18 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
             },
             "owned_skill_data_lifecycle": automation_data_contract(),
+            "application_project_archives": {
+                "manifest": {"project_archives": {"schema": "adaos.skill.project_archives.v1", "types": [
+                    {"project_type": "example.project", "data_version": 1, "readable_versions": [1]},
+                ]}},
+                "archive": {"schema": ARCHIVE_SCHEMA, "extension": ".adaosproj", "media_type": ARCHIVE_MEDIA_TYPE,
+                            "max_bytes": MAX_ARCHIVE_BYTES},
+                "adapter": "adaos.sdk.data.projects.ProjectArchiveAdapter declares project_type, data_version and readable_versions. capture(project_id) returns ProjectSnapshot(project_id, revision, data, assets). data is JSON and assets maps stable names to immutable owned files. restore(PreparedProject) returns ProjectImport(project_id, created).",
+                "export": "Use export_project(adapter, project_id) from a synchronous workspace.write tool. Return a download URL built from the receipt, the logical store project-exports and the normal owned attachment route. Use read_attachment(ref) in the workspace.read tool.",
+                "import": "Use stage_import(filename) in the verified binary upload tool, with a matching read tool using read_attachment(ref, uploaded=True). Confirm import in a separate workspace.write tool and pass the owned archive digest to import_project(adapter, ref). Declare storage.blob and the normal tool permissions.",
+                "transaction": "Save snapshot_id and the new local project ID with the domain records in one transaction. Retry returns that ID. Verify references and migrations before publication, scope capture to the selected project, and publish no active jobs or credentials. Declare attachment_ingress as a reconstructible directory when the skill uses data_lifecycle.",
+                "acceptance": "Use the ordinary download/upload/confirm entry points in separate DEV data roots representing Alpha and Beta. Verify repeat import, missing or damaged attachments, and continuing edits in the restored project.",
+            },
             "supervised_service_stop": {
                 "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},
                 "observer": "adaos.sdk.skills.lifecycle.supervisor_stop_event",
@@ -15682,6 +15699,7 @@ Summarize behavior and checks. The worker records results, provenance and commit
             declared_databases,
             require_native_tools,
         )
+        from adaos.services.application_project_archive import declared_project_archives
 
         for project_path in sorted(workspace.glob("projects/*/project.yaml")):
             project_relative = project_path.relative_to(workspace).as_posix()
@@ -15728,6 +15746,9 @@ Summarize behavior and checks. The worker records results, provenance and commit
                         raise ValueError("skill manifest must be an object")
                     require_native_tools(manifest)
                     databases = declared_databases(manifest)
+                    project_archives = declared_project_archives(manifest)
+                    if project_archives and "storage.blob" not in manifest.get("capabilities", ()):
+                        raise ValueError("skill project_archives requires storage.blob")
                 except Exception as exc:
                     errors.append(
                         f"{manifest_relative}: owned Application skill data lifecycle: "
@@ -15736,6 +15757,8 @@ Summarize behavior and checks. The worker records results, provenance and commit
                     checks.append(check)
                     continue
                 check.update(ok=True, databases=sorted(databases))
+                if project_archives:
+                    check["project_archive_types"] = sorted(project_archives)
                 checks.append(check)
 
     @staticmethod

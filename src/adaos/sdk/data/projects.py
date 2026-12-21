@@ -1,0 +1,148 @@
+"""Export and restore application projects through the current skill's owned storage."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+
+import yaml
+
+from adaos.sdk import access
+from adaos.sdk.core._ctx import require_ctx
+from adaos.sdk.data import blob, skill_env
+from adaos.sdk.navigation import runtime_scope
+from adaos.services.application_project_archive import (
+    ARCHIVE_MEDIA_TYPE,
+    ARCHIVE_SUFFIX,
+    MAX_ARCHIVE_BYTES,
+    PreparedProject,
+    ProjectArchiveAdapter,
+    ProjectArchiveError,
+    ProjectImport,
+    ProjectSnapshot,
+    declared_project_archives,
+    prepare_project_archive,
+    write_project_archive,
+)
+from adaos.services.policy.skill_capabilities import require_skill_capability
+from adaos.services.storage.upload_context import StagedToolUpload
+
+
+EXPORT_STORE = "project-exports"
+IMPORT_STORE = "project-imports"
+
+
+def _declare(adapter: ProjectArchiveAdapter | None = None) -> None:
+    ctx = require_ctx("sdk.data.projects")
+    admitted = require_skill_capability(ctx, "storage.blob")
+    manifest = yaml.safe_load(Path(admitted.manifest_path).read_text(encoding="utf-8"))
+    declarations = declared_project_archives(manifest)
+    if not declarations:
+        raise ProjectArchiveError("The skill has no declared project archive types")
+    if adapter is not None and declarations.get(adapter.project_type) != (adapter.data_version, adapter.readable_versions):
+        raise ProjectArchiveError("The project archive adapter does not match the admitted skill declaration")
+
+
+def _staging() -> Path:
+    root = skill_env.skill_data_root_path().resolve() / "attachment_ingress"
+    if root.resolve() != root:
+        raise ProjectArchiveError("Project archive staging must be in the current skill data root")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def export_project(adapter: ProjectArchiveAdapter, project_id: str) -> dict:
+    """Export one revision as a private .adaosproj attachment in the current edition.
+
+    Requires workspace.write and the skill's storage.blob capability. The adapter
+    captures a consistent project and its immutable owned attachments. Call from a
+    synchronous tool or off the asyncio loop. The receipt contains snapshot_id and
+    an owned blob digest suitable for a separately admitted read tool.
+    """
+    access.require("workspace.write")
+    _declare(adapter)
+    snapshot = adapter.capture(project_id)
+    if snapshot.project_id != project_id:
+        raise ProjectArchiveError("Capture returned a different project")
+    subnet_id = runtime_scope()["subnet_id"]
+    subnet_ref = f"subnet:{subnet_id.removeprefix('subnet:')}" if subnet_id else None
+    with NamedTemporaryFile(dir=_staging(), suffix=ARCHIVE_SUFFIX, delete=False) as output:
+        path = Path(output.name).resolve()
+        try:
+            snapshot_id = write_project_archive(
+                output, snapshot, project_type=adapter.project_type, data_version=adapter.data_version, source_subnet_ref=subnet_ref,
+            )
+            output.close()
+            size = path.stat().st_size
+            if size > MAX_ARCHIVE_BYTES:
+                raise ProjectArchiveError("Project exceeds the maximum transferable archive size")
+            with path.open("rb") as stream:
+                digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+            access._recheck_current("workspace.write")
+            filename = snapshot.project_id + ARCHIVE_SUFFIX
+            staged = StagedToolUpload(path=path, size_bytes=size, digest=digest)
+            receipt = blob.store(EXPORT_STORE)._put_staged_upload(filename, staged, media_type=ARCHIVE_MEDIA_TYPE)
+            return {**receipt, "filename": filename, "snapshot_id": snapshot_id}
+        finally:
+            output.close()
+            path.unlink(missing_ok=True)
+
+
+def stage_import(filename: str) -> dict:
+    """Accept the verified .adaosproj binary attachment into owned import staging.
+
+    Use a declared binary upload tool. Its filename comes from that invocation;
+    bytes come from the existing one-use Core upload context. This only stages the
+    file. The application's import tool applies it using the returned digest.
+    """
+    access.require("workspace.write")
+    _declare()
+    if not filename.lower().endswith(ARCHIVE_SUFFIX):
+        raise ProjectArchiveError("Choose an AdaOS project archive (.adaosproj)")
+    return blob.put_upload(IMPORT_STORE)
+
+
+def read_attachment(ref: str, *, uploaded: bool = False) -> dict:
+    """Admit an owned archive digest for the authenticated attachment route."""
+    access.require("workspace.read")
+    _declare()
+    blob.store(IMPORT_STORE if uploaded else EXPORT_STORE).materialize_digest(ref)
+    return {"ok": True, "ref": ref}
+
+
+def import_project(adapter: ProjectArchiveAdapter, ref: str) -> ProjectImport:
+    """Validate the attached archive and restore it transactionally as a copy.
+
+    Requires workspace.write and storage.blob. Core verifies the full inventory
+    before the adapter starts writing. Persist the destination project ID and
+    snapshot_id together in the domain transaction, including on an automatic retry.
+    Archive provenance does not grant access or set the destination owner.
+    """
+    access.require("workspace.write")
+    _declare(adapter)
+    source = blob.store(IMPORT_STORE).materialize_digest(ref)
+    with TemporaryDirectory(dir=_staging(), prefix="project-import-") as temporary:
+        with prepare_project_archive(
+            source, Path(temporary), project_type=adapter.project_type, readable_versions=adapter.readable_versions,
+        ) as project:
+            access._recheck_current("workspace.write")
+            return adapter.restore(project)
+
+
+__all__ = [
+    "ARCHIVE_MEDIA_TYPE",
+    "ARCHIVE_SUFFIX",
+    "EXPORT_STORE",
+    "IMPORT_STORE",
+    "MAX_ARCHIVE_BYTES",
+    "PreparedProject",
+    "ProjectArchiveAdapter",
+    "ProjectArchiveError",
+    "ProjectImport",
+    "ProjectSnapshot",
+    "export_project",
+    "import_project",
+    "read_attachment",
+    "stage_import",
+]

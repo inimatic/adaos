@@ -4,6 +4,33 @@
   "type": "object",
   "additionalProperties": true,
   "properties": {
+    "project_archives": {
+      "description": "Types of application-owned projects this skill can capture and restore through adaos.sdk.data.projects.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "types"],
+      "properties": {
+        "schema": {"const": "adaos.skill.project_archives.v1"},
+        "types": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["project_type", "data_version", "readable_versions"],
+            "properties": {
+              "project_type": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$"},
+              "data_version": {"type": "integer", "minimum": 1},
+              "readable_versions": {
+                "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true,
+                "items": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
+      }
+    },
 
     "data_lifecycle": {
       "description": "Owned SQLite data and full forward migration chain for local Stable/Beta cutover. Real records never enter the package.",
