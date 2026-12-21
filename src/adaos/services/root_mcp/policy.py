@@ -137,6 +137,13 @@ def list_capability_classes() -> list[dict[str, Any]]:
             default_grants=["owner_token", "bearer"],
         ),
         _capability_entry(
+            "applications.availability.read",
+            surface="operations",
+            risk="medium",
+            summary="Read exact private Application availability on an addressed node within a scoped subnet.",
+            default_grants=["owner_token"],
+        ),
+        _capability_entry(
             "subnet.nodes.read",
             surface="operations",
             risk="low",

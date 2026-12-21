@@ -18,6 +18,7 @@ from adaos.domain import Event as DomainEvent
 from adaos.domain.node_identity import node_identities_match, node_identity_token
 from adaos.services.agent_context import get_ctx
 from adaos.services.applications.member_invocation import MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD
+from adaos.services.applications.node_availability import NODE_AVAILABILITY_METHOD
 from adaos.services.node_display import node_display_from_directory_node
 from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol, MemberRpcNotSent, remote_member_rpc_error
 from adaos.services.yjs.doc import apply_update_to_live_room, async_get_ydoc, mutate_live_room
@@ -1569,7 +1570,7 @@ class HubLinkManager:
                 raise MemberRpcNotSent("member_not_connected")
             if expected_link_ref is not None and link.invocation_link_ref != expected_link_ref:
                 raise MemberRpcNotSent("member_link_replaced")
-            protected_application_call = method in {MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD}
+            protected_application_call = method in {MEMBER_EXECUTION_METHOD, MEMBER_OUTCOME_METHOD, NODE_AVAILABILITY_METHOD}
             if protected_application_call and (
                 expected_link_ref is None or (method == MEMBER_EXECUTION_METHOD and record_dispatch is None)
                 or self.application_execution_link_ref(node_id) != expected_link_ref
@@ -1615,7 +1616,7 @@ class HubLinkManager:
                     result = await asyncio.wait_for(fut, timeout=reply_timeout)
                 else:
                     result = await fut
-                if method == MEMBER_OUTCOME_METHOD:
+                if method in {MEMBER_OUTCOME_METHOD, NODE_AVAILABILITY_METHOD}:
                     await require_current_application_link()
                 elif deadline is not None and await self._get_link(node_id) is not link:
                     raise ConnectionError("link_replaced")

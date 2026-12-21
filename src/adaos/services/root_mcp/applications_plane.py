@@ -14,12 +14,15 @@ from adaos.ports.resource_registry import (
 )
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.federated_permission_profile import PUBLIC_PRIVACY_LABELS, PUBLIC_PROFILE_GROUPS
+from adaos.services.applications.node_availability import (
+    NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL, NodeAvailabilityAddress, node_availability_fact_schema,
+)
 from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
-    cbs_summary_read_profile, federated_release_read_profile,
+    cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
     package_impact_read_profile,
 )
 from adaos.services.applications.trusted_metadata import PUBLIC_CATALOG_CHANNELS
@@ -52,6 +55,26 @@ def result_response(
     if error_schema is not None:
         envelope["properties"]["error"] = dict(error_schema)
     return envelope
+
+
+def _node_availability_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    address = NodeAvailabilityAddress.model_json_schema()
+    address["properties"]["read"] = _registry_read_schema()
+    response = result_response(schema_object(properties={
+        "observation": node_availability_fact_schema(),
+        "registry": schema_object(properties={
+            **_registry_read_witness_properties(addressed=True),
+            "resource_revision": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        }, required=["resource_ref", "resource_revision", *_registry_read_witness_fields]),
+    }, required=["observation", "registry"]), error_schema=_registry_read_error_schema())
+    return RootMcpToolContract(
+        id=NODE_AVAILABILITY_TOOL, title="Observe Application availability on a node",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental",
+        summary="Read the exact installation, selected edition and admission on one node in the scoped subnet.",
+        required_capability=NODE_AVAILABILITY_CAPABILITY, input_schema=address, output_schema=response,
+        metadata={**metadata, "handler": "applications_observe_node_availability", "registry_provider": "applications",
+                  "registry_read_profile": node_availability_read_profile()},
+    )
 
 
 def _home_pin_response_schemas() -> dict[str, dict[str, Any]]:
@@ -2097,6 +2120,7 @@ def contracts() -> list[RootMcpToolContract]:
             },
         ),
         _federated_release_tool(published),
+        _node_availability_tool(published),
         _cbs_summary_tool(published),
         _cbs_requirements_tool(published),
         _package_impact_tool(published),
@@ -3854,6 +3878,8 @@ def _registry_read_error(status: str, reason: str | None) -> RootMcpToolError:
                                          "cbs_summary_changed_during_read", "cbs_summary_read_failed",
                                          "cbs_requirements_changed_during_read", "cbs_requirements_read_failed",
                                          "cbs_workspace_lock_changed_during_read", "addressed_projection_pending",
+                                         "application_edition_changing", "application_availability_member_unavailable",
+                                         "application_availability_reply_stale", "application_node_fact_unavailable",
                                      }})
 
 
@@ -4091,6 +4117,28 @@ def _handle_observe_federated_release(arguments: dict[str, Any], *, dry_run: boo
         )
     except ValueError as exc:
         raise _registry_read_error("invalid", "invalid_federated_release_address") from exc
+    read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))
+    page = binding.provider.get(address.resource_ref, actor=binding.actor, scope=binding.scope, read=read)
+    if page.status != "ready":
+        raise _registry_read_error(page.status, page.reason_code)
+    record = page.records[0]
+    return {
+        "observation": record.value,
+        "registry": {"resource_ref": record.resource_ref, "resource_revision": record.revision,
+                     "consistency": "current", "read_mode": read.mode, "cut": _registry_cut_payload(page.cut)},
+    }
+
+
+def _handle_observe_node_availability(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    from .registry_read import current_application_registry_reader
+
+    binding = current_application_registry_reader()
+    if binding is None:
+        raise _registry_read_error("unsupported", "verified_registry_ingress_required")
+    try:
+        address = NodeAvailabilityAddress(application_id=arguments.get("application_id"), node_id=arguments.get("node_id"))
+    except ValueError as exc:
+        raise _registry_read_error("invalid", "invalid_application_node_address") from exc
     read = _registry_read_constraint(arguments.get("read", {"mode": "current"}))
     page = binding.provider.get(address.resource_ref, actor=binding.actor, scope=binding.scope, read=read)
     if page.status != "ready":
@@ -5622,6 +5670,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.changes": _handle_registry_changes,
         "applications.show": _handle_show,
         "applications.observe_federated_release": _handle_observe_federated_release,
+        NODE_AVAILABILITY_TOOL: _handle_observe_node_availability,
         "applications.observe_cbs": _handle_observe_cbs,
         "applications.list_cbs_requirements": _handle_list_cbs_requirements,
         "applications.list_package_impact": _handle_list_package_impact,

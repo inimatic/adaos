@@ -55,13 +55,16 @@ from adaos.services.applications import (
 from adaos.services.applications.configuration import ApplicationConfigurationStore
 from adaos.services.applications.conditions import application_condition_projection, enrich_application_conditions
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
+from adaos.services.applications.node_availability import (
+    NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL, NodeAvailabilityAddress, node_availability_fact_schema,
+)
 from adaos.services.applications.read_observation import observe_read, read_phase
 from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
-    cbs_summary_read_profile, federated_release_read_profile,
+    cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
     package_impact_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
@@ -267,6 +270,25 @@ class FederatedApplicationReleaseEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: FederatedApplicationReleaseResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class NodeApplicationAvailabilityResult(TypedDict):
+    observation: Annotated[dict[str, Any], node_availability_fact_schema()]
+    registry: ApplicationRegistryDigestMetadata
+
+
+class NodeApplicationAvailabilityEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: NodeApplicationAvailabilityResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -2776,6 +2798,28 @@ def read_federated_application_release(
         "application_id": address.application_id, "release_digest": address.release_digest,
         "metadata_root_key_id": address.metadata_root_key_id, "read": _registry_read_payload(read),
     })
+
+
+@public_contract(
+    capabilities=(NODE_AVAILABILITY_CAPABILITY,), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "forbidden"),
+    boundedness={"kind": "single_result"}, pagination={"supported": False, "arguments": []},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": node_availability_read_profile(), "registry_operation": "get"},
+)
+def read_node_application_availability(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    node_id: Annotated[str, {"minLength": 1, "maxLength": 300, "pattern": "^[A-Za-z0-9_.:@-]+$"}],
+    *, read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> NodeApplicationAvailabilityEnvelope:
+    """Observe an exact local or paired node's Application installation and effective edition."""
+    address = NodeAvailabilityAddress(application_id=application_id, node_id=node_id)
+    return call_skill_registry_tool(
+        NODE_AVAILABILITY_TOOL, arguments={**address.model_dump(), "read": _registry_read_payload(read)},
+        capability=NODE_AVAILABILITY_CAPABILITY, capability_profile="ApplicationsAvailabilityObserver",
+        context_name="sdk.applications", context_loader=require_ctx, capability_checker=require_skill_capability,
+    )
 
 
 @public_contract(
@@ -6966,6 +7010,7 @@ __all__ = [
     "read_application_catalog_entry",
     "read_application_catalog_page",
     "read_federated_application_release",
+    "read_node_application_availability",
     "read_application_cbs_summary",
     "list_application_cbs_requirements",
     "list_application_cbs_dependency_impact",

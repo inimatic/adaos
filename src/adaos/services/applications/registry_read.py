@@ -27,6 +27,10 @@ from adaos.ports.resource_registry import (
     describe_current_registry_profile,
 )
 
+from .node_availability import (
+    NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_RESOURCE_KIND,
+    NodeAvailabilityAddress, NodeAvailabilityFact, NodeAvailabilityUnavailable,
+)
 from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
 from .registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
@@ -52,6 +56,8 @@ _FILTERED_AGGREGATE_COLLECTIONS = {
     _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
 }
 _CBS_COLLECTION = "applications:cbs_lifecycle"
+_NODE_AVAILABILITY_COLLECTION = "applications:node_availability"
+_NODE_AVAILABILITY_NAMESPACE = "application.registry.node-availability.v1"
 _CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
 _CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
 _PACKAGE_IMPACT_COLLECTION = "applications:installed_package_impact"
@@ -115,6 +121,17 @@ def federated_release_read_profile() -> dict[str, Any]:
         explicit_subnet_scope=False, cut_binding="same_receiving_authority_release_actor_visibility_and_bundle",
         covers=("signed_public_release", "signed_availability", "declared_channels"),
         excludes=("selected_channels", "installation", "placement", "entitlement"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def node_availability_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=NODE_AVAILABILITY_RESOURCE_KIND, capability=NODE_AVAILABILITY_CAPABILITY,
+        collection=_NODE_AVAILABILITY_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=True, cut_binding="same_application_node_actor_visibility_and_availability",
+        covers=("current_node_installation", "selected_edition", "runtime_admission", "declared_delivery_counts"),
+        excludes=("execution_authority", "workspace_placement", "member_credentials", "live_skill_health"),
         supports_at_least=False, supports_query=False,
     )
 
@@ -215,6 +232,7 @@ class ApplicationRegistryReadProvider:
         cursor_codec: RegistryCursorCodec | None = None,
         read_page: Callable[..., CatalogSummaryPage | None] = _read_current_page,
         read_changes: Callable[..., CatalogChangeSlice | None] = _read_catalog_changes,
+        read_node_availability: Callable[[NodeAvailabilityAddress], NodeAvailabilityFact] | None = None,
     ) -> None:
         if not authority_ref.strip() or not callable(authorize):
             raise ValueError("registry authority and policy delegate are required")
@@ -223,6 +241,7 @@ class ApplicationRegistryReadProvider:
         self.cursor_codec = cursor_codec
         self.read_page = read_page
         self.read_changes = read_changes
+        self.read_node_availability = read_node_availability
 
     @staticmethod
     def _failure(status, reason: str) -> RegistryPage:
@@ -941,6 +960,8 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "unsupported_registry_view")
         if prefix == FEDERATED_RELEASE_RESOURCE_KIND:
             return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
+        if prefix == NODE_AVAILABILITY_RESOURCE_KIND:
+            return self._get_node_availability(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
@@ -949,6 +970,36 @@ class ApplicationRegistryReadProvider:
             exact_application_id=identity if prefix == "application" else None,
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
+        )
+
+    def _get_node_availability(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        observe_fact = self.read_node_availability
+        if observe_fact is None or scope.kind != "subnet":
+            return self._failure("unsupported", "node_availability_ingress_required")
+        try:
+            address = NodeAvailabilityAddress.from_resource_ref(resource_ref)
+        except ValueError:
+            return self._failure("invalid", "invalid_application_node_address")
+
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                fact = observe_fact(address)
+            except NodeAvailabilityUnavailable as exc:
+                status = "unsupported" if str(exc) == "application_availability_member_unsupported" else "unavailable"
+                return self._failure(status, str(exc))
+            if (fact.application_id, fact.subnet_id, fact.node_id) != (address.application_id, scope.id, address.node_id):
+                return self._failure("unavailable", "application_availability_reply_mismatch")
+            value = fact.model_dump(by_alias=True)
+            revision = canonical_payload_digest({key: value[key] for key in value if key not in {"observed_at", "expires_at"}})
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_NODE_AVAILABILITY_COLLECTION, namespace=_NODE_AVAILABILITY_NAMESPACE,
+            field_mask="node-availability", profile="node_availability",
         )
 
     def _get_desktop_dashboard(

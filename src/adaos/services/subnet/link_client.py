@@ -28,6 +28,7 @@ from adaos.services.applications.member_invocation import (
     MEMBER_AUTHORIZATION_METHOD, MEMBER_DISPATCH_CHECK_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD,
     MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION, MEMBER_OUTCOME_METHOD,
 )
+from adaos.services.applications.node_availability import NODE_AVAILABILITY_METHOD
 from adaos.services.bootstrap_runtime.route_http_auth import ROUTED_MEMBER_CREDENTIAL_HEADER
 from adaos.services.core_slots import active_slot_manifest, slot_status
 from adaos.services.core_update import read_last_result as read_core_update_last_result
@@ -2264,6 +2265,7 @@ class MemberLinkClient:
             MEMBER_DISPATCH_CHECK_METHOD,
             MEMBER_EXECUTION_METHOD,
             MEMBER_OUTCOME_METHOD,
+            NODE_AVAILABILITY_METHOD,
         }
         if method not in allowed_methods:
             await self._send_ws_message(
@@ -2304,6 +2306,17 @@ class MemberLinkClient:
                                                  authenticated_issuer_node_id=executor_link_witness[0])
                 if not self._current_executor_link(executor_link_witness):
                     raise InvocationAdmissionError("not_authorized", "member_dispatch_link_changed")
+            elif method == NODE_AVAILABILITY_METHOD:
+                from adaos.services.applications.node_availability import observe_application_availability_for_hub
+
+                link = executor_link_witness
+                if self._application_execution_version != MEMBER_EXECUTION_VERSION or not self._current_executor_link(link):
+                    raise PermissionError("application_availability_link_unavailable")
+                result = await asyncio.to_thread(
+                    observe_application_availability_for_hub, get_ctx(), params, authenticated_issuer_node_id=link[0],
+                )
+                if not self._current_executor_link(link):
+                    raise PermissionError("application_availability_link_changed")
             elif method == "distributed.service.observe_executor":
                 from adaos.services.distributed_runtime.service_invocation import observe_registered_service_executor
 

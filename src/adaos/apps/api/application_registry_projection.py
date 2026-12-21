@@ -3,13 +3,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
 from adaos.ports.resource_registry import DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_PAGE_ITEMS
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications.node_availability import (
+    ApplicationAddressId, NodeAddressId, NodeAvailabilityFact, NodeAvailabilityUnavailable,
+    observe_node_application_availability,
+)
 
 
 router = APIRouter(tags=["application-registry"], dependencies=[Depends(require_token)])
@@ -45,6 +49,26 @@ def get_application_registry_diagnostics(
     ctx: AgentContext = Depends(get_ctx),
 ) -> dict[str, Any]:
     return _service(ctx).diagnostics()
+
+
+@router.get("/applications/{application_id}/availability", response_model=NodeAvailabilityFact)
+def get_application_node_availability(
+    application_id: ApplicationAddressId,
+    request: Request,
+    response: Response,
+    node_id: NodeAddressId | None = None,
+    ctx: AgentContext = Depends(get_ctx),
+) -> NodeAvailabilityFact:
+    if getattr(request.state, "adaos_owner_node_credential", False) is not True:
+        raise HTTPException(status_code=403, detail="node_owner_required")
+    try:
+        fact = observe_node_application_availability(ctx, application_id, node_id)
+    except NodeAvailabilityUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="application_availability_address_invalid") from exc
+    response.headers["Cache-Control"] = "no-store"
+    return fact
 
 
 @router.get("/diagnostics/federation", response_model=FederatedCatalogDiagnostics, response_model_exclude_unset=True)

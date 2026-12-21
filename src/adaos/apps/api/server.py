@@ -4165,6 +4165,7 @@ class _UsersAccessReads:
 @app.post("/api/admin/root_mcp/call", dependencies=[Depends(require_token)])
 async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Response = None):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
+    from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL
     from adaos.services.root_mcp.applications_plane import local_lifecycle_tool_capabilities
     from adaos.services.root_mcp.public_sites_plane import local_tool_capabilities as public_site_tool_capabilities
     from adaos.services.root_mcp.site_studio_entitlements_plane import local_tool_capabilities as site_studio_entitlement_tool_capabilities
@@ -4206,6 +4207,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.update_settings": "applications.apply",
         "applications.show": "applications.read",
         "applications.observe_federated_release": "applications.read",
+        NODE_AVAILABILITY_TOOL: NODE_AVAILABILITY_CAPABILITY,
         "applications.observe_cbs": "applications.read",
         "applications.list_cbs_requirements": "applications.read",
         "applications.list_package_impact": "applications.read",
@@ -4340,7 +4342,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         response = await reads.run(call_arguments)
     else:
         response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
-    if tool_id == "applications.release_links.issue" and http_response is not None:
+    if tool_id in {"applications.release_links.issue", NODE_AVAILABILITY_TOOL} and http_response is not None:
         http_response.headers["Cache-Control"] = "no-store"
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 
