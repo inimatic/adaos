@@ -8,6 +8,7 @@ import pytest
 
 from adaos.services.realtime_runtime_binding import read_active_binding, read_runtime_binding_observation
 from adaos.services import realtime_sidecar as sidecar
+from adaos.services import runtime_boot_progress
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.store import ApplicationStore
@@ -117,8 +118,10 @@ def test_native_registry_rebuild_reports_separate_preparation(tmp_path, monkeypa
     monkeypatch.setenv("ADAOS_RUNTIME_INSTANCE_ID", "rt-current")
     monkeypatch.setenv("ADAOS_RUNTIME_TRANSITION_ROLE", "active")
     monkeypatch.setenv("ADAOS_RUNTIME_SHARED_STATE_WRITE_AUTHORIZED", "1")
+    launcher_pid = os.getpid() + 1
+    monkeypatch.setattr(runtime_boot_progress, "_runtime_launcher_pid", lambda: launcher_pid)
     state = tmp_path / "state"
-    runtime = {"runtime_instance_id": "rt-current", "transition_role": "active", "managed_pid": os.getpid(),
+    runtime = {"runtime_instance_id": "rt-current", "transition_role": "active", "managed_pid": launcher_pid,
                "last_start_at": time.time(), "managed_alive": True, "desired_running": True, "runtime_api_ready": False}
     publish_runtime_boot_phase("entrypoint")
     publish_runtime_boot_phase("ready")
@@ -152,4 +155,5 @@ def test_native_registry_rebuild_reports_separate_preparation(tmp_path, monkeypa
     assert runtime["last_start_at"] <= registry["started_at"] <= registry["observed_at"]
     assert "entrypoint" in read_active_runtime_preparation(state, runtime, include_history=True)["core"]["phases"]
     assert "preparation" not in report({**runtime, "runtime_instance_id": "rt-replacement"})
+    assert "preparation" not in report({**runtime, "managed_pid": launcher_pid + 1})
     assert "preparation" not in report({**runtime, "stopping": True})

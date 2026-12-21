@@ -10,6 +10,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -49,6 +50,9 @@ def _managed_runtime() -> tuple[Path, str, str] | None:
 
 
 def _write_observation(path: Path, value: dict[str, Any]) -> None:
+    launcher_pid = _runtime_launcher_pid()
+    if launcher_pid is not None:
+        value["launcher_pid"] = launcher_pid
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +67,20 @@ def _write_observation(path: Path, value: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _runtime_launcher_pid() -> int | None:
+    # A Windows virtual environment uses a launcher process feeding the same
+    # command line to the actual Python interpreter. Supervisor owns the launcher.
+    return os.getppid() if os.name == "nt" and sys.prefix != sys.base_prefix else None
+
+
+def _matches_managed_process(value: Mapping[str, Any], managed_pid: int | None) -> bool:
+    pid, launcher_pid = value.get("pid"), value.get("launcher_pid")
+    return type(pid) is int and pid > 0 and (
+        managed_pid is None or pid == managed_pid
+        or (type(launcher_pid) is int and launcher_pid == managed_pid)
+    )
 
 
 def publish_runtime_boot_phase(phase: str) -> None:
@@ -103,7 +121,7 @@ def read_runtime_boot_progress(state_dir: Path, *, instance: str | None,
     phase = value.get("phase")
     if (value.get("schema") != _SCHEMA or value.get("runtime_instance_id") != instance
             or value.get("transition_role") != role or not isinstance(phase, str) or phase not in _PHASES
-            or type(value.get("pid")) is not int or (pid is not None and value["pid"] != pid)
+            or not _matches_managed_process(value, pid)
             or not _valid_timestamp(observed, start_at - 2, time.time() + 1)):
         return None
     result = {key: value[key] for key in ("phase", "observed_at", "pid")}
@@ -166,7 +184,7 @@ def read_application_registry_preparation(state_dir: Path, *, instance: str | No
     started, observed = value.get("started_at"), value.get("observed_at")
     phase = value.get("phase")
     if (value.get("schema") != _REGISTRY_SCHEMA or value.get("runtime_instance_id") != instance
-            or value.get("transition_role") != "active" or value.get("pid") != pid
+            or value.get("transition_role") != "active" or not _matches_managed_process(value, pid)
             or not isinstance(phase, str) or phase not in _REGISTRY_PHASES
             or not _valid_timestamp(observed, start_at - 2, now + 1)
             or not _valid_timestamp(started, start_at - 2, observed)):
