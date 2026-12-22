@@ -18,6 +18,7 @@ from adaos.services.artifact_pipeline.workspace_observation import (
 )
 from adaos.services.capability_binding_state.local_state import BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY
 from adaos.services.mutation_lock import MutationLockTimeout
+from .cbs_contract_addresses import CBS_CONTRACT_KINDS
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
 
 
@@ -28,7 +29,6 @@ _MEMBER_RELATIONS = {
     "evidence_assessment": ("evidence", "assessment_digest"),
     _APPLICATION_RESOLUTION: ("resolutions", "resolution_digest"),
 }
-_CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
 _PROVIDER_OBSERVATION = "provider_observation"
 _BINDING_IDENTITY = "binding_identity"
 _STATE_IDENTITY = "state_identity"
@@ -99,7 +99,7 @@ def _read_committed_contracts(
 
     if "contract_dependencies" in member:
         value = member["contract_dependencies"]
-        if (not isinstance(value, dict) or set(value) != set(_CONTRACT_KINDS)
+        if (not isinstance(value, dict) or set(value) != set(CBS_CONTRACT_KINDS)
                 or any(not isinstance(revisions, list)
                        or any(not isinstance(revision, str) or not _DIGEST.fullmatch(revision) for revision in revisions)
                        for revisions in value.values())):
@@ -470,6 +470,7 @@ def notify_local_cbs_identity_changes(
 
 def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: bytes | None,
                          kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
+                         require_prepared: bool = False,
                          ) -> tuple[str, InstalledApplicationImpactPage | None] | None:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
 
@@ -482,7 +483,7 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     rows = ()
     with navigation._read() as con:
         cut = _current_dependency_cut(con, scope, sha256_digest(lock_source), require_current_profile=(
-            kind in {_BINDING_IDENTITY, _APPLICATION_RESOLUTION} or assessment_ref is not None
+            require_prepared or kind in {_BINDING_IDENTITY, _APPLICATION_RESOLUTION} or assessment_ref is not None
         ))
         if con is None or cut is None:
             return None
@@ -565,7 +566,10 @@ def _read_legacy_members(state_dir: Path, workspace_dir: Path, lock_source: byte
 
 def observe_installed_cbs_impact(
     state_dir: Path, workspace_dir: Path, kind: str, digest: str, *, offset: int, limit: int, assessment_ref: str | None = None,
+    require_prepared: bool = False,
 ) -> tuple[str | None, InstalledApplicationImpactPage | None]:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
     if assessment_ref is not None and (kind != "evidence_assessment" or not re.match(CBS_ASSESSMENT_REF_PATTERN, assessment_ref)):
         raise ValueError("An assessment reference requires an evidence assessment revision")
     if kind == _PROVIDER_OBSERVATION:
@@ -580,18 +584,31 @@ def observe_installed_cbs_impact(
     path = workspace_dir / ".adaos" / "workspace.lock.json"
     lock_source = _read_workspace_lock_bytes(path)
     prepared = _read_indexed_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit,
-                                    assessment_ref=assessment_ref)
+                                    assessment_ref=assessment_ref, require_prepared=require_prepared)
     if prepared is None:
         if kind == _BINDING_IDENTITY or assessment_ref is not None:
             return None, None
-        if kind == _APPLICATION_RESOLUTION:
+        if require_prepared or kind == _APPLICATION_RESOLUTION:
             try:
                 lock = observe_workspace_lock(path)
             except WorkspaceLockObservationError:
                 lock = _decode_workspace_lock(lock_source)
+            if _read_workspace_lock_bytes(path) != lock_source:
+                raise NavigationProjectionUnavailable("cbs_workspace_lock_changed_during_read")
             if _resolution_set(lock) is not None:
                 return None, None
-        prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
+            if require_prepared:
+                lock_digest = None
+                if isinstance(lock, WorkspaceLockObservation):
+                    lock_digest = lock.lock_digest
+                elif lock is not None:
+                    lock_digest = lock.to_dict()["lock_digest"]
+                page = ApplicationRegistryProjection(state_dir).navigation.installed_cbs_dependency_impact(
+                    {}, offset=offset, limit=limit,
+                )
+                prepared = lock_digest, page
+        if prepared is None:
+            prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if _read_workspace_lock_bytes(path) != lock_source:
         raise NavigationProjectionUnavailable("cbs_workspace_lock_changed_during_read")
     return prepared
@@ -616,7 +633,7 @@ def _read_compatibility_impact(state_dir: Path, workspace_dir: Path, lock_source
             _, release_digest, _ = address
             if slots.get(release_digest) is None:
                 continue
-            if kind in _CONTRACT_KINDS:
+            if kind in CBS_CONTRACT_KINDS:
                 revisions = _read_committed_contracts(state_dir, member)[kind]
             else:
                 relation, address_field = _MEMBER_RELATIONS[kind]

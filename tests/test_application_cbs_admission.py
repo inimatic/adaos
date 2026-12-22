@@ -760,6 +760,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     from adaos.services.applications import cbs_browser
     from adaos.services.applications.cbs_browser import (
         cbs_browser_summary_schema, cbs_requirement_schema, observe_cbs_browser_requirements, observe_cbs_browser_summary,
+        observe_cbs_requirement_contracts,
     )
     from test_application_registry_navigation import application, installation
 
@@ -796,6 +797,25 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         "digest": selected_contract["digest"],
     }
 
+    def observe_contracts():
+        return observe_cbs_requirement_contracts(
+            owner, store, app.application_id, release_digest=release.release_digest,
+            requirement_digest=requirement["requirement_digest"], offset=0, limit=20,
+        )
+
+    contracts = observe_contracts()
+    assert contracts["state"] == "observed" and not contracts["has_more"]
+    addresses = {}
+    for row in contracts["contracts"]:
+        Draft202012Validator(cbs_browser.cbs_requirement_contract_schema()).validate(row)
+        assert row["basis"] == "workspace_lock"
+        assert row["resolution_digest"] == selected_resolution["resolution_digest"]
+        addresses[row["kind"]] = row["digest"]
+    assert addresses == {
+        "capability_contract": selected_contract["digest"],
+        "binding_definition": selected_resolution["binding_definition"]["digest"],
+    }
+
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
@@ -809,6 +829,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         assert observe() == summary
         assert observe_cbs_browser_requirements(owner, store, app.application_id,
             release_digest=release.release_digest, offset=0, limit=1) == requirements
+        assert observe_contracts() == contracts
 
     lock_path = workspace_root / ".adaos" / "workspace.lock.json"
     original_lock = lock_path.read_bytes()
@@ -825,6 +846,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         with monkeypatch.context() as changing:
             changing.setattr(cbs_browser, "_read_lifecycle_workspace_lock", replace_after_observation)
             assert observe()["state"] == "changing"
+        assert observe_contracts() == contracts
 
         legacy = json.loads(original_lock)
         legacy["lock_digest"] = None
@@ -878,8 +900,8 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
                                         offset=0, limit=2)[1].applications == (row,)
 
-    contract = requirement["selected_capability_contract"]["digest"]
-    definition = selected_resolution["binding_definition"]["digest"]
+    contract = addresses["capability_contract"]
+    definition = addresses["binding_definition"]
     child_resolution = selected_resolution["resolution_digest"]
     with monkeypatch.context() as current:
         current.setattr(NativeApplicationCBSAdmissionService, "get_exact", lambda *_: pytest.fail("prepared member opened admission"))
@@ -939,9 +961,20 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     legacy_lock = replace(lock, cbs={**lock.cbs, "application_resolution_ref": legacy["resolution_set_ref"],
                                   "application_resolution_digest": legacy_digest})
     atomic_write_json(workspace_root / ".adaos/workspace.lock.json", legacy_lock.to_dict())
+    with monkeypatch.context() as unprepared:
+        unprepared.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
+                           lambda *_args, **_kwargs: pytest.fail("ordinary impact read enumerated legacy Workspace members"))
+        assert observe_installed_cbs_impact(
+            state_dir, workspace_root, "capability_contract", contract, offset=0, limit=2, require_prepared=True,
+        ) == (None, None)
     for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
         basis, legacy_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
         assert basis == legacy_lock.to_dict()["lock_digest"] and legacy_impact.applications == (row,)
+    assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state_dir, workspace_root)["status"] == "ready"
+    basis, prepared_impact = observe_installed_cbs_impact(
+        state_dir, workspace_root, "capability_contract", contract, offset=0, limit=2, require_prepared=True,
+    )
+    assert basis == legacy_lock.to_dict()["lock_digest"] and prepared_impact.applications == (row,)
 
     omitted_slot = replace(lock, slots=tuple(slot for slot in lock.slots if slot.slot_id != "mail_client"))
     atomic_write_json(workspace_root / ".adaos/workspace.lock.json", omitted_slot.to_dict())

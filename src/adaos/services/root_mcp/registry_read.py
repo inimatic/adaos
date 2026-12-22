@@ -27,7 +27,9 @@ from adaos.ports.resource_registry import (
     RegistryPolicyObservation,
     RegistryReadPort,
 )
-from adaos.services.applications.registry_read import ApplicationRegistryReadProvider
+from adaos.services.applications.registry_read import (
+    DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL, OWNER_DEVELOPMENT_CBS, ApplicationRegistryReadProvider,
+)
 from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL
 
 from .model import RootMcpToolContract, RootMcpToolError
@@ -133,9 +135,13 @@ def _registry_provider(contract: RootMcpToolContract, arguments: Mapping[str, An
     if (provider == "applications" and contract.id == NODE_AVAILABILITY_TOOL
             and contract.required_capability == NODE_AVAILABILITY_CAPABILITY):
         return provider
+    if (provider == "applications" and contract.id == DEVELOPMENT_CBS_TOOL
+            and contract.required_capability == DEVELOPMENT_CBS_CAPABILITY):
+        return provider
     if provider == "applications" and contract.required_capability == "applications.read" and (
         contract.id in {"applications.changes", "applications.observe_federated_release", "applications.observe_cbs",
-                        "applications.list_cbs_requirements", "applications.list_package_impact",
+                        "applications.list_cbs_requirements", "applications.list_cbs_requirement_contracts",
+                        "applications.list_package_impact",
                         "applications.list_cbs_dependency_impact", "applications.observe_tool_interface"}
         or (contract.id == "applications.list" and arguments.get("view", "summary") == "summary")
         or (contract.id == "applications.show" and arguments.get("view") == "summary")
@@ -306,7 +312,10 @@ def _root_mcp_registry_policy(
         return RegistryPolicyObservation(False)
     # Managed target scopes and physical MemberLink node identities belong to
     # different owners. This profile requires a subnet-wide operator grant.
-    if ingress.contract.id == NODE_AVAILABILITY_TOOL and auth.get("allowed_target_ids"):
+    development_cbs = ingress.contract.id == DEVELOPMENT_CBS_TOOL
+    if development_cbs and ingress.scope.get("target_id") not in (None, f"hub:{expected_scope.id}"):
+        return RegistryPolicyObservation(False)
+    if ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL} and auth.get("allowed_target_ids"):
         if ingress.auth_method != "root_token" or set(auth["allowed_target_ids"]) != {f"hub:{expected_scope.id}"}:
             return RegistryPolicyObservation(False)
     scoped_zone = str(ingress.scope.get("zone") or "")
@@ -331,7 +340,7 @@ def _root_mcp_registry_policy(
         "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
         "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
     })
-    return RegistryPolicyObservation(True, visibility)
+    return RegistryPolicyObservation(True, f"{OWNER_DEVELOPMENT_CBS}:{visibility}" if development_cbs else visibility)
 
 
 def current_application_registry_reader() -> RegistryReaderBinding | None:
@@ -357,7 +366,8 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
     # compatibility scope is not silently interpreted as that authority.
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
         return _root_mcp_registry_policy(
-            ingress, actor, requested_scope, scope, require_explicit_subnet=node_availability,
+            ingress, actor, requested_scope, scope,
+            require_explicit_subnet=ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL},
         )
 
     def observe_node(resource_ref: str):

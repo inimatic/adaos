@@ -3683,6 +3683,7 @@ class SkillManager:
         on_read_execution_deadline: Callable[[float], None] | None = None,
         prepared_runtime: PreparedComponentRuntime | None = None,
     ) -> Any:
+        from adaos.services.applications.read_observation import read_phase
         from adaos.services.policy.invocation import (
             bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
             invocation_is_executing, mark_invocation_accepted,
@@ -3941,18 +3942,22 @@ class SkillManager:
                     # This runs in the actual executing worker under both
                     # Application leases (also after an HTTP timeout).
                     resource_binding_sink = []
-                    execution_contract = verify_component_binding(
-                        self, envelope.binding, resource_binding_sink=resource_binding_sink,
-                    )
-                    execution_grant = verify_current_invocation_access(ctx, envelope)
+                    with read_phase("slot_verification"):
+                        execution_contract = verify_component_binding(
+                            self, envelope.binding, resource_binding_sink=resource_binding_sink,
+                        )
+                    with read_phase("access_verification"):
+                        execution_grant = verify_current_invocation_access(ctx, envelope)
                     check_read_execution_deadline()
-                    durable_acceptance = mark_invocation_accepted()
+                    with read_phase("acceptance"):
+                        durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
                         # The journal's fsync may have waited behind another
                         # writer. Recheck current policy at the actual effect
                         # boundary rather than treat durable acceptance as
                         # a reusable allow decision.
-                        execution_grant = verify_current_invocation_access(ctx, envelope)
+                        with read_phase("access_verification"):
+                            execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
                     check_read_execution_deadline()
@@ -3965,17 +3970,19 @@ class SkillManager:
                     bind_skill_projection_manifest(name, data),
                     bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),
                 ):
-                    result = execute_tool(
-                        skill_dir,
-                        module=module,
-                        attr=attr,
-                        payload=payload,
-                        extra_paths=extra_paths,
-                        source_revision=source_revision,
-                    )
+                    with read_phase("provider_call"):
+                        result = execute_tool(
+                            skill_dir,
+                            module=module,
+                            attr=attr,
+                            payload=payload,
+                            extra_paths=extra_paths,
+                            source_revision=source_revision,
+                        )
                     call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
                     step_started = time.perf_counter()
-                    result = _resolve_sync_tool_result(result)
+                    with read_phase("result_resolution"):
+                        result = _resolve_sync_tool_result(result)
                 call_timings["resolve_result_ms"] = (time.perf_counter() - step_started) * 1000.0
                 step_started = time.perf_counter()
                 self._persist_skill_env(env, slot)

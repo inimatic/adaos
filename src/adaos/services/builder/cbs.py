@@ -24,6 +24,10 @@ BUILDER_CBS_COMPILER_VERSION = "1.3.1"
 BUILDER_CBS_COMPILER_VIEW_SCHEMA = "adaos.builder.cbs_compiler_view.v1"
 
 
+class ProjectWithoutCBSRequirements(BuilderWorkflowError):
+    """A valid presentation declares no portable CBS requirements."""
+
+
 @lru_cache(maxsize=1)
 def _compilation_schema() -> dict[str, Any]:
     path = Path(__file__).resolve().parents[2] / "abi" / "builder.cbs_compilation.v1.schema.json"
@@ -467,7 +471,7 @@ def compile_project_cbs(
         )
         authored += 1
     if not requirements:
-        raise BuilderWorkflowError("Project has no compilable CBS requirements")
+        raise ProjectWithoutCBSRequirements("Project has no compilable CBS requirements")
 
     source_digest = canonical_payload_digest(
         {

@@ -180,6 +180,7 @@ _DIRECT_ROUTE_CAPABILITIES = {
 _NATIVE_REGISTRY_READ_CONTRACTS = frozenset({
     "applications.list", "applications.show", "applications.changes",
     "applications.observe_federated_release", "applications.observe_cbs", "applications.list_cbs_requirements",
+    "applications.list_cbs_requirement_contracts",
     "applications.observe_tool_interface",
     "applications.observe_node_availability",
     "applications.list_package_impact",

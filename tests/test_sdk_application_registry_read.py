@@ -446,6 +446,20 @@ def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
     assert "selected_capability_contract" not in item["required"]
 
 
+def test_cbs_requirement_contract_sdk_exports_the_same_bounded_page_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_requirement_contracts"
+    tool = next(item for item in export(level="std", query="list_application_cbs_requirement_contracts", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirement_contracts")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    for key in ("application_id", "release_digest", "requirement_digest"):
+        assert tool["input_schema"]["properties"][key] == mcp.input_schema["properties"][key]
+    sdk_page = tool["output_schema"]["properties"]["result"]["properties"]["contracts"]
+    assert sdk_page == mcp.output_schema["properties"]["result"]["properties"]["contracts"]
+
+
 def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registry_sdk):
     from adaos.services.root_mcp.applications_plane import contracts
 

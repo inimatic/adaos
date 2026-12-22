@@ -20,9 +20,10 @@ from adaos.services.applications.node_availability import (
 from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
-    PACKAGE_IMPACT_COMPONENT_PATTERN,
-    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
-    cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
+    DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL, PACKAGE_IMPACT_COMPONENT_PATTERN,
+    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirement_contracts_read_profile,
+    cbs_requirements_read_profile,
+    cbs_summary_read_profile, development_cbs_read_profile, federated_release_read_profile, node_availability_read_profile,
     package_impact_read_profile, release_tool_interface_read_profile,
 )
 from adaos.services.applications.release_tool_interfaces import (
@@ -289,6 +290,76 @@ def _cbs_requirements_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
         }, required=["release_digest", "requirements", "page"]), error_schema=_registry_read_error_schema()),
         metadata={**metadata, "handler": "applications_list_cbs_requirements", "registry_provider": "applications",
                   "read_profile": "cbs_requirements", "registry_read_profile": cbs_requirements_read_profile()},
+    )
+
+
+def _cbs_requirement_contracts_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    from adaos.services.applications.cbs_browser import cbs_requirement_contract_schema
+
+    digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    identity = {"application_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"},
+                "release_digest": digest, "requirement_digest": digest}
+    limit = {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}
+    page = {**_registry_read_witness_properties(), "offset": {"type": "integer", "minimum": 0}, "limit": limit,
+            "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
+            "has_more": {"type": "boolean"}, "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH}}
+    return RootMcpToolContract(
+        id="applications.list_cbs_requirement_contracts", title="List the contracts selected for an Application requirement",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
+        summary=("Page the capability and state contracts and binding definition of an exact selected release requirement. "
+                 "Use a returned kind and digest to look up installed dependency impact."),
+        input_schema=schema_object(properties={
+            **identity, "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
+            "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+            "read": _registry_read_schema(),
+        }, required=list(identity)),
+        output_schema=result_response(schema_object(properties={
+            **identity, "contracts": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS,
+                                       "items": cbs_requirement_contract_schema()},
+            "page": schema_object(properties=page, required=list(page)),
+        }, required=[*identity, "contracts", "page"]), error_schema=_registry_read_error_schema()),
+        metadata={**metadata, "handler": "applications_list_cbs_requirement_contracts", "registry_provider": "applications",
+                  "read_profile": "cbs_requirement_contracts", "registry_read_profile": cbs_requirement_contracts_read_profile()},
+    )
+
+
+def _development_cbs_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
+    from adaos.services.applications.registry_development_cbs import DEVELOPMENT_CAPABILITY_PATTERN
+
+    project_id = {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}
+    capability = {"type": "string", "pattern": DEVELOPMENT_CAPABILITY_PATTERN}
+    digest = {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    address = {"project_id": project_id, "capability_ref": capability, "source_digest": digest}
+    limit = {"type": "integer", "minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}
+    request = schema_object(properties={
+        **address, "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
+        "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
+        "read": _registry_read_schema(),
+    })
+    request["oneOf"] = [
+        {"required": ["project_id"], "not": {"required": ["capability_ref"]}},
+        {"required": ["capability_ref"], "not": {"anyOf": [{"required": ["project_id"]}, {"required": ["source_digest"]}]}},
+    ]
+    row = {**address, "compilation_digest": digest, "requirement_digest": digest,
+           "requirement_ref": {"type": "string", "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH},
+           "contract_range": {"type": "string"}}
+    page = {**_registry_read_witness_properties(), "offset": {"type": "integer", "minimum": 0}, "limit": limit,
+            "returned": {"type": "integer", "minimum": 0, "maximum": MAX_REGISTRY_PAGE_ITEMS},
+            "has_more": {"type": "boolean"}, "next_cursor": {"type": ["string", "null"], "maxLength": MAX_REGISTRY_CURSOR_LENGTH}}
+    return RootMcpToolContract(
+        id=DEVELOPMENT_CBS_TOOL, title="List portable requirements of DEV Projects",
+        surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability=DEVELOPMENT_CBS_CAPABILITY,
+        summary=("Read a local DEV Project source or find the committed DEV Projects declaring one capability. "
+                 "Use project_id or capability_ref. The result identifies the source revision and portable requirement."),
+        input_schema=request,
+        output_schema=result_response(schema_object(properties={
+            **address, "page": schema_object(properties=page, required=list(page)),
+            "requirements": {"type": "array", "maxItems": MAX_REGISTRY_PAGE_ITEMS,
+                             "items": schema_object(properties=row, required=list(row))},
+        }, required=["requirements", "page"]), error_schema=_registry_read_error_schema()),
+        metadata={**metadata, "handler": "applications_development_list_cbs_requirements", "registry_provider": "applications",
+                  "local_control_only": True, "read_profile": "development_cbs",
+                  "registry_read_profile": development_cbs_read_profile()},
     )
 
 
@@ -2169,6 +2240,8 @@ def contracts() -> list[RootMcpToolContract]:
         _cbs_summary_tool(published),
         _release_tool_interface_tool(published),
         _cbs_requirements_tool(published),
+        _cbs_requirement_contracts_tool(published),
+        _development_cbs_tool(published),
         _package_impact_tool(published),
         _cbs_dependency_impact_tool(published),
         RootMcpToolContract(
@@ -4144,17 +4217,31 @@ def _handle_list_cbs_requirements(arguments: dict[str, Any], *, dry_run: bool) -
 
 
 def _handle_list_package_impact(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return _list_installed_impact(arguments, "installed_package_impact", ("component_ref", "package_digest"))
+    return _list_addressed_application_page(arguments, "installed_package_impact", ("component_ref", "package_digest"))
+
+
+def _handle_list_cbs_requirement_contracts(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return _list_addressed_application_page(
+        arguments, "cbs_requirement_contracts", ("application_id", "release_digest", "requirement_digest"),
+        result_field="contracts",
+    )
+
+
+def _handle_development_cbs(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    fields = tuple(field for field in ("project_id", "capability_ref", "source_digest") if field in arguments)
+    return _list_addressed_application_page(arguments, "development_cbs", fields, result_field="requirements")
 
 
 def _handle_list_cbs_dependency_impact(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
     fields = ("dependency_kind", "dependency_digest")
     if "assessment_ref" in arguments:
         fields += ("assessment_ref",)
-    return _list_installed_impact(arguments, "installed_cbs_dependency_impact", fields)
+    return _list_addressed_application_page(arguments, "installed_cbs_dependency_impact", fields)
 
 
-def _list_installed_impact(arguments: Mapping[str, Any], view: str, lookup_fields: tuple[str, ...]) -> dict[str, Any]:
+def _list_addressed_application_page(
+    arguments: Mapping[str, Any], view: str, lookup_fields: tuple[str, ...], *, result_field: str = "applications",
+) -> dict[str, Any]:
     from .registry_read import current_application_registry_reader, registry_page_limit
 
     binding = current_application_registry_reader()
@@ -4167,7 +4254,7 @@ def _list_installed_impact(arguments: Mapping[str, Any], view: str, lookup_field
                                    "view": view}, actor=binding.actor, scope=binding.scope, read=read)
     if page.status != "ready":
         raise _registry_read_error(page.status, page.reason_code)
-    return {**query, "applications": [record.value for record in page.records],
+    return {**query, result_field: [record.value for record in page.records],
             "page": {"offset": page.position, "limit": limit, "returned": len(page.records), "has_more": bool(page.next_cursor),
                      "next_cursor": page.next_cursor, "consistency": "current", "read_mode": read.mode,
                      "cut": _registry_cut_payload(page.cut)}}
@@ -5743,6 +5830,8 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.observe_cbs": _handle_observe_cbs,
         "applications.observe_tool_interface": _handle_observe_tool_interface,
         "applications.list_cbs_requirements": _handle_list_cbs_requirements,
+        "applications.list_cbs_requirement_contracts": _handle_list_cbs_requirement_contracts,
+        DEVELOPMENT_CBS_TOOL: _handle_development_cbs,
         "applications.list_package_impact": _handle_list_package_impact,
         "applications.list_cbs_dependency_impact": _handle_list_cbs_dependency_impact,
         "applications.lifecycle.show": _handle_lifecycle_show,

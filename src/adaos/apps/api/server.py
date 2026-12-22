@@ -996,12 +996,13 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         phase_started = time.perf_counter()
         from adaos.services.application_registry_projection import (
             ApplicationRegistryProjection,
+            ApplicationRegistryProjectionError,
         )
+        from adaos.sdk.developer import compositions
         from adaos.services.runtime_paths import current_state_dir
 
-        projects = ApplicationRegistryProjection(
-            current_state_dir()
-        ).list_development_projects(limit=500)
+        registry = ApplicationRegistryProjection(current_state_dir())
+        projects = registry.list_development_projects(limit=500)
         phases_ms["development_projects"] = round(
             (time.perf_counter() - phase_started) * 1000.0,
             3,
@@ -1010,10 +1011,23 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         from adaos.services.builder.project_catalog import BuilderProjectCatalogService
         catalog_metadata = BuilderProjectCatalogService.from_context().refresh_file_metadata()
         phases_ms["builder_catalog_file_metadata"] = round((time.perf_counter()-phase_started)*1000, 3)
+        phase_started = time.perf_counter()
+        development_cbs_status = "ready"
+        try:
+            registry.prepare_development_catalog(
+                compositions._root_parent(), parser=compositions._parse_project,
+                read_schema=compositions._schema_path().read_bytes, require_trusted_runtime_start=True,
+                require_prepared_cbs=True,
+            )
+        except (ApplicationRegistryProjectionError, OSError):
+            development_cbs_status = "deferred"
+            logging.getLogger("adaos.startup").info("DEV requirement projection prewarm deferred", exc_info=True)
+        phases_ms["development_cbs"] = round((time.perf_counter() - phase_started) * 1000, 3)
         return {
             "ok": True,
             "project_total": len(projects),
             "builder_catalog_file_metadata": catalog_metadata,
+            "development_cbs_status": development_cbs_status,
             "named_entity_total": len(
                 list((named_entity_snapshot.payload or {}).get("items") or ())
             ),
@@ -4169,6 +4183,7 @@ class _UsersAccessReads:
 async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Response = None):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
     from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL
+    from adaos.services.applications.registry_read import DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL
     from adaos.services.root_mcp.applications_plane import local_lifecycle_tool_capabilities
     from adaos.services.root_mcp.public_sites_plane import local_tool_capabilities as public_site_tool_capabilities
     from adaos.services.root_mcp.site_studio_entitlements_plane import local_tool_capabilities as site_studio_entitlement_tool_capabilities
@@ -4214,6 +4229,8 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.observe_cbs": "applications.read",
         "applications.observe_tool_interface": "applications.read",
         "applications.list_cbs_requirements": "applications.read",
+        "applications.list_cbs_requirement_contracts": "applications.read",
+        DEVELOPMENT_CBS_TOOL: DEVELOPMENT_CBS_CAPABILITY,
         "applications.list_package_impact": "applications.read",
         "applications.list_cbs_dependency_impact": "applications.read",
         "applications.access.show": "applications.read",
@@ -4346,7 +4363,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         response = await reads.run(call_arguments)
     else:
         response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
-    if tool_id in {"applications.release_links.issue", NODE_AVAILABILITY_TOOL} and http_response is not None:
+    if tool_id in {"applications.release_links.issue", NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL} and http_response is not None:
         http_response.headers["Cache-Control"] = "no-store"
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 

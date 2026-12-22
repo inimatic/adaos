@@ -325,6 +325,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.observe_cbs",
         "applications.observe_tool_interface",
         "applications.list_cbs_requirements",
+        "applications.list_cbs_requirement_contracts",
         "applications.list_package_impact",
         "applications.list_cbs_dependency_impact",
         "applications.assess_updates",
@@ -382,6 +383,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.development.work_plan",
         "applications.development.conversation_context",
         "applications.development.list_planning_applications",
+        "applications.development.list_cbs_requirements",
         "applications.development.compare_editions",
         "applications.development.read_edition_source",
         "applications.development.get_edition_facts",
@@ -417,7 +419,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
     }
     forbidden = {"path", "command", "process", "git_credentials", "registry_path"}
     project_source_tools = {"applications.development.get_edition_facts", "applications.development.plan_source_alignment",
-                            "applications.development.apply_source_alignment"}
+                            "applications.development.apply_source_alignment", "applications.development.list_cbs_requirements"}
     for contract in contracts:
         expected_adapter = (
             "adaos.sdk.builder.applications"

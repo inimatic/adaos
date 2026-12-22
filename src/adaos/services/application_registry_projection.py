@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 import uuid
 
 from adaos.domain.application_access import (
@@ -21,6 +21,9 @@ from adaos.domain.application_access import (
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
+
+if TYPE_CHECKING:
+    from .applications.registry_development_cbs import DevelopmentCBSPage
 
 
 APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION = 1
@@ -733,6 +736,25 @@ class ApplicationRegistryProjection:
             })
         self._set_meta(con, f"project_source_generation:{source_kind}", next_generation)
 
+    def _development_cbs_profile(self, con: sqlite3.Connection) -> str | None:
+        from .applications.registry_development_cbs import BUILDER_CBS_COMPILER_VERSION, DEVELOPMENT_CBS_PROFILE_KEY
+
+        profile = self._get_meta(con, DEVELOPMENT_CBS_PROFILE_KEY)
+        if (isinstance(profile, dict) and isinstance(profile.get("root"), str)
+                and profile.get("compiler_version") == BUILDER_CBS_COMPILER_VERSION
+                and profile.get("source_generation") == self._project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)):
+            return profile["root"]
+        return None
+
+    def _publish_development_cbs_profile(self, con: sqlite3.Connection, root: str) -> None:
+        from .applications.registry_development_cbs import BUILDER_CBS_COMPILER_VERSION, DEVELOPMENT_CBS_PROFILE_KEY
+
+        self._set_meta(con, DEVELOPMENT_CBS_PROFILE_KEY, {
+            "root": root,
+            "compiler_version": BUILDER_CBS_COMPILER_VERSION,
+            "source_generation": self._project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND),
+        })
+
     def start_epoch(
         self,
         *,
@@ -1214,6 +1236,7 @@ class ApplicationRegistryProjection:
         projects_root: Path,
         *,
         require_trusted_runtime_start: bool = False,
+        require_prepared_cbs: bool = False,
     ) -> bool:
         root = str(Path(projects_root).expanduser().resolve())
         try:
@@ -1231,6 +1254,8 @@ class ApplicationRegistryProjection:
                 """SELECT count(*) FROM sqlite_schema WHERE type='table'
                    AND name IN ('application_index','projection_source','projection_journal')"""
             ).fetchone()[0] != 3:
+                return False
+            if require_prepared_cbs and self._development_cbs_profile(con) != root:
                 return False
             if require_trusted_runtime_start:
                 startup_payload = self._get_meta(
@@ -1476,11 +1501,13 @@ class ApplicationRegistryProjection:
         parser: Callable[[bytes, bytes], Mapping[str, Any]],
         read_schema: Callable[[], bytes],
         require_trusted_runtime_start: bool,
+        require_prepared_cbs: bool = False,
     ) -> None:
         """Share one cold preparation among current DEV catalog consumers."""
         def ready() -> bool:
             return self.development_projects_ready(
                 projects_root, require_trusted_runtime_start=require_trusted_runtime_start,
+                require_prepared_cbs=require_prepared_cbs,
             )
 
         if ready():
@@ -1932,9 +1959,14 @@ class ApplicationRegistryProjection:
             with self._connect() as con:
                 from .applications.registry_catalog import installed_project_changes, project_launcher_witness
                 from .applications.registry_changes import append_project_catalog_changes
+                from .applications import registry_development_cbs as development_cbs
 
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
+                development = application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND
+                if development:
+                    cbs_root = self._development_cbs_profile(con)
+                    development_cbs.ensure_development_cbs_schema(con)
                 previous = con.execute(
                     "SELECT payload_digest,source_id FROM application_index WHERE source_kind=? AND application_id=?",
                     (application_source_kind, project_id),
@@ -1953,11 +1985,18 @@ class ApplicationRegistryProjection:
                     previous_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
                 for alias in previous_aliases:
                     self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
+                    if development:
+                        development_cbs.remove_development_cbs_project(con, alias["application_id"])
                 self._delete_project_row(con, project_id, source_kind=application_source_kind)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
                     con, payload, source_id=source_id, payload_digest=payload_digest
                 )
+                if development:
+                    if path.parent.name == project_id:
+                        development_cbs.put_development_cbs_project(con, project, source_id=source_id, source_digest=source_digest)
+                    else:
+                        development_cbs.remove_development_cbs_project(con, project_id)
                 self._insert_project_components(
                     con,
                     project,
@@ -2001,12 +2040,16 @@ class ApplicationRegistryProjection:
                     con, manifest_source_kind, catalog_changed=bool(installed_changes) if for_workspace else catalog_changed,
                     catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
                 )
+                if development and cbs_root == str(path.parent.parent):
+                    self._publish_development_cbs_profile(con, cbs_root)
                 if catalog_changed:
                     self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
         return payload, bool(installed_changes) if for_workspace else catalog_changed
 
     def remove_development_project(self, project_id: str) -> None:
+        from .applications import registry_development_cbs as development_cbs
+
         token = str(project_id or "").strip()
         if not token:
             return
@@ -2014,11 +2057,14 @@ class ApplicationRegistryProjection:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
+                cbs_root = self._development_cbs_profile(con)
+                development_cbs.ensure_development_cbs_schema(con)
                 previous = con.execute(
                     "SELECT 1 FROM application_index WHERE source_kind=? AND application_id=?",
                     (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
                 ).fetchone()
                 self._delete_project_row(con, token, source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
+                development_cbs.remove_development_cbs_project(con, token)
                 con.execute(
                     """
                     DELETE FROM projection_source
@@ -2029,6 +2075,8 @@ class ApplicationRegistryProjection:
                 # The owner may remove a source before the first rebuild has
                 # indexed it. Fence that in-flight observation as well.
                 self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
+                if cbs_root is not None:
+                    self._publish_development_cbs_profile(con, cbs_root)
                 if previous is not None:
                     self._advance_project_catalog_cut(con, application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
                 con.commit()
@@ -2565,6 +2613,48 @@ class ApplicationRegistryProjection:
                 (DEVELOPMENT_PROJECT_SOURCE_KIND, str(project_id or "").strip()),
             ).fetchone()
         return deepcopy(_load_json(row["payload_json"], {})) if row else None
+
+    def observe_development_cbs_page(
+        self, projects_root: Path, *, project_id: str | None, capability_ref: str | None,
+        source_digest: str | None, offset: int, limit: int,
+    ) -> DevelopmentCBSPage:
+        from .applications.registry_development_cbs import DevelopmentCBSPage, read_development_cbs_page
+
+        root = projects_root.resolve()
+        if not self.db_path.is_file():
+            return DevelopmentCBSPage("unavailable")
+        with closing(self._open_snapshot_reader()) as con:
+            con.execute("BEGIN")
+            if project_id is None and self._development_cbs_profile(con) != str(root):
+                return DevelopmentCBSPage("unavailable")
+            source_id = None
+            if project_id is not None:
+                # The exact forward read observes the addressed mutable source.
+                # The reverse collection describes the owner's committed cut.
+                path = (root / project_id / "project.yaml").resolve()
+                if not path.is_relative_to(root):
+                    return DevelopmentCBSPage("not_found")
+                source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, path)
+                source = con.execute("""
+                    SELECT content_digest, validation_status FROM projection_source
+                    WHERE source_id=? AND source_ref=?
+                """, (source_id, f"project:{project_id}")).fetchone()
+                try:
+                    current = _project_projection_source_digest(path.read_bytes(), _project_readme(path))
+                except FileNotFoundError:
+                    return DevelopmentCBSPage("resync_required" if source_digest is not None else "not_found")
+                if source is None or source["content_digest"] != current:
+                    return DevelopmentCBSPage("unavailable")
+                if source_digest is not None and source_digest != current:
+                    return DevelopmentCBSPage("resync_required")
+                if source["validation_status"] != "valid":
+                    return DevelopmentCBSPage("invalid")
+                source_digest = current
+            return read_development_cbs_page(
+                con, project_id=project_id, capability_ref=capability_ref,
+                source_id=source_id, source_digest=source_digest,
+                offset=offset, limit=limit,
+            )
 
     def inspect_development_project_source(
         self,
@@ -3303,6 +3393,7 @@ class ApplicationRegistryProjection:
                         index_catalog_search, installed_project_changes, project_launcher_witness,
                     )
                     from .applications.registry_changes import append_project_catalog_changes
+                    from .applications import registry_development_cbs as development_cbs
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3345,6 +3436,14 @@ class ApplicationRegistryProjection:
                     # collision. Its relations can be inserted once after
                     # clearing this source's old index rows.
                     projects = {row["payload"]["id"]: row for row in rows}
+                    development = application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND
+                    if development:
+                        development_cbs.ensure_development_cbs_schema(con)
+                        owned = {project_id for project_id, row in projects.items()
+                                 if Path(row["payload"]["source_path"]) == Path(source_path) / project_id}
+                        retired = {row[0] for row in con.execute("SELECT project_id FROM development_cbs_project")} - owned
+                        for project_id in retired:
+                            development_cbs.remove_development_cbs_project(con, project_id)
                     for row in projects.values():
                         project = dict(row["project"])
                         self._insert_project(
@@ -3354,6 +3453,10 @@ class ApplicationRegistryProjection:
                             payload_digest=str(row["payload_digest"]),
                             index_search=False,
                         )
+                        if development and project["id"] in owned:
+                            development_cbs.put_development_cbs_project(
+                                con, project, source_id=row["source_id"], source_digest=row["source_digest"],
+                            )
                         self._insert_project_components(
                             con,
                             project,
@@ -3387,6 +3490,8 @@ class ApplicationRegistryProjection:
                         con, manifest_source_kind, catalog_changed=bool(installed_changes),
                         catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
                     )
+                    if development:
+                        self._publish_development_cbs_profile(con, source_path)
                     if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                     payload = {**payload, "catalog_changed": catalog_changed}
