@@ -46,6 +46,12 @@
     "widgets": { "$ref": "#/$defs/catalogWidgets" },
 
     "ui": { "$ref": "#/$defs/uiRoot" },
+    "uiQualification": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "captureLocalNavigation": {"const": true, "description": "In Builder's browser evidence, exercise visible, enabled vertical navigation commands which only switch local page state."}
+      }
+    },
     "registry": { "$ref": "#/$defs/registry" },
     "resources": {
       "$ref": "#/$defs/uiResources",
@@ -229,7 +235,17 @@
         "speakerKey": {"$ref": "#/$defs/fieldPath"}, "badgeKey": {"$ref": "#/$defs/fieldPath"},
         "startKey": {"$ref": "#/$defs/fieldPath"}, "endKey": {"$ref": "#/$defs/fieldPath"},
         "positionStateKey": {"$ref": "#/$defs/fieldPath"},
-        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"}
+        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"},
+        "comparison": {
+          "type": "object", "additionalProperties": false,
+          "required": ["textKey", "primaryLabel", "sourceLabel"],
+          "properties": {
+            "textKey": {"$ref": "#/$defs/fieldPath"}, "noteKey": {"$ref": "#/$defs/fieldPath"},
+            "primaryLabel": {"type": "string", "minLength": 1}, "sourceLabel": {"type": "string", "minLength": 1},
+            "emptyText": {"type": "string"}
+          },
+          "description": "One time-aligned alternative on each text row. Text remains selectable and the timecode selects the row. The columns stack when the collection itself is narrow."
+        }
       },
       "dependentRequired": { "positionStateKey": ["startKey", "endKey"] }
     },
@@ -2740,6 +2756,7 @@
         "subtitleKey": {"$ref": "#/$defs/fieldPath"},
         "badgeKey": {"$ref": "#/$defs/fieldPath"},
         "numbered": {"type": "boolean"},
+        "summaryLayout": {"enum": ["list", "grid"], "description": "Display peer facts in a wrapping grid or an ordered list. Grid cards remain non-interactive."},
         "collectionKey": {"$ref": "#/$defs/fieldPath"},
         "hideTitle": {"type": "boolean"},
         "emptyText": {"type": "string"},
@@ -3148,6 +3165,7 @@
         "mediaPositionStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state output for the current position in milliseconds, emitted at 200 ms intervals. Keep this key out of the media read parameters." },
         "mediaRangeStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Optional boolean state for choosing how the data source supplies audio. Set to false by the viewer if browser Range playback is unavailable." },
         "mediaTransportActions": { "type": "boolean", "description": "Place declared details commands alongside the audio transport controls." },
+        "mediaOnly": { "const": true, "description": "Show an admitted media player and its interaction and read states inside a surrounding composition, without rendering a second card of metadata." },
         "mediaAutoplay": { "const": true, "description": "Start the audio when the explicitly opened player has loaded and reached its seek position. Provide an ordinary Play control if browser autoplay is blocked." },
         "mediaNormalizationStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Boolean page state enabling adaptive playback leveling in the browser. The recording bytes and timeline are unaffected." },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
@@ -3160,6 +3178,7 @@
         }
       },
       "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
+        { "if": { "required": ["mediaOnly"] }, "then": { "required": ["mediaKey", "presentation"], "properties": { "presentation": { "const": "media" } } } },
         { "if": { "required": ["mediaTimelineKey"] }, "then": { "required": ["mediaKey"], "properties": { "mediaKey": { "$ref": "#/$defs/fieldPath" } } } },
         { "if": { "anyOf": [{ "required": ["mediaSeekStateKey"] }, { "required": ["mediaFocusStateKey"] }, { "required": ["mediaPositionStateKey"] }, { "required": ["mediaTransportActions"] }, { "required": ["mediaAutoplay"] }, { "required": ["mediaNormalizationStateKey"] }] }, "then": { "required": ["mediaTimelineKey"] } },
         {"not": {"required": ["statusStrip", "fieldStack"]}},
@@ -4440,6 +4459,12 @@
         "view": { "$ref": "#/$defs/id" },
         "to": { "$ref": "#/$defs/id" },
         "address": { "$ref": "#/$defs/modalAddress" },
+        "resultBindings": {
+          "type": "object", "minProperties": 1, "maxProperties": 64,
+          "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$"},
+          "additionalProperties": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$"},
+          "description": "Map a schema modal's explicit select result fields to local state keys in its opening page. Other dismiss roles do not update state."
+        },
         "params": {
           "type": "object",
           "additionalProperties": true

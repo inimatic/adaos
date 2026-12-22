@@ -180,6 +180,14 @@ Oversized or changed references fail explicitly before inference. The existing
 development turn can set `_meta.builder_llm_context_tokens` from 16,384 to
 256,000. This allowance does not increase the provider model's context limit.
 
+For visual acceptance, identify which sections should be visible together, the content
+that belongs in the first viewport, and what should stay selected after a dialog closes.
+Check those states with populated data at the same available width as the reference.
+Set `uiQualification.captureLocalNavigation` to `true` to capture vertical navigation
+screens during Builder's browser check. Builder exercises visible, enabled controls
+whose declared actions only update local page state. The browser receipt records
+the screens it reached. Application-specific workflows still need their own checks.
+
 ## Implementation reference files
 
 Design references guide Prototype generation. A governed Development Session

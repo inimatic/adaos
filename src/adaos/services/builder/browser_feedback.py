@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -220,6 +221,46 @@ def _record_editor_commands(source: Path) -> list[str]:
     ]
 
 
+def _local_stack_navigation(source: Path) -> list[dict[str, Any]]:
+    """Admit page-switching controls without authorizing arbitrary commands."""
+    try:
+        document = json.loads(source.read_text(encoding="utf-8-sig"))
+        if (document.get("uiQualification") or {}).get("captureLocalNavigation") is not True:
+            return []
+        roots = document["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return []
+
+    def safe_id(value):
+        return str(value or "") if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", str(value or "")) else ""
+
+    result = []
+    for widget in roots if isinstance(roots, list) else []:
+        if not isinstance(widget, dict) or widget.get("type") != "navigation.tabs":
+            continue
+        inputs = widget.get("inputs") or {}
+        widget_id, area = safe_id(widget.get("id")), safe_id(widget.get("area"))
+        if not widget_id or not area or not isinstance(inputs, dict) or inputs.get("variant") != "stack":
+            continue
+        state = inputs.get("selectedStateKey")
+        actions = widget.get("actions") or []
+        commands = []
+        for button in inputs.get("buttons") or []:
+            if not isinstance(button, dict):
+                continue
+            command = safe_id(button.get("id"))
+            triggers = {"click", f"click:{command}"}
+            matching = [action for action in actions if isinstance(action, dict) and action.get("on") in triggers]
+            if command and matching and state and all(
+                action.get("type") == "updateState" and not action.get("followups")
+                for action in matching
+            ) and any((action.get("params") or {}).get(state) == command for action in matching):
+                commands.append(command)
+        if commands:
+            result.append({"widget_id": widget_id, "area": area, "commands": commands[:6]})
+    return result[:2]
+
+
 @dataclass(slots=True)
 class BuilderBrowserFeedbackService:
     """Observe one materialized DEV candidate before Forge checkpoints exist."""
@@ -316,6 +357,7 @@ class BuilderBrowserFeedbackService:
                 raise ValueError("Browser gate requires the trusted materialization owner's exact revision and fingerprint")
             expected_materialization = {key: identity[key] for key in ("revision", "source_fingerprint")}
         record_editor_workflows = _record_editor_workflows(source)
+        local_stack_navigation = _local_stack_navigation(webui_path)
         record_editor_commands = [
             str(item["open_command"]) for item in record_editor_workflows
         ]
@@ -357,6 +399,7 @@ class BuilderBrowserFeedbackService:
             "ADAOS_E2E_TIMEOUT_MS": str(max(30, int(self.timeout_seconds)) * 1000),
             "ADAOS_E2E_COMMAND_SEQUENCE": ",".join(record_editor_commands),
             "ADAOS_E2E_RECORD_EDITOR_COMMANDS": ",".join(record_editor_commands),
+            "ADAOS_E2E_LOCAL_STACK_NAVIGATION": json.dumps(local_stack_navigation),
             "ADAOS_E2E_RECORD_EDITOR_WORKFLOWS": json.dumps(
                 record_editor_workflows,
                 ensure_ascii=False,

@@ -8,10 +8,29 @@ from types import SimpleNamespace
 from adaos.services.builder.automation import BuilderAutomationService
 from adaos.services.builder.browser_feedback import (
     BuilderBrowserFeedbackService,
+    _local_stack_navigation,
     _record_editor_workflows,
     browser_feedback_failures,
 )
 from adaos.services.skill_factory_worker import _browser_feedback_prompt_projection
+
+
+def test_visual_qualification_only_exercises_local_navigation(tmp_path):
+    file = tmp_path / 'webui.json'
+    inputs = {'variant': 'stack', 'selectedStateKey': 'page', 'buttons': [{'id': key} for key in ('overview', 'mutating', 'ignored')]}
+    actions = [
+        {'on': 'click:overview', 'type': 'updateState', 'params': {'page': 'overview'}},
+        {'on': 'click:mutating', 'type': 'updateState', 'params': {'page': 'mutating'}},
+        {'on': 'click:mutating', 'type': 'callSkill', 'target': 'fixture.write'},
+        {'on': 'click:ignored', 'type': 'updateState', 'params': {'dialog': True}},
+    ]
+    widget = {'id': 'sidebar', 'type': 'navigation.tabs', 'area': 'navigation', 'inputs': inputs, 'actions': actions}
+    doc = {'ui': {'application': {'desktop': {'pageSchema': {'widgets': [widget]}}}}}
+    file.write_text(json.dumps(doc), encoding='utf-8')
+    assert _local_stack_navigation(file) == []
+    doc['uiQualification'] = {'captureLocalNavigation': True}
+    file.write_text(json.dumps(doc), encoding='utf-8')
+    assert _local_stack_navigation(file) == [{'widget_id': 'sidebar', 'area': 'navigation', 'commands': ['overview']}]
 
 
 def test_observer_can_use_a_separately_pinned_client_without_changing_the_working_desktop(tmp_path,monkeypatch):

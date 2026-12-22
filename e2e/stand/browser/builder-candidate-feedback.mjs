@@ -21,6 +21,7 @@ const client = String(process.env.ADAOS_E2E_CLIENT_URL || 'http://127.0.0.1:8100
 const sourceDigest = String(process.env.ADAOS_E2E_SOURCE_DIGEST || '').trim()
 const expectedMaterialization = JSON.parse(process.env.ADAOS_E2E_EXPECTED_MATERIALIZATION || '{}')
 const requiredInitialDataWidgets = JSON.parse(process.env.ADAOS_E2E_REQUIRED_INITIAL_DATA_WIDGETS || '[]')
+const localStackNavigation = JSON.parse(process.env.ADAOS_E2E_LOCAL_STACK_NAVIGATION || '[]')
 const spaceKind = String(process.env.ADAOS_E2E_SPACE_KIND || 'development').trim()
 const timeoutMs = Number(process.env.ADAOS_E2E_TIMEOUT_MS || 90_000)
 const authoritativeRuntimeOrigin = new URL(hub).origin
@@ -1132,6 +1133,34 @@ try {
         console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:captured`)
       }
       if (tabCount) sample.checks.push({ kind: 'semantic-tabs', count: tabCount })
+
+      for (const navigation of localStackNavigation) {
+        const rail = interactionRoot.locator(`[data-webui-widget-id="${navigation.widget_id}"]`).first()
+        const drawer = interactionRoot.locator(`[data-region-trigger="${navigation.area}"]`).filter({visible: true}).first()
+        for (const id of navigation.commands) {
+          if (!(await rail.isVisible()) && await drawer.isVisible()) await drawer.click({timeout: interactionTimeoutMs})
+          const button = rail.locator(`[data-command-id="${id}"]`).first()
+          if (!(await button.isVisible()) || await button.isDisabled()
+            || await button.getAttribute('disabled') !== null || await button.getAttribute('aria-disabled') === 'true') continue
+          if (await button.getAttribute('aria-current') !== 'page') await button.click({timeout: interactionTimeoutMs})
+          try {
+            await button.waitFor({state: 'attached', timeout: interactionTimeoutMs})
+            if (await button.getAttribute('aria-current') !== 'page') {
+              sample.hard_failures.push(`Workspace navigation ${id} did not become selected`)
+              continue
+            }
+          } catch {
+            sample.hard_failures.push(`Workspace navigation ${id} lost its selection control`)
+            continue
+          }
+          if (await drawer.isVisible() && await drawer.getAttribute('aria-expanded') === 'true') {
+            await drawer.click({timeout: interactionTimeoutMs})
+          }
+          authoritativeDataSettled = await waitForAuthoritativeData(page, sample, `workspace:${id}`) && authoritativeDataSettled
+          sample.checks.push({kind: 'workspace-screen', widget: navigation.widget_id, command: id})
+          await page.screenshot({path: path.join(output, `${layout}-workspace-${id}.png`), fullPage: true})
+        }
+      }
       sample.authoritative_data_settled = authoritativeDataSettled
 
       const diagnostics = await page.evaluate(patternSources => {
