@@ -290,6 +290,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             tool_name TEXT NOT NULL,
             tool_digest TEXT NOT NULL,
             payload_json TEXT NOT NULL,
+            logical_operation_json TEXT,
             PRIMARY KEY(package_digest,tool_name)
         );
         CREATE TABLE IF NOT EXISTS application_selected_release_index(
@@ -366,6 +367,7 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             ("source_mtime_ns", "INTEGER"), ("source_ctime_ns", "INTEGER"),
             ("source_size_bytes", "INTEGER"),
         )),
+        ("application_skill_tool_interface", (("logical_operation_json", "TEXT"),)),
         ("application_installation_index", (("delivery_status", "TEXT NOT NULL DEFAULT 'unresolved'"),)),
         # Old rows are not publication-ready. The profile migration below
         # invalidates them until the ordinary native-owner rebuild finishes.
@@ -425,7 +427,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
                       (SELECT 1 FROM application_authoring_operation_count LIMIT 0),
                       (SELECT 1 FROM application_access_grant_source LIMIT 0),
                       (SELECT package_version FROM application_skill_package_interface LIMIT 0),
-                      (SELECT tool_digest FROM application_skill_tool_interface LIMIT 0),
+                      (SELECT logical_operation_json FROM application_skill_tool_interface LIMIT 0),
                       (SELECT 1 FROM application_installation_source LIMIT 0),
                       (SELECT 1 FROM application_runtime_channel_source LIMIT 0),
                       (SELECT record_key FROM application_channel_set_source LIMIT 0),
@@ -443,6 +445,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
         if "no such table" in str(exc) or str(exc) in {
             "no such column: non_definition_generation", "no such column: publisher_channels_ready",
             "no such column: publisher_channel_generation", "no such column: record_key",
+            "no such column: logical_operation_json",
         }:
             return False
         raise
@@ -1007,13 +1010,13 @@ class ApplicationNavigationProjection:
         self, *, package_digest: str, component_ref: str, version: str,
         manifest_digest: str | None, tool_name: str,
     ) -> dict[str, Any] | None:
-        from .release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA, read_tool_interface
+        from .release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA, read_logical_tool_operation, read_tool_interface
 
         with self._read() as con:
             if con is None or self._current_state(con) is None:
                 return None
             row = con.execute(
-                """SELECT p.interface_digest,p.package_manifest_digest,t.tool_digest,t.payload_json
+                """SELECT p.interface_digest,p.package_manifest_digest,t.*
                    FROM application_skill_package_interface p
                    LEFT JOIN application_skill_tool_interface t ON t.package_digest=p.package_digest AND t.tool_name=?
                    WHERE p.package_digest=? AND p.interface_schema=? AND p.component_ref=? AND p.package_version=?""",
@@ -1026,6 +1029,13 @@ class ApplicationNavigationProjection:
         tool = read_tool_interface(row["payload_json"], row["interface_digest"], tool_name, row["tool_digest"])
         if tool is None:
             raise NavigationProjectionUnavailable("invalid_skill_tool_interface")
+        # A pre-extension projection remains readable before its next write.
+        logical = row["logical_operation_json"] if "logical_operation_json" in row.keys() else None
+        if logical is not None and logical != "null":
+            operation = read_logical_tool_operation(logical, row["tool_digest"])
+            if operation is None:
+                raise NavigationProjectionUnavailable("invalid_skill_logical_operation")
+            tool["logical_operation"] = operation
         return {"package_manifest_digest": row["package_manifest_digest"],
                 "package_interface_digest": row["interface_digest"], "tool_interface_digest": row["tool_digest"], **tool}
 
@@ -1038,8 +1048,10 @@ class ApplicationNavigationProjection:
             if con is None:
                 return frozenset()
             return frozenset(row[0] for row in con.execute(
-                """SELECT package_digest FROM application_skill_package_interface
-                   WHERE interface_schema=? AND package_digest IN (SELECT value FROM json_each(?))""",
+                """SELECT p.package_digest FROM application_skill_package_interface p
+                   WHERE p.interface_schema=? AND p.package_digest IN (SELECT value FROM json_each(?))
+                     AND NOT EXISTS (SELECT 1 FROM application_skill_tool_interface t
+                                     WHERE t.package_digest=p.package_digest AND t.logical_operation_json IS NULL)""",
                 (SKILL_PACKAGE_INTERFACE_SCHEMA, _json(package_digests)),
             ))
 
@@ -1051,8 +1063,14 @@ class ApplicationNavigationProjection:
             digest, interface_digest = value["package_digest"], value["interface_digest"]
             header = (digest, value["schema"], value["component_ref"], value["package_version"],
                       value["package_manifest_digest"], interface_digest)
-            tools = [(digest, name, tool_interface_digest(interface_digest, name, tool), _json(tool))
-                     for name, tool in sorted(value["tools"].items())]
+            tools = []
+            for name, tool in sorted(value["tools"].items()):
+                declaration_digest = tool_interface_digest(interface_digest, name, tool)
+                operation = value["logical_operations"].get(name)
+                logical = None
+                if operation:
+                    logical = {"operation": operation, "digest": canonical_payload_digest([declaration_digest, operation])}
+                tools.append((digest, name, declaration_digest, _json(tool), _json(logical)))
             rows.append((header, tools))
         if not rows:
             return
@@ -1065,8 +1083,8 @@ class ApplicationNavigationProjection:
                     header,
                 )
                 con.executemany(
-                    """INSERT INTO application_skill_tool_interface(package_digest,tool_name,tool_digest,payload_json)
-                       VALUES(?,?,?,?)""",
+                    """INSERT INTO application_skill_tool_interface(package_digest,tool_name,tool_digest,payload_json,
+                         logical_operation_json) VALUES(?,?,?,?,?)""",
                     tools,
                 )
 

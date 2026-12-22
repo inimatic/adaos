@@ -1020,6 +1020,8 @@ class ApplicationRegistryReadProvider:
                 read_only=side_effects_are_read_only(policy_fields["side_effects"]),
                 permission_count=len(policy_fields["permissions"]),
             )
+            if "logical_operation" in tool:
+                value["logical_operation"] = tool["logical_operation"]
             revision = canonical_payload_digest(value)
             return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
 

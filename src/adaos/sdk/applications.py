@@ -334,6 +334,17 @@ _ToolInterfaceComponent = Annotated[str, {"pattern": RELEASE_TOOL_COMPONENT_PATT
 _ToolInterfaceName = Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
 
 
+class ApplicationToolLogicalOperation(TypedDict):
+    operation_id: str
+    capability_ref: str
+    capability_version: str
+    capability_contract_digest: _ToolInterfaceDigest
+    binding_definition_ref: str
+    binding_definition_version: str
+    binding_definition_digest: _ToolInterfaceDigest
+    binding_delivery_digest: _ToolInterfaceDigest
+
+
 class ApplicationToolInterfaceObservation(TypedDict):
     application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
     release_digest: _ToolInterfaceDigest
@@ -348,6 +359,7 @@ class ApplicationToolInterfaceObservation(TypedDict):
     policy_digest: _ToolInterfaceDigest
     read_only: bool
     permission_count: Annotated[int, {"minimum": 0}]
+    logical_operation: NotRequired[ApplicationToolLogicalOperation]
 
 
 class ApplicationToolInterfaceResult(TypedDict):

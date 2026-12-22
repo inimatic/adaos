@@ -2365,7 +2365,8 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
     assert denied.status_code == 401
 
 
-def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation_id", (None, "metric.inspect"))
+def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalog, tmp_path, monkeypatch, operation_id):
     from fastapi.testclient import TestClient
     from jsonschema import Draft202012Validator
     from adaos.apps.api import server as api_server
@@ -2377,7 +2378,7 @@ def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalo
 
     _mcp_fixture(catalog, monkeypatch)
     store, _, _ = catalog
-    built = tool_package(tmp_path / "qualified_skill")
+    built = tool_package(tmp_path / "qualified_skill", operation_id=operation_id)
     ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages").put(built.archive_bytes)
     sealed = store.put_release(release_with_tool(store.get_application("alpha"), built.ref))
     arguments = {"application_id": sealed.application_id, "release_digest": sealed.release_digest,
@@ -2397,6 +2398,12 @@ def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalo
     assert observation["package_digest"] == built.ref.digest
     assert observation["output_schema_digest"] == canonical_payload_digest({"type": "integer"})
     assert observation["read_only"] and "policy" not in observation and "input_schema" not in observation
+    if operation_id:
+        assert observation["logical_operation"]["operation_id"] == operation_id
+        assert observation["logical_operation"]["capability_ref"] == "capability:metrics.manage"
+        assert observation["logical_operation"]["binding_delivery_digest"] == built.binding_deliveries[0].digest
+    else:
+        assert "logical_operation" not in observation
     assert invoke(scope="another_subnet")["error"]["code"] == "forbidden"
     assert invoke(args=arguments | {"tool_name": "absent"})["error"]["code"] == "not_found"
     assert invoke(args=arguments | {"release_digest": "sha256:" + "b" * 64})["error"]["code"] == "not_found"

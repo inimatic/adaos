@@ -91,7 +91,25 @@ def prepare_skill_package_interface(verified: VerifiedArtifactPackage) -> dict[s
             "tools": tools,
         }
         digest, _ = bounded_canonical_payload_digest(payload, maximum_bytes=MAX_RESOLVED_RUNTIME_MANIFEST_BYTES)
-        return {**payload, "interface_digest": digest}
+        logical_operations = {}
+        if verified.cbs_provider_contracts and len(verified.binding_deliveries) == 1:
+            capability, binding = verified.cbs_provider_contracts
+            definition = binding.to_dict()
+            if definition["entry_protocol"] == "adaos.skill.tools.v1":
+                provenance = {
+                    "capability_ref": capability.capability_ref,
+                    "capability_version": capability.version,
+                    "capability_contract_digest": capability.digest,
+                    "binding_definition_ref": binding.binding_definition_ref,
+                    "binding_definition_version": definition["version"],
+                    "binding_definition_digest": binding.digest,
+                    "binding_delivery_digest": verified.binding_deliveries[0].digest,
+                }
+                logical_operations = {
+                    tool_name: {"operation_id": operation_id, **provenance}
+                    for operation_id, tool_name in verified.cbs_operation_bindings
+                }
+        return {**payload, "interface_digest": digest, "logical_operations": logical_operations}
     except (TypeError, ValueError, UnicodeError, OverflowError, RecursionError):
         return None
 
@@ -110,4 +128,18 @@ def read_tool_interface(encoded: str, package_interface_digest: str, tool_name: 
             return value
     except (TypeError, ValueError, UnicodeError, RecursionError):
         return None
+    return None
+
+
+def read_logical_tool_operation(encoded: str, tool_digest: str) -> dict[str, str] | None:
+    """Verify the optional operation declaration against the prepared tool."""
+    try:
+        witness = json.loads(encoded)
+        operation = witness["operation"]
+        if (isinstance(operation, dict) and operation
+                and all(isinstance(value, str) and value for value in operation.values())
+                and canonical_payload_digest([tool_digest, operation]) == witness["digest"]):
+            return operation
+    except (TypeError, ValueError, UnicodeError, KeyError, RecursionError):
+        pass
     return None

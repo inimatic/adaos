@@ -236,13 +236,23 @@ def _release_tool_interface_tool(metadata: Mapping[str, Any]) -> RootMcpToolCont
                         "input_schema_digest", "output_schema_digest", "policy_digest"), digest),
         "read_only": {"type": "boolean"}, "permission_count": {"type": "integer", "minimum": 0},
     }
+    logical_operation = {
+        **dict.fromkeys(("operation_id", "capability_ref", "capability_version",
+                        "binding_definition_ref", "binding_definition_version"), {"type": "string", "minLength": 1}),
+        **dict.fromkeys(("capability_contract_digest", "binding_definition_digest", "binding_delivery_digest"), digest),
+    }
     return RootMcpToolContract(
         id="applications.observe_tool_interface", title="Observe an exact Application tool interface",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
-        summary="Read package, schema and declared policy digests for a Skill tool in one exact Application release.",
+        summary="Read schema and policy digests and the authored logical operation of a Skill tool in one exact Application release.",
         input_schema=schema_object(properties={**address, "read": _registry_read_schema()}, required=list(address)),
         output_schema=result_response(schema_object(properties={
-            "observation": schema_object(properties=observation, required=list(observation)),
+            "observation": schema_object(
+                properties={**observation, "logical_operation": schema_object(
+                    properties=logical_operation, required=list(logical_operation),
+                )},
+                required=list(observation),
+            ),
             "registry": schema_object(
                 properties=_registry_read_witness_properties(addressed=True, resource_revision_schema=digest),
                 required=["resource_ref", "resource_revision", *_registry_read_witness_fields],

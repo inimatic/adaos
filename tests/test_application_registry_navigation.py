@@ -87,7 +87,7 @@ def release(app, presentation="editor", *, supporting=(), version="1.0.0", decla
     )
 
 
-def tool_package(path, *, version="1.0.0", read_only=True):
+def tool_package(path, *, version="1.0.0", read_only=True, operation_id=None):
     from adaos.services.artifact_pipeline.packages import build_artifact_package
 
     path.mkdir()
@@ -100,6 +100,21 @@ def tool_package(path, *, version="1.0.0", read_only=True):
                    "output_schema": {"type": schema_type}}],
     }), encoding="utf-8")
     (path / "handler.py").write_text("def inspect(value):\n    return value\n", encoding="utf-8")
+    if operation_id:
+        contracts = path / "contracts"
+        contracts.mkdir()
+        (contracts / "provider.cbs.yaml").write_text(json.dumps({
+            "schema": "adaos.cbs.provider_authoring.v1", "authorship": {"origin": "human_authored"},
+            "capability": {
+                "ref": "capability:metrics.manage", "version": version, "title": "Manage metrics",
+                "operations": [{"operation_id": operation_id, "tool": "inspect", "errors": ["permission_denied"]}],
+            },
+            "binding": {
+                "ref": "binding-definition:metrics.worker", "version": version,
+                "entry_protocol": "adaos.skill.tools.v1", "logical_entrypoint": "metrics.worker",
+                "physical_member": "handler.py", "modes": ["production"], "profile_classes": ["local"],
+            },
+        }), encoding="utf-8")
     source = ArtifactSourceRef(forge="github", repository="example/worker", revision="a" * 40,
                                path_scope=("skills/prepared_worker/",))
     return build_artifact_package(path, kind="skill", source_ref=source)
@@ -224,8 +239,8 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
     store = registry.store
     packages = ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages")
     app = store.get_application("sample")
-    stable_package = tool_package(tmp_path / "stable_skill")
-    beta_package = tool_package(tmp_path / "beta_skill", version="1.1.0", read_only=False)
+    stable_package = tool_package(tmp_path / "stable_skill", operation_id="metric.inspect")
+    beta_package = tool_package(tmp_path / "beta_skill", version="1.1.0", read_only=False, operation_id="metric.refresh")
     packages.put(stable_package.archive_bytes)
     prepared = []
     compile_package = release_tool_interfaces.prepare_skill_package_interface
@@ -250,7 +265,9 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
     stable_fact = read(stable)
     assert stable_fact["input_schema"]["properties"]["value"]["type"] == "integer"
     assert stable_fact["policy"]["side_effects"] == "read_only"
+    assert stable_fact["logical_operation"]["operation_id"] == "metric.inspect"
     assert read(shared)["tool_interface_digest"] == stable_fact["tool_interface_digest"]
+    assert read(shared)["logical_operation"] == stable_fact["logical_operation"]
     ambiguous_project = replace(stable.project_release, release_digest=None,
                                 resolved_dependencies=shared.project_release.resolved_dependencies).seal()
     ambiguous = store.put_release(replace(stable, project_release=ambiguous_project))
@@ -277,7 +294,35 @@ def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(re
     assert beta_fact["output_schema"] == {"type": "string"}
     assert beta_fact["policy"]["side_effects"] == "local_write"
     assert beta_fact["tool_interface_digest"] != stable_fact["tool_interface_digest"]
+    assert beta_fact["logical_operation"]["operation_id"] == "metric.refresh"
+    assert beta_fact["logical_operation"]["capability_contract_digest"] != stable_fact["logical_operation"]["capability_contract_digest"]
     assert prepared == [stable_package.ref.digest, beta_package.ref.digest]
+
+
+def test_logical_tool_declaration_prepares_existing_exact_abi_rows_at_owner_write(registry, tmp_path):
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+
+    r = registry
+    package = tool_package(tmp_path / "logical_tool", operation_id="metric.inspect")
+    ContentAddressedPackageStore(r.state / "artifact_pipeline" / "packages").put(package.archive_bytes)
+    stable = r.store.put_release(release_with_tool(r.app, package.ref))
+    target = ApplicationReleaseExpectation(stable.application_id, stable.release_digest)
+
+    def read():
+        return r.store.get_release_tool_interface(target, component_ref=package.ref.key, tool_name="inspect")
+
+    original = read()
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("ALTER TABLE application_skill_tool_interface DROP COLUMN logical_operation_json")
+    legacy = read()
+    assert legacy == {key: value for key, value in original.items() if key != "logical_operation"}
+    r.store.save_installation(installation(stable), expected_revision=0)
+    assert read() == original
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("""UPDATE application_skill_tool_interface SET logical_operation_json='{}'
+                       WHERE package_digest=?""", (package.ref.digest,))
+    with pytest.raises(NavigationProjectionUnavailable, match="invalid_skill_logical_operation"):
+        read()
 
 
 def test_interrupted_release_recovers_its_interface_and_access_declarations(registry, monkeypatch):

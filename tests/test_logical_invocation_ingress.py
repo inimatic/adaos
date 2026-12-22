@@ -487,6 +487,16 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
     assert interface["package_digest"] == write_binding.package.digest
     assert canonical_payload_digest(interface["policy"]) == write_binding.operation_policy.digest
     assert interface["output_schema"] == write_binding.operation_contract["output_schema"]
+    assert interface["logical_operation"] == {
+        "operation_id": write_binding.operation_id,
+        "capability_ref": write_binding.capability.capability_ref,
+        "capability_version": write_binding.capability.version,
+        "capability_contract_digest": write_binding.capability.digest,
+        "binding_definition_ref": write_binding.definition.binding_definition_ref,
+        "binding_definition_version": write_binding.definition.to_dict()["version"],
+        "binding_definition_digest": write_binding.definition.digest,
+        "binding_delivery_digest": write_binding.delivery.digest,
+    }
     phases = []
     actual_gate = tool_bridge._enforce_runtime_action_gate
     actual_select = logical_invocation.observe_logical_execution_target
