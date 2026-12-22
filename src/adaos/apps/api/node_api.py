@@ -16,10 +16,9 @@ import tracemalloc
 import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Mapping, Optional
+from typing import Any, Iterator, Literal, Mapping, Optional
 
 import anyio
 import requests
@@ -6838,59 +6837,9 @@ async def node_yjs_webspace_rebuild_state(
     return result
 
 
-@dataclass(slots=True)
-class _OwnerSwitchObservation:
-    started: threading.Event
-    result: asyncio.Task[dict[str, Any]]
-
-
-async def _observe_owner_switches(
-    request: Request, webspace_id: str, principal: DesktopPrincipal,
-    read: Callable[[], dict[str, Any]],
-) -> tuple[dict[str, Any], bool]:
-    from adaos.services.runtime_executor import run_runtime_interactive_observation
-
-    state = request.app.state
-    flights = getattr(state, "owner_switch_observations", None)
-    if flights is None:
-        flights = state.owner_switch_observations = {}
-    key = (asyncio.get_running_loop(), webspace_id, principal)
-    previous = flights.get(key)
-    if previous is not None and not previous.result.done() and not previous.started.is_set():
-        return await asyncio.shield(previous.result), True
-    if previous is None and len(flights) >= 64:
-        return await run_runtime_interactive_observation(read), False
-
-    started = threading.Event()
-
-    def observe():
-        started.set()
-        return read()
-
-    async def dispatch():
-        # A caller arriving during a native read joins its successor. Every
-        # participant is already authenticated when that observation begins.
-        if previous is not None and not previous.result.done():
-            await asyncio.wait((previous.result,))
-        return await run_runtime_interactive_observation(observe)
-
-    task = asyncio.create_task(dispatch(), name="desktop-application-switch-observation")
-    flight = _OwnerSwitchObservation(started, task)
-    flights[key] = flight
-
-    def forget(done: asyncio.Task[dict[str, Any]]) -> None:
-        if flights.get(key) is flight:
-            flights.pop(key)
-        if not done.cancelled():
-            done.exception()
-
-    task.add_done_callback(forget)
-    return await asyncio.shield(task), False
-
-
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_switches(webspace_id: str, request: Request = None) -> dict[str, Any]:
-    from adaos.apps.api.desktop_access import current_switch_ingress_timing
+    from adaos.apps.api.desktop_access import coalesce_owner_observation, current_switch_ingress_timing
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.runtime_executor import run_runtime_interactive_observation
     from adaos.services.scenario.application_switch_observation import (
@@ -6939,7 +6888,10 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
     if (admitted_manifest is not None and admitted_manifest.workspace_id == target
             and getattr(request.state, "adaos_owner_node_credential", False) is True
             and principal.session_id is None):
-        result, shared = await _observe_owner_switches(request, target, principal, partial(read, refresh_manifest=True))
+        result, shared = await coalesce_owner_observation(
+            request, target, principal, "application-switches", partial(read, refresh_manifest=True),
+            run_runtime_interactive_observation,
+        )
         if shared:
             timings["shared_observation_wait"] = round((time.perf_counter() - submitted) * 1000, 3)
     else:

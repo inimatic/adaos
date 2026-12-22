@@ -154,7 +154,7 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
 async def test_switch_observation_batches_waiting_owner_reads_before_the_native_snapshot(authority, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
-    from adaos.apps.api import node_api
+    from adaos.apps.api import desktop_access, node_api
     from adaos.services.scenario import application_switch_observation
 
     owner = authority.access.owner
@@ -186,8 +186,8 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
             followers_admitted.set()
         return await batch(*args)
 
-    batch = node_api._observe_owner_switches
-    monkeypatch.setattr(node_api, "_observe_owner_switches", record_admission)
+    batch = desktop_access.coalesce_owner_observation
+    monkeypatch.setattr(desktop_access, "coalesce_owner_observation", record_admission)
     monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
     monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
     monkeypatch.setattr(application_switch_observation, "observe_delegated_application_switches",
@@ -219,7 +219,7 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
         generation = 3
         assert (await client.get(path, headers=owner_headers)).json()["entries"] == [{"scenario_id": "owner-3"}]
         assert native_reads == [1, 2, 3]
-        assert app.state.owner_switch_observations == {}
+        assert app.state.desktop_owner_observations == {}
 
 
 @pytest.mark.parametrize("caller", ["paired_owner", "desktop_guest", "rebound_owner", "revoked_owner"])
