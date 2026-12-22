@@ -63,6 +63,12 @@ def _touched_capabilities(con: sqlite3.Connection, project_id: str) -> set[str]:
     )}
 
 
+def prune_development_cbs_projects(con: sqlite3.Connection, owned: set[str]) -> None:
+    retired = {row[0] for row in con.execute("SELECT project_id FROM development_cbs_project")} - owned
+    for project_id in retired:
+        remove_development_cbs_project(con, project_id)
+
+
 def _advance_capability_cuts(con: sqlite3.Connection, refs: set[str]) -> None:
     if not refs:
         return

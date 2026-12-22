@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,7 +13,9 @@ from adaos.domain.capability_binding_state import (
     BindingDefinition,
     BindingDelivery,
     BindingInstance,
+    CapabilityContract,
     EvidenceAssessment,
+    EvidenceClaim,
     StateAccessRelation,
     StateSpace,
 )
@@ -329,9 +332,34 @@ def test_production_never_admits_stale_evidence_even_when_requirement_allows_vis
 
 
 def test_resolution_pins_exact_package_delivery_state_and_evidence(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs_activation import resolution_contract_dependencies
+    from adaos.services.applications.cbs_contract_addresses import resolution_contract_addresses
+
     fixture = _fixture(tmp_path)
     resolver = SemanticResolver(now=lambda: datetime(2026, 9, 22, tzinfo=timezone.utc))
-    resolution = _resolve(resolver, fixture, mode="production")
+    contracts = fixture["contracts"]
+    supporting = CapabilityContract.create(
+        capability_ref="capability:resource.identities.read", version="1.0.0", title="Read record identities",
+        operations=[{"operation_id": "read", "input_schema": {"type": "object"},
+                     "output_schema": {"type": "object"}, "errors": []}],
+    )
+    primary = {key: value for key, value in contracts.capability.to_dict().items()
+               if key not in {"schema", CapabilityContract.DIGEST_FIELD}}
+    primary["dependencies"] = [{"capability_ref": supporting.capability_ref, "contract_range": "^1.0.0", "optional": False}]
+    composite = replace(contracts, capability=CapabilityContract.create(**primary))
+    pairs = conformance_evidence(composite, composite.production_binding, suffix="composite")
+    (claim, assessment), (state_claim, state_assessment) = pairs
+    conformance = {key: value for key, value in claim.to_dict().items() if key not in {"schema", EvidenceClaim.DIGEST_FIELD}}
+    conformance["subjects"].append(
+        {"kind": "capability_contract", "ref": supporting.capability_ref, "digest": supporting.digest},
+    )
+    combined_claim = EvidenceClaim.create(**conformance)
+    review = {key: value for key, value in assessment.to_dict().items() if key not in {"schema", EvidenceAssessment.DIGEST_FIELD}}
+    combined_assessment = EvidenceAssessment.create(**{**review, "claim_digest": combined_claim.digest})
+    resolution = _resolve(
+        resolver, fixture, mode="production", capability_contracts=(composite.capability, supporting),
+        evidence_claims=(combined_claim, state_claim), evidence_assessments=(combined_assessment, state_assessment),
+    )
     payload = resolution.to_dict()
 
     assert payload["resolution_digest"] == canonical_payload_digest(
@@ -341,6 +369,20 @@ def test_resolution_pins_exact_package_delivery_state_and_evidence(tmp_path: Pat
     assert payload["package_closure"]
     assert payload["binding_instances"][0]["revision_digest"] == fixture["instances"][0].digest
     assert payload["state_attachments"][0]["revision_digest"] == fixture["spaces"][0].digest
+    state = fixture["contracts"].state
+    addresses = tuple(resolution_contract_addresses(payload))
+    assert [row for row in addresses if row["kind"] == "state_contract"] == [{
+        "kind": "state_contract", "ref": state.state_contract_ref, "version": state.version, "digest": state.digest,
+    }]
+    assert {row["ref"]: (row["version"], row["digest"]) for row in addresses if row["kind"] == "capability_contract"} == {
+        composite.capability.capability_ref: (composite.capability.version, composite.capability.digest),
+        supporting.capability_ref: (supporting.version, supporting.digest),
+    }
+    assert resolution_contract_dependencies([payload]) == {
+        "state_contract": [state.digest],
+        "capability_contract": sorted((composite.capability.digest, supporting.digest)),
+        "binding_definition": [composite.production_binding.digest],
+    }
     assert {item["status"] for item in payload["evidence"]} == {"admissible"}
     assert json.loads(json.dumps(payload))["resolution_digest"] == resolution.digest
 

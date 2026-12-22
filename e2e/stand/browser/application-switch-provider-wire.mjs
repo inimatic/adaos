@@ -22,6 +22,8 @@ const timingFields = new Set([
   'application-decision-queue', 'application-decision-work', 'action-admission',
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
   'invocation-setup', 'dispatch-queue', 'local-execution', 'result-settlement',
+  'worker-runtime', 'worker-release-authority', 'worker-slot-verification', 'worker-access-verification',
+  'worker-acceptance', 'worker-provider-call', 'worker-result-resolution',
   'launch-surface', 'launch-surface-recheck', 'native-channel', 'launcher-package',
   'release-source', 'release-interface', 'runtime-admission',
   'principal-store', 'principal-facts', 'principal-desktop', 'principal-subject',
@@ -77,7 +79,7 @@ export function observeSwitchProviderWire(page, { origins, room, cases, maxRows 
     row.elapsedMs = ms(performance.now() - row.startedMs)
     const headers = response.headers()
     row.hasInvocationReceipt = Boolean(headers['x-adaos-invocation-id'])
-    const timing = Object.fromEntries([...String(headers['server-timing'] || '').slice(0, 1024)
+    const timing = Object.fromEntries([...String(headers['server-timing'] || '').slice(0, 2048)
       .matchAll(/(?:^|,)\s*([a-z-]+);dur=([0-9.]+)(?=\s*(?:,|$))/g)]
       .filter(([, label, value]) => timingFields.has(label) && Number.isFinite(Number(value)))
       .map(([, label, value]) => [label, Number(value)]))
