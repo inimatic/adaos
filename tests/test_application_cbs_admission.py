@@ -2440,13 +2440,43 @@ def test_previously_imported_requirement_set_can_still_be_read_without_release_p
     first = service.import_semantic_requirement_set(
         application_id="mail_client", semantic_release=_imported_requirement_projection("scenario:mail_client", release),
     )
+    service.import_semantic_requirement_set(
+        application_id="sibling", semantic_release=_imported_requirement_projection("scenario:mail_client", release),
+    )
     service._imported_release_pointer_path("application:mail_client", release).unlink()
     service.import_semantic_requirement_set(
         application_id="mail_client",
-        semantic_release=_imported_requirement_projection("scenario:mail_client", "sha256:" + "b" * 64),
+        semantic_release=_imported_requirement_projection("application:mail_client", "sha256:" + "b" * 64),
     )
 
     assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == first
+    assert service.lifecycle_projection("application:mail_client", runtime_selection={"release_digest": release},
+        release_only=True)["semantic_revision_digest"] == first["semantic_revision_digest"]
+    assert service.lifecycle_projection("application:another", runtime_selection={"release_digest": release},
+        compatibility_application_ref="scenario:mail_client", release_only=True)["requirement"]["status"] == "not_compiled"
+    service.import_semantic_requirement_set(
+        application_id="sibling",
+        semantic_release=_imported_requirement_projection("application:another", release),
+    )
+    assert service.inspect_requirement_source("application:another", project_release_digest=release) is None
+
+
+def test_current_imported_requirement_alias_must_match_the_local_application(tmp_path: Path) -> None:
+    from adaos.services.applications.cbs import ApplicationCBSConflict, _key
+
+    service = ApplicationCBSService(tmp_path)
+    release = "sha256:" + "a" * 64
+    semantic = _imported_requirement_projection("scenario:mail_client", release)
+    service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    service.import_semantic_requirement_set(application_id="sibling", semantic_release=semantic)
+    aliases = service.semantic_sources_root / "aliases"
+    selected = aliases / f"{_key('application:mail_client')}.json"
+    sibling = aliases / f"{_key('application:sibling')}.json"
+    selected.write_bytes(sibling.read_bytes())
+    with pytest.raises(ApplicationCBSConflict, match="alias identity mismatch"):
+        service.inspect_requirement_source("application:mail_client", project_release_digest=release)
+    repaired = service.import_semantic_requirement_set(application_id="mail_client", semantic_release=semantic)
+    assert service.inspect_requirement_source("application:mail_client", project_release_digest=release) == repaired
 
 
 def test_public_application_catalog_imports_installable_aggregate_without_installing(

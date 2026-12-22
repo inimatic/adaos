@@ -295,7 +295,10 @@ class ApplicationCBSService:
         )
 
     def _read_semantic_alias(self, application_ref: str) -> dict[str, Any] | None:
-        return self._read_semantic_pointer(self.semantic_sources_root / "aliases" / f"{_key(application_ref)}.json")
+        pointer = self._read_semantic_pointer(self.semantic_sources_root / "aliases" / f"{_key(application_ref)}.json")
+        if pointer is not None and pointer.get("application_alias") != application_ref:
+            raise ApplicationCBSConflict("semantic requirement alias identity mismatch")
+        return pointer
 
     def inspect_requirement_source(
         self,
@@ -337,19 +340,25 @@ class ApplicationCBSService:
 
     def _inspect_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None, *, release_only: bool = False,
+        imported: dict[str, Any] | None, *, release_only: bool = False, import_alias: str | None = None,
     ) -> dict[str, Any] | None:
         requested = requested.strip()
+        if import_alias is None and requested.startswith("application:"):
+            import_alias = requested
         if expected_release and admission is not None:
             exact = self.inspect_digest(canonical_ref, str(admission.get("compilation_digest") or ""))
             if exact is not None:
                 return exact
-        if imported is not None:
+        if imported is not None and (
+            import_alias is None or f"application:{imported['application_id']}" == import_alias
+        ):
             return imported
 
         pointer = self._read_semantic_alias(requested)
         if pointer is None and requested == canonical_ref:
             pointer = self._read_semantic_pointer(self.semantic_sources_root / "canonical" / f"{_key(canonical_ref)}.json")
+        if pointer is not None and import_alias is not None and pointer.get("application_alias") != import_alias:
+            pointer = None
         if pointer is not None and (
             not expected_release
             or pointer.get("project_release_digest") == expected_release
@@ -361,6 +370,7 @@ class ApplicationCBSService:
         # historical release predates the exact address. Without that witness,
         # installed detail has no legacy imported history to resolve.
         if expected_release and (pointer is not None or not release_only):
+            application_id = import_alias.removeprefix("application:") if import_alias is not None else None
             matches: list[dict[str, Any]] = []
             records = self.semantic_sources_root / "records"
             for path in sorted(records.glob("*.json")) if records.is_dir() else ():
@@ -370,18 +380,23 @@ class ApplicationCBSService:
                     raise ApplicationCBSConflict(
                         "semantic requirement source is unreadable"
                     ) from exc
-                if (
-                    isinstance(raw, Mapping)
-                    and raw.get("application_ref") == canonical_ref
-                    and raw.get("project_release_digest") == expected_release
-                ):
-                    matches.append(
-                        self._read_semantic_source(
-                            path,
-                            application_ref=canonical_ref,
-                            project_release_digest=expected_release,
-                        )
+                if not isinstance(raw, Mapping) or raw.get("project_release_digest") != expected_release:
+                    continue
+                source_ref = raw.get("application_ref")
+                if not isinstance(source_ref, str) or not source_ref:
+                    continue
+                if application_id is None and source_ref != canonical_ref:
+                    continue
+                if application_id is not None and raw.get("application_id") != application_id:
+                    continue
+                matches.append(
+                    self._read_semantic_source(
+                        path,
+                        application_ref=source_ref,
+                        project_release_digest=expected_release,
+                        application_id=application_id,
                     )
+                )
             if len(matches) > 1:
                 raise ApplicationCBSConflict(
                     "release has ambiguous semantic requirement sources"
@@ -607,7 +622,7 @@ class ApplicationCBSService:
 
     def _lifecycle_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None, *, release_only: bool,
+        imported: dict[str, Any] | None, *, release_only: bool, import_alias: str | None,
     ) -> Mapping[str, Any] | None:
         # Current native admissions retain the validated requirements and both
         # compilation identities. Detail needs this exact closure even when
@@ -615,7 +630,7 @@ class ApplicationCBSService:
         if expected_release and admission is not None and isinstance(admission.get("requirements"), list):
             return admission
         return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported,
-                                                release_only=release_only)
+                                                release_only=release_only, import_alias=import_alias)
 
     def observe_lifecycle_sources(
         self, application_ref: str, *, runtime_selection: Mapping[str, Any],
@@ -625,9 +640,11 @@ class ApplicationCBSService:
         release_only: bool = False,
     ) -> CBSLifecycleSources:
         """Resolve one lifecycle observation from its exact native and imported owners."""
+        application_ref = application_ref.strip()
         expected_release = str(runtime_selection.get("release_digest") or "").strip()
         if release_only and not expected_release:
             return CBSLifecycleSources(application_ref, None, None, False, None)
+        import_alias = application_ref if release_only and application_ref.startswith("application:") else None
         active_lock = workspace_lock if (isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
                                         and runtime_selection.get("source") == "stable_installation"
                                         and expected_release) else None
@@ -637,7 +654,7 @@ class ApplicationCBSService:
             if expected_release else (None, False, None)
         )
         compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
-                                                         imported, release_only=release_only)
+                                                         imported, release_only=release_only, import_alias=import_alias)
         if (compilation is None and not workspace_admission and not unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
@@ -648,7 +665,7 @@ class ApplicationCBSService:
                 )
             canonical_ref = fallback_ref
             compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
-                                                             imported, release_only=release_only)
+                                                             imported, release_only=release_only, import_alias=import_alias)
         if not expected_release:
             admission, _, unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
         return CBSLifecycleSources(application_ref, compilation, admission, workspace_admission, unavailable)
@@ -1126,6 +1143,7 @@ class ApplicationCBSService:
         *,
         application_ref: str,
         project_release_digest: str | None,
+        application_id: str | None = None,
     ) -> dict[str, Any]:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -1137,6 +1155,7 @@ class ApplicationCBSService:
             not isinstance(value, Mapping)
             or value.get("schema") != "adaos.application.semantic_requirement_set.v1"
             or value.get("application_ref") != application_ref
+            or (application_id is not None and value.get("application_id") != application_id)
         ):
             raise ApplicationCBSConflict(
                 "semantic requirement source identity mismatch"
@@ -1148,7 +1167,7 @@ class ApplicationCBSService:
             raise ApplicationCBSConflict("semantic requirement release mismatch")
         record = dict(value)
         expected = str(record.pop("requirement_set_digest", ""))
-        if expected != canonical_payload_digest(record):
+        if expected != f"sha256:{path.stem}" or expected != canonical_payload_digest(record):
             raise ApplicationCBSConflict("semantic requirement-set digest mismatch")
         record["requirement_set_digest"] = expected
         requirements = record.get("requirements")
