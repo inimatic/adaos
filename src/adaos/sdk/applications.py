@@ -3630,7 +3630,7 @@ def _get_application_cbs_dependency_impact_page(
     ctx = require_ctx("sdk.applications.cbs")
     owner = getattr(ctx, "authority_context", None) or ctx
     return observe_installed_cbs_impact(_state_dir(), Path(owner.paths.workspace_dir()), kind, digest,
-                                        offset=offset, limit=limit, assessment_ref=assessment_ref)
+                                        offset=offset, limit=limit, assessment_ref=assessment_ref, require_prepared=True)
 
 
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:
