@@ -276,11 +276,21 @@ def normalize_workspace_members(layout: Any, view_ids: Mapping[str, str], surfac
 
 def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any], source_map: dict[str, list[str]],
                              dictionaries: dict[str, dict[str, str]], *, localize: Any) -> None:
+    if not document["layout"].get("workspace"):
+        return
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    compile_workspace_page(document, page, source_map, dictionaries, localize=localize,
+                           prefix="ui.application.desktop.pageSchema")
+
+
+def compile_workspace_page(document: Mapping[str, Any], page: dict[str, Any], source_map: dict[str, list[str]],
+                           dictionaries: dict[str, dict[str, str]], *, localize: Any, prefix: str,
+                           active_peer_state_key: str | None = None,
+                           reveal_peer_state_key: str | None = None) -> None:
+    """Lower the same owned composition into a desktop page or schema modal."""
     workspace = document["layout"].get("workspace")
     if not workspace:
         return
-    page = webui["ui"]["application"]["desktop"]["pageSchema"]
-    prefix = "ui.application.desktop.pageSchema"
     widgets = page["widgets"]
 
     def text(value, key):
@@ -346,6 +356,15 @@ def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any],
                 label, localized = text(labels[region["id"]], "peer." + region["id"])
                 region.update(label=label, label_i18n=localized)
         layout["compactPeers"] = {"id": peers["id"], "regionIds": list(labels), "defaultRegionId": peers["default_region_ref"]}
+        if active_peer_state_key:
+            if (page.get("initialState") or {}).get(active_peer_state_key) not in labels:
+                raise BuilderWorkflowError("Active peer state must start at a member of its compact peer group")
+            layout["compactPeers"]["activeStateKey"] = active_peer_state_key
+        if reveal_peer_state_key:
+            if (reveal_peer_state_key == active_peer_state_key
+                    or (page.get("initialState") or {}).get(reveal_peer_state_key) != ""):
+                raise BuilderWorkflowError("Compact peer reveal state must be separate and initially empty")
+            layout["compactPeers"]["revealStateKey"] = reveal_peer_state_key
         source_map["peer:" + peers["id"]] = [prefix + ".layout.compactPeers"]
 
     switcher = workspace["mode_switcher"]

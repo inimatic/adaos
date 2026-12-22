@@ -1,6 +1,6 @@
 {
   "schema": "adaos.ui.capability_catalog.v1",
-  "catalog_version": "3.18.0",
+  "catalog_version": "3.19.0",
   "webui_schema": "adaos.webui.v1",
   "navigation_contracts": {
     "local_modal_close": {
@@ -757,6 +757,8 @@
       },
       "events": [
         "select",
+        "activate",
+        "selectionReset",
         "click:<buttonId>"
       ],
       "responsive": {
@@ -771,6 +773,8 @@
         "inputs.headerActions renders compact collection commands beside the heading; inputs.buttons renders explicit per-record commands in the trailing actions column.",
         "inputs.selectedStateKey plus selectionIndicator=radio exposes the selected record visually and with aria-selected. The radio marker selects without dispatching collectionRowActivated; activating the rest of the row may independently reveal a details widget whose inputs.activationSourceWidgetId matches this table id. relationshipEmphasis={stateKey,fieldKey} keeps the full collection visible while softly marking related rows.",
         "selectionIndicator=checkbox binds selectedStateKey to an array of scalar rowKey identities. A select action with type=mutateState and operations=[{op:toggleArrayItem,path:<selectedStateKey>,value:$event.id}] toggles membership. Positive maxSelected prevents adding a row beyond the limit while allowing removal; selectionLimitText supports {count}/{max}. Checkbox selection never emits collectionRowActivated or changes business data. Set layout.interaction.selection=multiple where appropriate.",
+        "For a file-style table declare selectionBehavior=modifiers, selectionIndicator=checkbox, rowKey and selectedStateKey. A plain click replaces the selection, Ctrl or Command toggles it, Shift selects a visible range, and explicit markers are additive on touch. Bind the select action to $event.selectedIds and use $event.selectionCount and $event.selectedItem for batch and single-item commands. Double-click or Enter emits activate separately. selectionDisabledKey names a boolean row field excluded from marking.",
+        "selectionScopePath names the stable context in the datasource payload, for example a mounted folder identity. A changed context or a disappeared local row emits selectionReset to declared local state actions so obsolete selections cannot drive commands.",
         "For batch review use bounded checkbox selection and a second toggleArrayItem operation keyed by the row ID to capture a small record with its immutable ID and expected revision. Open a ui.form to edit decisions with patchArrayItem. The ui.form editable_batch contract describes a single retryable submission.",
         "inputs.compactPresentation=cards preserves the same columns and row actions while replacing compact horizontal overflow with labeled row cards; desktop remains tabular.",
         "columns[*].sortable=true enables local sorting before pagination; inputs.sort={key,direction} selects the initial order. Sorting is unavailable for server-paginated data. kind=datetime formats an ISO timestamp in the active locale and local timezone.",
@@ -1065,10 +1069,12 @@
       "events": [
         "click",
         "click:<buttonId>",
-        "select:<buttonId>"
+        "select:<buttonId>",
+        "select:<buttonId>:<optionId>"
       ],
       "interactions": {
-        "menu": "adaptiveToolbar buttons with options use a viewport-bounded overlay. Selection emits select:<buttonId> with the option as $event (id/value/menu_id), not $event.option. displaySelectedLabel=false keeps a short authored trigger label; optionMetaPaths chooses localized secondary option fields. An option with current=true marks the actual current step in bold and with aria-current, independently of the selected item being inspected. disabled=true prevents selecting an unavailable option. Selection does not execute another command implicitly.",
+        "menu": "adaptiveToolbar and autoOverflow buttons with options use a viewport-bounded overlay. An exact declared select:<buttonId>:<optionId> runs in preference to the shared select:<buttonId> handler. The option is $event (id/value/menu_id), not $event.option. displaySelectedLabel=false keeps a short authored trigger label; optionMetaPaths chooses localized secondary option fields. An option with current=true marks the actual current step in bold and with aria-current. A disabled option cannot be selected.",
+        "shortcuts": "For a plain autoOverflow command, shortcut=F2 through F12 displays a key hint and invokes the same declared action from the focused workspace. A disabled or hidden command does not claim the key. Editing controls and other workspaces keep their own keyboard interaction.",
         "local_collection_state": "mutateState with toggleArrayItem compares JSON values structurally. For record-valued items enriched by forms, declare itemKey as the scalar identity field (for example id). Missing identities reject the local mutation. This changes page state only and does not grant backend write authority.",
         "overflow": "variant=autoOverflow keeps required and higher-priority plain commands visible, moves remaining commands into one keyboard-accessible More menu, and recomputes on container resize. Mark a command overflow=never when it owns a nested option menu or must remain visible."
       },

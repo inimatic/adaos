@@ -455,6 +455,7 @@ export interface WebUiActionButton {
   disabled?: boolean
   visibleIf?: string
   enabledIf?: string
+  shortcut?: 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8' | 'F9' | 'F10' | 'F11' | 'F12'
   value?: unknown
   stateKey?: string
   /** Keep the menu trigger's authored label/icon when false. Defaults to true. */
@@ -693,6 +694,8 @@ export interface WebUiLayout {
     id: string
     regionIds: readonly string[]
     defaultRegionId: string
+    activeStateKey?: string
+    revealStateKey?: string
   }
   interaction?: {
     selection?: 'none' | 'single' | 'multiple'

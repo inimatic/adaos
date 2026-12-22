@@ -16,7 +16,12 @@ def selection_variants(policy):
     single = copy.deepcopy(policy)
     single['properties']['mode'] = {'type': 'string', 'enum': ['single']}
     single['properties']['row_activation'] = {'type': 'string', 'enum': ['select', 'open_details']}
-    return disabled, single
+    single['properties']['indicator'] = {'type': 'string', 'enum': ['none', 'radio', 'row_accent']}
+    multiple = copy.deepcopy(policy)
+    multiple['properties']['mode'] = {'type': 'string', 'enum': ['multiple']}
+    multiple['properties']['row_activation'] = {'type': 'string', 'enum': ['select']}
+    multiple['properties']['indicator'] = {'type': 'string', 'enum': ['checkbox']}
+    return disabled, single, multiple
 
 
 def collection_variants(collection, definitions):
@@ -38,6 +43,8 @@ def collection_variants(collection, definitions):
         if presentation == 'chart':
             props['selection'] = {'anyOf': [copy.deepcopy(definitions['selectionPolicy']['anyOf'][0]), {'type': 'null'}]}
             props['initial_selection_id'] = {'type': 'null'}
+        elif presentation != 'table':
+            props['selection'] = {'anyOf': [*copy.deepcopy(definitions['selectionPolicy']['anyOf'][:2]), {'type': 'null'}]}
         if presentation in {'table', 'cards'}:
             props['presentation_options'] = {'type': 'null'}
         else:

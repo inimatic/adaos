@@ -202,9 +202,24 @@
     },
     "tableDisplayInputs": {
       "type": "object", "additionalProperties": true,
-      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"}, "columns": {"if": {"type": "array"}, "then": {"items": {
+      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"},
+        "selectionBehavior": {"const": "modifiers"},
+        "selectionDisabledKey": {"$ref": "#/$defs/fieldPath"},
+        "selectionScopePath": {"$ref": "#/$defs/fieldPath"},
+        "columns": {"if": {"type": "array"}, "then": {"items": {
         "if": {"type": "object"}, "then": {"properties": {"valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}}}
-      }}}}
+      }}}},
+      "allOf": [{
+        "if": {"required": ["selectionBehavior"]},
+        "then": {
+          "required": ["selectedStateKey", "selectionIndicator", "rowKey"],
+          "properties": {
+            "selectedStateKey": {"$ref": "#/$defs/fieldPath"},
+            "selectionIndicator": {"const": "checkbox"},
+            "rowKey": {"$ref": "#/$defs/fieldPath"}
+          }
+        }
+      }]
     },
     "timedTextRows": {
       "type": "object", "additionalProperties": false,
@@ -1449,7 +1464,19 @@
           "type": "array", "minItems": 2, "maxItems": 8, "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         },
-        "defaultRegionId": { "type": "string", "minLength": 1 }
+        "defaultRegionId": { "type": "string", "minLength": 1 },
+        "activeStateKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,79}$",
+          "not": { "enum": ["__proto__", "constructor", "prototype"] },
+          "description": "Optional page-local active pane. Peer tabs write only this state; no action is dispatched."
+        },
+        "revealStateKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,79}$",
+          "not": { "enum": ["__proto__", "constructor", "prototype"] },
+          "description": "Optional temporary compact peer to reveal without changing the active pane. Clicking a peer clears this override."
+        }
       }
     },
     "layoutRegion": {
@@ -2782,6 +2809,11 @@
           "description": "Page-state expression controlling whether this command is rendered."
         },
         "enabledIf": { "type": "string", "minLength": 1 },
+        "shortcut": {
+          "type": "string",
+          "pattern": "^F([2-9]|1[0-2])$",
+          "description": "Function key for a declared autoOverflow command within the focused workspace."
+        },
         "value": {},
         "stateKey": { "type": "string", "minLength": 1 },
         "selectedStateKey": {

@@ -44,6 +44,9 @@ def selection_findings(document):
                 and policy.get('row_activation') not in {'select', 'open_details'}
             )
             or (policy.get('indicator') == 'radio' and policy.get('mode') != 'single')
+            or ((policy.get('indicator') == 'checkbox') != (policy.get('mode') == 'multiple'))
+            or (policy.get('mode') == 'multiple'
+                and (view.get('presentation') != 'table' or policy.get('row_activation') != 'select'))
         ):
             findings.append({
                 'code': 'semantic.selection_policy_invalid',
@@ -87,8 +90,8 @@ def selection_findings(document):
         detail = None
         if view['role'] != 'collection' or not source or source['role'] != 'collection' or source['id'] == view['id']:
             detail = 'selection_filter requires distinct source and target collections'
-        elif source.get('presentation') == 'chart' or (source.get('selection') or {}).get('mode') == 'none':
-            detail = 'selection_filter source must support record selection; charts do not'
+        elif source.get('presentation') == 'chart' or (source.get('selection') or {}).get('mode') in {'none', 'multiple'}:
+            detail = 'selection_filter requires a single-record selection source'
         elif link.get('empty_selection') == 'hide' and link.get('effect', 'filter') != 'filter':
             detail = 'empty_selection=hide requires a filtered linked collection'
         elif link.get('effect', 'filter') == 'emphasize' and view.get('presentation') != 'table':
@@ -197,6 +200,22 @@ def compile_selection_filters(document, webui, source_map):
         policy = view.get('selection') or {
             'mode': 'single', 'indicator': 'row_accent', 'row_activation': 'select',
         }
+        if policy.get('mode') == 'multiple':
+            key = 'table_selection_' + hashlib.sha256(view['id'].encode()).hexdigest()[:16]
+            initial = page.setdefault('initialState', {})
+            if key in initial:
+                raise BuilderWorkflowError('table selection key collides with existing state')
+            initial[key] = [view['initial_selection_id']] if view.get('initial_selection_id') else []
+            widget.setdefault('inputs', {}).update(
+                rowKey='id', selectedStateKey=key, selectionIndicator='checkbox', selectionBehavior='modifiers'
+            )
+            widget['actions'] = [action for action in widget.get('actions', []) if action.get('on') != 'select']
+            widget['actions'].append({'on': 'select', 'type': 'updateState', 'params': {key: '$event.selectedIds'}})
+            source_map.setdefault('view:' + view['id'], []).extend([
+                'ui.application.desktop.pageSchema.initialState.' + key,
+                f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.selectedStateKey",
+            ])
+            continue
         if policy.get('mode') == 'none' or policy.get('row_activation') == 'none':
             widget['actions'] = [
                 action for action in widget.get('actions', [])

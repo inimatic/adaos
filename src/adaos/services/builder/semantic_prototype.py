@@ -1020,8 +1020,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             # Record projections cannot use collection presentations or query links.
             # Keep retained authoring/patch shapes compatible; constrain fresh output.
             from .semantic_view_contract import selection_variants
-            disabled, single = selection_variants(contract['$defs']['selectionPolicy'])
-            contract['$defs']['selectionPolicy'] = {'anyOf': [disabled, single]}
+            contract['$defs']['selectionPolicy'] = {'anyOf': list(selection_variants(contract['$defs']['selectionPolicy']))}
             collection = copy.deepcopy(contract["$defs"]["view"])
             collection["properties"]["role"] = {"type": "string", "enum": ["collection"]}
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
@@ -1977,6 +1976,7 @@ def _runtime_layout_v2(
         "workbench": "workbench",
     }[semantic_pattern]
     views = [view for view in document.get("views") or [] if isinstance(view, Mapping)]
+    multiple_selection = any((view.get("selection") or {}).get("mode") == "multiple" for view in views)
     primary_is_collection = any(
         str(view.get("region_role") or "") == "primary"
         and str(view.get("role") or "") == "collection"
@@ -2055,7 +2055,7 @@ def _runtime_layout_v2(
             "scroll": str(semantic_layout.get("scroll") or "page"),
             "regions": runtime_regions,
             "interaction": {
-                "selection": "single" if primary_is_collection else "none",
+                "selection": "multiple" if multiple_selection else "single" if primary_is_collection else "none",
                 "rowActivation": "open-detail" if has_open_detail else "select" if primary_is_collection else "none",
                 "detail": "inline" if has_context else "modal",
                 "filters": "disclosure",
@@ -2107,7 +2107,7 @@ def _runtime_layout_v2(
         "scroll": "regions" if has_supporting else "page",
         "regions": regions,
         "interaction": {
-            "selection": "single" if primary_is_collection else "none",
+            "selection": "multiple" if multiple_selection else "single" if primary_is_collection else "none",
             "rowActivation": "open-detail" if has_open_detail else "select" if primary_is_collection else "none",
             "detail": "inline" if has_supporting else "modal",
             "filters": "disclosure",

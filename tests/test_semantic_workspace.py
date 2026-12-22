@@ -95,6 +95,23 @@ def test_workspace_graph_is_lossless_and_owns_explicit_membership_dependencies()
     assert ("peer:work-area", "peer.default_region", "region:primary") in relations
 
 
+def test_multiple_selection_lowers_to_view_local_table_state():
+    document = workspace_document()
+    view = next(item for item in document["views"] if item["id"] == "records-list")
+    view["selection"] = {"mode": "multiple", "indicator": "checkbox", "row_activation": "select"}
+    compiled = compile_semantic_prototype(validate_semantic_prototype(document), project_ref="project:workspace-test")
+    assert compiled["validation"]["ok"]
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    table = next(widget for widget in flatten_widgets(page["widgets"]) if widget["id"] == "records-list")
+    selected_key = table["inputs"]["selectedStateKey"]
+    assert page["initialState"][selected_key] == []
+    assert page["layout"]["interaction"]["selection"] == "multiple"
+    assert table["inputs"]["selectionBehavior"] == "modifiers"
+    assert [action["params"] for action in table["actions"] if action["on"] == "select"] == [
+        {selected_key: "$event.selectedIds"}
+    ]
+
+
 @pytest.mark.parametrize("fault,code", [
     ("duplicate_member", "member_duplicate"), ("wrong_region", "member_unresolved"),
     ("modal_member", "member_composition_conflict"), ("missing_toolbar", "mode_region_unreachable"),

@@ -38,6 +38,33 @@ With `layout.scroll: "regions"`, toolbar and command regions stay outside panel
 scrolling. Set `sizing: "fill"` on a widget that should consume the remaining
 panel height, including an image comparison or a composition group.
 
+Use `layout.compactPeers` for two or more labeled file lists, editors or other
+body panes that should share one visible region on a phone. An optional
+`activeStateKey` binds the chosen pane to page-local state so commands can use
+the same active pane. An optional `revealStateKey` can temporarily show a
+different compact pane, such as a preview. Selecting a pane clears the
+temporary override. Both keys change local presentation state.
+
+## Selection and commands
+
+A semantic table collection can declare selection mode `multiple` with
+indicator `checkbox` and row activation `select`. Builder gives the table
+its own selection array. In WebUI, `selectionBehavior: "modifiers"` on
+`ui.table` uses that array as `selectedStateKey`. Click to select one row,
+Ctrl or Command to toggle a row, and Shift to select an inclusive range in
+the visible order. The markers toggle individual rows on touch. The
+`select` event carries `selectedIds`, `selectionCount` and `selectedItem`
+when exactly one item is selected. An optional boolean `selectionDisabledKey`
+excludes rows such as a parent-folder entry. Enter and double-click emit
+`activate` independently.
+
+An `autoOverflow` command bar can declare a function key from F2 through F12
+with `buttons[].shortcut`. The shortcut uses the same actions and conditions
+as its button while focus is in that workspace. Text fields keep their own
+keyboard interaction. A menu option can dispatch declared
+`select:<buttonId>:<optionId>` actions. The shared `select:<buttonId>` actions
+handle options without an exact declaration.
+
 ## Composition groups
 
 `layout.group` composes ordinary widgets. Its `inputs.layout` is `row`, `stack`,
