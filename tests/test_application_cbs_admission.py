@@ -14,6 +14,7 @@ from adaos.domain.artifact_release import (
     ArtifactSourceRef,
     ProjectCompositionLock,
     ProjectMemberLock,
+    WorkspaceLock,
     canonical_payload_digest,
     sha256_digest,
 )
@@ -756,7 +757,10 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         assert observed.authority_epoch == item["authority_epoch"]
 
     from jsonschema import Draft202012Validator
-    from adaos.services.applications.cbs_browser import cbs_browser_summary_schema, observe_cbs_browser_summary
+    from adaos.services.applications import cbs_browser
+    from adaos.services.applications.cbs_browser import (
+        cbs_browser_summary_schema, observe_cbs_browser_requirements, observe_cbs_browser_summary,
+    )
     from test_application_registry_navigation import application, installation
 
     store = ApplicationStore(state_dir)
@@ -777,12 +781,55 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assert summary["stages"]["plan"] == {"status": "ready", "count": 2}
     assert summary["stages"]["activation"] == {"status": "active"}
     assert summary["stages"]["lock"] == {"status": "committed"}
+    requirements = observe_cbs_browser_requirements(owner, store, app.application_id,
+                                                   release_digest=release.release_digest, offset=0, limit=1)
+    assert requirements["state"] == "observed" and requirements["has_more"]
 
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
     from adaos.services.applications.registry_cbs_dependencies import observe_installed_cbs_impact
 
     ApplicationRegistryProjection(state_dir).navigation.rebuild(store)
+    with monkeypatch.context() as prepared:
+        prepared.setattr(cbs_browser, "load_workspace_lock",
+                         lambda *_: pytest.fail("CBS detail reopened the legacy WorkspaceLock reader"))
+        prepared.setattr(WorkspaceLock, "from_mapping",
+                         staticmethod(lambda *_: pytest.fail("CBS detail decoded an unchanged WorkspaceLock")))
+        assert observe() == summary
+        assert observe_cbs_browser_requirements(owner, store, app.application_id,
+            release_digest=release.release_digest, offset=0, limit=1) == requirements
+
+    lock_path = workspace_root / ".adaos" / "workspace.lock.json"
+    original_lock = lock_path.read_bytes()
+    observe_lock = cbs_browser._read_lifecycle_workspace_lock
+    changed_lock = replace(lock, lock_revision=lock.lock_revision + 1, previous_lock_revision=lock.lock_revision)
+
+    def replace_after_observation(path):
+        current = observe_lock(path)
+        if current.revision == lock.lock_revision:
+            path.write_text(json.dumps(changed_lock.to_dict()), encoding="utf-8")
+        return current
+
+    try:
+        with monkeypatch.context() as changing:
+            changing.setattr(cbs_browser, "_read_lifecycle_workspace_lock", replace_after_observation)
+            assert observe()["state"] == "changing"
+
+        legacy = json.loads(original_lock)
+        legacy["lock_digest"] = None
+        lock_path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert observe() == summary
+        legacy["lock_digest"] = "sha256:" + lock.to_dict()["lock_digest"].split(":", 1)[1].upper()
+        lock_path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert observe() == summary
+        assert observe_cbs_browser_requirements(owner, store, app.application_id,
+            release_digest=release.release_digest, offset=0, limit=1) == requirements
+
+        lock_path.write_text("{", encoding="utf-8")
+        assert observe()["state"] == "unavailable"
+    finally:
+        lock_path.write_bytes(original_lock)
+
     binding_digest = lock.cbs["binding_instances"][0]["revision_digest"]
     row = {"application_id": app.application_id, "release_digest": release.release_digest,
            "installation_revision": installed.revision, "admission_digest": admitted["admission_digest"]}

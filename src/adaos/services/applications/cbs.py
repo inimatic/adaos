@@ -18,6 +18,7 @@ from adaos.domain.capability_binding_state import (
     EvidenceClaim,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservation
 from adaos.services.builder.cbs import compile_prototype_cbs, validate_cbs_compilation
 from adaos.services.capability_binding_state import (
     SemanticResolver,
@@ -573,7 +574,8 @@ class ApplicationCBSService:
         return service.inspect(canonical_ref)
 
     def _inspect_lifecycle_admission(
-        self, canonical_ref: str, expected_release: str, lock: WorkspaceLock | None,
+        self, canonical_ref: str, expected_release: str, lock: WorkspaceLock | WorkspaceLockObservation | None,
+        *, workspace_dir: Path | None = None,
     ) -> tuple[dict[str, Any] | None, bool, str | None]:
         if lock is not None:
             from .cbs_activation import CurrentCBSBindingUnavailable, NativeApplicationCBSActivationService
@@ -582,6 +584,7 @@ class ApplicationCBSService:
                 admission, _, _ = NativeApplicationCBSActivationService.observe_workspace_admission(
                     NativeApplicationCBSAdmissionService(self.state_dir), lock,
                     application_ref=canonical_ref, project_release_digest=expected_release,
+                    workspace_dir=workspace_dir,
                 )
                 return admission, True, None
             except CurrentCBSBindingUnavailable as exc:
@@ -610,17 +613,18 @@ class ApplicationCBSService:
 
     def observe_lifecycle_sources(
         self, application_ref: str, *, runtime_selection: Mapping[str, Any],
-        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
+        workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
+        workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
     ) -> CBSLifecycleSources:
         """Resolve one lifecycle observation from its exact native and imported owners."""
         expected_release = str(runtime_selection.get("release_digest") or "").strip()
-        active_lock = workspace_lock if (isinstance(workspace_lock, WorkspaceLock)
+        active_lock = workspace_lock if (isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
                                         and runtime_selection.get("source") == "stable_installation"
                                         and expected_release) else None
         canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
         admission, workspace_admission, unavailable = (
-            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
+            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock, workspace_dir=workspace_dir)
             if expected_release else (None, False, None)
         )
         compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
@@ -630,7 +634,7 @@ class ApplicationCBSService:
             fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
             if expected_release and fallback_ref != canonical_ref:
                 admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
-                    fallback_ref, expected_release, active_lock,
+                    fallback_ref, expected_release, active_lock, workspace_dir=workspace_dir,
                 )
             canonical_ref = fallback_ref
             compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
@@ -773,7 +777,8 @@ class ApplicationCBSService:
         runtime_selection: Mapping[str, Any] | None = None,
         runtime_admission: Mapping[str, Any] | None = None,
         local_development: Mapping[str, Any] | None = None,
-        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
+        workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
+        workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
         observed_at: datetime | None = None,
         on_next_evidence_expiry: Callable[[datetime], None] | None = None,
@@ -790,6 +795,7 @@ class ApplicationCBSService:
         source = str(selection.get("source") or "")
         sources = self.observe_lifecycle_sources(application_ref, runtime_selection=selection,
                                                  workspace_lock=workspace_lock,
+                                                 workspace_dir=workspace_dir,
                                                  compatibility_application_ref=compatibility_application_ref)
         application_ref = sources.application_ref
         compilation = sources.compilation
@@ -971,26 +977,29 @@ class ApplicationCBSService:
                     activation.update(status="stale", reason="LocalDependencyRevisionChanged",
                                       summary="The committed resolution refers to a superseded local dependency revision")
 
-        lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
-        slots = (
-            dict(lock_value.get("slots") or {})
-            if isinstance(lock_value.get("slots"), Mapping)
-            else {}
-        )
-        selected_release = str(selection.get("release_digest") or "").strip()
-        native_lock = isinstance(workspace_lock, WorkspaceLock)
-        project_slot = workspace_lock.project_slot_for_release(selected_release) if native_lock else None
-        project_id = project_slot.project_id if project_slot else str(application_ref or "").partition(":")[2]
-        slot = (
-            dict(slots.get(project_id) or {})
-            if isinstance(slots.get(project_id), Mapping)
-            else {}
-        )
-        slot_release = str(slot.get("release_digest") or "").strip()
+        project_id = application_ref.partition(":")[2]
+        native_lock = isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
+        if isinstance(workspace_lock, WorkspaceLockObservation):
+            project_slot = workspace_lock.native_slots_by_release.get(expected_release)
+            slot = project_slot or workspace_lock.slots_by_id.get(project_id)
+            slot_release = slot.release_digest if slot else ""
+            lock_digest = workspace_lock.lock_digest
+            lock_revision = workspace_lock.revision
+            updated_at = workspace_lock.updated_at
+        else:
+            lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
+            raw_slots = lock_value.get("slots")
+            slots = raw_slots if isinstance(raw_slots, Mapping) else {}
+            project_slot = workspace_lock.project_slot_for_release(expected_release) if isinstance(workspace_lock, WorkspaceLock) else None
+            raw_slot = slots.get(project_slot.project_id if project_slot else project_id)
+            slot_release = str(raw_slot.get("release_digest") or "").strip() if isinstance(raw_slot, Mapping) else ""
+            lock_digest = lock_value.get("lock_digest")
+            lock_revision = lock_value.get("lock_revision")
+            updated_at = lock_value.get("updated_at")
         exact_lock = bool(
             source == "stable_installation"
-            and selected_release
-            and slot_release == selected_release
+            and expected_release
+            and slot_release == expected_release
             and (not native_lock or project_slot is not None)
         )
         if exact_lock:
@@ -998,20 +1007,20 @@ class ApplicationCBSService:
                 "status": "committed",
                 "summary": "The exact stable release is committed in WorkspaceLock",
                 "release_digest": slot_release,
-                "lock_digest": lock_value.get("lock_digest"),
-                "lock_revision": lock_value.get("lock_revision"),
-                "updated_at": lock_value.get("updated_at"),
+                "lock_digest": lock_digest,
+                "lock_revision": lock_revision,
+                "updated_at": updated_at,
             }
-        elif source == "stable_installation" and slot_release and slot_release != selected_release:
+        elif source == "stable_installation" and slot_release and slot_release != expected_release:
             lock = {
                 "status": "drifted",
                 "summary": (
                     "Stable RuntimeSelection and WorkspaceLock identify different releases"
                 ),
                 "release_digest": slot_release,
-                "selected_release_digest": selected_release or None,
-                "lock_digest": lock_value.get("lock_digest"),
-                "lock_revision": lock_value.get("lock_revision"),
+                "selected_release_digest": expected_release or None,
+                "lock_digest": lock_digest,
+                "lock_revision": lock_revision,
             }
         else:
             lock = {

@@ -579,12 +579,13 @@ class NativeApplicationCBSActivationService:
 
     @classmethod
     def observe_workspace_admission(
-        cls, admission_service: NativeApplicationCBSAdmissionService, lock: WorkspaceLock, *, application_ref: str,
-        project_release_digest: str,
+        cls, admission_service: NativeApplicationCBSAdmissionService, lock: WorkspaceLock | WorkspaceLockObservation,
+        *, application_ref: str, project_release_digest: str, workspace_dir: Path | None = None,
     ) -> tuple[dict[str, Any], tuple[ApplicationResolution, ...], dict[str, Any]]:
         """Verify the exact admission selected by a validated WorkspaceLock."""
         verified, resolutions, member = cls._observe_verified_workspace_admission(
             admission_service, lock, application_ref=application_ref, project_release_digest=project_release_digest,
+            workspace_dir=workspace_dir,
         )
         return verified.record, resolutions, member
 

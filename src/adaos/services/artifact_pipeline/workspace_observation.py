@@ -40,6 +40,8 @@ class WorkspaceLockObservation:
     native_slots_by_release: Mapping[str, WorkspaceSlot | None]
     cbs_resolution: tuple[str, str] | None
     binding_instance_digests: Mapping[str, str | None] | None
+    slots_by_id: Mapping[str, WorkspaceSlot]
+    updated_at: str
 
 
 def workspace_lock_observation_for_model(
@@ -71,6 +73,7 @@ def workspace_lock_observation_for_model(
         MappingProxyType({consumer: tuple(sorted(bindings, key=lambda item: item.dependency))
                           for consumer, bindings in bindings_by_consumer.items()}),
         MappingProxyType(lock.project_slots_by_release()), cbs_resolution, binding_digests,
+        MappingProxyType({slot.slot_id: slot for slot in lock.slots}), lock.updated_at,
     )
 
 
@@ -84,7 +87,7 @@ def _decode(raw: bytes) -> WorkspaceLockObservation:
     digest = document.get("lock_digest")
     if not isinstance(digest, str):
         raise WorkspaceLockObservationError("WorkspaceLock digest is missing")
-    return workspace_lock_observation_for_model(lock, source_digest=sha256_digest(raw), lock_digest=digest)
+    return workspace_lock_observation_for_model(lock, source_digest=sha256_digest(raw), lock_digest=digest.strip().lower())
 
 
 # Bytes are the key, not a path, revision or allow decision. Keep one

@@ -9,9 +9,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS
-from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
+from adaos.services.artifact_pipeline.trial_activation import TrialActivationError, load_workspace_lock
+from adaos.services.artifact_pipeline.workspace_observation import (
+    WorkspaceLockObservation, WorkspaceLockObservationError, observe_workspace_lock,
+)
 
 from .cbs import ApplicationCBSService
 from .lifecycle import observe_effective_runtime_admission, timestamp
@@ -42,7 +45,7 @@ _REJECTIONS = (
     "stale_evidence", "unavailable_instance", "unmet_requirement",
 )
 _UNAVAILABLE_SOURCE = (OSError, ValueError, ApplicationStoreError, RuntimeChannelConflict,
-                       sqlite3.DatabaseError, KeyError, TypeError)
+                       TrialActivationError, sqlite3.DatabaseError, KeyError, TypeError)
 
 
 def _one_of(value: Any, values: tuple[str, ...]) -> str:
@@ -163,6 +166,15 @@ def observe_cbs_browser_summary(owner: Any, store: ApplicationStore, application
     return browser_cbs_summary(projection, state=state)
 
 
+def _read_lifecycle_workspace_lock(path: Path) -> WorkspaceLock | WorkspaceLockObservation | None:
+    try:
+        return observe_workspace_lock(path)
+    except WorkspaceLockObservationError:
+        # Older WorkspaceLocks and locks outside the prepared read bounds
+        # still use the existing native compatibility validation.
+        return load_workspace_lock(path)
+
+
 def _observe_selected_release(
     owner: Any, store: ApplicationStore, application_id: str, project: Callable[..., dict[str, Any]],
 ) -> tuple[str, dict[str, Any]]:
@@ -173,7 +185,8 @@ def _observe_selected_release(
     except _UNAVAILABLE_SOURCE:
         return "unavailable", {}
     state = store.state_dir
-    lock_path = Path(owner.paths.workspace_dir()) / ".adaos" / "workspace.lock.json"
+    workspace_dir = Path(owner.paths.workspace_dir())
+    lock_path = workspace_dir / ".adaos" / "workspace.lock.json"
     require_addressed = bool(getattr(owner, "application_registry_profile_required", False))
 
     def read_selection():
@@ -198,7 +211,7 @@ def _observe_selected_release(
             selection = {}
         digest = selection.get("release_digest")
         stable = bool(digest and selection.get("source") == "stable_installation")
-        lock = load_workspace_lock(lock_path) if stable else None
+        lock = _read_lifecycle_workspace_lock(lock_path) if stable else None
         admission = observe_effective_runtime_admission(state, application_id, edition, installation, store=store,
                                                         transition_pending=bool(pending_transitions))
         runtime = {**admission, "selected": bool(digest), "source": selection.get("source"), "release_digest": digest}
@@ -211,10 +224,18 @@ def _observe_selected_release(
             compatibility = None
         projection = project(ApplicationCBSService(state), f"application:{application_id}",
             runtime_selection=selection, runtime_admission=runtime,
-            workspace_lock=lock, compatibility_application_ref=compatibility,
+            workspace_lock=lock, workspace_dir=workspace_dir, compatibility_application_ref=compatibility,
         )
-        if read_selection() != selection_observation or (stable and load_workspace_lock(lock_path) != lock):
+        if read_selection() != selection_observation:
             return "changing", {}
+        if stable:
+            current_lock = _read_lifecycle_workspace_lock(lock_path)
+            if isinstance(lock, WorkspaceLockObservation) and isinstance(current_lock, WorkspaceLockObservation):
+                same_lock = lock.lock_digest == current_lock.lock_digest
+            else:
+                same_lock = lock == current_lock
+            if not same_lock:
+                return "changing", {}
     except NavigationProjectionUnavailable:
         raise
     except _UNAVAILABLE_SOURCE:
@@ -273,11 +294,12 @@ def observe_cbs_browser_requirements(
 ) -> dict[str, Any]:
     """Collect a bounded slice of the exact selected release's native explanations."""
     def project(service: ApplicationCBSService, application_ref: str, *, runtime_selection, runtime_admission,
-                workspace_lock, compatibility_application_ref):
+                workspace_lock, workspace_dir, compatibility_application_ref):
         if runtime_selection.get("release_digest") != release_digest:
             return {"state": "selection_changed"}
         sources = service.observe_lifecycle_sources(application_ref, runtime_selection=runtime_selection,
-            workspace_lock=workspace_lock, compatibility_application_ref=compatibility_application_ref)
+            workspace_lock=workspace_lock, workspace_dir=workspace_dir,
+            compatibility_application_ref=compatibility_application_ref)
         if sources.unavailable_reason:
             return {"state": "unavailable"}
         compilation = sources.compilation or {}
@@ -304,7 +326,10 @@ def observe_cbs_browser_requirements(
             resolution = resolutions.get(identity, {})
             rows.append(_requirement_row(requirement, admission, basis, resolution,
                         plans.get(resolution.get("resolution_digest"), {}), rejected.get(identity, {})))
-        lock_digest = workspace_lock.to_dict().get("lock_digest") if basis == "workspace_lock" else None
+        lock_digest = None
+        if basis == "workspace_lock":
+            lock_digest = (workspace_lock.lock_digest if isinstance(workspace_lock, WorkspaceLockObservation)
+                           else workspace_lock.to_dict()["lock_digest"])
         revision = canonical_payload_digest({"release": release_digest, "selected_revision": runtime_selection.get("revision"),
             "compilation": compilation.get("compilation_digest"), "source": compilation.get("requirement_set_digest"),
             "admission": admission.get("admission_digest"), "workspace_lock": lock_digest})
