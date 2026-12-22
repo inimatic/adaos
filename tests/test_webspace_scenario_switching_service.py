@@ -105,9 +105,11 @@ def _committed_open_fixture(webspace, request_id, *, trial=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("trial_source", ["current", "changed_candidate", "changed_release", "missing", "corrupt"])
-async def test_bound_trial_open_keeps_exact_package_verification_without_rediscovery(monkeypatch, trial_source):
+@pytest.mark.parametrize("trial_source", ["current", "changed_candidate", "changed_release", "missing", "preparing", "corrupt"])
+async def test_bound_trial_open_rechecks_the_current_prepared_package(monkeypatch, tmp_path, trial_source):
+    from dataclasses import replace
     from adaos.services.applications import runtime_selection
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
     from adaos.services.scenario import webspace_runtime
 
@@ -120,29 +122,39 @@ async def test_bound_trial_open_keeps_exact_package_verification_without_redisco
     operations.describe_rebuild_state.return_value = {"status": "idle", "pending": False}
     operations.materialization_scenario_from_rebuild_state = lambda _: "home"
     operations.scenario_exists_for_switch = webspace_runtime._scenario_switch_operations(webspace).scenario_exists_for_switch
-    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: object())
-    discovery = Mock(return_value=actual.authority)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    compatibility = Mock(side_effect=AssertionError("bound Trial opened the compatibility catalog"))
+    monkeypatch.setattr(runtime_selection, "selected_application", compatibility)
+    monkeypatch.setattr(runtime_selection, "selected_trial", compatibility)
+    monkeypatch.setattr(runtime_selection.ApplicationRuntimeChannel, "observe_snapshot", lambda *_a, **_kw: actual.channel)
+    monkeypatch.setattr(ApplicationNavigationProjection, "component_cut_current", lambda *_a, **_kw: True)
+    selected = replace(actual, component_cut=(1, "current-epoch"))
+    if trial_source == "changed_candidate":
+        selected = replace(selected, release=replace(selected.release, accepted_candidate_id="another-candidate"))
+    if trial_source == "changed_release":
+        selected = replace(selected, release=replace(selected.release, source_bytes_digest="sha256:" + "c" * 64))
+    current = Mock(return_value=None if trial_source == "missing" else selected)
+    if trial_source == "preparing":
+        current.side_effect = TrialRuntimeUnavailable("Application component projection is not prepared")
+    monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation", current)
     component = Mock(return_value=object())
     verify_source = Mock()
     if trial_source == "corrupt":
         verify_source.side_effect = TrialRuntimeUnavailable("Trial source differs from its package")
-    runtime = SimpleNamespace(candidate_id="another-candidate" if trial_source == "changed_candidate" else "chat-candidate",
-                              release_digest="sha256:" + "c" * 64 if trial_source == "changed_release" else actual.authority.release_digest,
-                              component=component,
-                              verified_source=verify_source)
-    current_trial = Mock(return_value=None if trial_source == "missing" else runtime)
-    monkeypatch.setattr(runtime_selection, "selected_application", discovery)
-    monkeypatch.setattr(runtime_selection, "selected_trial", current_trial)
+    trial = Mock(return_value=SimpleNamespace(component=component, verified_source=verify_source))
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", trial)
 
     result = await WebspaceScenarioSwitchingService().switch(operations, webspace, "chat", **options)
 
-    discovery.assert_not_called()
-    assert current_trial.call_args.args[1:] == (webspace, "scenario", "chat")
-    current_trial.assert_called_once()
+    compatibility.assert_not_called()
+    current.assert_called_once_with(ctx, webspace, "chat", workspace_is_dev=False, open_destination=False)
     if trial_source in {"current", "corrupt"}:
+        trial.assert_called_once_with(ctx, "chat-candidate", actual.authority.release_digest)
         component.assert_called_once_with("scenario", "chat")
         verify_source.assert_called_once_with(component.return_value)
     else:
+        trial.assert_not_called()
         component.assert_not_called()
         verify_source.assert_not_called()
     if trial_source == "current":

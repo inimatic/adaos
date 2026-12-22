@@ -3845,6 +3845,7 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
     if bound_trial is not None or (webspace_id and workspace_is_dev is not True):
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
         from adaos.services.applications.runtime_selection import (
+            addressed_scenario_release_observation,
             selected_application,
             selected_trial,
             verify_bound_trial_scenario_source,
@@ -3852,21 +3853,27 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
 
         try:
             ctx = get_ctx()
-            trial_selection = bound_trial.authority if bound_trial is not None else None
-            if bound_trial is None:
-                classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
-                application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
-                if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
-                    return True
-            else:
-                if webspace_id is None or not isinstance(trial_selection, RuntimeSelection) or workspace_is_dev is True:
+            if bound_trial is not None:
+                if webspace_id is None or not isinstance(bound_trial.authority, RuntimeSelection) or workspace_is_dev is True:
                     raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
                 if verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, bound_trial):
                     return True
+                # Another owner commit can advance the projection cut while
+                # the original Workspace placement stays valid. Reobserve its
+                # addressed authority before opening the same Trial source.
+                current = addressed_scenario_release_observation(
+                    ctx, webspace_id, scenario_id, workspace_is_dev=workspace_is_dev, open_destination=False,
+                )
+                if (current is None or current.digest != bound_trial.digest
+                        or not verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, current)):
+                    raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
+                return True
+
+            classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
+            application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
+            if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
+                return True
             selected = selected_trial(ctx, webspace_id, "scenario", scenario_id)
-            if trial_selection is not None and (selected is None or selected.release_digest != trial_selection.release_digest
-                    or f"trial:{selected.candidate_id}" != trial_selection.runtime_root_ref):
-                raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
             if selected is not None:
                 selected.verified_source(selected.component("scenario", scenario_id))
                 return True

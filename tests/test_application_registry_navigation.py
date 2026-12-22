@@ -722,6 +722,42 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     assert runtime_selection.selected_application(ctx, "other", "scenario", "helper", workspace_is_dev=False) is None
 
 
+def test_bound_trial_source_reobserves_only_the_current_prepared_owner(registry, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+
+    r = registry
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: r.state))
+    room, scenario = "desktop", "editor"
+    observe = lambda: runtime_selection.addressed_scenario_release_observation(
+        ctx, room, scenario, workspace_is_dev=False, open_destination=False,
+    )
+    bound = observe()
+    assert bound is not None and bound.component_cut is not None
+
+    other = r.store.save_application(application("neighbor", "elsewhere"), expected_revision=0)
+    other_release = r.store.put_release(release(other, "elsewhere"))
+    r.store.save_runtime_selection(selection(other_release, room=room), expected_revision=0)
+    current = observe()
+    assert current.component_cut != bound.component_cut and current.digest == bound.digest
+
+    exact_sources = []
+    runtime = SimpleNamespace(component=lambda kind, identity: (kind, identity), verified_source=exact_sources.append)
+    resolved = []
+
+    def resolve(context, candidate, release_digest):
+        assert context is ctx
+        resolved.append((candidate, release_digest))
+        return runtime
+
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", resolve)
+    monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("opened the native Trial inventory"))
+    assert webspace_runtime._scenario_exists_in_webspace(scenario, space="workspace", webspace_id=room,
+        workspace_is_dev=False, require_admission=True, bound_trial=bound)
+    assert resolved == [(r.beta.accepted_candidate_id, r.beta.release_digest)]
+    assert exact_sources == [("scenario", "editor")]
+
+
 def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monkeypatch):
     from adaos.services.applications import read_observation
 
