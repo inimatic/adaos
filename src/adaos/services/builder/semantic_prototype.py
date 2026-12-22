@@ -1027,6 +1027,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
             collection["properties"].pop("record_title", None)
+            collection["properties"].pop("draft_selection_field_ref")
             for key in DETAIL_PROPERTIES:
                 collection["properties"].pop(key, None)
             collection["properties"]["presentation"] = copy.deepcopy(
@@ -1040,6 +1041,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             details = copy.deepcopy(record)
             details["properties"]["role"] = {"type": "string", "enum": ["details"]}
             details["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
+            details["properties"].pop("draft_selection_field_ref")
             if (record_copy or review_details) and _strict_objects:
                 details["required"].append("record_title")
             if review_details and _strict_objects:
@@ -1051,11 +1053,17 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             for key in DETAIL_PROPERTIES:
                 editor["properties"].pop(key, None)
             editor['properties']['media'] = {'type': 'null'}
+            selection_editor = copy.deepcopy(editor)
+            selection_editor["properties"]["draft_selection_field_ref"] = {"$ref": "#/$defs/id"}
+            selection_editor["required"].append("draft_selection_field_ref")
+            editor["properties"].pop("draft_selection_field_ref")
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
-                *collection_variants(collection, contract['$defs']), details, editor]}
-        elif review_details and _strict_objects:
-            contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
+                *collection_variants(collection, contract['$defs']), details, selection_editor, editor]}
+        elif _strict_objects:
+            contract["$defs"]["view"]["properties"].pop("draft_selection_field_ref")
+            if review_details:
+                contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
         if brief is not None:
             from .prototype_context import prototype_model_requirement_inventory
             inventory = prototype_model_requirement_inventory(brief)
@@ -3435,6 +3443,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 normalized_view["initially_open"] = True
             if anchor := raw_view.get("decision_after_field_ref"):
                 normalized_view["decision_after_field_ref"] = field_refs_by_resource[raw_resource_id].get(anchor, anchor)
+            if field_ref := raw_view.get("draft_selection_field_ref"):
+                normalized_view["draft_selection_field_ref"] = field_refs_by_resource[raw_resource_id].get(field_ref, field_ref)
             if supporting := raw_view.get("supporting_field_refs"):
                 fields = field_refs_by_resource[raw_resource_id]
                 normalized_view["supporting_field_refs"] = [fields.get(field, field) for field in supporting]
@@ -5316,6 +5326,13 @@ def _compile_editor_surfaces(
                 _fail(f"{view['role']} view {view['id']!r} requires inline surface")
             continue
         editor = next(widget for widget in widgets if widget["id"] == view["id"])
+        if draft_field := view.get("draft_selection_field_ref"):
+            editor["inputs"].update(
+                draftStateKey=f"draft:{view['id']}", draftFields=[draft_field], draftSelectionField=draft_field,
+            )
+            source_map[f"view:{view['id']}"].append(
+                f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.draftSelectionField"
+            )
         selection = editor["inputs"]["selectedStateKey"]
         commands = [command for command in document["commands"] if command["view_ref"] == view["id"]]
         if _compile_declared_editor_exposure(

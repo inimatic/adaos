@@ -4448,6 +4448,26 @@ def test_media_binding_renders_actual_media_and_resolves_only_explicit_samples()
     assert candidate["resources"][0]["records"][0]["values"][index] == "sample://image"
 
 
+def test_selected_text_editor_lowers_a_scoped_draft_selection():
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    editor = next(view for view in candidate["views"] if view["role"] == "editor")
+    editor["draft_selection_field_ref"] = "comment"
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    application = result["webui"]["ui"]["application"]
+    widgets = application["desktop"]["pageSchema"]["widgets"] + [
+        item for modal in application.get("modals", {}).values() for item in modal["schema"]["widgets"]
+    ]
+    form = next(widget for widget in widgets if widget["id"] == editor["id"])
+    assert form["inputs"]["draftFields"] == ["comment"]
+    assert form["inputs"]["draftSelectionField"] == "comment"
+    assert form["inputs"]["selectedStateKey"]
+
+    editor["draft_selection_field_ref"] = "result"
+    with pytest.raises(BuilderWorkflowError, match="editable long-text"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+
+
 def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_compilation() -> None:
     brief, semantic = _multi_resource_fixture()
     candidate = _multi_resource_candidate(semantic)

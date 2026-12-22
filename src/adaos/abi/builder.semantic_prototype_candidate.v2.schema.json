@@ -2156,6 +2156,10 @@
           "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
           "description": "In a reading view, place its decision after this visible evidence field. Leave null to keep decisions after all fields."
         },
+        "draft_selection_field_ref": {
+          "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
+          "description": "In a selected-record update editor, expose the current caret or selection in this editable long-text field. Use null when the workflow only submits the whole draft."
+        },
         "supporting_field_refs": {
           "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" },
           "description": "In a reading view, supplementary fields the user can reveal after the main evidence and decision. Choose a subset of field_refs without the decision anchor. Use an empty list when all fields belong in the main view."
