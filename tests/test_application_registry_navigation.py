@@ -807,10 +807,18 @@ def test_unprepared_entrypoint_compatibility_scan_reports_slow_source(registry, 
         lookup=lambda *_args, **_kwargs: None,
     ))
     monkeypatch.setattr(r.store, "_entrypoint_index_for_paths", lambda *_args: ("sample",))
-    monkeypatch.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
     monkeypatch.setattr(store_module._log, "warning", lambda message, *args: warnings.append(message % args))
 
-    assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
+    key = f"{source}.unprepared_fallback"
+    before = r.nav.diagnostics()["process_lookup_counts"].get(key, 0)
+    if lookup == "runtime_application_ids_for_entrypoint":
+        with pytest.raises(RuntimeChannelConflict, match="projection is not prepared"):
+            r.store.runtime_application_ids_for_entrypoint("scenario:editor", require_addressed=True)
+        assert r.nav.diagnostics()["process_lookup_counts"].get(key, 0) == before
+    with monkeypatch.context() as clock:
+        clock.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
+        assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
+    assert r.nav.diagnostics()["process_lookup_counts"][key] == before + 1
     assert len(warnings) == 1
     assert f"source={source}" in warnings[0]
     assert "candidate_paths=1" in warnings[0]

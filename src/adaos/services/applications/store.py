@@ -730,6 +730,9 @@ class ApplicationStore:
         return any(self.release_owns_source(app_id, release_digest, ref) for release_digest in sorted(releases))
 
     def _list_source_applications_compatibility(self, source_kind: str, source_id: str) -> tuple[Application, ...]:
+        from .registry_navigation import record_application_inventory_fallback
+
+        record_application_inventory_fallback(self.state_dir, "authoring_source")
         if source_kind == "project":
             return tuple(item for item in self.list_applications() if item.legacy_project_id == source_id)
         ref = f"{source_kind}:{source_id}"
@@ -786,6 +789,9 @@ class ApplicationStore:
         started_at: float | None = None,
     ) -> tuple[str, ...]:
         """Measure the legacy path used only before profile readiness."""
+        from .registry_navigation import record_application_inventory_fallback
+
+        record_application_inventory_fallback(self.state_dir, source)
         started = started_at if started_at is not None else time.perf_counter()
         candidates = tuple(paths)
         result = self._entrypoint_index_for_paths(presentation_ref, candidates)
@@ -2693,6 +2699,8 @@ class ApplicationStore:
         subject_refs: tuple[str, ...] | None = None,
         require_addressed: bool = False,
     ) -> tuple[ApplicationAccessGrant, ...]:
+        from .registry_navigation import NavigationProjectionUnavailable, record_application_inventory_fallback
+
         if subject_ref is not None and subject_refs is not None:
             raise ValueError("choose a single grant subject or a subject set")
         if application_id is not None:
@@ -2700,8 +2708,9 @@ class ApplicationStore:
             if addressed is not None:
                 return addressed
         if require_addressed:
-            from .registry_navigation import NavigationProjectionUnavailable
             raise NavigationProjectionUnavailable("access_grant_index_unprepared")
+        if application_id is not None:
+            record_application_inventory_fallback(self.state_dir, "access_grant")
         values = self._list_current("application_access_grants", ApplicationAccessGrant.from_mapping)
         if application_id is not None:
             values = tuple(item for item in values if item.application_id == application_id)

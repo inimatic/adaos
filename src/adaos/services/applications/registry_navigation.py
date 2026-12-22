@@ -1962,7 +1962,7 @@ class ApplicationNavigationProjection:
             with self._read() as con:
                 state = self._current_state(con)
                 if state is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 epoch, generation = str(state["change_epoch_id"] or ""), int(state["access_generation"])
                 if (previous is not None and epoch and previous.epoch_id == epoch and previous.generation == generation
@@ -2212,7 +2212,7 @@ class ApplicationNavigationProjection:
             with self._read() as con:
                 state = self._current_state(con)
                 if state is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 exact_id = request.get("exact_application_id")
                 candidate_ids = request.get("candidate_ids")
@@ -2392,7 +2392,7 @@ class ApplicationNavigationProjection:
             with self._read() as con:
                 state = self._current_state(con)
                 if state is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 result = self._launcher_cut(con, state, space=space, application_id=application_id, webspace_id=webspace_id)
                 outcome = "indexed"
@@ -2851,7 +2851,7 @@ class ApplicationNavigationProjection:
         try:
             with self._read() as con:
                 if self._current_state(con) is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 if con.execute(
                     """SELECT 1 FROM application_navigation_dirty_ref
@@ -2887,7 +2887,7 @@ class ApplicationNavigationProjection:
         try:
             with self._read() as con:
                 if self._current_state(con) is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 app_filter = " AND application_id=?" if application_id else ""
                 app_args = (application_id,) if application_id else ()
@@ -3082,7 +3082,7 @@ class ApplicationNavigationProjection:
             with self._read() as con:
                 state = self._current_state(con)
                 if state is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 placements = workspace_placement_generation(con, webspace_id) if webspace_id else None
                 result = self._component_candidates_in_cut(
@@ -3269,11 +3269,11 @@ class ApplicationNavigationProjection:
         try:
             with self._read() as con:
                 if con is None:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 state = self._state(con)
                 if state["ready"] == 0 or state["profile_version"] != NAVIGATION_PROFILE_VERSION:
-                    outcome = "unprepared_fallback"
+                    outcome = "profile_unprepared"
                     return None
                 if state["ready"] != 1:
                     raise NavigationProjectionUnavailable("registry_rebuilding")
