@@ -5921,6 +5921,7 @@ def _prepare_current_navigation_release_check(
         navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
         navigation_request_projected,
     )
+    from adaos.services.applications.read_observation import observe_read
 
     target = navigation_target(webspace_id, request_id)
     if transport_only and not navigation_request_projected(webspace_id, request_id):
@@ -5948,6 +5949,7 @@ def _prepare_current_navigation_release_check(
             options["workspace_is_dev"] = workspace_is_dev
         return options
 
+    @observe_read("navigation.desktop_access", log=False)
     def verify_desktop_access() -> bool | None:
         if desktop_access is None:
             return None
@@ -6071,6 +6073,7 @@ async def commit_materialization_publication(
         finally:
             observed("navigation_selector_receipt", started)
     else:
+        from adaos.services.applications.read_observation import collect_read_timings
         from adaos.services.yjs.projection_convergence import (
             NavigationSuperseded, confirm_navigation_selection, navigation_commit,
         )
@@ -6087,7 +6090,8 @@ async def commit_materialization_publication(
                 try:
                     if cancelled.is_set():
                         raise NavigationSuperseded()
-                    check()
+                    with collect_read_timings(worker_phases, prefix="post_append_release_check"):
+                        check()
                     _raise_if_rebuild_request_superseded(webspace_id, request_id)
                 finally:
                     worker_phases["post_append_release_check"] = round((time.perf_counter() - started) * 1000, 3)
