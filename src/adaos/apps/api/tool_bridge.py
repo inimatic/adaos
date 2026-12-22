@@ -4675,6 +4675,7 @@ async def _execute_exact_invocation(
     from adaos.apps.api.response_work import run_response_work
     from adaos.services.policy.invocation import admitted_invocation
     from adaos.services.tool_continuations import admitted_tool
+    from adaos.services.applications.read_observation import collect_read_timings, observe_read, read_phase
     from adaos.sdk.data.preview_binding import _bind_preview_data_binding
 
     decision, verified = _require_exact_application_access(application_access)
@@ -4889,6 +4890,7 @@ async def _execute_exact_invocation(
 
     execution_started = execution_finished = dispatch_started
 
+    @observe_read("application.invocation_local_execution", log=False)
     def run_local(on_read_execution_deadline=None):
         nonlocal execution_started, execution_finished
         execution_started = time.perf_counter()
@@ -4907,15 +4909,16 @@ async def _execute_exact_invocation(
                         if budget is not None and budget <= 0:
                             raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
                         return manager.run_tool(skill, public_tool, payload, timeout=budget)
-                return manager.run_tool(
-                    skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
-                    **({"prepared_runtime": prepared.component_runtime} if prepared.component_runtime is not None else {}),
-                )
+                with read_phase("runtime_call"):
+                    return manager.run_tool(
+                        skill, public_tool, payload, on_read_execution_deadline=on_read_execution_deadline,
+                        **({"prepared_runtime": prepared.component_runtime} if prepared.component_runtime is not None else {}),
+                    )
         finally:
             execution_finished = time.perf_counter()
 
     try:
-        with admitted_invocation(envelope, attempt=attempt):
+        with admitted_invocation(envelope, attempt=attempt), collect_read_timings(phase_timings, prefix="execution"):
             budget = remaining()
             if budget is not None and budget <= 0:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
@@ -5071,6 +5074,15 @@ async def _execute_exact_invocation(
         f"invocation-setup;dur={(dispatch_started - setup_started) * 1000:.1f}",
         f"dispatch-queue;dur={(execution_started - dispatch_started) * 1000:.1f}",
         f"local-execution;dur={(execution_finished - execution_started) * 1000:.1f}",
+        *(f"worker-{label};dur={phase_timings[key]:.1f}" for label, key in (
+            ("runtime", "execution.application.invocation_local_execution.runtime_call"),
+            ("release-authority", "execution.application.invocation_release_authority.total"),
+            ("slot-verification", "execution.application.invocation_local_execution.slot_verification"),
+            ("access-verification", "execution.application.invocation_local_execution.access_verification"),
+            ("acceptance", "execution.application.invocation_local_execution.acceptance"),
+            ("provider-call", "execution.application.invocation_local_execution.provider_call"),
+            ("result-resolution", "execution.application.invocation_local_execution.result_resolution"),
+        ) if key in phase_timings),
         f"result-settlement;dur={(dispatch_finished - execution_finished) * 1000:.1f}",
         f"skill-dispatch;dur={(dispatch_finished - dispatch_started) * 1000:.1f}",
         f"total;dur={(dispatch_finished - call_started_at) * 1000:.1f}",

@@ -46,7 +46,7 @@ def read_phase(name: str, *, measure_thread_cpu: bool = False):
             cpu_phases[name] = round(cpu_phases.get(name, 0.0) + (time.thread_time() - cpu_started) * 1000, 3)
 
 
-def observe_read(operation: str):
+def observe_read(operation: str, *, log: bool = True):
     """Log cold work as well as warm work; never record inputs or payloads."""
     def decorate(function):
         @wraps(function)
@@ -70,8 +70,9 @@ def observe_read(operation: str):
                         for phase, duration in values.items():
                             key = f"{prefix}.{operation}.{category}{phase}"
                             timing_sink[key] = round(timing_sink.get(key, 0.0) + duration, 3)
-                emit = _log.info if elapsed >= 100 else _log.debug
-                emit("application management read operation=%s total_ms=%.3f failed=%s phase_thread_cpu_ms=%s phases_ms=%s",
-                     operation, elapsed, failed, cpu_phases, phases)
+                if log:
+                    emit = _log.info if elapsed >= 100 else _log.debug
+                    emit("application management read operation=%s total_ms=%.3f failed=%s phase_thread_cpu_ms=%s phases_ms=%s",
+                         operation, elapsed, failed, cpu_phases, phases)
         return measured
     return decorate
