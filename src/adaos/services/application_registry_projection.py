@@ -3947,12 +3947,10 @@ class ApplicationRegistryProjection:
         application: Mapping[str, Any],
         *,
         payload_digest: str,
+        previous: tuple[tuple[Any, ...], ...] | None = None,
     ) -> None:
         application_id = str(application.get("application_id") or "").strip()
-        con.execute(
-            "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
-            (APPLICATION_STORE_SOURCE_KIND, application_id),
-        )
+        rows = []
         for raw in application.get("entrypoints") or []:
             if not isinstance(raw, Mapping):
                 continue
@@ -3960,30 +3958,29 @@ class ApplicationRegistryProjection:
             if not entrypoint_id:
                 continue
             payload = dict(raw)
+            rows.append((
+                entrypoint_id,
+                str(payload.get("presentation_ref") or payload.get("presentation") or ""),
+                1 if payload.get("default") is True else 0,
+                _json_pretty(payload.get("surfaces") or []),
+                _json_pretty(payload.get("bindings") or {}),
+                payload_digest,
+                _json_pretty(payload),
+            ))
+        if previous is not None and tuple(sorted(rows, key=lambda row: row[0])) == previous:
+            return
+        if previous != ():
             con.execute(
-                """
-                INSERT INTO application_entrypoint_index(
-                    source_kind, application_id, entrypoint_id, presentation_ref,
-                    is_default, supported_surfaces_json, binding_summary_json,
-                    payload_digest, payload_json
-                ) VALUES(?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    APPLICATION_STORE_SOURCE_KIND,
-                    application_id,
-                    entrypoint_id,
-                    str(
-                        payload.get("presentation_ref")
-                        or payload.get("presentation")
-                        or ""
-                    ),
-                    1 if payload.get("default") is True else 0,
-                    _json_pretty(payload.get("surfaces") or []),
-                    _json_pretty(payload.get("bindings") or {}),
-                    payload_digest,
-                    _json_pretty(payload),
-                ),
+                "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
+                (APPLICATION_STORE_SOURCE_KIND, application_id),
             )
+        con.executemany("""
+            INSERT INTO application_entrypoint_index(
+                source_kind, application_id, entrypoint_id, presentation_ref,
+                is_default, supported_surfaces_json, binding_summary_json,
+                payload_digest, payload_json
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+        """, ((APPLICATION_STORE_SOURCE_KIND, application_id, *row) for row in rows))
 
     @staticmethod
     def _insert_project_components(

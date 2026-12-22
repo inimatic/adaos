@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 from types import SimpleNamespace
 
@@ -147,6 +148,78 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
             "authenticated_core_total"} <= phases.keys()
     assert all(value >= 0 for value in phases.values())
     assert phases["authenticated_core_total"] >= phases["ingress.total"]
+
+
+@pytest.mark.asyncio
+async def test_switch_observation_batches_waiting_owner_reads_before_the_native_snapshot(authority, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from adaos.apps.api import node_api
+    from adaos.services.scenario import application_switch_observation
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "switch-batch-guest")
+    authority.share(DesktopPrincipal(owner), "a", guest)
+    owner_headers = {"X-AdaOS-Token": "owner-node-secret"}
+    guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    generation = 1
+    native_reads: list[int] = []
+    first_started = asyncio.Event()
+    followers_admitted = asyncio.Event()
+    release_first = threading.Event()
+    loop = asyncio.get_running_loop()
+    admitted = 0
+
+    def observe(webspace_id, *, timing_sink, workspace_row):
+        assert workspace_row.workspace_id == webspace_id == "a"
+        cut = generation
+        native_reads.append(cut)
+        if cut == 1:
+            loop.call_soon_threadsafe(first_started.set)
+            assert release_first.wait(10)
+        return {"state": "ready", "entries": [{"scenario_id": f"owner-{cut}"}]}
+
+    async def record_admission(*args):
+        nonlocal admitted
+        admitted += 1
+        if admitted == 5:
+            followers_admitted.set()
+        return await batch(*args)
+
+    batch = node_api._observe_owner_switches
+    monkeypatch.setattr(node_api, "_observe_owner_switches", record_admission)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    monkeypatch.setattr(application_switch_observation, "observe_delegated_application_switches",
+                        lambda *_args, **_kwargs: {"state": "ready", "entries": []})
+    app = FastAPI()
+    path = "/api/node/yjs/webspaces/a/application-switches"
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get(path, headers=owner_headers))
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            followers = [asyncio.create_task(client.get(path, headers=owner_headers)) for _ in range(4)]
+            paired = await client.get(path, headers=guest_headers)
+            assert paired.json() == {"state": "ready", "entries": []}
+            await asyncio.wait_for(followers_admitted.wait(), 5)
+            assert native_reads == [1]
+            followers[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await followers[0]
+            generation = 2
+        finally:
+            release_first.set()
+        assert (await first).json()["entries"] == [{"scenario_id": "owner-1"}]
+        for response in await asyncio.gather(*followers[1:]):
+            assert response.json()["entries"] == [{"scenario_id": "owner-2"}]
+        assert native_reads == [1, 2]
+        generation = 3
+        assert (await client.get(path, headers=owner_headers)).json()["entries"] == [{"scenario_id": "owner-3"}]
+        assert native_reads == [1, 2, 3]
+        assert app.state.owner_switch_observations == {}
 
 
 @pytest.mark.parametrize("caller", ["paired_owner", "desktop_guest", "rebound_owner", "revoked_owner"])

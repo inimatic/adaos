@@ -16,9 +16,10 @@ import tracemalloc
 import uuid
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional
 
 import anyio
 import requests
@@ -58,7 +59,7 @@ from adaos.services.bootstrap import (
     switch_role,
 )
 from adaos.services.node_display import node_display_from_config
-from adaos.services.desktop_access import DesktopAccessService
+from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.env_policy import env_bool
 from adaos.services.io_web.desktop import WebDesktopInstalled, WebDesktopService
 from adaos.services.media_library import (
@@ -6837,6 +6838,56 @@ async def node_yjs_webspace_rebuild_state(
     return result
 
 
+@dataclass(slots=True)
+class _OwnerSwitchObservation:
+    started: threading.Event
+    result: asyncio.Task[dict[str, Any]]
+
+
+async def _observe_owner_switches(
+    request: Request, webspace_id: str, principal: DesktopPrincipal,
+    read: Callable[[], dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    from adaos.services.runtime_executor import run_runtime_interactive_observation
+
+    state = request.app.state
+    flights = getattr(state, "owner_switch_observations", None)
+    if flights is None:
+        flights = state.owner_switch_observations = {}
+    key = (asyncio.get_running_loop(), webspace_id, principal)
+    previous = flights.get(key)
+    if previous is not None and not previous.result.done() and not previous.started.is_set():
+        return await asyncio.shield(previous.result), True
+    if previous is None and len(flights) >= 64:
+        return await run_runtime_interactive_observation(read), False
+
+    started = threading.Event()
+
+    def observe():
+        started.set()
+        return read()
+
+    async def dispatch():
+        # A caller arriving during a native read joins its successor. Every
+        # participant is already authenticated when that observation begins.
+        if previous is not None and not previous.result.done():
+            await asyncio.wait((previous.result,))
+        return await run_runtime_interactive_observation(observe)
+
+    task = asyncio.create_task(dispatch(), name="desktop-application-switch-observation")
+    flight = _OwnerSwitchObservation(started, task)
+    flights[key] = flight
+
+    def forget(done: asyncio.Task[dict[str, Any]]) -> None:
+        if flights.get(key) is flight:
+            flights.pop(key)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(forget)
+    return await asyncio.shield(task), False
+
+
 @router.get("/yjs/webspaces/{webspace_id}/application-switches", dependencies=[Depends(require_desktop_caller)])
 async def node_yjs_application_switches(webspace_id: str, request: Request = None) -> dict[str, Any]:
     from adaos.apps.api.desktop_access import current_switch_ingress_timing
@@ -6860,7 +6911,7 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
     admitted_manifest = getattr(request.state, "adaos_switch_workspace_manifest", None) if request is not None else None
 
-    def read():
+    def read(*, refresh_manifest: bool = False):
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
@@ -6868,7 +6919,7 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         # The HTTP ingress already authorized the exact manifest. Internal calls
         # and a differently normalized address still need their own admission.
         workspace_row = admitted_manifest
-        if workspace_row is None or workspace_row.workspace_id != target:
+        if refresh_manifest or workspace_row is None or workspace_row.workspace_id != target:
             workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
         if subject == policy.access.owner:
@@ -6885,7 +6936,14 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
-    result = await run_runtime_interactive_observation(read)
+    if (admitted_manifest is not None and admitted_manifest.workspace_id == target
+            and getattr(request.state, "adaos_owner_node_credential", False) is True
+            and principal.session_id is None):
+        result, shared = await _observe_owner_switches(request, target, principal, partial(read, refresh_manifest=True))
+        if shared:
+            timings["shared_observation_wait"] = round((time.perf_counter() - submitted) * 1000, 3)
+    else:
+        result = await run_runtime_interactive_observation(read)
     elapsed = (time.perf_counter() - submitted) * 1000
     if ingress is not None:
         # Includes dependency authentication, attachment and handler work.

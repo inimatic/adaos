@@ -36,6 +36,7 @@ class SelectedAuthority:
     release: ApplicationRelease
     # Detached private declaration; never carried into the envelope.
     interface: Mapping[str, Any]
+    application_title: str
 
     def runtime_context(self) -> dict[str, Any]:
         """Compatibility shape for the *same* Application access evaluator."""
@@ -129,19 +130,19 @@ class ApplicationInvocationAuthority:
     ) -> SelectedAuthority:
         if placement_generation is None:
             raise InvocationAdmissionError("authority_invalid", "placement_generation_unavailable")
-        release, interface, facts = self._verified_release_facts(
+        release, interface, facts, application_title = self._verified_release_facts(
             selection, transition_pending=transition_pending, materialization=materialization,
         )
         identity = ApplicationExecutionIdentity(
             **facts, webspace_id=selection.webspace_id, selection_revision=selection.revision,
             placement_generation=placement_generation,
         )
-        return SelectedAuthority(identity, selection, release, interface)
+        return SelectedAuthority(identity, selection, release, interface, application_title)
 
     def _observe_edition_authority(
         self, edition: SelectedRuntimeEdition, *, transition_pending: bool,
     ) -> SelectedEditionAuthority:
-        release, interface, facts = self._verified_release_facts(edition, transition_pending=transition_pending)
+        release, interface, facts, _ = self._verified_release_facts(edition, transition_pending=transition_pending)
         identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
         return SelectedEditionAuthority(identity, edition, release, interface)
 
@@ -153,10 +154,12 @@ class ApplicationInvocationAuthority:
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
         workspace = selection.runtime_root_ref == "workspace"
+        application = None
         # A Trial verifies its own exact current definition before the release.
         if not workspace:
             with read_phase("trial_application_definition", measure_thread_cpu=True):
-                if self.store.get_application(application_id).application_id != application_id:
+                application = self.store.get_application(application_id)
+                if application.application_id != application_id:
                     raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
         scenario_id = materialization[1] if materialization is not None else None
         with read_phase("release_source", measure_thread_cpu=True):
@@ -193,7 +196,7 @@ class ApplicationInvocationAuthority:
             raise InvocationAdmissionError("context_stale", "installation_changed")
         if workspace and exact_installation is not None:
             with read_phase("workspace_application_definition", measure_thread_cpu=True):
-                self.store.get_application(application_id)
+                application = self.store.get_application(application_id)
         with read_phase("runtime_admission", measure_thread_cpu=True):
             if workspace:
                 # The exact installation and channel fence admit this runtime.
@@ -205,7 +208,7 @@ class ApplicationInvocationAuthority:
                     transition_pending=transition_pending,
                 )
                 admitted = admission.get("admission") in {"admitted", "expiring"}
-        if not admitted:
+        if not admitted or application is None:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         if materialization is not None:
             channel, _, materialized_digest = materialization
@@ -224,7 +227,7 @@ class ApplicationInvocationAuthority:
             "runtime_root_ref": selection.runtime_root_ref, "runtime_source": selection.source,
             "installation_id": exact_installation.installation_id if exact_installation else None,
             "installation_revision": exact_installation.revision if exact_installation else None,
-        }
+        }, application.display["title"]
 
     def selected_edition(self, application_id: str, *, release_digest: str | None = None) -> SelectedEditionAuthority:
         """Read one current native logical provider, not a presentation launch."""

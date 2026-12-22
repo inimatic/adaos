@@ -478,6 +478,7 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
     from adaos.services.scenario.webspace_runtime import observe_invocation_materialization
     from .invocation_attempt import ContinuationInvocationAttempt
     from .invocation_authority import ApplicationInvocationAuthority
+    from .read_observation import read_phase
 
     authority_ctx = getattr(ctx, "authority_context", None) or ctx
     state = Path(getattr(ctx, "authority_state_dir", None) or authority_ctx.paths.state_dir())
@@ -496,29 +497,31 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
             )
             if observed.materialization_digest != origin.materialization_digest:
                 raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
-        with use_ctx(authority_ctx):
+        with read_phase("access_desktop"), use_ctx(authority_ctx):
             access = personalization_access_service(authority_ctx)
             desktop = DesktopAccessService(access=access)
             transport = DesktopPrincipal(principal.actor, session_id)
-            desktop.require_attachment(transport, envelope.origin.webspace_id)
-            subject, session_ref = desktop.invocation_subject(transport)
-            if subject != principal.subject or session_ref != principal.session_ref:
-                raise InvocationAdmissionError("not_authorized", "invocation_subject_changed")
-            if principal.device_trusted and principal.device_ref and (
-                principal.actor != access.owner or session_id is not None
-            ):
-                device_id = principal.device_ref.removeprefix("device:")
-                device = access.store.get_device_key(device_id)
-                session = access.store.get_session(session_id) if session_id else None
-                session_device = (session or {}).get("device_id")
-                if (
-                    not device or str(device.get("status") or "active") != "active"
-                    or device_id != session_device and str(device.get("user_id") or "") != principal.subject.id
+            with access.read_batch():
+                desktop.require_attachment(transport, envelope.origin.webspace_id)
+                subject, session_ref = desktop.invocation_subject(transport)
+                if subject != principal.subject or session_ref != principal.session_ref:
+                    raise InvocationAdmissionError("not_authorized", "invocation_subject_changed")
+                if principal.device_trusted and principal.device_ref and (
+                    principal.actor != access.owner or session_id is not None
                 ):
-                    raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
-        grants = tuple(ApplicationStore(state).list_application_access_grants(
-            envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
-        ))
+                    device_id = principal.device_ref.removeprefix("device:")
+                    device = access.store.get_device_key(device_id)
+                    session = access.store.get_session(session_id) if session_id else None
+                    session_device = (session or {}).get("device_id")
+                    if (
+                        not device or str(device.get("status") or "active") != "active"
+                        or device_id != session_device and str(device.get("user_id") or "") != principal.subject.id
+                    ):
+                        raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
+        with read_phase("access_grant_set"):
+            grants = tuple(ApplicationStore(state).list_application_access_grants(
+                envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
+            ))
         if application_grant_set_digest(grants) != envelope.grant_set_digest:
             raise InvocationAdmissionError("not_authorized", "application_grant_set_changed")
         grant = next((item for item in grants if item.grant_id == envelope.grant_ref), None)

@@ -869,7 +869,10 @@ def test_bound_placed_recheck_requires_fresh_owner_and_falls_back_on_changed_reg
     def verify():
         return webspace_runtime._verify_expected_scenario_release(
             "desktop", "editor", expectation, observation.digest, component_cut=observation.component_cut)
-    assert verify() and not discoveries
+    with monkeypatch.context() as guard:
+        guard.setattr(ApplicationStore, "get_channels",
+                      lambda *_: pytest.fail("a bound launcher classified its publication channel"))
+        assert verify() and not discoveries
 
     # A different projection epoch with the same generation cannot certify
     # the original discovery. The full owner lookup may independently prove it.
@@ -887,8 +890,9 @@ def test_bound_placed_recheck_requires_fresh_owner_and_falls_back_on_changed_reg
     # are still read even when component discovery has not changed.
     discoveries.clear()
     with monkeypatch.context() as guard:
-        guard.setattr(runtime_selection.RuntimeAuthorityObservation, "admission",
-                      lambda *_: {"admission": "unavailable", "reason": "TrialExpired"})
+        def absent_installation(*_):
+            raise FileNotFoundError(app.application_id)
+        guard.setattr(ApplicationStore, "get_installation", absent_installation)
         assert not verify() and not discoveries
     with monkeypatch.context() as guard:
         guard.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: True)
@@ -949,7 +953,7 @@ def test_trial_source_validation_reuses_open_discovery_and_fences_same_placement
 
     assert validate()
     rediscovery.assert_not_called()
-    resolve.assert_called_once_with(ctx, value.accepted_candidate_id, value.release_digest)
+    resolve.assert_called_once_with(ctx, value.accepted_candidate_id, value.release_digest, application_id=app.application_id)
     source.assert_called_once_with(trial.component.return_value)
     source.side_effect = TrialRuntimeUnavailable("Trial source differs from its package")
     with pytest.raises(TrialRuntimeUnavailable, match="differs from its package"):
@@ -957,12 +961,15 @@ def test_trial_source_validation_reuses_open_discovery_and_fences_same_placement
     rediscovery.assert_not_called()
     source.side_effect = None
 
+    observe = runtime_selection.addressed_scenario_release_observation
+    reobserve = Mock(wraps=observe)
+    monkeypatch.setattr(runtime_selection, "addressed_scenario_release_observation", reobserve)
     with nav._write() as con:
         con.execute("UPDATE application_navigation_state SET epoch_id='new-trial' WHERE singleton=1")
     assert validate()
-    rediscovery.assert_called_once_with(ctx, "desktop", "scenario", "editor")
+    reobserve.assert_called_once_with(ctx, "desktop", "editor", workspace_is_dev=False, open_destination=False)
     assert source.call_count == 3
-    observed = runtime_selection.addressed_scenario_release_observation(
+    observed = observe(
         ctx, "desktop", "editor", workspace_is_dev=False)
 
     # A detach/rejoin can recreate the same selection fields. The current
@@ -977,7 +984,8 @@ def test_trial_source_validation_reuses_open_discovery_and_fences_same_placement
     with pytest.raises(TrialRuntimeUnavailable, match="placement changed"):
         validate()
     assert source.call_count == 3
-    rediscovery.assert_called_once()
+    rediscovery.assert_not_called()
+    reobserve.assert_called_once()
 
 
 def test_implicit_installation_open_respects_native_pending_transition(tmp_path, monkeypatch):

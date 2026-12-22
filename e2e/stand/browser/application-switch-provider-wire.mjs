@@ -15,7 +15,7 @@ const knownReasons = new Set([
   'deadline_before_dispatch', 'deadline_before_handler', 'invocation_deadline_exceeded',
 ])
 const timingFields = new Set([
-  'runtime-selection', 'application-admission', 'application-decision',
+  'runtime-selection', 'application-admission', 'application-decision', 'application-projection',
   'selection-worker-queue', 'selection-desktop-principal', 'selection-launch', 'selection-component',
   'selection-runtime', 'selection-trial-queue', 'selection-trial-resolution', 'selection-trial-manager',
   'selection-prepare-binding',
@@ -23,6 +23,7 @@ const timingFields = new Set([
   'executor-binding', 'skill-dispatch', 'control-queue', 'principal', 'authority', 'publication-wait', 'total',
   'invocation-setup', 'dispatch-queue', 'local-execution', 'result-settlement',
   'worker-runtime', 'worker-release-authority', 'worker-slot-verification', 'worker-access-verification',
+  'worker-access-desktop', 'worker-access-grant-set',
   'worker-acceptance', 'worker-provider-call', 'worker-result-resolution',
   'launch-surface', 'launch-surface-recheck', 'native-channel', 'launcher-package',
   'release-source', 'release-interface', 'runtime-admission',

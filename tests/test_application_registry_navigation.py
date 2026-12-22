@@ -807,10 +807,18 @@ def test_unprepared_entrypoint_compatibility_scan_reports_slow_source(registry, 
         lookup=lambda *_args, **_kwargs: None,
     ))
     monkeypatch.setattr(r.store, "_entrypoint_index_for_paths", lambda *_args: ("sample",))
-    monkeypatch.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
     monkeypatch.setattr(store_module._log, "warning", lambda message, *args: warnings.append(message % args))
 
-    assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
+    key = f"{source}.unprepared_fallback"
+    before = r.nav.diagnostics()["process_lookup_counts"].get(key, 0)
+    if lookup == "runtime_application_ids_for_entrypoint":
+        with pytest.raises(RuntimeChannelConflict, match="projection is not prepared"):
+            r.store.runtime_application_ids_for_entrypoint("scenario:editor", require_addressed=True)
+        assert r.nav.diagnostics()["process_lookup_counts"].get(key, 0) == before
+    with monkeypatch.context() as clock:
+        clock.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
+        assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
+    assert r.nav.diagnostics()["process_lookup_counts"][key] == before + 1
     assert len(warnings) == 1
     assert f"source={source}" in warnings[0]
     assert "candidate_paths=1" in warnings[0]
@@ -1470,6 +1478,10 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
 
     edited = replace(unchanged, revision=2, display={"title": "Saved before shutdown"})
     r.store.save_application(edited, expected_revision=unchanged.revision)
+    with r.projection._connect() as con:
+        # A distinct row ID detects a delete-and-reinsert of the unchanged entrypoint.
+        con.execute("""UPDATE application_entrypoint_index SET rowid=10000
+                       WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,))
     if restart != "unsealed":
         sealed = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
         assert sealed["seal_status"] == "verification_deferred"
@@ -1486,6 +1498,8 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         with r.projection._connect() as con:
             con.execute("""UPDATE application_release_interface SET payload_json='{}'
                            WHERE application_id=? AND release_digest=?""", (r.beta.application_id, r.beta.release_digest))
+            con.execute("""UPDATE application_entrypoint_index SET presentation_ref='scenario:wrong'
+                           WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,))
 
     rebuilt = []
     insert = r.projection._insert_application_store_summary
@@ -1528,7 +1542,13 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
             WHERE source_kind='application_store' ORDER BY application_id""").fetchall()
         assert dict(map(tuple, rows)) == {sample.application_id: "Restored offline",
                                          unchanged.application_id: "Saved before shutdown"}
+        if restart in {"graceful", "graceful_new_bytes"}:
+            retained = con.execute("""SELECT rowid FROM application_entrypoint_index
+                WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,)).fetchone()
+            assert retained[0] == 10000
     assert r.nav.lookup("scenario:obsolete", runtime=False) == ()
+    assert r.nav.lookup("scenario:other", runtime=False) == (unchanged.application_id,)
+    assert r.nav.lookup("scenario:wrong", runtime=False) == ()
 
 
 @pytest.mark.parametrize("stale", ("validator", "catalog"))
