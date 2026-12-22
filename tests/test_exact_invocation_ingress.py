@@ -797,6 +797,7 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     }
     assert phases.keys() == {
         "runtime", "release-authority", "slot-verification", "access-verification",
+        "access-desktop", "access-grant-set",
         "acceptance", "provider-call", "result-resolution",
     }
     assert all(duration >= 0 for duration in phases.values())

@@ -840,7 +840,8 @@ class ApplicationNavigationProjection:
 
     def _apply_definition(self, con: sqlite3.Connection, application_id: str,
                           payload: Mapping[str, Any] | None, *, update_catalog: bool = True,
-                          source_bytes_digest: str | None = None, verify_existing: bool = False) -> bool:
+                          source_bytes_digest: str | None = None, verify_existing: bool = False,
+                          previous_entrypoints: tuple[tuple[Any, ...], ...] | None = None) -> bool:
         if payload is None:
             con.execute(
                 "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
@@ -849,7 +850,7 @@ class ApplicationNavigationProjection:
         else:
             record_digest = canonical_payload_digest(payload)
             self.registry._replace_application_store_entrypoints(
-                con, payload, payload_digest=record_digest,
+                con, payload, payload_digest=record_digest, previous=previous_entrypoints,
             )
             if source_bytes_digest is not None:
                 source = self.current_record_validation_source(application_id, ApplicationRecordFact.DEFINITION)
@@ -3609,10 +3610,23 @@ class ApplicationNavigationProjection:
                 check_cancelled()
                 if int(self._state(con)["generation"]) != generation:
                     raise NavigationProjectionUnavailable("authority_changed_during_rebuild")
-                con.execute(
-                    "DELETE FROM application_entrypoint_index WHERE source_kind=?",
-                    (APPLICATION_STORE_SOURCE_KIND,),
-                )
+                prior_entrypoints = {}
+                if reconcile_catalog:
+                    # Check the complete prepared row against freshly verified
+                    # definitions so unchanged rows can survive reconciliation.
+                    for row in con.execute("""
+                        SELECT application_id,entrypoint_id,presentation_ref,is_default,supported_surfaces_json,
+                               binding_summary_json,payload_digest,payload_json
+                        FROM application_entrypoint_index WHERE source_kind=? ORDER BY application_id,entrypoint_id
+                    """, (APPLICATION_STORE_SOURCE_KIND,)):
+                        if row[0] in definitions:
+                            prior_entrypoints.setdefault(row[0], []).append(row[1:])
+                    con.execute("""
+                        DELETE FROM application_entrypoint_index WHERE source_kind=?
+                        AND application_id NOT IN (SELECT value FROM json_each(?))
+                    """, (APPLICATION_STORE_SOURCE_KIND, _json(list(definitions))))
+                else:
+                    con.execute("DELETE FROM application_entrypoint_index WHERE source_kind=?", (APPLICATION_STORE_SOURCE_KIND,))
                 con.execute("DELETE FROM application_selected_entrypoint_index")
                 con.execute("DELETE FROM application_selected_release_index")
                 if retained_empty_channels:
@@ -3639,13 +3653,16 @@ class ApplicationNavigationProjection:
                     (APPLICATION_STORE_SOURCE_KIND,),
                 )
                 from .registry_catalog import (
-                    clear_catalog_headers, index_catalog_search, prune_catalog_headers, write_catalog_header,
+                    catalog_header_witnesses, clear_catalog_headers, index_catalog_search, prune_catalog_headers,
+                    write_catalog_header,
                 )
 
                 if reconcile_catalog:
                     prune_catalog_headers(self.registry, con, definitions.keys())
+                    prior_headers = catalog_header_witnesses(con)
                 else:
                     clear_catalog_headers(self.registry, con)
+                    prior_headers = None
                 for (app_id, release_digest), descriptor in descriptors.items():
                     address = (app_id, release_digest)
                     if descriptor is None:
@@ -3669,7 +3686,10 @@ class ApplicationNavigationProjection:
                     if app_id not in reused_definitions:
                         validation = self.current_record_validation_source(app_id, ApplicationRecordFact.DEFINITION)
                         digest = "sha256:" + definition_digests[validation.path]
-                    self._apply_definition(con, app_id, payload, update_catalog=False, source_bytes_digest=digest)
+                    self._apply_definition(
+                        con, app_id, payload, update_catalog=False, source_bytes_digest=digest,
+                        previous_entrypoints=tuple(prior_entrypoints.get(app_id, ())),
+                    )
                 for installation in installations:
                     check_cancelled()
                     if installation.application_id in retained_installations:
@@ -3716,6 +3736,7 @@ class ApplicationNavigationProjection:
                         channels=channel_set.channels if channel_set is not None else None,
                         catalog_cleared=not reconcile_catalog,
                         verify_existing=app_id not in reused_definitions,
+                        prior_headers=prior_headers,
                     ):
                         catalog_writes += 1
                 prune_channel_set_sources(con, channel_sets)

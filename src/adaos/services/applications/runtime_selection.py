@@ -157,9 +157,11 @@ def _observe_selection_fingerprint(state_dir: Path, *, refresh: bool = False):
 
 
 def runtime_authority_fingerprint(state_dir: Path) -> str:
-    """Fingerprint mutable Application selections used by UI materialization."""
+    """Fingerprint mutable selections for standalone compatibility materialization."""
+    from .registry_navigation import record_application_inventory_fallback
 
     state = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
+    record_application_inventory_fallback(state, "materialization_runtime_authority")
     # Materialization always takes a fresh observation, and its subsequent
     # authority lookups can reuse this just-observed token.
     rows, _generation = _observe_selection_fingerprint(state, refresh=True)
@@ -358,6 +360,18 @@ class RuntimeAuthorityObservation:
                 store=store, baseline_kind=workspace_kind, transition_pending=self.channel.transition_pending)
         return observe_runtime_admission(state, authority, store=store, installation=self.installation,
             workspace_kind=workspace_kind, transition_pending=self.channel.transition_pending)
+
+    def launcher_blocker(self, state: Path, store: ApplicationStore) -> str | None:
+        """Use the native selection for availability without classifying a release channel."""
+        from .lifecycle import matches_active_installation, trial_launcher_blocker
+
+        if self.authority.runtime_root_ref != "workspace" or isinstance(self.authority, InstalledApplicationAuthority):
+            return trial_launcher_blocker(self.admission(state, store))
+        if self.channel.transition_pending:
+            return "RuntimeTransitionPending"
+        if not matches_active_installation(self.installation, self.authority.release_digest):
+            return "SelectedInstallationChanged"
+        return None
 
 
 def _runtime_authority_observation(store, authority, channel, release, webspace_id, *, installation=None):
@@ -936,7 +950,6 @@ def recheck_bound_placed_scenario_release(
     the full ordinary lookup; it is not permission to use an old witness.
     """
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
-    from .lifecycle import trial_launcher_blocker
 
     with read_phase("workspace_classification"):
         if workspace_is_dev is None:
@@ -958,7 +971,7 @@ def recheck_bound_placed_scenario_release(
                                                   kind="scenario", artifact_id=scenario_id)
     observed = _runtime_authority_observation(store, placement, channel, release, webspace_id)
     with read_phase("runtime_admission"):
-        admitted = trial_launcher_blocker(observed.admission(state, store)) is None
+        admitted = observed.launcher_blocker(state, store) is None
     generation, epoch_id = component_cut
     with read_phase("component_cut_recheck"):
         if not ApplicationRegistryProjection(state).navigation.component_cut_current(

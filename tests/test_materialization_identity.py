@@ -244,6 +244,12 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     assert first["dependencies_fingerprint"] != second["dependencies_fingerprint"]
     assert first["key_hash"] != second["key_hash"]
     assert any("runtime_authority_source=compatibility_global_scan" in item for item in slow_logs)
+    ctx.application_registry_profile_required = True
+    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint",
+                        lambda *_: pytest.fail("serving Core scanned the unprepared runtime inventory"))
+    assert webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+    ) is None
 
 
 def test_prepared_materialization_without_selection_reports_addressed_profile(

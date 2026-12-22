@@ -65,7 +65,6 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
     from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
     from adaos.services.agent_context import get_ctx
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
-    from adaos.services.applications.lifecycle import trial_launcher_blocker
     from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.runtime_selection import addressed_scenario_release_observation
@@ -135,7 +134,7 @@ def observe_application_launcher(webspace_id: str, scenario_id: str,
             if not allowed:
                 raise CallerAccessDenied("desktop_application_unavailable")
     try:
-        if trial_launcher_blocker(observed.admission(state_dir, store)):
+        if observed.launcher_blocker(state_dir, store):
             return status("unavailable", "launcher_admission_unavailable")
         navigation = ApplicationRegistryProjection(state_dir).navigation
         if len(cuts) != 1 or not navigation.component_cut_current(cuts[0][0], epoch_id=cuts[0][1], webspace_id=webspace_id):
@@ -517,7 +516,7 @@ def observe_application_switches(
             try:
                 observed = authority.get("authority_observation")
                 if observed is not None:
-                    if trial_launcher_blocker(observed.admission(state_dir, application_store)):
+                    if observed.launcher_blocker(state_dir, application_store):
                         unqualified += 1
                         continue
                     if isinstance(observed, RuntimeAuthorityObservation):
@@ -548,7 +547,7 @@ def observe_application_switches(
                     continue
                 observed = authority.get("open_authority_observation")
                 if observed is not None:
-                    if trial_launcher_blocker(observed.admission(state_dir, application_store)):
+                    if observed.launcher_blocker(state_dir, application_store):
                         unqualified += 1
                         continue
                     if isinstance(observed, RuntimeAuthorityObservation):

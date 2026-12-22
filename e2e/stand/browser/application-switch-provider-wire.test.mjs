@@ -47,9 +47,10 @@ test('wire observations distinguish exact pending issues and unbound calls witho
     'x-adaos-invocation-id':'private-invocation',
     'server-timing':'runtime-selection;dur=40, selection-worker-queue;dur=2, selection-desktop-principal;dur=2.1, ' +
       'selection-launch;dur=8.9, selection-component;dur=9, selection-runtime;dur=6, selection-prepare-binding;dur=7.8, ' +
-      'invocation-setup;dur=9.1, dispatch-queue;dur=2, local-execution;dur=30.2, result-settlement;dur=2, ' +
+      'application-projection;dur=2.2, invocation-setup;dur=9.1, dispatch-queue;dur=2, local-execution;dur=30.2, result-settlement;dur=2, ' +
       'worker-runtime;dur=29.1, worker-release-authority;dur=7.2, worker-slot-verification;dur=2.1, ' +
-      'worker-access-verification;dur=5.8, worker-acceptance;dur=0.1, worker-provider-call;dur=3, ' +
+      'worker-access-verification;dur=5.8, worker-access-desktop;dur=2.4, worker-access-grant-set;dur=2.9, ' +
+      'worker-acceptance;dur=0.1, worker-provider-call;dur=3, ' +
       'worker-result-resolution;dur=0.5, ' +
       'skill-dispatch;dur=34.2, secret;desc="private", total;dur=88.3',
   }))
@@ -74,9 +75,10 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   assert.equal(applied.hasInvocationReceipt,true)
   assert.deepEqual(applied.serverTimingMs,{'runtime-selection':40,'selection-worker-queue':2,
     'selection-desktop-principal':2.1,'selection-launch':8.9,'selection-component':9,'selection-runtime':6,
-    'selection-prepare-binding':7.8,'invocation-setup':9.1,'dispatch-queue':2,'local-execution':30.2,
+    'selection-prepare-binding':7.8,'application-projection':2.2,'invocation-setup':9.1,'dispatch-queue':2,'local-execution':30.2,
     'result-settlement':2,'worker-runtime':29.1,'worker-release-authority':7.2,'worker-slot-verification':2.1,
-    'worker-access-verification':5.8,'worker-acceptance':0.1,'worker-provider-call':3,'worker-result-resolution':0.5,
+    'worker-access-verification':5.8,'worker-access-desktop':2.4,'worker-access-grant-set':2.9,
+    'worker-acceptance':0.1,'worker-provider-call':3,'worker-result-resolution':0.5,
     'skill-dispatch':34.2,total:88.3})
   assert.doesNotMatch(JSON.stringify(report),/private|another-app/)
   assert.equal(page.listenerCount('request'),0)

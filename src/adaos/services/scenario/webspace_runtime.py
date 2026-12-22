@@ -4324,6 +4324,8 @@ def _scenario_switch_materialization_identity(
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
+        owner = getattr(ctx, "authority_context", None) or ctx
+        require_addressed = require_addressed or bool(getattr(owner, "application_registry_profile_required", False))
         state_dir = Path(ctx.paths.state_dir())
         navigation = ApplicationRegistryProjection(state_dir).navigation
         # Basis consumers share one relevant owner cut and recheck it before

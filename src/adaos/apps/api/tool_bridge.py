@@ -2949,26 +2949,32 @@ async def _authorize_application_tool_call(
         time.perf_counter() - stage_started
     ) * 1000.0
     stage_started = time.perf_counter()
-    application = await asyncio.to_thread(management.store.get_application, runtime["application_id"])
+    if (prepared_invocation is not None and declared_side_effects.strip().lower() == "read_only"
+            and decision.decision == "allow"):
+        application_title = prepared_invocation.selected.application_title
+    else:
+        application = await asyncio.to_thread(management.store.get_application, runtime["application_id"])
+        application_title = application.display["title"]
     runtime_selection = _mapping(runtime.get("runtime_selection"))
     runtime_root_ref = _first_text(runtime_selection.get("runtime_root_ref"), "workspace")
     runtime_source = "trial" if runtime_root_ref.startswith("trial:") else "workspace"
-    component = next(
-        (
+    if prepared_invocation is not None:
+        package_digest = prepared_invocation.requirement.package_digest
+    else:
+        component = next((
             item
             for item in runtime["release"].project_release.components
             if item.kind == "skill" and item.artifact_id == skill_name
-        ),
-        None,
-    )
+        ), None)
+        package_digest = component.digest if component is not None else ""
     verified = {
         "application_id": runtime["application_id"],
-        "application_title": application.display["title"],
+        "application_title": application_title,
         "release_digest": runtime["release_digest"],
-        "application_release_version": runtime["release"].project_release.version if component is not None or prepared_invocation is not None else None,
+        "application_release_version": runtime["release"].project_release.version if package_digest else None,
         "runtime_source": runtime_source,
         "runtime_root_ref": runtime_root_ref,
-        "package_digest": prepared_invocation.requirement.package_digest if prepared_invocation is not None else (component.digest if component is not None else ""),
+        "package_digest": package_digest,
         "permission_profile_digest": runtime["permission_profile_digest"],
         "subject_ref": subject_ref,
         "holder_ref": holder_ref,
@@ -5066,6 +5072,7 @@ async def _execute_exact_invocation(
           ) if key in phase_timings),
         f"selection-prepare-binding;dur={float(phase_timings.get('selection_prepare_binding_ms') or 0):.1f}",
         f"application-admission;dur={float(phase_timings.get('application_admission_ms') or 0):.1f}",
+        f"application-projection;dur={float(phase_timings.get('application_projection_ms') or 0):.1f}",
         f"application-decision;dur={float(phase_timings.get('application_access_decision_ms') or 0):.1f}",
         f"application-decision-queue;dur={float(phase_timings.get('application_access_queue_ms') or 0):.1f}",
         f"application-decision-work;dur={float(phase_timings.get('application_access_work_ms') or 0):.1f}",
@@ -5079,6 +5086,8 @@ async def _execute_exact_invocation(
             ("release-authority", "execution.application.invocation_release_authority.total"),
             ("slot-verification", "execution.application.invocation_local_execution.slot_verification"),
             ("access-verification", "execution.application.invocation_local_execution.access_verification"),
+            ("access-desktop", "execution.application.invocation_local_execution.access_desktop"),
+            ("access-grant-set", "execution.application.invocation_local_execution.access_grant_set"),
             ("acceptance", "execution.application.invocation_local_execution.acceptance"),
             ("provider-call", "execution.application.invocation_local_execution.provider_call"),
             ("result-resolution", "execution.application.invocation_local_execution.result_resolution"),

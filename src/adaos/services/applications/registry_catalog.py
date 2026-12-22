@@ -262,6 +262,7 @@ def write_catalog_header(
     channels: Mapping[str, Any] | None = None,
     catalog_cleared: bool = False,
     verify_existing: bool = False,
+    prior_headers: Mapping[str, tuple[str | None, ...]] | None = None,
 ) -> bool:
     """Apply current owner facts and report whether the header changed."""
     from .store import application_definition_record_path
@@ -301,12 +302,15 @@ def write_catalog_header(
     source_path = str(application_definition_record_path(registry.state_dir, application_id))
     source_id = _application_store_source_identity(application_id)
     if not catalog_cleared:
-        previous = con.execute(
-            """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
-               LEFT JOIN projection_source s ON s.source_id=a.source_id
-               WHERE a.source_kind=? AND a.application_id=?""",
-            (APPLICATION_STORE_SOURCE_KIND, application_id),
-        ).fetchone()
+        if prior_headers is None:
+            previous = con.execute(
+                """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
+                   LEFT JOIN projection_source s ON s.source_id=a.source_id
+                   WHERE a.source_kind=? AND a.application_id=?""",
+                (APPLICATION_STORE_SOURCE_KIND, application_id),
+            ).fetchone()
+        else:
+            previous = prior_headers.get(application_id)
         if previous is not None and tuple(previous) == (digest, source_id, source_path):
             if not verify_existing:
                 return False
@@ -330,6 +334,15 @@ def write_catalog_header(
     registry._insert_application_store_summary(con, payload, source_id=source_id, payload_digest=digest,
                                                index_search=not catalog_cleared)
     return True
+
+
+def catalog_header_witnesses(con: sqlite3.Connection) -> dict[str, tuple[str | None, ...]]:
+    """Read the existing header witnesses on the reconciliation transaction."""
+    return {row[0]: row[1:] for row in con.execute("""
+        SELECT a.application_id,a.payload_digest,a.source_id,s.source_path
+        FROM application_index a LEFT JOIN projection_source s ON s.source_id=a.source_id
+        WHERE a.source_kind=?
+    """, (APPLICATION_STORE_SOURCE_KIND,))}
 
 
 def update_catalog_definition(registry, con: sqlite3.Connection, application_id: str,
