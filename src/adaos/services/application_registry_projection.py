@@ -795,9 +795,7 @@ class ApplicationRegistryProjection:
             """, (str(root),)).fetchone()
             if committed is None:
                 return False
-        retired = {row[0] for row in con.execute("SELECT project_id FROM development_cbs_project")} - owned
-        for project_id in retired:
-            development_cbs.remove_development_cbs_project(con, project_id)
+        development_cbs.prune_development_cbs_projects(con, owned)
         return True
 
     def prepare_development_cbs(
@@ -3459,6 +3457,7 @@ class ApplicationRegistryProjection:
                         index_catalog_search, installed_project_changes, project_launcher_witness,
                     )
                     from .applications.registry_changes import append_project_catalog_changes
+                    from .applications import registry_development_cbs as development_cbs
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3502,6 +3501,9 @@ class ApplicationRegistryProjection:
                     # clearing this source's old index rows.
                     projects = {row["payload"]["id"]: row for row in rows}
                     development = application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND
+                    owned = set()
+                    if development:
+                        development_cbs.ensure_development_cbs_schema(con)
                     for row in projects.values():
                         project = dict(row["project"])
                         self._insert_project(
@@ -3511,6 +3513,11 @@ class ApplicationRegistryProjection:
                             payload_digest=str(row["payload_digest"]),
                             index_search=False,
                         )
+                        if development and Path(row["payload"]["source_path"]) == Path(source_path) / project["id"]:
+                            development_cbs.put_development_cbs_project(
+                                con, project, source_id=row["source_id"], source_digest=row["source_digest"],
+                            )
+                            owned.add(project["id"])
                         self._insert_project_components(
                             con,
                             project,
@@ -3545,7 +3552,7 @@ class ApplicationRegistryProjection:
                         catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
                     )
                     if development:
-                        self._index_accepted_development_cbs(con, Path(source_path))
+                        development_cbs.prune_development_cbs_projects(con, owned)
                         self._publish_development_cbs_profile(con, source_path)
                     if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
