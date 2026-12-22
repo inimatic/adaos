@@ -1,4 +1,5 @@
 """Current resource-registry provider and its actual trusted MCP consumer."""
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1440,7 +1441,22 @@ def test_development_cbs_reads_revisioned_project_and_reverse_capability_through
 
     monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
     assert sdk.list_development_cbs_requirements(project_id="alpha")["error"]["code"] == "application_registry_unavailable"
+    assert not projection.prepare_development_cbs(projects)
     assert _rebuild(projection, projects)["status"] == "completed"
+    # Emulate an accepted DEV projection written before the CBS profile existed.
+    with projection._connect() as con:
+        con.execute("DELETE FROM projection_meta WHERE key=?", (registry_development_cbs.DEVELOPMENT_CBS_PROFILE_KEY,))
+        con.execute("DROP TABLE development_cbs_requirement")
+        con.execute("DROP TABLE development_cbs_project")
+        con.execute("DROP TABLE development_cbs_capability_cut")
+    assert sdk.list_development_cbs_requirements(capability_ref=capability)["error"]["code"] == "application_registry_unavailable"
+    remaining = iter((False, False, True))
+    assert not projection.prepare_development_cbs(projects, cancelled=lambda: next(remaining))
+    with closing(projection._open_snapshot_reader()) as con:
+        assert con.execute("SELECT 1 FROM sqlite_schema WHERE name='development_cbs_project'").fetchone() is None
+    with monkeypatch.context() as migration:
+        migration.setattr(Path, "read_bytes", lambda *_args: pytest.fail("CBS migration reopened an accepted source"))
+        assert projection.prepare_development_cbs(projects)
     read_bytes = Path.read_bytes
 
     def read_addressed_source(path):
@@ -1457,7 +1473,7 @@ def test_development_cbs_reads_revisioned_project_and_reverse_capability_through
     declared, = [item for item in forward["requirements"] if item["capability_ref"] == capability]
     assert declared == reverse["requirements"][0]
     assert declared["project_id"] == "alpha" and declared["contract_range"] == "^1.0.0"
-    assert capabilities == ["applications.develop"] * 3 and reverse["page"]["has_more"]
+    assert capabilities == ["applications.develop"] * 4 and reverse["page"]["has_more"]
     cursor = reverse["page"]["next_cursor"]
 
     unrelated["catalog"]["title"] = "Updated unrelated project"

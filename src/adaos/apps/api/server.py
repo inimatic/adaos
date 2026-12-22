@@ -994,11 +994,7 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         )
 
         phase_started = time.perf_counter()
-        from adaos.services.application_registry_projection import (
-            ApplicationRegistryProjection,
-            ApplicationRegistryProjectionError,
-        )
-        from adaos.sdk.developer import compositions
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from adaos.services.runtime_paths import current_state_dir
 
         registry = ApplicationRegistryProjection(current_state_dir())
@@ -1011,23 +1007,10 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         from adaos.services.builder.project_catalog import BuilderProjectCatalogService
         catalog_metadata = BuilderProjectCatalogService.from_context().refresh_file_metadata()
         phases_ms["builder_catalog_file_metadata"] = round((time.perf_counter()-phase_started)*1000, 3)
-        phase_started = time.perf_counter()
-        development_cbs_status = "ready"
-        try:
-            registry.prepare_development_catalog(
-                compositions._root_parent(), parser=compositions._parse_project,
-                read_schema=compositions._schema_path().read_bytes, require_trusted_runtime_start=True,
-                require_prepared_cbs=True,
-            )
-        except (ApplicationRegistryProjectionError, OSError):
-            development_cbs_status = "deferred"
-            logging.getLogger("adaos.startup").info("DEV requirement projection prewarm deferred", exc_info=True)
-        phases_ms["development_cbs"] = round((time.perf_counter() - phase_started) * 1000, 3)
         return {
             "ok": True,
             "project_total": len(projects),
             "builder_catalog_file_metadata": catalog_metadata,
-            "development_cbs_status": development_cbs_status,
             "named_entity_total": len(
                 list((named_entity_snapshot.payload or {}).get("items") or ())
             ),

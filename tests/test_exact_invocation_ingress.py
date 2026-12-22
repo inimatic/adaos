@@ -789,6 +789,17 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     assert handler_threads == dispatch_threads
     assert len(slot_observations) == 2
     assert slot_observations[-1] == handler_threads[0]
+    phases = {
+        label.removeprefix("worker-"): float(duration)
+        for field in result.headers["server-timing"].split(",")
+        for label, _, duration in (field.strip().partition(";dur="),)
+        if label.startswith("worker-")
+    }
+    assert phases.keys() == {
+        "runtime", "release-authority", "slot-verification", "access-verification",
+        "acceptance", "provider-call", "result-resolution",
+    }
+    assert all(duration >= 0 for duration in phases.values())
 
 
 @pytest.mark.parametrize("request_timeout,tool_timeout", [(2, None), (30, 2)])

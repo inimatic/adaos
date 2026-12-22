@@ -489,6 +489,7 @@ async def _run(owner, key: str):
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(_observe(owner), name="application-lifecycle-observation")
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
+            tasks.create_task(_prepare_development_cbs(owner), name="application-development-cbs-preparation")
             tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
             tasks.create_task(
                 observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir())), workspace_dir),
@@ -496,6 +497,31 @@ async def _run(owner, key: str):
             )
     finally:
         _TASKS.pop(key, None)
+
+
+async def _prepare_development_cbs(owner):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    location = getattr(owner.paths, "dev_projects_dir", None)
+    if not callable(location) or not runtime_shared_state_write_authorized():
+        return
+    projection = ApplicationRegistryProjection(Path(owner.paths.state_dir()))
+    root = Path(location())
+    cancelled = Event()
+    try:
+        while True:
+            try:
+                started = time.perf_counter()
+                prepared = await asyncio.to_thread(projection.prepare_development_cbs, root, cancelled=cancelled.is_set)
+                if prepared:
+                    _LOG.info("DEV requirement projection ready duration_ms=%.3f", (time.perf_counter() - started) * 1000)
+                    return
+            except Exception:
+                _LOG.warning("DEV requirement projection preparation deferred", exc_info=True)
+            await asyncio.sleep(15)
+    finally:
+        cancelled.set()
 
 
 @subscribe("sys.ready")
