@@ -1381,6 +1381,17 @@ for (const sample of report.samples) {
     isOptionalLoopbackDiscoveryProbe(failure)
     && failure.error === 'net::ERR_CONNECTION_REFUSED'
   )).length
+  // The regional lifecycle watcher is supplemental for an already materialized
+  // local DEV workspace. Keep its failure in the receipt without rejecting the
+  // independently observed local data and controls.
+  const optionalLifecycleDisconnects = new Set(spaceKind === 'development'
+    && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(hub).hostname)
+    && sample.runtime_identity && sample.observed_materialization && sample.authoritative_data_settled
+    ? sample.request_failures.filter(failure => failure.status === 0 && failure.method === 'GET'
+      && failure.error === 'net::ERR_CONNECTION_CLOSED'
+      && isAdmittedPlatformControlRequest(new URL(failure.url)))
+    : [])
+  let expectedLifecycleConsoleErrors = optionalLifecycleDisconnects.size
   for (const error of sample.console_errors) {
     if (/^Failed to load resource: the server responded with a status of (401|404)/i.test(error)) {
       sample.warnings.push(`Browser bootstrap resource warning: ${error}`)
@@ -1388,6 +1399,9 @@ for (const sample of report.samples) {
       && expectedRefusedConsoleErrors > 0) {
       expectedRefusedConsoleErrors -= 1
       sample.warnings.push(`Expected local bootstrap probe: ${error}`)
+    } else if (error === 'Failed to load resource: net::ERR_CONNECTION_CLOSED' && expectedLifecycleConsoleErrors > 0) {
+      expectedLifecycleConsoleErrors -= 1
+      sample.warnings.push(`Local DEV lifecycle observation disconnected: ${error}`)
     } else {
       sample.hard_failures.push(`Console error: ${error}`)
     }
@@ -1400,7 +1414,9 @@ for (const sample of report.samples) {
       && target.searchParams.get('profile') === 'probe'
     const browserCancelledRequest = failure.status === 0 && failure.error === 'net::ERR_ABORTED'
     const optionalLoopbackDiscoveryProbe = isOptionalLoopbackDiscoveryProbe(failure)
-    if (expectedDevBootstrapMiss || expectedAuthProbe || browserCancelledRequest || optionalLoopbackDiscoveryProbe) {
+    if (optionalLifecycleDisconnects.has(failure)) {
+      sample.warnings.push(`Local DEV lifecycle observation disconnected: ${failure.method} ${failure.url}`)
+    } else if (expectedDevBootstrapMiss || expectedAuthProbe || browserCancelledRequest || optionalLoopbackDiscoveryProbe) {
       sample.warnings.push(`Expected local bootstrap probe: HTTP ${failure.status} ${failure.method} ${failure.url}`)
     } else {
       sample.hard_failures.push(
