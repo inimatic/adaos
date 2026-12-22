@@ -242,7 +242,7 @@ def test_trial_launcher_publishes_its_owned_icon_before_app_mount(tmp_path,monke
     }}))
     package=SimpleNamespace(kind='skill',artifact_id='owned-service')
     runtime=SimpleNamespace(packages=[package],verified_source=lambda item:source)
-    monkeypatch.setattr(runtime_selection.NativeTrialRuntime,'resolve',lambda *args:runtime)
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, 'resolve', lambda *args, application_id: runtime)
     entries=[{'icon':'resource:owned.icon','availability':{'status':'ready'},'runtime_selection':{'runtime_root_ref':'trial:candidate','release_digest':'sha256:owned'}}]
     published=runtime_selection.trial_launcher_icon_resources(get_ctx(),entries)
     assert list(published)==['owned.icon']
@@ -280,10 +280,10 @@ def test_trial_launcher_reuses_immutable_icon_projection(tmp_path, monkeypatch):
     )
     package = SimpleNamespace(kind="skill", artifact_id="owned-service")
     runtime = SimpleNamespace(packages=[package], verified_source=lambda _item: source)
-    calls = {"resolve": 0}
+    calls = []
 
-    def _resolve(*_args):
-        calls["resolve"] += 1
+    def _resolve(*_args, application_id):
+        calls.append(application_id)
         return runtime
 
     monkeypatch.delenv("ADAOS_TESTING", raising=False)
@@ -294,6 +294,7 @@ def test_trial_launcher_reuses_immutable_icon_projection(tmp_path, monkeypatch):
             "icon": "resource:owned.icon",
             "availability": {"status": "ready"},
             "runtime_selection": {
+                "application_id": "first_owner",
                 "runtime_root_ref": "trial:candidate",
                 "release_digest": "sha256:owned-cache",
             },
@@ -304,8 +305,11 @@ def test_trial_launcher_reuses_immutable_icon_projection(tmp_path, monkeypatch):
     first["owned.icon"]["owner"] = "mutated"
     second = runtime_selection.trial_launcher_icon_resources(get_ctx(), entries)
 
-    assert calls["resolve"] == 1
+    assert calls == ["first_owner"]
     assert second["owned.icon"]["owner"] == "skill:owned-service"
+    entries[0]["runtime_selection"]["application_id"] = "second_owner"
+    assert runtime_selection.trial_launcher_icon_resources(get_ctx(), entries) == second
+    assert calls == ["first_owner", "second_owner"]
 
 
 def test_trial_launcher_deduplicates_trial_verification_within_cold_projection(
@@ -340,7 +344,8 @@ def test_trial_launcher_deduplicates_trial_verification_within_cold_projection(
 
     runtime = SimpleNamespace(packages=[package], verified_source=verified_source)
 
-    def resolve(*_args):
+    def resolve(*_args, application_id):
+        assert application_id is None
         calls["resolve"] += 1
         return runtime
 

@@ -1819,6 +1819,7 @@ def trial_launcher_icon_resources(ctx: AgentContext, entries: list[dict]) -> dic
             {
                 "icon": str(entry.get("icon") or ""),
                 "availability": str((entry.get("availability") or {}).get("status") or ""),
+                "application_id": str((entry.get("runtime_selection") or {}).get("application_id") or "").strip(),
                 "runtime_root_ref": str((entry.get("runtime_selection") or {}).get("runtime_root_ref") or ""),
                 "release_digest": str((entry.get("runtime_selection") or {}).get("release_digest") or ""),
             }
@@ -1838,11 +1839,11 @@ def trial_launcher_icon_resources(ctx: AgentContext, entries: list[dict]) -> dic
                 return json.loads(json.dumps(cached))
 
     resources = {}
-    runtimes: dict[tuple[str, str], NativeTrialRuntime] = {}
+    runtimes: dict[tuple[str, str, str], NativeTrialRuntime] = {}
     package_resources: dict[
-        tuple[str, str], list[tuple[Any, Path, Mapping[str, Any]]]
+        tuple[str, str, str], list[tuple[Any, Path, Mapping[str, Any]]]
     ] = {}
-    resolved_resources: dict[tuple[str, str, str], dict[str, Any]] = {}
+    resolved_resources: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for entry in entries:
         icon = str(entry.get("icon") or "")
         selection = entry.get("runtime_selection") or {}
@@ -1854,8 +1855,9 @@ def trial_launcher_icon_resources(ctx: AgentContext, entries: list[dict]) -> dic
             continue
         candidate_id = root_ref.removeprefix("trial:")
         release_digest = str(selection.get("release_digest") or "")
-        runtime_key = (candidate_id, release_digest)
-        resource_key = (candidate_id, release_digest, resource_id)
+        application_id = str(selection.get("application_id") or "").strip()
+        runtime_key = (application_id, candidate_id, release_digest)
+        resource_key = (*runtime_key, resource_id)
         if resource_key in resolved_resources:
             resources[resource_id] = json.loads(
                 json.dumps(resolved_resources[resource_key])
@@ -1863,7 +1865,7 @@ def trial_launcher_icon_resources(ctx: AgentContext, entries: list[dict]) -> dic
             continue
         runtime = runtimes.get(runtime_key)
         if runtime is None:
-            runtime = NativeTrialRuntime.resolve(ctx, candidate_id, release_digest)
+            runtime = NativeTrialRuntime.resolve(ctx, candidate_id, release_digest, application_id=application_id or None)
             runtimes[runtime_key] = runtime
         declared_packages = package_resources.get(runtime_key)
         if declared_packages is None:
