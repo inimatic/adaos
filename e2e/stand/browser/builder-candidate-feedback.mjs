@@ -1139,25 +1139,35 @@ try {
         const drawer = interactionRoot.locator(`[data-region-trigger="${navigation.area}"]`).filter({visible: true}).first()
         for (const id of navigation.commands) {
           if (!(await rail.isVisible()) && await drawer.isVisible()) await drawer.click({timeout: interactionTimeoutMs})
-          const button = rail.locator(`[data-command-id="${id}"]`).first()
+          const command = `[data-command-id="${id}"]`
+          const button = rail.locator(command).first()
+          // Ionic moves initial ARIA attributes inside the button's shadow tree.
+          const current = '[aria-current="page"]'
+          const selected = rail.locator(`${command}${current}, ${command} ${current}`).first()
           if (!(await button.isVisible()) || await button.isDisabled()
             || await button.getAttribute('disabled') !== null || await button.getAttribute('aria-disabled') === 'true') continue
-          if (await button.getAttribute('aria-current') !== 'page') await button.click({timeout: interactionTimeoutMs})
+          if (!(await selected.count())) await button.click({timeout: interactionTimeoutMs})
           try {
-            await button.waitFor({state: 'attached', timeout: interactionTimeoutMs})
-            if (await button.getAttribute('aria-current') !== 'page') {
-              sample.hard_failures.push(`Workspace navigation ${id} did not become selected`)
-              continue
-            }
+            await selected.waitFor({state: 'attached', timeout: interactionTimeoutMs})
           } catch {
-            sample.hard_failures.push(`Workspace navigation ${id} lost its selection control`)
+            sample.hard_failures.push(`Workspace navigation ${id} did not become selected`)
             continue
           }
           if (await drawer.isVisible() && await drawer.getAttribute('aria-expanded') === 'true') {
             await drawer.click({timeout: interactionTimeoutMs})
           }
           authoritativeDataSettled = await waitForAuthoritativeData(page, sample, `workspace:${id}`) && authoritativeDataSettled
-          sample.checks.push({kind: 'workspace-screen', widget: navigation.widget_id, command: id})
+          const rendererFailures = await interactionRoot.locator(
+            '[data-webui-render-state="error"]:visible, [data-webui-render-state="unsupported"]:visible',
+          ).evaluateAll(elements => elements.map(element => ({
+            id: element.getAttribute('data-webui-widget-id') || element.getAttribute('data-webui-widget-type'),
+            text: String(element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+          })))
+          for (const failure of rendererFailures) {
+            sample.hard_failures.push(`Workspace ${id}: widget ${failure.id || 'unknown'} failed to render: ${failure.text}`)
+          }
+          sample.checks.push({kind: 'workspace-screen', widget: navigation.widget_id, command: id,
+            renderer_failures: rendererFailures})
           await page.screenshot({path: path.join(output, `${layout}-workspace-${id}.png`), fullPage: true})
         }
       }
