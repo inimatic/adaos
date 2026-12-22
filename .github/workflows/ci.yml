@@ -616,7 +616,9 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     environment: private-contract-consumers
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Cold dependency setup and the Supervisor suite can consume the previous
+    # 15-minute window before the separate protected-pressure suite finishes.
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
