@@ -56,6 +56,81 @@ def page(r, **request):
                             read=RegistryReadConstraint())
 
 
+@pytest.mark.asyncio
+async def test_installed_browser_coalesces_only_waiting_reads_of_the_same_owner_page(reader, authority, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+
+    room, path = "catalog-room", "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(workspace_index, "workspace_exists", lambda ident: ident == room)
+    node_headers = {"X-AdaOS-Token": "owner-node-secret"}
+    paired_headers = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    first_started, followers_admitted, release_first = asyncio.Event(), asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    node_reads = []
+    admitted = 0
+    original_read = api._read
+    coalesce = api.coalesce_owner_observation
+
+    def observe(principal, webspace_id, **kwargs):
+        page = original_read(principal, webspace_id, **kwargs)
+        if principal.session_id is None and kwargs["query"]["limit"] == 1:
+            node_reads.append(page)
+            if len(node_reads) == 1:
+                loop.call_soon_threadsafe(first_started.set)
+                assert release_first.wait(10)
+        return page
+
+    async def record_admission(request, webspace_id, principal, scope, read, dispatch):
+        nonlocal admitted
+        if principal.session_id is None and scope[1] == 1:
+            admitted += 1
+            if admitted == 5:
+                followers_admitted.set()
+        return await coalesce(request, webspace_id, principal, scope, read, dispatch)
+
+    monkeypatch.setattr(api, "_read", observe)
+    monkeypatch.setattr(api, "coalesce_owner_observation", record_admission)
+    app = FastAPI()
+    mount_runtime_routers(app)
+
+    def first_title(response):
+        assert response.status_code == 200, response.text
+        return response.json()["items"][0]["application"]["display"]["title"]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get(path, headers=node_headers, params={"limit": 1}))
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            followers = [asyncio.create_task(client.get(path, headers=node_headers, params={"limit": 1}))
+                         for _ in range(4)]
+            await asyncio.wait_for(followers_admitted.wait(), 5)
+            assert len(node_reads) == 1
+            alpha = reader.store.get_application("alpha")
+            reader.store.save_application(replace(alpha, revision=alpha.revision + 1, display={"title": "Updated"}),
+                                          expected_revision=alpha.revision)
+            paired = await client.get(path, headers=paired_headers, params={"limit": 1})
+            assert first_title(paired) == "Updated"
+            larger = await client.get(path, headers=node_headers, params={"limit": 2})
+            assert larger.status_code == 200 and len(larger.json()["items"]) == 2
+        finally:
+            release_first.set()
+        assert first_title(await first) == "Straße alpha"
+        assert [first_title(response) for response in await asyncio.gather(*followers)] == ["Updated"] * 4
+        assert len(node_reads) == 2
+        assert first_title(await client.get(path, headers=node_headers, params={"limit": 1})) == "Updated"
+        assert len(node_reads) == 3
+        assert app.state.desktop_owner_observations == {}
+
+
 def test_marketplace_order_and_filters_precede_hydration_of_the_current_page(reader, monkeypatch):
     from test_application_registry_navigation import release
 

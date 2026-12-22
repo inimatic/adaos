@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from functools import partial
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from adaos.apps.api.desktop_access import current_verified_desktop_principal, require_desktop_caller
+from adaos.apps.api.desktop_access import coalesce_owner_observation, current_verified_desktop_principal, require_desktop_caller
 from adaos.domain.personalization_access import ActorContext, ScopeRef, SubjectRef
 from adaos.ports.resource_registry import (
     DEFAULT_REGISTRY_CHANGE_BATCH_ITEMS, DEFAULT_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_CHANGE_BATCH_ITEMS,
@@ -104,6 +105,7 @@ def _require_ready(page: RegistryPage[dict[str, Any]] | RegistryChangeBatch) -> 
 @router.get("/catalog")
 async def desktop_application_catalog(
     webspace_id: str,
+    request: Request,
     view: Literal["installed", "marketplace", "developments"] = "installed",
     limit: Annotated[int, Query(ge=1, le=MAX_REGISTRY_PAGE_ITEMS)] = DEFAULT_REGISTRY_PAGE_ITEMS,
     cursor: Annotated[str, Query(max_length=MAX_REGISTRY_CURSOR_LENGTH)] = "",
@@ -128,8 +130,14 @@ async def desktop_application_catalog(
         query.update(view=view, title=title, sort=sort or "updated")
     else:
         query["installed_only"] = True
-    page = await asyncio.to_thread(_read, _principal(), webspace_id, query=query, observe_changes=observe_changes,
-                                   observe_home_pins=observe_home_pins)
+    principal = _principal()
+    read = partial(_read, principal, webspace_id, query=query, observe_changes=observe_changes,
+                   observe_home_pins=observe_home_pins)
+    if query.get("installed_only") and not cursor:
+        scope = ("application-registry-installed", limit, observe_changes, observe_home_pins)
+        page, _ = await coalesce_owner_observation(request, webspace_id, principal, scope, read, asyncio.to_thread)
+    else:
+        page = await asyncio.to_thread(read)
     _require_ready(page)
     items = ([record.value for record in page.records] if view == "developments" or attention != "all"
              else [browser_application_card(record.value) for record in page.records])

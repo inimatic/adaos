@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Hashable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import Event
 import time
+from typing import TypeVar
 from fastapi import HTTPException, Request
 
 from adaos.apps.api.auth import _expected_token, resolve_presented_token
@@ -15,6 +18,60 @@ from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 
 _PRINCIPAL: ContextVar[DesktopPrincipal | None] = ContextVar("http_desktop_principal", default=None)
+
+_ObservationResult = TypeVar("_ObservationResult")
+
+
+@dataclass(slots=True)
+class _OwnerObservation:
+    started: Event
+    result: asyncio.Task
+
+
+async def coalesce_owner_observation(
+    request: Request, webspace_id: str, principal: DesktopPrincipal, scope: Hashable,
+    read: Callable[[], _ObservationResult],
+    dispatch: Callable[[Callable[[], _ObservationResult]], Awaitable[_ObservationResult]],
+) -> tuple[_ObservationResult, bool]:
+    """Share a fresh read between already authenticated requests from the same owner."""
+    if principal.session_id is not None or not getattr(request.state, "adaos_owner_node_credential", False):
+        return await dispatch(read), False
+
+    state = request.app.state
+    flights = getattr(state, "desktop_owner_observations", None)
+    if flights is None:
+        flights = state.desktop_owner_observations = {}
+    key = (asyncio.get_running_loop(), webspace_id, principal, scope)
+    previous = flights.get(key)
+    if previous is not None and not previous.result.done() and not previous.started.is_set():
+        return await asyncio.shield(previous.result), True
+    if previous is None and len(flights) >= 64:
+        return await dispatch(read), False
+
+    started = Event()
+
+    def observe():
+        started.set()
+        return read()
+
+    async def dispatch_fresh():
+        # A caller arriving during a native read joins its successor.
+        if previous is not None and not previous.result.done():
+            await asyncio.wait((previous.result,))
+        return await dispatch(observe)
+
+    task = asyncio.create_task(dispatch_fresh(), name="desktop-owner-observation")
+    flight = _OwnerObservation(started, task)
+    flights[key] = flight
+
+    def forget(done: asyncio.Task) -> None:
+        if flights.get(key) is flight:
+            flights.pop(key)
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(forget)
+    return await asyncio.shield(task), False
 
 
 @dataclass(frozen=True, slots=True)
