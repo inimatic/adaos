@@ -377,7 +377,11 @@ class WebspaceCacheState:
                 "skill_fingerprints": fingerprints, "desktop_scenarios": desktop}
 
     @_source_cache_locked
-    def get_skill_source_fingerprint(self, key: str) -> tuple[float, str] | None:
+    def get_skill_source_fingerprint(
+        self, key: str, *, expected_generation: int | None = None,
+    ) -> tuple[float, str] | None:
+        if expected_generation is not None and expected_generation != self._skill_declarations_generation:
+            return None
         return self._skill_source_fingerprints.get(key)
 
     @_source_cache_locked
@@ -386,8 +390,12 @@ class WebspaceCacheState:
         key: str,
         cached_at: float,
         fingerprint: str,
-    ) -> None:
+        *, expected_generation: int | None = None,
+    ) -> bool:
+        if expected_generation is not None and expected_generation != self._skill_declarations_generation:
+            return False
         self._skill_source_fingerprints[key] = (float(cached_at), str(fingerprint))
+        return True
 
     @_source_cache_locked
     def clear_skill_source_fingerprints(self) -> None:

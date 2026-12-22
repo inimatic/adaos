@@ -22,7 +22,7 @@ from adaos.domain.invocation import ComponentBinding, InvocationEnvelope
 from adaos.domain.personalization_access import SubjectRef
 from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
 from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
-from adaos.services.applications.cbs_activation import NativeApplicationCBSActivationService
+from adaos.services.applications.cbs_activation import CurrentCBSBindingUnavailable, NativeApplicationCBSActivationService
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.desktop_access import DesktopPrincipal
@@ -473,9 +473,20 @@ def test_prepared_logical_input_effect_and_idempotency_precede_topology(logical_
 
 
 def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_executor, monkeypatch):
+    from adaos.domain.application import ApplicationReleaseExpectation
+    from adaos.domain.capability_binding_state import BindingInstance
     from adaos.services.applications import logical_invocation
 
     f = logical_executor
+    write_binding = f.owner.observe_current_binding(
+        application_ref=f.admission["application_ref"], project_release_digest=f.plan.release.release_digest,
+        capability_ref=CAP, operation_id="value.write",
+    )
+    expectation = ApplicationReleaseExpectation(f.world.app.application_id, f.world.release.release_digest)
+    interface = f.world.store.get_release_tool_interface(expectation, component_ref="skill:worker", tool_name="write")
+    assert interface["package_digest"] == write_binding.package.digest
+    assert canonical_payload_digest(interface["policy"]) == write_binding.operation_policy.digest
+    assert interface["output_schema"] == write_binding.operation_contract["output_schema"]
     phases = []
     actual_gate = tool_bridge._enforce_runtime_action_gate
     actual_select = logical_invocation.observe_logical_execution_target
@@ -508,10 +519,29 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
     monkeypatch.setattr(logical_invocation, "observe_logical_execution_target", select)
     monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", local_manager)
     monkeypatch.setattr(f.manager, "run_tool", run)
-    response = logical_call(f, issue_modal(f.world).ref, operation="value.write", key="semantic-then-local")
+    ref = issue_modal(f.world).ref
+    response = logical_call(f, ref, operation="value.write", key="semantic-then-local")
     assert response.status_code == 200, response.text
     assert phases == ["actor-and-effect", "semantic-route", "local-slot", "worker"]
     assert count_path(f).read_text() == "1"
+
+    revised = write_binding.instance.to_dict()
+    revised.pop("schema")
+    revised.pop("revision_digest")
+    revised.update(revision=write_binding.instance.revision + 1, predecessor_digest=write_binding.instance.digest,
+                   authority_epoch=write_binding.instance.authority_epoch + 1)
+    revised.setdefault("tenant_ref", None)
+    f.owner.identity_store.append(BindingInstance.create(**revised))
+    with pytest.raises(CurrentCBSBindingUnavailable, match="binding_instance_changed"):
+        f.owner.observe_current_binding(
+            application_ref=f.admission["application_ref"], project_release_digest=f.plan.release.release_digest,
+            capability_ref=CAP, operation_id="value.write",
+        )
+    stale = logical_call(f, ref, operation="value.write", key="after-native-binding-changed")
+    assert stale.status_code == 503, stale.text
+    assert stale.json()["detail"] == {"code": "binding_unavailable", "reason": "logical_operation_unavailable"}
+    assert count_path(f).read_text() == "1"
+    assert f.world.store.get_release_tool_interface(expectation, component_ref="skill:worker", tool_name="write") == interface
 
 
 def test_actual_delegated_logical_call_preserves_actor_and_subject(logical_executor):

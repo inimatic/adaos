@@ -627,6 +627,8 @@ def observe_application_switches(
             changed = "workspace_scope_changed"
         elif not registry.materialization_cut_current(basis.registry_cut, space=basis.source_mode, webspace_id=webspace_id):
             changed = "registry_cut_changed"
+        elif basis.skill_source_generation != cache.skill_declarations_generation():
+            changed = "skill_source_generation_changed"
         elif runtime._scenario_identity_desktop_overlay(
             webspace_id, workspace_row=current_workspace,
         ) != basis.desktop_overlay:

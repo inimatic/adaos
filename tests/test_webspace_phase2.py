@@ -5490,6 +5490,29 @@ def test_skill_materialization_fingerprint_is_stable_across_runtime_slots(
     assert changed != second
 
 
+def test_skill_source_fingerprint_cannot_republish_an_invalidated_observation(monkeypatch) -> None:
+    from dataclasses import replace
+    from adaos.services.scenario import webspace_runtime as runtime
+    from adaos.services.scenario.webspace_components.cache import WebspaceCacheState
+
+    cache = WebspaceCacheState()
+    monkeypatch.setattr(runtime, "_RUNTIME", replace(runtime._RUNTIME, cache=cache))
+    modes: list[str] = []
+
+    def observe(mode, *, timing_sink):
+        modes.append(mode)
+        if len(modes) == 1:
+            cache.invalidate_catalog_dependencies(("skill:reader",))
+            return "before-activation"
+        return "after-activation"
+
+    monkeypatch.setattr(runtime, "_observe_skill_source_fingerprint", observe)
+    assert runtime._skill_sources_fingerprint_for_materialization("workspace") == "after-activation"
+    assert cache.get_skill_source_fingerprint("workspace")[1] == "after-activation"
+    assert runtime._skill_sources_fingerprint_for_materialization("workspace") == "after-activation"
+    assert modes == ["workspace", "workspace"]
+
+
 def test_startup_materialization_hydrates_every_registered_webspace(monkeypatch) -> None:
     calls: list[dict[str, object]] = []
     monkeypatch.setenv("ADAOS_WEBSPACE_STARTUP_HYDRATION_CONCURRENCY", "1")

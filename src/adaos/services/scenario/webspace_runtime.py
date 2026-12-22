@@ -4031,13 +4031,24 @@ def _skill_sources_fingerprint_for_materialization(
 ) -> str:
     started = time.perf_counter()
     mode = _scenario_loader_space(source_mode)
-    cache_key = mode
-    now = time.monotonic()
-    cached = _RUNTIME.cache.get_skill_source_fingerprint(cache_key)
-    if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
-        if timing_sink is not None:
-            timing_sink["cache_hit"] = _elapsed_ms(started)
-        return str(cached[1] or "")
+    cache = _RUNTIME.cache
+    for _ in range(2):
+        generation = cache.skill_declarations_generation()
+        now = time.monotonic()
+        cached = cache.get_skill_source_fingerprint(mode, expected_generation=generation)
+        if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
+            if timing_sink is not None:
+                timing_sink["cache_hit"] = _elapsed_ms(started)
+            return str(cached[1] or "")
+        fingerprint = _observe_skill_source_fingerprint(mode, timing_sink=timing_sink)
+        if not fingerprint or cache.put_skill_source_fingerprint(mode, now, fingerprint, expected_generation=generation):
+            return fingerprint
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    raise NavigationProjectionUnavailable("skill_source_generation_changed")
+
+
+def _observe_skill_source_fingerprint(mode: str, *, timing_sink: dict[str, float] | None = None) -> str:
     try:
         paths = get_ctx().paths
     except Exception:
@@ -4109,7 +4120,6 @@ def _skill_sources_fingerprint_for_materialization(
             "stamps": stamps,
         }
     )
-    _RUNTIME.cache.put_skill_source_fingerprint(cache_key, now, fingerprint)
     if timing_sink is not None:
         timing_sink["fingerprint"] = _elapsed_ms(phase_started)
     return fingerprint
@@ -4142,6 +4152,7 @@ class ScenarioSwitchIdentityBasis:
     skill_fingerprint: str
     desktop_scenarios: tuple[tuple[str, ...], ...]
     desktop_overlay: dict[str, Any]
+    skill_source_generation: int
 
     @property
     def registry_generation(self) -> int:
@@ -4216,6 +4227,7 @@ def prepare_scenario_switch_identity_basis(
         return None
     phase_started = time.perf_counter()
     skill_timings: dict[str, float] = {}
+    skill_source_generation = _RUNTIME.cache.skill_declarations_generation()
     skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode, timing_sink=skill_timings)
     timings["shared_basis.skill_sources"] = _elapsed_ms(phase_started)
     timings.update({f"shared_basis.skill_sources.{key}": value for key, value in skill_timings.items()})
@@ -4231,10 +4243,10 @@ def prepare_scenario_switch_identity_basis(
     phase_started = time.perf_counter()
     overlay = _observe_current_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
     timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
-    if overlay is None:
+    if overlay is None or skill_source_generation != _RUNTIME.cache.skill_declarations_generation():
         return None
     return ScenarioSwitchIdentityBasis(
-        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
+        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay, skill_source_generation,
     )
 
 
@@ -4268,6 +4280,8 @@ def _scenario_switch_materialization_identity(
                 basis.registry_cut.generation, basis.registry_cut.epoch_id):
             return None
     phase_started = time.perf_counter()
+    skill_source_generation = (basis.skill_source_generation if basis is not None
+                               else _RUNTIME.cache.skill_declarations_generation())
     skill_fingerprint = basis.skill_fingerprint if basis is not None else _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
     from adaos.services.applications.runtime_selection import (
@@ -4507,6 +4521,8 @@ def _scenario_switch_materialization_identity(
         elif shared_projection_context and current_cut.shared_render_cut != shared_cut:
             shared_projection_context = None
     phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
+    if skill_source_generation != _RUNTIME.cache.skill_declarations_generation():
+        return None
     if retention_sink is not None and shared_projection_context:
         # This is a fresh, navigation-local retention witness, not semantic
         # materialization identity. Epoch/access changes must prune retained
