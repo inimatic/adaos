@@ -29,7 +29,7 @@ def test_prompt_rule_registry_is_versioned_and_selects_by_facets() -> None:
         {key: value for key, value in registry.items() if key != "digest"}
     )
     assert registry["schema"] == "adaos.builder.prompt_rule_registry.v1"
-    assert registry["version"] == "0.7.5"
+    assert registry["version"] == "0.7.6"
     assert registry["digest"].startswith("sha256:")
     assert len({item["id"] for item in registry["items"]}) == len(registry["items"])
     assert [
@@ -71,6 +71,13 @@ def test_prompt_rule_registry_uses_structured_task_facts() -> None:
         "adaos.ui.declarative_state.v1",
     ]
     assert "adaos.skill.resource_storage.v1" in ids
+
+
+def test_visual_reference_applies_to_design_handoffs() -> None:
+    selected = select_prompt_rules(target_type="scenario", evidence="Перенести HTML-черновик в WebUI")
+    rule = next(item for item in selected if item["id"] == "adaos.ui.visual_reference.v1")
+    assert any("same usable content widths" in text for text in rule["rules"])
+    assert all(item["id"] != rule["id"] for item in select_prompt_rules(target_type="scenario", evidence="Rename a field"))
 
 
 def test_scenario_always_gets_composition_boundary() -> None:

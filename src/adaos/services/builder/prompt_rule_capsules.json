@@ -1,7 +1,7 @@
 {
   "schema": "adaos.builder.prompt_rule_registry.v1",
-  "version": "0.7.5",
-  "published_at": "2026-12-21T00:00:00+00:00",
+  "version": "0.7.6",
+  "published_at": "2026-12-22T00:00:00+00:00",
   "authority_ref": "core:adaos.prompt-rule-registry",
   "items": [
     {
@@ -91,6 +91,22 @@
         "Show running work and recovery in the owning task using feedback.taskProgress and schema adaos.ui.task_progress.v1. Use Notifications for facts and the human-decision contract for a workflow that is waiting for a person's answer.",
         "Use stable typed resources and core delivery mechanisms for icons and media; do not embed machine-local paths or make decorative state carry domain meaning.",
         "Preserve keyboard, focus, readable labels, and bounded responsive layout across modal and page surfaces."
+      ]
+    },
+    {
+      "id": "adaos.ui.visual_reference.v1",
+      "title": "Visual references and interactive design fidelity",
+      "source": "adaos.sdk.builder.prototype.reference_context",
+      "applicability": {
+        "target_types": ["skill", "scenario"],
+        "match_any": ["visualize", "visual reference", "design reference", "html mockup", "html-черновик", "дизайн-эталон"]
+      },
+      "rules": [
+        "Retain the selected prototype as an owned design reference. Record the important screen states, information hierarchy, and interactions that the reference demonstrates.",
+        "Translate each required interaction into admitted semantic components, data routes, and state. Request a reusable capability with an example and evidence when the component contract cannot express it.",
+        "Keep global navigation and context distinct from local actions. Place inspection and editing close to the selected evidence, give the primary content the available space, and disclose secondary commands on demand.",
+        "Use the platform theme, one primary action per control group, and readable labels. Keep control geometry and text wrapping consistent across enabled, selected, and unselected states.",
+        "Compare the running interface with the reference at the same usable content widths. Exercise real loading, selection, editing, and completed states with populated data. Check keyboard operation, wrapping, clipping, and access to controls at narrow widths."
       ]
     },
     {
