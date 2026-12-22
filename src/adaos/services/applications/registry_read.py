@@ -73,6 +73,11 @@ _DASHBOARD_COLLECTION = "applications:desktop_dashboard"
 _DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
 _DEVELOPMENTS_COLLECTION = "applications:developments"
 _DEVELOPMENTS_NAMESPACE = "application.registry.developments.v1"
+_DEVELOPMENT_CBS_COLLECTION = "applications:development_cbs"
+_DEVELOPMENT_CBS_NAMESPACE = "application.registry.development-cbs.v1"
+DEVELOPMENT_CBS_TOOL = "applications.development.list_cbs_requirements"
+DEVELOPMENT_CBS_CAPABILITY = "applications.develop"
+OWNER_DEVELOPMENT_CBS = "local_development_cbs"
 _INSTALLED_ATTENTION_COLLECTION = "applications:installed_attention"
 _INSTALLED_ATTENTION_NAMESPACE = "application.registry.installed-attention.v1"
 OWNER_APPLICATION_BROWSER = "owner_application_browser"
@@ -186,6 +191,18 @@ def cbs_requirement_contracts_read_profile() -> dict[str, Any]:
         covers=("primary_and_supporting_capability_contracts", "state_contracts", "binding_definition",
                 "selected_resolution_and_reverse_impact_addresses"),
         excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def development_cbs_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="project_requirement", capability=DEVELOPMENT_CBS_CAPABILITY,
+        collection=_DEVELOPMENT_CBS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=True, cut_binding="same_project_source_or_capability_relation_and_actor_visibility",
+        covers=("accepted_development_source_digest", "authored_requirement_ref_and_contract_range",
+                "generated_portable_requirements", "committed_development_capability_impact"),
+        excludes=("selected_release", "provider_selection", "binding_or_state_authority", "execution_authority"),
         supports_at_least=False,
     )
 
@@ -680,6 +697,8 @@ class ApplicationRegistryReadProvider:
             return self._failure("denied", "registry_access_denied")
         if isinstance(request, Mapping) and request.get("view") in ("cbs_requirements", "cbs_requirement_contracts"):
             return self._query_cbs_requirements(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "development_cbs":
+            return self._query_development_cbs(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_package_impact":
             return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
@@ -946,6 +965,49 @@ class ApplicationRegistryReadProvider:
             collection=_CBS_REQUIREMENT_CONTRACTS_COLLECTION if contracts else _CBS_REQUIREMENTS_COLLECTION,
             namespace=_CBS_REQUIREMENT_CONTRACTS_NAMESPACE if contracts else _CBS_REQUIREMENTS_NAMESPACE,
             field_mask="contracts" if contracts else "requirements", profile="cbs_requirements",
+        )
+
+    def _query_development_cbs(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.developer.compositions import _registry_projection, _root_parent
+        from .registry_development_cbs import valid_development_capability_ref
+
+        if scope.kind != "subnet" or not str(policy.visibility_ref).startswith(f"{OWNER_DEVELOPMENT_CBS}:"):
+            return self._failure("denied", "registry_access_denied")
+        project_id, capability_ref = request.get("project_id"), request.get("capability_ref")
+        source_digest = request.get("source_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (set(request) - {"view", "project_id", "capability_ref", "source_digest", "limit", "cursor"}
+                or (project_id is None) == (capability_ref is None)
+                or (project_id is not None and (not isinstance(project_id, str) or not _ID.fullmatch(project_id)))
+                or (capability_ref is not None and not valid_development_capability_ref(capability_ref))
+                or (source_digest is not None and (project_id is None or not isinstance(source_digest, str)
+                                                   or not _DIGEST.fullmatch(source_digest)))
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_development_cbs_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            page = _registry_projection().observe_development_cbs_page(
+                _root_parent(), project_id=project_id, capability_ref=capability_ref, source_digest=source_digest,
+                offset=offset, limit=limit,
+            )
+            reasons = {"not_found": "development_project_not_found", "resync_required": "development_project_source_changed",
+                       "invalid": "development_project_requirements_invalid", "unavailable": "development_cbs_unprepared"}
+            if page.status != "ready":
+                return self._failure(page.status, reasons[page.status])
+            records = tuple(
+                RegistryRecord(f"project:{row['project_id']}/requirement:{row['requirement_digest']}",
+                               row["source_digest"], row) for row in page.requirements
+            )
+            return _AddressedPage(page.revision, records, page.has_more)
+
+        return self._read_addressed_page(
+            observe, identity={"project_id": project_id, "capability_ref": capability_ref, "source_digest": source_digest},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_DEVELOPMENT_CBS_COLLECTION,
+            namespace=_DEVELOPMENT_CBS_NAMESPACE, field_mask="requirements", profile="development_cbs",
         )
 
     def _read_addressed_page(

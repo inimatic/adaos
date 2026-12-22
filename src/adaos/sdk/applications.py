@@ -63,10 +63,10 @@ from adaos.services.applications.read_observation import observe_read, read_phas
 from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBSDependencyKind
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
-    PACKAGE_IMPACT_COMPONENT_PATTERN,
+    DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL, PACKAGE_IMPACT_COMPONENT_PATTERN,
     application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirement_contracts_read_profile,
     cbs_requirements_read_profile,
-    cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
+    cbs_summary_read_profile, development_cbs_read_profile, federated_release_read_profile, node_availability_read_profile,
     package_impact_read_profile, release_tool_interface_read_profile,
 )
 from adaos.services.applications.presentation import catalog_icon as _catalog_icon
@@ -467,6 +467,38 @@ class ApplicationCBSRequirementContractPageEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCBSRequirementContractPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class DevelopmentCBSRequirement(TypedDict):
+    project_id: str
+    source_digest: str
+    compilation_digest: str
+    requirement_ref: str
+    requirement_digest: str
+    capability_ref: str
+    contract_range: str
+
+
+class DevelopmentCBSPageResult(TypedDict):
+    project_id: NotRequired[str]
+    source_digest: NotRequired[str]
+    capability_ref: NotRequired[str]
+    requirements: Annotated[list[DevelopmentCBSRequirement], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    page: ApplicationCatalogPageMetadata
+
+
+class DevelopmentCBSPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: DevelopmentCBSPageResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -3569,6 +3601,35 @@ def list_application_cbs_requirement_contracts(
     if cursor is not None:
         arguments["cursor"] = cursor
     return _call_application_registry_tool("applications.list_cbs_requirement_contracts", arguments=arguments)
+
+
+@public_contract(
+    capabilities=(DEVELOPMENT_CBS_CAPABILITY,), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": development_cbs_read_profile(), "registry_operation": "query"},
+)
+def list_development_cbs_requirements(
+    *,
+    project_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}] | None = None,
+    capability_ref: Annotated[str, {"minLength": 12, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}] | None = None,
+    source_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}] | None = None,
+    limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> DevelopmentCBSPageEnvelope:
+    """Read portable local DEV requirements by Project or reverse capability reference."""
+    arguments = {key: value for key, value in {
+        "project_id": project_id, "capability_ref": capability_ref, "source_digest": source_digest, "cursor": cursor,
+    }.items() if value is not None}
+    return call_skill_registry_tool(
+        DEVELOPMENT_CBS_TOOL, arguments={**arguments, "limit": limit, "read": _registry_read_payload(read)},
+        capability=DEVELOPMENT_CBS_CAPABILITY, capability_profile="BuilderDeveloper", context_name="sdk.applications",
+        context_loader=require_ctx, capability_checker=require_skill_capability,
+    )
 
 
 @public_contract(

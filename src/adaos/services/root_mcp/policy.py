@@ -851,7 +851,8 @@ def evaluate_tool_access(
     target_id = str(payload.get("target_id") or "").strip() or None
     effective_scope = dict(scope or {})
 
-    if not has_capability(grants, required_capability):
+    local_control = auth_method == "root_token" and context.get("local_control_authenticated") is True
+    if not has_capability(grants, required_capability) or (contract.metadata.get("local_control_only") and not local_control):
         return RootMcpPolicyDecision(
             allowed=False,
             code="forbidden",

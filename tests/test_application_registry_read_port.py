@@ -1386,6 +1386,121 @@ def test_published_application_change_snapshot_query_is_the_actual_supported_pro
     assert batch.status == "ready"
 
 
+def test_development_cbs_reads_revisioned_project_and_reverse_capability_through_local_sdk(catalog, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+
+    from adaos.apps.api import server as api_server
+    from adaos.sdk.developer import compositions
+    from adaos.services import runtime_executor
+    from adaos.services.applications import registry_development_cbs
+    from adaos.services.applications.registry_read import DEVELOPMENT_CBS_TOOL
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    _mcp_fixture(catalog, monkeypatch)
+    store, projection, _ = catalog
+    installed = store.list_installations()
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(compositions, "_root_parent", lambda: projects)
+    monkeypatch.setattr(compositions, "_registry_projection", lambda: projection)
+    alpha = _project("alpha")
+    capability = "capability:metrics.manage"
+    alpha["compatibility"] = {"required_contracts": [f"{capability}@^1.0.0"]}
+    beta = _project("beta") | {"compatibility": alpha["compatibility"]}
+    unrelated = _project("other")
+    for project in (alpha, beta, unrelated):
+        _write_project(projects, project)
+
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="builder")))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    client = TestClient(api_server.app)
+
+    def call_http(tool_id, *, arguments, capability_profile="BuilderDeveloper", actor="skill:builder", **options):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+            "tool_id": tool_id, "arguments": dict(arguments), "capability_profile": capability_profile, "actor": actor,
+            "scope": options.get("scope", {}),
+        })
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        body = response.json()
+        Draft202012Validator(mcp_service.get_tool_contract(tool_id).output_schema).validate(body["response"])
+        return body
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    assert sdk.list_development_cbs_requirements(project_id="alpha")["error"]["code"] == "application_registry_unavailable"
+    assert _rebuild(projection, projects)["status"] == "completed"
+    read_bytes = Path.read_bytes
+
+    def read_addressed_source(path):
+        if path.name == "project.yaml" and path.parent.name != "alpha":
+            pytest.fail("addressed DEV read opened an unrelated Project")
+        return read_bytes(path)
+
+    with monkeypatch.context() as checks:
+        checks.setattr(Path, "read_bytes", read_addressed_source)
+        checks.setattr(registry_development_cbs, "compile_project_cbs",
+                       lambda *_args: pytest.fail("registry read compiled a DEV source"))
+        forward = sdk.list_development_cbs_requirements(project_id="alpha")["result"]
+        reverse = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"]
+    declared, = [item for item in forward["requirements"] if item["capability_ref"] == capability]
+    assert declared == reverse["requirements"][0]
+    assert declared["project_id"] == "alpha" and declared["contract_range"] == "^1.0.0"
+    assert capabilities == ["applications.develop"] * 3 and reverse["page"]["has_more"]
+    cursor = reverse["page"]["next_cursor"]
+
+    unrelated["catalog"]["title"] = "Updated unrelated project"
+    _write_project(projects, unrelated)
+    assert _rebuild(projection, projects)["status"] == "completed"
+    continuation = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1, cursor=cursor)["result"]
+    assert continuation["page"]["cut"] == reverse["page"]["cut"]
+    assert [item["project_id"] for item in continuation["requirements"]] == ["beta"]
+
+    changed = alpha | {"compatibility": {"required_contracts": [f"{capability}@^2.0.0"]}}
+    _write_project(projects, changed)
+    assert sdk.list_development_cbs_requirements(project_id="alpha")["error"]["code"] == "application_registry_unavailable"
+    assert sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"] == reverse
+
+    projection.refresh_development_manifest(projects / "alpha" / "project.yaml", parser=compositions._parse_project,
+                                            schema_bytes=compositions._schema_path().read_bytes())
+    old = sdk.list_development_cbs_requirements(project_id="alpha", source_digest=declared["source_digest"])
+    assert old["error"]["code"] == "registry_resync_required"
+    assert sdk.list_development_cbs_requirements(capability_ref=capability, limit=1, cursor=cursor)["error"]["code"] == "registry_resync_required"
+    current = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"]["requirements"][0]
+    assert current["contract_range"] == "^2.0.0" and current["requirement_digest"] != declared["requirement_digest"]
+    assert current["source_digest"] != declared["source_digest"]
+    projection.remove_development_project("alpha")
+    remaining = sdk.list_development_cbs_requirements(capability_ref=capability)["result"]["requirements"]
+    assert [item["project_id"] for item in remaining] == ["beta"]
+    assert store.list_installations() == installed
+
+    remote = mcp_service.invoke_tool(
+        DEVELOPMENT_CBS_TOOL, arguments={"capability_ref": capability}, actor="owner:fixture", auth_method="owner_token",
+        auth_context={"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture", "capabilities": ["*"]},
+        scope={"subnet_id": "publisher"},
+    ).to_dict()
+    assert remote["error"]["code"] == "forbidden"
+    wrong_scope = call_http(DEVELOPMENT_CBS_TOOL, arguments={"capability_ref": capability},
+                            scope={"subnet_id": "foreign"})["response"]
+    assert wrong_scope["error"]["code"] == "forbidden"
+    ordinary = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+        "tool_id": DEVELOPMENT_CBS_TOOL, "arguments": {"capability_ref": capability},
+        "capability_profile": "ApplicationsCatalogReader", "actor": "skill:registry_reader",
+    })
+    assert ordinary.status_code == 403
+
+
 def test_verified_ingress_only_binds_the_matching_registry_owner(monkeypatch):
     from adaos.services.root_mcp.policy import RootMcpPolicyDecision
 
