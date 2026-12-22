@@ -196,9 +196,10 @@ function formatToolFailureDiagnostic(diagnostic) {
 }
 
 async function waitForAuthoritativeData(page, sample, checkpoint) {
-  // Every navigation can issue the same cold authoritative reads as initial
-  // loading. A tab change must not shorten their existing response budget.
-  const settleTimeoutMs = Math.min(timeoutMs, 30_000)
+  // A workspace route can enqueue multiple independent reads on a cold DEV
+  // runtime. Observe their eventual results separately from the read-latency
+  // budgets. Initial-viewport and tab checks retain their existing bounds.
+  const settleTimeoutMs = Math.min(timeoutMs, checkpoint.startsWith('workspace:') ? 60_000 : 30_000)
   try {
     await page.waitForFunction(({ pending, runtime, present, required }) => {
       const visible = element => {
