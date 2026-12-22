@@ -759,7 +759,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     from jsonschema import Draft202012Validator
     from adaos.services.applications import cbs_browser
     from adaos.services.applications.cbs_browser import (
-        cbs_browser_summary_schema, observe_cbs_browser_requirements, observe_cbs_browser_summary,
+        cbs_browser_summary_schema, cbs_requirement_schema, observe_cbs_browser_requirements, observe_cbs_browser_summary,
     )
     from test_application_registry_navigation import application, installation
 
@@ -784,6 +784,17 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     requirements = observe_cbs_browser_requirements(owner, store, app.application_id,
                                                    release_digest=release.release_digest, offset=0, limit=1)
     assert requirements["state"] == "observed" and requirements["has_more"]
+    requirement, = requirements["requirements"]
+    Draft202012Validator(cbs_requirement_schema()).validate(requirement)
+    assert requirement["basis"] == "workspace_lock"
+    selected_resolution = next(item for item in admitted["resolutions"]
+                               if item["resolution_digest"] == requirement["provenance"]["resolution_digest"])
+    selected_contract, = [item for item in selected_resolution["selected_contracts"]
+                          if item["kind"] == "capability" and item["ref"] == requirement["capability_ref"]]
+    assert requirement["selected_capability_contract"] == {
+        "capability_ref": selected_contract["ref"], "version": selected_contract["version"],
+        "digest": selected_contract["digest"],
+    }
 
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import registry_cbs_dependencies
@@ -867,8 +878,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     assert observe_installed_cbs_impact(state_dir, workspace_root, "evidence_assessment", assessment,
                                         offset=0, limit=2)[1].applications == (row,)
 
-    selected_resolution = admitted["resolutions"][0]
-    contract = selected_resolution["selected_contracts"][0]["digest"]
+    contract = requirement["selected_capability_contract"]["digest"]
     definition = selected_resolution["binding_definition"]["digest"]
     child_resolution = selected_resolution["resolution_digest"]
     with monkeypatch.context() as current:

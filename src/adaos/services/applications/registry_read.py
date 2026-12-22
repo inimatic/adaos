@@ -156,7 +156,8 @@ def release_tool_interface_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind=RELEASE_TOOL_INTERFACE_KIND, capability="applications.read",
         collection=_TOOL_INTERFACE_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_release_skill_tool_and_actor_visibility",
-        covers=("immutable_package_identity", "input_output_schema_digests", "declared_tool_policy_digest"),
+        covers=("immutable_package_identity", "input_output_schema_digests", "declared_tool_policy_digest",
+                "authored_logical_operation_and_contract_identities"),
         excludes=("protected_policy_payload", "runtime_slot_selection", "live_binding", "execution_authority"),
         supports_at_least=False, supports_query=False,
     )
@@ -168,6 +169,7 @@ def cbs_requirements_read_profile() -> dict[str, Any]:
         collection=_CBS_REQUIREMENTS_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_release_actor_visibility_and_requirement_source",
         covers=("selected_release_requirement_membership", "authored_requirement_ref_and_contract_range",
+                "selected_capability_contract_identity",
                 "retained_resolution_and_binding_digests"),
         excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
         supports_at_least=False,

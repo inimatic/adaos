@@ -1244,6 +1244,12 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
                                  if row["requirement_digest"] == candidate["requirement_digest"])
     assert candidate["declaration"] == {name: candidate_requirement[name] for name in ("requirement_ref", "contract_range")}
     source_resolution, = admission["resolutions"]
+    selected_contract, = [contract for contract in source_resolution["selected_contracts"]
+                          if contract["kind"] == "capability" and contract["ref"] == candidate["capability_ref"]]
+    assert candidate["selected_capability_contract"] == {
+        "capability_ref": selected_contract["ref"], "version": selected_contract["version"],
+        "digest": selected_contract["digest"],
+    }
     assert candidate["provenance"] == {
         "resolution_digest": source_resolution["resolution_digest"], "plan_digest": admission["plans"][0]["plan_digest"],
         "binding_definition_digest": source_resolution["binding_definition"]["digest"],
@@ -1260,12 +1266,17 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     assert second["ok"] and capabilities == ["applications.read"]
     rejected, = second["result"]["requirements"]
     assert rejected["status"] == "rejected" and "unmet_requirement" in rejected["reasons"]
+    assert "selected_capability_contract" not in rejected
     assert all(value is None for value in rejected["provenance"].values())
     assert second["result"]["page"]["offset"] == 1 and not second["result"]["page"]["has_more"]
     assert second["result"]["page"]["cut"] == exact["cut"]
+    same_candidate = sdk.list_application_cbs_requirements(**request, read=exact)
+    assert same_candidate["ok"]
+    assert same_candidate["result"]["requirements"] == [candidate]
+    assert same_candidate["result"]["page"]["cut"] == exact["cut"]
     primary = release.project_release.components[0]
     impact = sdk.list_application_package_impact(primary.key, primary.digest, limit=1)
-    assert impact["ok"] and capabilities == ["applications.read", "applications.read"]
+    assert impact["ok"] and capabilities == ["applications.read"] * 3
     assert impact["result"]["applications"] == [{"application_id": app.application_id, "release_digest": release.release_digest,
                                                   "installation_revision": installed.revision, "relation": "component"}]
 

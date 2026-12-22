@@ -59,7 +59,7 @@ from adaos.services.applications.node_availability import (
     NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL, NodeAvailabilityAddress, node_availability_fact_schema,
 )
 from adaos.services.applications.read_observation import observe_read, read_phase
-from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN
+from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBSDependencyKind
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
@@ -381,9 +381,42 @@ class ApplicationToolInterfaceEnvelope(TypedDict, total=False):
     meta: dict[str, Any]
 
 
+class ApplicationCBSRequirementDeclaration(TypedDict):
+    requirement_ref: str
+    contract_range: str
+
+
+class ApplicationCBSSelectedCapabilityContract(TypedDict):
+    capability_ref: str
+    version: str
+    digest: str
+
+
+class ApplicationCBSRequirementProvenance(TypedDict):
+    resolution_digest: str | None
+    plan_digest: str | None
+    binding_definition_digest: str | None
+    binding_instance_digest: str | None
+    delivery_digest: str | None
+    package_digest: str | None
+
+
+class ApplicationCBSRequirement(TypedDict):
+    requirement_digest: str
+    capability_ref: str | None
+    status: Literal["admitted", "candidate", "rejected", "unresolved"]
+    basis: Literal["workspace_lock", "release_admission", "requirements_only"]
+    reasons: list[str]
+    provenance: ApplicationCBSRequirementProvenance
+    declaration: NotRequired[ApplicationCBSRequirementDeclaration]
+    selected_capability_contract: NotRequired[ApplicationCBSSelectedCapabilityContract]
+
+
 class ApplicationCBSRequirementPageResult(TypedDict):
     release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
-    requirements: Annotated[list[Annotated[dict[str, Any], _cbs_requirement_schema()]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS}]
+    requirements: Annotated[
+        list[Annotated[ApplicationCBSRequirement, _cbs_requirement_schema()]], {"maxItems": MAX_REGISTRY_PAGE_ITEMS},
+    ]
     page: ApplicationCatalogPageMetadata
 
 
@@ -432,10 +465,6 @@ class ApplicationPackageImpactEnvelope(TypedDict, total=False):
     meta: dict[str, Any]
 
 
-CBSDependencyKind = Literal[
-    "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
-    "provider_observation", "application_resolution",
-]
 CBSAssessmentRef = Annotated[str, {"pattern": CBS_ASSESSMENT_REF_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
 
 
@@ -3471,7 +3500,7 @@ def list_application_cbs_requirements(
     cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
     read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
 ) -> ApplicationCBSRequirementPageEnvelope:
-    """Explain a bounded page of requirements for the exact selected release."""
+    """Explain the exact selected release requirements and their selected capability contracts."""
     arguments = {"application_id": application_id, "release_digest": release_digest, "limit": limit,
                  "read": _registry_read_payload(read)}
     if cursor is not None:

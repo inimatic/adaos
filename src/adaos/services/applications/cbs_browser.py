@@ -37,6 +37,7 @@ _DIGEST = r"^sha256:[0-9a-f]{64}$"
 _CAPABILITY_REF = r"^capability:[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$"
 _REQUIREMENT_REF = r"^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$"
 _MAX_CONTRACT_RANGE_LENGTH = 256
+_CONTRACT_VERSION = r"^[A-Za-z0-9][A-Za-z0-9_.!+-]{0,127}$"
 _MAX_COUNT = 2 ** 31 - 1
 _SCHEMA = "adaos.application.cbs_browser_summary.v1"
 _REQUIREMENT_STATES = ("admitted", "candidate", "rejected", "unresolved")
@@ -262,6 +263,10 @@ def cbs_requirement_schema() -> dict[str, Any]:
         requirement_ref={"type": "string", "pattern": _REQUIREMENT_REF},
         contract_range={"type": "string", "minLength": 1, "maxLength": _MAX_CONTRACT_RANGE_LENGTH},
     )
+    schema["properties"]["selected_capability_contract"] = _object_schema(
+        capability_ref={"type": "string", "pattern": _CAPABILITY_REF},
+        version={"type": "string", "pattern": _CONTRACT_VERSION}, digest=digest,
+    )
     return schema
 
 
@@ -298,6 +303,18 @@ def _requirement_row(requirement: Mapping[str, Any], admission: Mapping[str, Any
     if (isinstance(ref, str) and re.fullmatch(_REQUIREMENT_REF, ref)
             and isinstance(versions, str) and 1 <= len(versions) <= _MAX_CONTRACT_RANGE_LENGTH):
         result["declaration"] = {"requirement_ref": ref, "contract_range": versions}
+    if resolution_digest and result["capability_ref"] is not None:
+        selected = {
+            (item.get("version"), item.get("digest"))
+            for item in resolution.get("selected_contracts", ())
+            if item.get("kind") == "capability" and item.get("ref") == result["capability_ref"]
+        }
+        if len(selected) == 1:
+            (version, digest), = selected
+            if isinstance(version, str) and re.fullmatch(_CONTRACT_VERSION, version) and _digest(digest):
+                result["selected_capability_contract"] = {
+                    "capability_ref": result["capability_ref"], "version": version, "digest": digest,
+                }
     return result
 
 
@@ -342,7 +359,7 @@ def observe_cbs_browser_requirements(
         if basis == "workspace_lock":
             lock_digest = (workspace_lock.lock_digest if isinstance(workspace_lock, WorkspaceLockObservation)
                            else workspace_lock.to_dict()["lock_digest"])
-        revision = canonical_payload_digest({"release": release_digest, "profile_revision": 2,
+        revision = canonical_payload_digest({"release": release_digest, "profile_revision": 3,
             "selected_revision": runtime_selection.get("revision"),
             "compilation": compilation.get("compilation_digest"), "source": compilation.get("requirement_set_digest"),
             "admission": admission.get("admission_digest"), "workspace_lock": lock_digest})

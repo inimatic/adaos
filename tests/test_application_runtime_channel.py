@@ -807,10 +807,15 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
         or original_stat_fingerprint(*args),
     )
     resolved = []
+
+    def resolve(context, candidate, digest, *, application_id):
+        resolved.append((context, candidate, digest, application_id))
+        return "exact-beta"
+
     monkeypatch.setattr(
         runtime_selection.NativeTrialRuntime,
         "resolve",
-        lambda *args: resolved.append(args) or "exact-beta",
+        resolve,
     )
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
 
@@ -830,7 +835,7 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
         "skill",
         "management_skill",
     ) == "exact-beta"
-    assert resolved == [(ctx, "candidate", DIGEST)]
+    assert resolved == [(ctx, "candidate", DIGEST, "sample")]
     # One pre-resolution stat plus one stable post-resolution stat. The second
     # page read reuses that bounded authority fingerprint instead of walking
     # the same files again.

@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, get_args
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
@@ -36,7 +36,11 @@ _EVIDENCE_CLAIM = "evidence_claim"
 _LOCAL_IDENTITY_KINDS = {BINDING_INSTANCE_DIRECTORY: _BINDING_IDENTITY, STATE_SPACE_DIRECTORY: _STATE_IDENTITY}
 CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
 _DEPENDENCY_PROFILE_VERSION = 7
-CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
+CBSDependencyKind = Literal[
+    "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
+    "provider_observation", "application_resolution",
+]
+CBS_IMPACT_KINDS = get_args(CBSDependencyKind)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 

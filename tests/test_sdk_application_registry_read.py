@@ -439,8 +439,11 @@ def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
                 if item["name"] == name)
     mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirements")
     assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
-    assert (tool["output_schema"]["properties"]["result"]["properties"]["requirements"] ==
-            mcp.output_schema["properties"]["result"]["properties"]["requirements"])
+    requirement_page = tool["output_schema"]["properties"]["result"]["properties"]["requirements"]
+    assert requirement_page == mcp.output_schema["properties"]["result"]["properties"]["requirements"]
+    item = requirement_page["items"]
+    assert item["properties"]["selected_capability_contract"]["required"] == ["capability_ref", "version", "digest"]
+    assert "selected_capability_contract" not in item["required"]
 
 
 def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registry_sdk):

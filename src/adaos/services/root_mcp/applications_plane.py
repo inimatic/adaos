@@ -275,8 +275,8 @@ def _cbs_requirements_tool(metadata: Mapping[str, Any]) -> RootMcpToolContract:
     return RootMcpToolContract(
         id="applications.list_cbs_requirements", title="Explain requirements of the selected Application release",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
-        summary=("Page the exact selected release's requirements. Explains admitted, candidate, rejected and unresolved "
-                 "requirements with bounded reason codes and immutable binding, plan and package digests."),
+        summary=("Page requirements of the exact selected release with bounded reason codes. Returns the selected capability "
+                 "contract when available, alongside immutable binding, plan and package digests."),
         input_schema=schema_object(properties={"application_id": identity, "release_digest": digest,
             "limit": {**limit, "default": DEFAULT_REGISTRY_PAGE_ITEMS},
             "cursor": {"type": "string", "minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH},
@@ -337,7 +337,7 @@ def _cbs_dependency_impact_tool(metadata: Mapping[str, Any]) -> RootMcpToolContr
     return RootMcpToolContract(
         id="applications.list_cbs_dependency_impact", title="Find installed Applications with a committed CBS dependency revision",
         surface=RootMcpSurface.OPERATIONS, stability="experimental", required_capability="applications.read",
-        summary=("Page installed releases whose committed Workspace resolution references an exact capability contract, "
+        summary=("Page installed releases whose committed Workspace references an exact Application resolution, capability contract, "
                  "state contract, binding definition or instance, state space, or evidence assessment. An assessment can also "
                  "be addressed by its stable reference. A provider observation "
                  "finds installed consumers of its committed BindingInstance. Returns release, installation and admission identities."),
