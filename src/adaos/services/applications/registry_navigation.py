@@ -379,6 +379,9 @@ def ensure_navigation_schema(con: sqlite3.Connection) -> None:
             ("source_mtime_ns", "INTEGER"), ("source_ctime_ns", "INTEGER"),
             ("source_size_bytes", "INTEGER"),
         )),
+        # A legacy header has no exact version witness. Keep its rows readable
+        # for migration, but require preparation from the package before use.
+        ("application_skill_package_interface", (("package_version", "TEXT NOT NULL DEFAULT ''"),)),
         ("application_skill_tool_interface", (("logical_operation_json", "TEXT"),)),
         ("application_installation_index", (("delivery_status", "TEXT NOT NULL DEFAULT 'unresolved'"),)),
         # Old rows are not publication-ready. The profile migration below
@@ -457,7 +460,7 @@ def navigation_schema_current(con: sqlite3.Connection) -> bool:
         if "no such table" in str(exc) or str(exc) in {
             "no such column: non_definition_generation", "no such column: publisher_channels_ready",
             "no such column: publisher_channel_generation", "no such column: record_key",
-            "no such column: logical_operation_json",
+            "no such column: package_version", "no such column: logical_operation_json",
         }:
             return False
         raise
@@ -1070,6 +1073,7 @@ class ApplicationNavigationProjection:
             return frozenset(row[0] for row in con.execute(
                 """SELECT p.package_digest FROM application_skill_package_interface p
                    WHERE p.interface_schema=? AND p.package_digest IN (SELECT value FROM json_each(?))
+                     AND p.package_version != ''
                      AND NOT EXISTS (SELECT 1 FROM application_skill_tool_interface t
                                      WHERE t.package_digest=p.package_digest AND t.logical_operation_json IS NULL)""",
                 (SKILL_PACKAGE_INTERFACE_SCHEMA, _json(package_digests)),

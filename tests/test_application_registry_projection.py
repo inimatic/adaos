@@ -79,6 +79,27 @@ def test_interrupted_initial_schema_preparation_leaves_no_partial_registry(tmp_p
         assert con.execute("SELECT COUNT(*) FROM application_index").fetchone()[0] == 0
 
 
+def test_legacy_skill_interface_header_is_migrated_and_reprepared(tmp_path):
+    from adaos.services.applications.registry_navigation import navigation_schema_current
+    from adaos.services.applications.release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA
+
+    registry = ApplicationRegistryProjection(tmp_path)
+    with closing(registry._connect()) as con, con:
+        con.execute("ALTER TABLE application_skill_package_interface DROP COLUMN package_version")
+        con.execute(
+            """INSERT INTO application_skill_package_interface
+               (package_digest,interface_schema,component_ref,package_manifest_digest,interface_digest)
+               VALUES (?,?,?,?,?)""",
+            (_DIGEST_A, SKILL_PACKAGE_INTERFACE_SCHEMA, "skill:example", _DIGEST_B, _DIGEST_C),
+        )
+        assert not navigation_schema_current(con)
+
+    with closing(registry._connect()) as con:
+        assert navigation_schema_current(con)
+        assert con.execute("SELECT package_version FROM application_skill_package_interface").fetchone()[0] == ""
+    assert registry.navigation.prepared_skill_package_digests((_DIGEST_A,)) == frozenset()
+
+
 class _StoreRecord:
     def __init__(self, payload: dict) -> None:
         self._payload = payload
