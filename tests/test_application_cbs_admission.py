@@ -870,13 +870,15 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
     selected_resolution = admitted["resolutions"][0]
     contract = selected_resolution["selected_contracts"][0]["digest"]
     definition = selected_resolution["binding_definition"]["digest"]
+    child_resolution = selected_resolution["resolution_digest"]
     with monkeypatch.context() as current:
         current.setattr(NativeApplicationCBSAdmissionService, "get_exact", lambda *_: pytest.fail("prepared member opened admission"))
         current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
                         staticmethod(lambda *_: pytest.fail("prepared reverse read parsed the resolution set")))
         current.setattr(registry_cbs_dependencies, "_decode_workspace_lock",
                         lambda *_: pytest.fail("prepared reverse read decoded the WorkspaceLock"))
-        for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+        for kind, digest in (("capability_contract", contract), ("binding_definition", definition),
+                             ("application_resolution", child_resolution)):
             assert observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)[1].applications == (row,)
         assert observe_installed_cbs_impact(state_dir, workspace_root, "state_contract", contract, offset=0, limit=2)[1].applications == ()
 

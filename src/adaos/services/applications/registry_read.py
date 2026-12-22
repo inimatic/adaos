@@ -167,7 +167,8 @@ def cbs_requirements_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind="application_requirement", capability="applications.read",
         collection=_CBS_REQUIREMENTS_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_release_actor_visibility_and_requirement_source",
-        covers=("selected_release_requirement_membership", "retained_resolution_and_binding_digests"),
+        covers=("selected_release_requirement_membership", "authored_requirement_ref_and_contract_range",
+                "retained_resolution_and_binding_digests"),
         excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
         supports_at_least=False,
     )
@@ -189,7 +190,7 @@ def cbs_dependency_impact_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
-        covers=("committed_native_cbs_members", "capability_contracts", "state_contracts", "binding_definitions",
+        covers=("committed_native_cbs_members", "application_resolutions", "capability_contracts", "state_contracts", "binding_definitions",
                 "binding_instance_revisions", "state_space_revisions", "evidence_assessments", "evidence_assessment_refs",
                 "provider_observations_of_committed_binding_instances"),
         excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),

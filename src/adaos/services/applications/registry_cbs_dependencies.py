@@ -13,16 +13,20 @@ from typing import Any, Mapping
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
-from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservation
+from adaos.services.artifact_pipeline.workspace_observation import (
+    WorkspaceLockObservation, WorkspaceLockObservationError, observe_workspace_lock,
+)
 from adaos.services.capability_binding_state.local_state import BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY
 from adaos.services.mutation_lock import MutationLockTimeout
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
 
 
+_APPLICATION_RESOLUTION = "application_resolution"
 _MEMBER_RELATIONS = {
     "binding_instance": ("binding_instances", "revision_digest"),
     "state_space": ("state_attachments", "revision_digest"),
     "evidence_assessment": ("evidence", "assessment_digest"),
+    _APPLICATION_RESOLUTION: ("resolutions", "resolution_digest"),
 }
 _CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
 _PROVIDER_OBSERVATION = "provider_observation"
@@ -31,7 +35,7 @@ _STATE_IDENTITY = "state_identity"
 _EVIDENCE_CLAIM = "evidence_claim"
 _LOCAL_IDENTITY_KINDS = {BINDING_INSTANCE_DIRECTORY: _BINDING_IDENTITY, STATE_SPACE_DIRECTORY: _STATE_IDENTITY}
 CBS_ASSESSMENT_REF_PATTERN = "^evidence-assessment:"
-_DEPENDENCY_PROFILE_VERSION = 6
+_DEPENDENCY_PROFILE_VERSION = 7
 CBS_IMPACT_KINDS = (*_MEMBER_RELATIONS, *_CONTRACT_KINDS, _PROVIDER_OBSERVATION)
 _ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -474,7 +478,7 @@ def _read_indexed_impact(state_dir: Path, workspace_dir: Path, lock_source: byte
     rows = ()
     with navigation._read() as con:
         cut = _current_dependency_cut(con, scope, sha256_digest(lock_source), require_current_profile=(
-            kind == _BINDING_IDENTITY or assessment_ref is not None
+            kind in {_BINDING_IDENTITY, _APPLICATION_RESOLUTION} or assessment_ref is not None
         ))
         if con is None or cut is None:
             return None
@@ -576,6 +580,13 @@ def observe_installed_cbs_impact(
     if prepared is None:
         if kind == _BINDING_IDENTITY or assessment_ref is not None:
             return None, None
+        if kind == _APPLICATION_RESOLUTION:
+            try:
+                lock = observe_workspace_lock(path)
+            except WorkspaceLockObservationError:
+                lock = _decode_workspace_lock(lock_source)
+            if _resolution_set(lock) is not None:
+                return None, None
         prepared = _read_compatibility_impact(state_dir, workspace_dir, lock_source, kind, digest, offset=offset, limit=limit)
     if _read_workspace_lock_bytes(path) != lock_source:
         raise NavigationProjectionUnavailable("cbs_workspace_lock_changed_during_read")

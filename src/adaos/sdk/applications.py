@@ -434,7 +434,7 @@ class ApplicationPackageImpactEnvelope(TypedDict, total=False):
 
 CBSDependencyKind = Literal[
     "binding_instance", "state_space", "evidence_assessment", "capability_contract", "state_contract", "binding_definition",
-    "provider_observation",
+    "provider_observation", "application_resolution",
 ]
 CBSAssessmentRef = Annotated[str, {"pattern": CBS_ASSESSMENT_REF_PATTERN, "maxLength": MAX_REGISTRY_RESOURCE_REF_LENGTH}]
 

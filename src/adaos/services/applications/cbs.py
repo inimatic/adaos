@@ -337,7 +337,7 @@ class ApplicationCBSService:
 
     def _inspect_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None,
+        imported: dict[str, Any] | None, *, release_only: bool = False,
     ) -> dict[str, Any] | None:
         requested = requested.strip()
         if expected_release and admission is not None:
@@ -357,7 +357,10 @@ class ApplicationCBSService:
             return self._read_pointed_requirements(
                 pointer, application_ref=canonical_ref, project_release_digest=expected_release or None,
             )
-        if expected_release:
+        # A published import keeps an alias or canonical pointer even when its
+        # historical release predates the exact address. Without that witness,
+        # installed detail has no legacy imported history to resolve.
+        if expected_release and (pointer is not None or not release_only):
             matches: list[dict[str, Any]] = []
             records = self.semantic_sources_root / "records"
             for path in sorted(records.glob("*.json")) if records.is_dir() else ():
@@ -385,6 +388,8 @@ class ApplicationCBSService:
                 )
             if matches:
                 return matches[0]
+        if release_only:
+            return None
         return self.inspect(canonical_ref)
 
     def resolve_release_application_ref(
@@ -602,23 +607,27 @@ class ApplicationCBSService:
 
     def _lifecycle_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None,
+        imported: dict[str, Any] | None, *, release_only: bool,
     ) -> Mapping[str, Any] | None:
         # Current native admissions retain the validated requirements and both
         # compilation identities. Detail needs this exact closure even when
         # the latest imported semantic source belongs to a later release.
         if expected_release and admission is not None and isinstance(admission.get("requirements"), list):
             return admission
-        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported)
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported,
+                                                release_only=release_only)
 
     def observe_lifecycle_sources(
         self, application_ref: str, *, runtime_selection: Mapping[str, Any],
         workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
         workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
+        release_only: bool = False,
     ) -> CBSLifecycleSources:
         """Resolve one lifecycle observation from its exact native and imported owners."""
         expected_release = str(runtime_selection.get("release_digest") or "").strip()
+        if release_only and not expected_release:
+            return CBSLifecycleSources(application_ref, None, None, False, None)
         active_lock = workspace_lock if (isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
                                         and runtime_selection.get("source") == "stable_installation"
                                         and expected_release) else None
@@ -627,7 +636,8 @@ class ApplicationCBSService:
             self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock, workspace_dir=workspace_dir)
             if expected_release else (None, False, None)
         )
-        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
+                                                         imported, release_only=release_only)
         if (compilation is None and not workspace_admission and not unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
@@ -637,7 +647,8 @@ class ApplicationCBSService:
                     fallback_ref, expected_release, active_lock, workspace_dir=workspace_dir,
                 )
             canonical_ref = fallback_ref
-            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
+                                                             imported, release_only=release_only)
         if not expected_release:
             admission, _, unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
         return CBSLifecycleSources(application_ref, compilation, admission, workspace_admission, unavailable)
@@ -780,6 +791,7 @@ class ApplicationCBSService:
         workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
         workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
+        release_only: bool = False,
         observed_at: datetime | None = None,
         on_next_evidence_expiry: Callable[[datetime], None] | None = None,
     ) -> dict[str, Any]:
@@ -796,7 +808,8 @@ class ApplicationCBSService:
         sources = self.observe_lifecycle_sources(application_ref, runtime_selection=selection,
                                                  workspace_lock=workspace_lock,
                                                  workspace_dir=workspace_dir,
-                                                 compatibility_application_ref=compatibility_application_ref)
+                                                 compatibility_application_ref=compatibility_application_ref,
+                                                 release_only=release_only)
         application_ref = sources.application_ref
         compilation = sources.compilation
         admission = sources.admission

@@ -1057,11 +1057,24 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert remote["observation"]["release"]["publisher_ref"] == application.publisher_ref
     assert remote["registry"]["cut"]["collection_ref"] == "applications:federated_releases"
 
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services.applications.cbs import ApplicationCBSService
+    from test_application_cbs_admission import _compilation
+
+    compilation = _compilation()
+    compilation["application_ref"] = "application:alpha"
+    compilation.pop("compilation_digest")
+    compilation["compilation_digest"] = canonical_payload_digest(compilation)
+    cbs = ApplicationCBSService(store.state_dir)
+    cbs.register(compilation)
     monkeypatch.setattr(sdk, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
     semantic = read("applications.observe_cbs", {"application_id": "alpha"})
     assert semantic["summary"]["stages"]["requirement"] == {"status": "not_compiled", "count": 0}
     assert semantic["summary"]["stages"]["activation"] == {"status": "active"}
     semantic_cut = semantic["registry"]["cut"]
+    unrelated = cbs.semantic_sources_root / "records" / "unrelated.json"
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    unrelated.write_text("{", encoding="utf-8")
     exact_semantic = read("applications.observe_cbs", {"application_id": "alpha",
                           "read": {"mode": "exact", "cut": semantic_cut}})
     assert exact_semantic["summary"] == semantic["summary"]
@@ -1227,6 +1240,9 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     first = call_http(tool_id, arguments=request)["response"]["result"]
     candidate, = first["requirements"]
     assert candidate["status"] == "candidate" and candidate["basis"] == "release_admission"
+    candidate_requirement = next(row for row in compilation["requirements"]
+                                 if row["requirement_digest"] == candidate["requirement_digest"])
+    assert candidate["declaration"] == {name: candidate_requirement[name] for name in ("requirement_ref", "contract_range")}
     source_resolution, = admission["resolutions"]
     assert candidate["provenance"] == {
         "resolution_digest": source_resolution["resolution_digest"], "plan_digest": admission["plans"][0]["plan_digest"],
