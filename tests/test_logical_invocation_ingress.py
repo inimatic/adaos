@@ -56,11 +56,16 @@ def world(tmp_path, request):
 
 
 @pytest.fixture
-def logical_executor(executor, monkeypatch, request):
-    subnet_id = getattr(request, "param", "home")
+def logical_executor(executor, monkeypatch, request, tmp_path):
+    profile = getattr(request, "param", "home")
+    subnet_id, shared = profile if isinstance(profile, tuple) else (profile, False)
     state = executor.world.state
-    project = executor.world.release.project_release
-    plan = ReleasePlan(project, project.components, (), {})
+    logical_release = executor.world.release
+    plan = ReleasePlan(logical_release.project_release, logical_release.project_release.components, (), {})
+    executor.issue_logical_ref = lambda: issue_modal(executor.world).ref
+    if shared:
+        logical_release, plan = prepare_shared_consumer(executor, tmp_path)
+    project = plan.release
     target = {"profile_ref": "profile:local/default", "allowed_modes": ["production"]}
     requirement = ApplicationRequirement.create(
         requirement_ref=REQ, capability_ref=CAP, contract_range="^1.0.0",
@@ -69,7 +74,7 @@ def logical_executor(executor, monkeypatch, request):
         evidence_threshold={"required_claim_kinds": ["capability_conformance"], "allow_stale": False},
     ).to_dict()
     compilation = {
-        "application_ref": "application:" + executor.world.app.application_id,
+        "application_ref": "application:" + logical_release.application_id,
         "semantic_revision_digest": canonical_payload_digest([requirement]),
         "requirements": [requirement], "environment_target": target,
     }
@@ -84,7 +89,7 @@ def logical_executor(executor, monkeypatch, request):
     )
     owner = NativeApplicationCBSActivationService(state, executor.ctx.paths.workspace_dir(), packages, now=clock)
     activation = owner.activate(
-        admission=admission, release_plan=plan, application_id=executor.world.app.application_id,
+        admission=admission, release_plan=plan, application_id=logical_release.application_id,
         idempotency_key="fixture-logical-activation", actor_ref="user:owner",
     )
     active = owner.observe_current_binding(
@@ -161,7 +166,59 @@ def logical_executor(executor, monkeypatch, request):
     executor.admission = admission
     executor.admission_service = admission_service
     executor.plan = plan
+    executor.logical_release = logical_release
     return executor
+
+
+def prepare_shared_consumer(executor, tmp_path):
+    from adaos.domain.artifact_release import DependencyBinding, ResolvedDependency
+    from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+    from adaos.services.scenario.webspace_runtime import canonical_materialization_identity
+    from adaos.services.yjs import projection_convergence
+    from test_application_cbs_admission import _scenario_named
+    from test_application_registry_navigation import application, installation, release, selection
+    from test_invocation_context import operation_profile, operation_roles
+
+    world = executor.world
+    worker = world.release.project_release.components[0]
+    scenario = _scenario_named(tmp_path / "consumer-source", "consumer_page")
+    ContentAddressedPackageStore(world.state / "artifact_pipeline/packages").put(scenario.archive_bytes)
+    consumer = application("logical-consumer", "consumer_page")
+    profile = operation_profile()
+    draft = release(consumer, "consumer_page", dependencies=(
+        ResolvedDependency("skill", worker.artifact_id, worker.version, worker.digest),
+    ))
+    declared = draft.project_release.composition_lock
+    lock = replace(declared, members=(replace(declared.members[0], package_digest=scenario.ref.digest),))
+    project = replace(draft.project_release, components=(scenario.ref,), composition_lock=lock, release_digest=None,
+                      permissions=profile.flat_permissions).seal()
+    selected = replace(draft, project_release=project, provenance_refs=(project.release_digest,),
+                       permission_profile=profile, application_roles=operation_roles(profile))
+    world.store.save_application(consumer, expected_revision=0)
+    world.store.put_release(selected)
+    world.store.save_installation(installation(selected), expected_revision=0)
+    world.store.save_runtime_selection(selection(selected, trial=False), expected_revision=0)
+    ApplicationRuntimeChannel(world.state, world.app.application_id).retire()
+    executor.access.revoke_access(executor.grant.grant_id, expected_revision=executor.grant.revision, issuer_ref="user:owner")
+    executor.grant = executor.access.grant_access(
+        consumer.application_id, release_digest=selected.release_digest, subject_ref="user:owner",
+        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="consumer-logical-operation",
+        constraints={"platform_role": "owner"},
+    )
+    generation = "consumer-generation"
+    identity = canonical_materialization_identity(
+        webspace_id="desktop", scenario_id="consumer_page", user_id="guest",
+        application_id=consumer.application_id, application_release_digest=selected.release_digest,
+    )
+    projection_convergence.publish("desktop", {
+        "scenario_id": "consumer_page", "generation": generation, "payload_hash": generation,
+        "complete": True, "identity": identity,
+    }, launch_surfaces=[])
+    executor.issue_logical_ref = lambda: world.service.issue(
+        principal(), webspace_id="desktop", generation=generation, scenario_id="consumer_page",
+    ).ref
+    edge = DependencyBinding(scenario.ref.key, worker.key, worker.digest)
+    return selected, ReleasePlan(project, (scenario.ref, worker), (edge,), {worker.key: (scenario.ref.key,)})
 
 
 def logical_body(ref, *, operation="value.read", args=None, key=None, group=GROUP, context=None):
@@ -472,6 +529,7 @@ def test_prepared_logical_input_effect_and_idempotency_precede_topology(logical_
     assert not count_path(f).exists()
 
 
+@pytest.mark.parametrize("logical_executor", ["home", ("home", True)], indirect=True, ids=["owned", "shared"])
 def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_executor, monkeypatch):
     from adaos.domain.application import ApplicationReleaseExpectation
     from adaos.domain.capability_binding_state import BindingInstance
@@ -482,7 +540,8 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
         application_ref=f.admission["application_ref"], project_release_digest=f.plan.release.release_digest,
         capability_ref=CAP, operation_id="value.write",
     )
-    expectation = ApplicationReleaseExpectation(f.world.app.application_id, f.world.release.release_digest)
+    release = f.logical_release
+    expectation = ApplicationReleaseExpectation(release.application_id, release.release_digest)
     interface = f.world.store.get_release_tool_interface(expectation, component_ref="skill:worker", tool_name="write")
     assert interface["package_digest"] == write_binding.package.digest
     assert canonical_payload_digest(interface["policy"]) == write_binding.operation_policy.digest
@@ -521,7 +580,9 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
         return await actual_manager(ctx)
 
     def run(*args, **kwargs):
-        assert isinstance(current_envelope().binding, ComponentBinding)
+        invocation = current_envelope()
+        assert invocation.application.application_id == release.application_id
+        assert isinstance(invocation.binding, ComponentBinding)
         phases.append("worker")
         return actual_run(*args, **kwargs)
 
@@ -529,11 +590,14 @@ def test_prepared_actor_effect_then_route_then_physical_slot_and_worker(logical_
     monkeypatch.setattr(logical_invocation, "observe_logical_execution_target", select)
     monkeypatch.setattr(tool_bridge, "_skill_manager_for_context", local_manager)
     monkeypatch.setattr(f.manager, "run_tool", run)
-    ref = issue_modal(f.world).ref
+    ref = f.issue_logical_ref()
     response = logical_call(f, ref, operation="value.write", key="semantic-then-local")
     assert response.status_code == 200, response.text
     assert phases == ["actor-and-effect", "semantic-route", "local-slot", "worker"]
     assert count_path(f).read_text() == "1"
+    if release is not f.world.release:
+        assert response.headers["X-AdaOS-Provider-Kind"] == "runtime_closure"
+        assert response.headers["X-AdaOS-Release-Digest"] == release.release_digest
 
     revised = write_binding.instance.to_dict()
     revised.pop("schema")
