@@ -1308,6 +1308,75 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     absent = call_http(contracts_tool, arguments={**chosen, "requirement_digest": "sha256:" + "8" * 64})["response"]
     assert absent["error"]["details"]["reason_code"] == "cbs_requirement_not_found"
 
+    from fastapi import FastAPI
+    from adaos.apps.api import hosted_application_registry as hosted_api
+    from adaos.services.root.client import RootHttpClient, RootHttpError
+    from adaos.services.root_mcp import sessions
+
+    hosted = FastAPI()
+    hosted.include_router(hosted_api.router)
+    hosted_client = TestClient(hosted)
+    config = SimpleNamespace(role="hub", zone_id="ru", subnet_id="publisher")
+    monkeypatch.setattr(hosted_api, "get_ctx", lambda: SimpleNamespace(config=config))
+    root_client = RootHttpClient(base_url="https://root.registry.test", cert=("hub.cert", "hub.key"))
+    monkeypatch.setattr(RootHttpClient, "from_hub_config", classmethod(lambda _, conf: root_client))
+    monkeypatch.setattr(sessions, "get_mcp_session_lease_record", lambda *_: pytest.fail("used the local lease issuer"))
+    handoff = {
+        "schema": "adaos.root.mcp.registry_read.v1", "tool_id": contracts_tool,
+        "session_id": "mcp_sess_aaaaaaaaaaaaaaaa", "arguments": chosen,
+        "target_id": "hub:publisher", "subnet_id": "publisher", "zone": "ru",
+        "audience": "paired-reader", "capability_profile": "ApplicationsCatalogReader",
+    }
+    active_ticket = "x" * 43
+    resolver_calls = 0
+    revoke_on_resolution = None
+
+    def resolve(self, ticket):
+        nonlocal resolver_calls
+        assert self is root_client
+        resolver_calls += 1
+        if ticket != active_ticket or resolver_calls == revoke_on_resolution:
+            raise RootHttpError("registry_read_scope_forbidden", status_code=403)
+        return handoff
+
+    monkeypatch.setattr(RootHttpClient, "resolve_mcp_registry_read", resolve)
+    endpoint = "/api/application-registry/hosted-mcp/read"
+
+    def read_hosted(ticket=active_ticket):
+        return hosted_client.post(endpoint, json={"ticket": ticket})
+
+    first_hosted = read_hosted()
+    assert first_hosted.status_code == 200 and first_hosted.headers["cache-control"] == "private, no-store"
+    first_result = first_hosted.json()["result"]
+    assert first_result["contracts"] == [binding]
+    hosted_cut = first_result["page"]["cut"]
+    assert {key: value for key, value in hosted_cut.items() if key != "token"} == {
+        key: value for key, value in contracts_page["page"]["cut"].items() if key != "token"
+    }
+    assert resolver_calls >= 2
+    remote_cursor = first_result["page"]["next_cursor"]
+    assert isinstance(remote_cursor, str) and remote_cursor
+    handoff["arguments"] = {**chosen, "cursor": remote_cursor, "read": {"mode": "exact", "cut": hosted_cut}}
+    resumed_hosted = read_hosted()
+    assert resumed_hosted.json()["result"]["contracts"] == contract_sdk["result"]["contracts"]
+    assert resumed_hosted.json()["result"]["page"]["cut"] == hosted_cut
+
+    handoff["session_id"] = "mcp_sess_bbbbbbbbbbbbbbbb"
+    denied_cursor = read_hosted()
+    assert denied_cursor.json()["error"]["code"] == "registry_resync_required"
+    assert not denied_cursor.json().get("result")
+    handoff["arguments"] = chosen
+    assert read_hosted().json()["result"]["contracts"] == [binding]
+    handoff["zone"] = "us"
+    assert read_hosted().status_code == 403
+    handoff["zone"] = "ru"
+    assert read_hosted("z" * 43).status_code == 403
+    misplaced = hosted_client.post(endpoint, json={"ticket": active_ticket, "zone": "ru"})
+    assert misplaced.status_code == 422 and active_ticket not in misplaced.text
+    revoke_on_resolution = resolver_calls + 3
+    revoked = read_hosted()
+    assert revoked.status_code == 403 and not revoked.json().get("result")
+
     now[0] += timedelta(seconds=30)
     requalified = native.admit(**(facts | {"workspace_ref": "trial:mail-client-requalified"}))
     assert requalified["admission_digest"] != admission["admission_digest"]

@@ -2044,7 +2044,7 @@ def _application_models(
             read_options = {"subscriber_subnet_ref": _local_subnet_ref()}
             if summary:
                 read_options["summary"] = True
-            elif _application_registry_profile_required():
+            if _application_registry_profile_required():
                 read_options["require_addressed"] = True
             value = service.get_model(application_id, **read_options)
         except FileNotFoundError:
@@ -2126,8 +2126,8 @@ def _indexed_summary_page(
             else:
                 values = service.list_summary_models_for_ids(
                     page.application_ids, subscriber_subnet_ref=local_ref,
-                    release_summaries=page.release_summaries,
-                    **({} if include_operations else {"include_operations": False}),
+                    release_summaries=page.release_summaries, include_operations=include_operations,
+                    require_addressed=_application_registry_profile_required(),
                 )
         except FileNotFoundError as exc:
             if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,

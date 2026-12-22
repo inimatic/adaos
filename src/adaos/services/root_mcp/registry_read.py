@@ -34,6 +34,7 @@ from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPA
 
 from .model import RootMcpToolContract, RootMcpToolError
 from .policy import RootMcpPolicyDecision, evaluate_tool_access, has_capability
+from .hosted_application_registry import HOSTED_REGISTRY_AUTH
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +94,10 @@ def _verified_principal(
     elif method == "mcp_session_lease":
         identity = str(auth.get("mcp_session_id") or "")
         valid = bool(auth.get("verified") is True and identity and actor == f"mcp_session_lease:{identity}")
+    elif method == HOSTED_REGISTRY_AUTH:
+        session_id, zone = str(auth.get("mcp_session_id") or ""), str(auth.get("zone") or "")
+        identity = f"{zone}:{session_id}"
+        valid = bool(auth.get("verified") is True and zone and session_id and actor == f"mcp_session_lease:{identity}")
     elif method == "bearer":
         identity = "root"
         valid = auth.get("verified") is True and actor == "bearer:root"
@@ -208,6 +213,12 @@ def _active_record(record: Mapping[str, Any] | None) -> bool:
 def _current_auth(ingress: _Ingress) -> dict[str, Any] | None:
     """Observe the existing issued credential owner, without retaining secrets."""
     auth = dict(ingress.auth)
+    if ingress.auth_method == HOSTED_REGISTRY_AUTH:
+        from .hosted_application_registry import current_hosted_registry_authorization
+
+        return current_hosted_registry_authorization(
+            actor=ingress.actor_ref, tool_id=ingress.contract.id, scope=ingress.scope, arguments=ingress.arguments,
+        )
     if ingress.auth_method == "mcp_access_token":
         from .tokens import get_access_token_record
 
@@ -367,7 +378,8 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
         return _root_mcp_registry_policy(
             ingress, actor, requested_scope, scope,
-            require_explicit_subnet=ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL},
+            require_explicit_subnet=(ingress.auth_method == HOSTED_REGISTRY_AUTH
+                                     or ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL}),
         )
 
     def observe_node(resource_ref: str):

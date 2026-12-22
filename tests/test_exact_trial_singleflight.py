@@ -93,3 +93,20 @@ def test_successful_stat_recheck_refreshes_the_short_collapse_window(exact, monk
     clock[0] = 2.1
     exact()
     assert len(calls) == 3
+
+
+def test_sustained_reads_do_not_extend_an_exact_trial_source_observation(exact, monkeypatch):
+    clock = [0.0]
+    revision = [1]
+    monkeypatch.setattr(selections.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(selections, "_exact_trial_selection_stat_fingerprint",
+                        lambda *_: (("authority", revision[0], 1),))
+    monkeypatch.setattr(selections, "_selected_trial_exact_uncached", lambda *_: revision[0])
+
+    assert exact() == 1
+    revision[0] = 2
+    for now in (0.4, 0.8):
+        clock[0] = now
+        assert exact() == 1
+    clock[0] = 1.1
+    assert exact() == 2
