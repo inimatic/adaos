@@ -577,6 +577,10 @@ def _hub_route_local_http_timeout(path: str, headers: Any | None = None) -> tupl
         # The Core status read has a bounded 3s member observation wait.
         # Leave enough time to return its explicit unavailable response.
         return (0.5, 4.5)
+    if path_norm == "/api/application-registry/hosted-mcp/read":
+        # The registry query can recheck the Root-owned lease before and after the read.
+        # Leave time for the bounded mTLS observations within Root's 8s routed deadline.
+        return (0.5, 7.0)
     if path_norm == "/api/node/join":
         # A first pairing commits the device registry and its credential.
         # Allow that write to finish within the joining client's 10s deadline.

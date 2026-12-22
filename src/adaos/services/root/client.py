@@ -336,19 +336,17 @@ class RootHttpClient:
             cache_key = ("default",)
         elif isinstance(effective_verify, str):
             mode = (os.getenv("ADAOS_ROOT_CA_MODE") or "append").strip().lower()
-            if mode == "append":
-                ca_path = Path(effective_verify)
-                if ca_path.exists():
-                    try:
-                        stat = ca_path.stat()
-                        cache_key = (
-                            "append",
-                            str(ca_path.resolve()),
-                            int(stat.st_mtime_ns),
-                            int(stat.st_size),
-                        )
-                    except OSError:
-                        cache_key = None
+            ca_path = Path(effective_verify)
+            try:
+                stat = ca_path.stat()
+                cache_key = (
+                    "append" if mode == "append" else "replace",
+                    str(ca_path.resolve()),
+                    int(stat.st_mtime_ns),
+                    int(stat.st_size),
+                )
+            except OSError:
+                cache_key = None
         if cache_key is None:
             return effective_verify
         if cert is not None:
@@ -367,9 +365,10 @@ class RootHttpClient:
             cached = _SSL_CONTEXT_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-            ctx = ssl.create_default_context()
-            if ca_path is not None:
-                ctx.load_verify_locations(cafile=str(ca_path))
+            ca = {} if ca_path is None else {"capath" if ca_path.is_dir() else "cafile": str(ca_path)}
+            ctx = ssl.create_default_context(**(ca if cache_key[0] == "replace" else {}))
+            if ca and cache_key[0] == "append":
+                ctx.load_verify_locations(**ca)
             if cert is not None:
                 # Finish configuration under the cache lock, before publishing
                 # the context to concurrent clients and TLS handshakes.
@@ -1126,6 +1125,10 @@ class RootHttpClient:
                 timeout=120.0 if verify_content else 30.0,
             )
         )
+
+    def resolve_mcp_registry_read(self, ticket: str) -> Any:
+        return self._request("POST", "/v1/hub/mcp/registry-read/resolve", json={"ticket": ticket},
+                             verify=self.verify, cert=self.cert, timeout=2.0)
 
     def get_development_report_relay_identity(self, *, relay_token: str) -> dict:
         return dict(

@@ -1129,10 +1129,11 @@ def selected_trial_exact(
         # pre-tool latency. Collapse only that first-paint burst; the short
         # window keeps runtime-channel/activation changes promptly visible.
         now = time.monotonic()
-        if (
+        fingerprint_reused = (
             fingerprint_entry is not None
             and now - fingerprint_entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS
-        ):
+        )
+        if fingerprint_reused:
             fingerprint = fingerprint_entry[1]
         else:
             fingerprint = _exact_trial_selection_stat_fingerprint(
@@ -1150,9 +1151,12 @@ def selected_trial_exact(
                 or time.time() < float(expires_at or 0.0)
             )
         ):
-            with _EXACT_TRIAL_CACHE_LOCK:
-                if cache_key in _EXACT_TRIAL_CACHE:
-                    _EXACT_TRIAL_SELECTION_FINGERPRINT_CACHE[cache_key] = (time.monotonic(), fingerprint)
+            if not fingerprint_reused:
+                # The window begins at a source observation. Repeated reads
+                # of the same view cannot prolong that observation.
+                with _EXACT_TRIAL_CACHE_LOCK:
+                    if cache_key in _EXACT_TRIAL_CACHE:
+                        _EXACT_TRIAL_SELECTION_FINGERPRINT_CACHE[cache_key] = (now, fingerprint)
             return cached[1]
         # Revalidate semantic selection and Trial expiry after a channel,
         # release, or activation mutation. The exact stat token makes periodic

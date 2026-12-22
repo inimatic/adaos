@@ -84,6 +84,25 @@ def test_serving_sdk_catalog_waits_for_its_prepared_membership(catalog, monkeypa
         sdk.list_applications(**options)
 
 
+def test_serving_summary_does_not_scan_operation_history_before_preparation(catalog, monkeypatch):
+    from test_application_registry_operations import operation
+
+    store, projection, _ = catalog
+    store.put_operation(operation("alpha_current", app_id="alpha"))
+    previous = sdk.list_applications(view="summary", installed_only=True)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    monkeypatch.setattr(store, "_operation_summaries", lambda: pytest.fail("serving read expanded operation history"))
+
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        sdk.list_applications(view="summary", installed_only=True)
+    with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
+        sdk.get_application("alpha", view="summary")
+    assert sdk.list_system_application_summaries()
+
+    projection.navigation.rebuild_operations(store)
+    assert sdk.list_applications(view="summary", installed_only=True) == previous
+
+
 def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkeypatch):
     from test_application_registry_operations import operation
 
