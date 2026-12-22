@@ -691,7 +691,10 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
         {"entrypoint_id": "main", "presentation_ref": "scenario:editor", "default": True}
     ]
     prepared["entrypoints"].clear()
-    assert r.nav.release_interface(r.app.application_id, r.beta.release_digest)["entrypoints"]
+    with monkeypatch.context() as repeated:
+        repeated.setattr(registry_navigation, "valid_prepared_interface",
+                         lambda *_: pytest.fail("revalidated the identical interface payload"))
+        assert r.nav.release_interface(r.app.application_id, r.beta.release_digest)["entrypoints"]
     r.store.save_application(replace(r.app, revision=2, entrypoints=(
         {"entrypoint_id": "main", "presentation_ref": "scenario:dev_new"},
     )), expected_revision=1)

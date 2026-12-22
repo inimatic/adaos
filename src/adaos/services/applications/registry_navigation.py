@@ -21,6 +21,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import json
 import logging
 from math import ceil
@@ -102,6 +103,8 @@ _CARD_CATALOG_INTENTS = """ AND NOT EXISTS (
     WHERE d.application_id=n.application_id AND d.fact=n.fact AND d.view='placement_only')"""
 _NAVIGATION_WITNESS_META_KEY = "application_navigation.startup_witness.v1"
 _NAVIGATION_PREPARATION_META_KEY = "application_navigation.preparation.v1"
+_CACHEABLE_INTERFACE_LENGTH = 128 * 1024
+_CACHEABLE_LARGE_INTERFACE_LENGTH = 4 * 1024 * 1024
 _OWNER_OPERATION_PREPARATION_META_PREFIX = "application_navigation.owner_operations_preparation.v1:"
 _UPSERT_SELECTED_EDITION = """INSERT INTO application_selected_edition_index(
     application_id,edition_revision,placements_revision,payload_json,transition_pending) VALUES(?,?,?,?,?)
@@ -226,6 +229,15 @@ class InstalledApplicationImpactPage:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _validate_interface_json(payload: str) -> bool:
+    value = json.loads(payload)
+    return isinstance(value, dict) and valid_prepared_interface(value)
+
+
+_validate_identical_interface_json = lru_cache(maxsize=32)(_validate_interface_json)
+_validate_large_identical_interface_json = lru_cache(maxsize=1)(_validate_interface_json)
 
 
 def ensure_navigation_schema(con: sqlite3.Connection) -> None:
@@ -968,16 +980,24 @@ class ApplicationNavigationProjection:
         ).fetchone()
         if row is None:
             return None
+        payload = row["payload_json"]
         try:
-            value = json.loads(row["payload_json"])
+            value = json.loads(payload)
+            if isinstance(payload, str) and len(payload) <= _CACHEABLE_INTERFACE_LENGTH:
+                verified = _validate_identical_interface_json(payload)
+            elif isinstance(payload, str) and len(payload) <= _CACHEABLE_LARGE_INTERFACE_LENGTH:
+                verified = _validate_large_identical_interface_json(payload)
+            else:
+                verified = isinstance(value, dict) and valid_prepared_interface(value)
         except (TypeError, ValueError) as exc:
             raise NavigationProjectionUnavailable("invalid_prepared_interface") from exc
-        if (not isinstance(value, dict)
+        # Reused verification is for identical immutable JSON only. The row,
+        # request identity, native source stamp and pending intent remain current.
+        if (not verified
                 or value.get("application_id") != application_id
                 or value.get("release_digest") != release_digest
                 or value.get("descriptor_digest") != row["descriptor_digest"]
-                or value.get("source_record_digest") != row["source_record_digest"]
-                or not valid_prepared_interface(value)):
+                or value.get("source_record_digest") != row["source_record_digest"]):
             raise NavigationProjectionUnavailable("invalid_prepared_interface")
         if current_source:
             recorded_stamp = (row["source_mtime_ns"], row["source_ctime_ns"], row["source_size_bytes"])
