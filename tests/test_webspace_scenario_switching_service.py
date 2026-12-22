@@ -150,7 +150,7 @@ async def test_bound_trial_open_rechecks_the_current_prepared_package(monkeypatc
     compatibility.assert_not_called()
     current.assert_called_once_with(ctx, webspace, "chat", workspace_is_dev=False, open_destination=False)
     if trial_source in {"current", "corrupt"}:
-        trial.assert_called_once_with(ctx, "chat-candidate", actual.authority.release_digest)
+        trial.assert_called_once_with(ctx, "chat-candidate", actual.authority.release_digest, application_id="chat")
         component.assert_called_once_with("scenario", "chat")
         verify_source.assert_called_once_with(component.return_value)
     else:

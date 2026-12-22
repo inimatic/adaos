@@ -744,9 +744,9 @@ def test_bound_trial_source_reobserves_only_the_current_prepared_owner(registry,
     runtime = SimpleNamespace(component=lambda kind, identity: (kind, identity), verified_source=exact_sources.append)
     resolved = []
 
-    def resolve(context, candidate, release_digest):
+    def resolve(context, candidate, release_digest, *, application_id):
         assert context is ctx
-        resolved.append((candidate, release_digest))
+        resolved.append((candidate, release_digest, application_id))
         return runtime
 
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
@@ -754,7 +754,7 @@ def test_bound_trial_source_reobserves_only_the_current_prepared_owner(registry,
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("opened the native Trial inventory"))
     assert webspace_runtime._scenario_exists_in_webspace(scenario, space="workspace", webspace_id=room,
         workspace_is_dev=False, require_admission=True, bound_trial=bound)
-    assert resolved == [(r.beta.accepted_candidate_id, r.beta.release_digest)]
+    assert resolved == [(r.beta.accepted_candidate_id, r.beta.release_digest, r.app.application_id)]
     assert exact_sources == [("scenario", "editor")]
 
 

@@ -822,7 +822,10 @@ def indexed_trial_resolution(ctx: AgentContext, webspace_id: str, kind: str, com
     if witness is None:
         return None
     selection, candidate = witness
-    return (NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest), selection) if selection else (None, None)
+    if selection is None:
+        return (None, None)
+    runtime = NativeTrialRuntime.resolve(ctx, candidate, selection.release_digest, application_id=selection.application_id)
+    return runtime, selection
 
 
 def observed_scenario_open_authority(
@@ -1002,7 +1005,8 @@ def verify_bound_trial_scenario_source(
     # Current activation, lifetime, lock, data transition and package bytes
     # must still qualify. Publication independently rechecks release and ACL.
     with read_phase("trial_activation"):
-        runtime = NativeTrialRuntime.resolve(ctx, observed.release.accepted_candidate_id, placement.release_digest)
+        runtime = NativeTrialRuntime.resolve(ctx, observed.release.accepted_candidate_id, placement.release_digest,
+                                            application_id=placement.application_id)
     with read_phase("scenario_package"):
         runtime.verified_source(runtime.component("scenario", scenario_id))
     return True
@@ -1366,7 +1370,7 @@ def _selected_trial_exact_uncached(
     candidate = selection.runtime_root_ref.removeprefix("trial:")
     if not candidate or release.accepted_candidate_id != candidate:
         raise TrialRuntimeUnavailable("RuntimeSelection does not match its release Candidate")
-    return NativeTrialRuntime.resolve(ctx, candidate, target_release)
+    return NativeTrialRuntime.resolve(ctx, candidate, target_release, application_id=target_application)
 
 
 @contextmanager
