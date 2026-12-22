@@ -53,6 +53,7 @@ from adaos.services.applications import (
     project_setup_state,
 )
 from adaos.services.applications.configuration import ApplicationConfigurationStore
+from adaos.services.applications.cbs_contract_addresses import CBSContractAddress
 from adaos.services.applications.conditions import application_condition_projection, enrich_application_conditions
 from adaos.services.applications.federated_components import PUBLIC_COMPONENT_REF_PATTERN
 from adaos.services.applications.node_availability import (
@@ -63,7 +64,8 @@ from adaos.services.applications.registry_cbs_dependencies import CBS_ASSESSMENT
 from adaos.services.applications.registry_federation import FEDERATED_RELEASE_STATUSES, FederatedReleaseAddress
 from adaos.services.applications.registry_read import (
     PACKAGE_IMPACT_COMPONENT_PATTERN,
-    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirements_read_profile,
+    application_registry_read_profile, cbs_dependency_impact_read_profile, cbs_requirement_contracts_read_profile,
+    cbs_requirements_read_profile,
     cbs_summary_read_profile, federated_release_read_profile, node_availability_read_profile,
     package_impact_read_profile, release_tool_interface_read_profile,
 )
@@ -309,6 +311,12 @@ def _cbs_requirement_schema() -> dict[str, Any]:
     return cbs_requirement_schema()
 
 
+def _cbs_requirement_contract_schema() -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import cbs_requirement_contract_schema
+
+    return cbs_requirement_contract_schema()
+
+
 class ApplicationCBSReadResult(TypedDict):
     application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
     summary: Annotated[dict[str, Any], _cbs_summary_schema()]
@@ -429,6 +437,36 @@ class ApplicationCBSRequirementPageEnvelope(TypedDict, total=False):
     status: str
     dry_run: bool
     result: ApplicationCBSRequirementPageResult
+    error: ApplicationRegistryReadError
+    audit_event_id: str
+    meta: dict[str, Any]
+
+
+class ApplicationCBSRequirementContract(CBSContractAddress):
+    resolution_digest: str
+    basis: Literal["workspace_lock", "release_admission"]
+
+
+class ApplicationCBSRequirementContractPageResult(TypedDict):
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}]
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    requirement_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}]
+    contracts: Annotated[
+        list[Annotated[ApplicationCBSRequirementContract, _cbs_requirement_contract_schema()]],
+        {"maxItems": MAX_REGISTRY_PAGE_ITEMS},
+    ]
+    page: ApplicationCatalogPageMetadata
+
+
+class ApplicationCBSRequirementContractPageEnvelope(TypedDict, total=False):
+    ok: Required[bool]
+    request_id: str
+    trace_id: str
+    tool_id: str
+    surface: Literal["operations"]
+    status: str
+    dry_run: bool
+    result: ApplicationCBSRequirementContractPageResult
     error: ApplicationRegistryReadError
     audit_event_id: str
     meta: dict[str, Any]
@@ -3511,6 +3549,31 @@ def list_application_cbs_requirements(
 @public_contract(
     capabilities=("applications.read",), effects=("root_control_plane_read",),
     errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
+            "invalid_request", "not_found", "forbidden"),
+    boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
+    pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
+    stability="experimental", since="1.5.0",
+    runtime_support={"registry_read_profile": cbs_requirement_contracts_read_profile(), "registry_operation": "query"},
+)
+def list_application_cbs_requirement_contracts(
+    application_id: Annotated[str, {"pattern": "^[a-z0-9][a-z0-9_.-]{0,127}$"}],
+    release_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    requirement_digest: Annotated[str, {"pattern": "^sha256:[0-9a-f]{64}$"}],
+    *, limit: Annotated[int, {"minimum": 1, "maximum": MAX_REGISTRY_PAGE_ITEMS}] = DEFAULT_REGISTRY_PAGE_ITEMS,
+    cursor: Annotated[str, {"minLength": 1, "maxLength": MAX_REGISTRY_CURSOR_LENGTH}] | None = None,
+    read: RegistryReadInput = _DEFAULT_REGISTRY_READ,
+) -> ApplicationCBSRequirementContractPageEnvelope:
+    """Read the exact portable contracts chosen for one selected release requirement."""
+    arguments = {"application_id": application_id, "release_digest": release_digest,
+                 "requirement_digest": requirement_digest, "limit": limit, "read": _registry_read_payload(read)}
+    if cursor is not None:
+        arguments["cursor"] = cursor
+    return _call_application_registry_tool("applications.list_cbs_requirement_contracts", arguments=arguments)
+
+
+@public_contract(
+    capabilities=("applications.read",), effects=("root_control_plane_read",),
+    errors=("registry_resync_required", "registry_read_unsupported", "application_registry_unavailable",
             "invalid_request", "forbidden"),
     boundedness={"kind": "bounded_page", "maximum_items": MAX_REGISTRY_PAGE_ITEMS},
     pagination={"supported": True, "arguments": ["limit", "cursor"], "cursor": "opaque"},
@@ -3586,6 +3649,19 @@ def _get_application_cbs_requirement_page(application_id: str, *, release_digest
     owner = getattr(ctx, "authority_context", None) or ctx
     return observe_cbs_browser_requirements(owner, _service().store, application_id,
                                             release_digest=release_digest, offset=offset, limit=limit)
+
+
+def _get_application_cbs_requirement_contract_page(
+    application_id: str, *, release_digest: str, requirement_digest: str, offset: int, limit: int,
+) -> dict[str, Any]:
+    from adaos.services.applications.cbs_browser import observe_cbs_requirement_contracts
+
+    ctx = require_ctx("sdk.applications.cbs")
+    owner = getattr(ctx, "authority_context", None) or ctx
+    return observe_cbs_requirement_contracts(
+        owner, _service().store, application_id, release_digest=release_digest, requirement_digest=requirement_digest,
+        offset=offset, limit=limit,
+    )
 
 
 def get_application(
@@ -7160,6 +7236,7 @@ __all__ = [
     "read_node_application_availability",
     "read_application_cbs_summary",
     "list_application_cbs_requirements",
+    "list_application_cbs_requirement_contracts",
     "list_application_cbs_dependency_impact",
     "list_application_package_impact",
     "list_system_application_summaries",

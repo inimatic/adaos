@@ -18,6 +18,7 @@ from adaos.services.artifact_pipeline.workspace_observation import (
 )
 from adaos.services.capability_binding_state.local_state import BINDING_INSTANCE_DIRECTORY, STATE_SPACE_DIRECTORY
 from adaos.services.mutation_lock import MutationLockTimeout
+from .cbs_contract_addresses import CBS_CONTRACT_KINDS
 from .registry_navigation import InstalledApplicationImpactPage, NavigationProjectionUnavailable
 
 
@@ -28,7 +29,6 @@ _MEMBER_RELATIONS = {
     "evidence_assessment": ("evidence", "assessment_digest"),
     _APPLICATION_RESOLUTION: ("resolutions", "resolution_digest"),
 }
-_CONTRACT_KINDS = ("capability_contract", "state_contract", "binding_definition")
 _PROVIDER_OBSERVATION = "provider_observation"
 _BINDING_IDENTITY = "binding_identity"
 _STATE_IDENTITY = "state_identity"
@@ -99,7 +99,7 @@ def _read_committed_contracts(
 
     if "contract_dependencies" in member:
         value = member["contract_dependencies"]
-        if (not isinstance(value, dict) or set(value) != set(_CONTRACT_KINDS)
+        if (not isinstance(value, dict) or set(value) != set(CBS_CONTRACT_KINDS)
                 or any(not isinstance(revisions, list)
                        or any(not isinstance(revision, str) or not _DIGEST.fullmatch(revision) for revision in revisions)
                        for revisions in value.values())):
@@ -616,7 +616,7 @@ def _read_compatibility_impact(state_dir: Path, workspace_dir: Path, lock_source
             _, release_digest, _ = address
             if slots.get(release_digest) is None:
                 continue
-            if kind in _CONTRACT_KINDS:
+            if kind in CBS_CONTRACT_KINDS:
                 revisions = _read_committed_contracts(state_dir, member)[kind]
             else:
                 relation, address_field = _MEMBER_RELATIONS[kind]

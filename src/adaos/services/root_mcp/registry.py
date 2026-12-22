@@ -841,6 +841,7 @@ def _application_contracts() -> dict[str, Any]:
                 "applications.observe_cbs",
                 "applications.observe_tool_interface",
                 "applications.list_cbs_requirements",
+                "applications.list_cbs_requirement_contracts",
                 "applications.list_package_impact",
                 "applications.list_cbs_dependency_impact",
                 "applications.list_components",

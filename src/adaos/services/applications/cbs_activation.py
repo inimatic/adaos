@@ -46,6 +46,8 @@ from adaos.services.capability_binding_state.evidence_reviews import EvidenceRev
 from adaos.services.capability_binding_state.local_state import LocalIdentityStore
 from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 
+from .cbs_contract_addresses import CBS_CONTRACT_KINDS, resolution_contract_addresses
+
 if TYPE_CHECKING:
     from .cbs_admission import NativeApplicationCBSAdmissionService, VerifiedApplicationCBSAdmission
 
@@ -187,21 +189,15 @@ def resolution_assessment_refs(
 
 def resolution_contract_dependencies(resolutions: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
     """Immutable contract addresses selected by the native requirement resolutions."""
-    selected: dict[str, set[str]] = {kind: set() for kind in (
-        "capability_contract", "state_contract", "binding_definition",
-    )}
-    kinds = {"capability": "capability_contract", "state": "state_contract"}
-    for resolution in resolutions:
-        for contract in resolution["selected_contracts"]:
-            kind = kinds.get(contract["kind"])
-            if kind is None:
-                raise NativeApplicationCBSActivationError("CBS resolution selected an unsupported contract kind")
-            digest = contract["digest"]
-            _digest_token(digest)
-            selected[kind].add(digest)
-        definition_digest = resolution["binding_definition"]["digest"]
-        _digest_token(definition_digest)
-        selected["binding_definition"].add(definition_digest)
+    selected: dict[str, set[str]] = {kind: set() for kind in CBS_CONTRACT_KINDS}
+    try:
+        for resolution in resolutions:
+            for contract in resolution_contract_addresses(resolution):
+                digest = contract["digest"]
+                _digest_token(digest)
+                selected[contract["kind"]].add(digest)
+    except ValueError as exc:
+        raise NativeApplicationCBSActivationError(str(exc)) from exc
     return {kind: sorted(digests) for kind, digests in selected.items()}
 
 

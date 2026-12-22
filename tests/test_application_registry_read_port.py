@@ -1010,7 +1010,8 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
                           "applications.observe_federated_release", "applications.observe_cbs",
                           "applications.observe_tool_interface",
-                          "applications.list_cbs_requirements", "applications.list_package_impact",
+                          "applications.list_cbs_requirements", "applications.list_cbs_requirement_contracts",
+                          "applications.list_package_impact",
                           "applications.list_cbs_dependency_impact"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
@@ -1280,11 +1281,39 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     assert impact["result"]["applications"] == [{"application_id": app.application_id, "release_digest": release.release_digest,
                                                   "installation_revision": installed.revision, "relation": "component"}]
 
+    contracts_tool = "applications.list_cbs_requirement_contracts"
+    chosen = {**request, "requirement_digest": candidate["requirement_digest"]}
+    contracts_page = call_http(contracts_tool, arguments=chosen)["response"]["result"]
+    binding, = contracts_page["contracts"]
+    assert binding == {
+        "kind": "binding_definition", **source_resolution["binding_definition"], "version": None,
+        "resolution_digest": source_resolution["resolution_digest"], "basis": "release_admission",
+    }
+    contract_read = {"mode": "exact", "cut": contracts_page["page"]["cut"]}
+    contract_next = {**chosen, "cursor": contracts_page["page"]["next_cursor"], "read": contract_read}
+    contract_sdk = sdk.list_application_cbs_requirement_contracts(**contract_next)
+    assert contract_sdk["ok"] and capabilities == ["applications.read"] * 4
+    portable, = contract_sdk["result"]["contracts"]
+    assert portable == {
+        **selected_contract, "kind": "capability_contract",
+        "resolution_digest": source_resolution["resolution_digest"], "basis": "release_admission",
+    }
+    assert contract_sdk["result"]["page"]["cut"] == contract_read["cut"]
+    rejected_address = {**chosen, "requirement_digest": rejected["requirement_digest"]}
+    empty = call_http(contracts_tool, arguments=rejected_address)["response"]
+    assert empty["ok"] and empty["result"]["contracts"] == []
+    wrong_cursor = call_http(contracts_tool, arguments={**contract_next, **rejected_address})["response"]
+    assert wrong_cursor["error"]["code"] == "registry_resync_required"
+    absent = call_http(contracts_tool, arguments={**chosen, "requirement_digest": "sha256:" + "8" * 64})["response"]
+    assert absent["error"]["details"]["reason_code"] == "cbs_requirement_not_found"
+
     now[0] += timedelta(seconds=30)
     requalified = native.admit(**(facts | {"workspace_ref": "trial:mail-client-requalified"}))
     assert requalified["admission_digest"] != admission["admission_digest"]
     stale = call_http(tool_id, arguments=next_page)["response"]
     assert stale["error"]["code"] == "registry_resync_required" and not stale.get("result")
+    stale_contract = call_http(contracts_tool, arguments=contract_next)["response"]
+    assert stale_contract["error"]["code"] == "registry_resync_required" and not stale_contract.get("result")
     store.save_installation(replace(installed, revision=2, status="removed"), expected_revision=1)
     changed = call_http(tool_id, arguments=request)["response"]
     assert changed["error"]["details"]["reason_code"] == "cbs_selected_release_changed" and not changed.get("result")
