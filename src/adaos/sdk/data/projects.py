@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
@@ -52,7 +53,23 @@ def _staging() -> Path:
     return root
 
 
-def export_project(adapter: ProjectArchiveAdapter, project_id: str) -> dict:
+def _drive_path(selection: str, mode: str) -> Path:
+    from adaos.services.drive_project_picker import DriveProjectPicker
+    from adaos.services.workspaces.index import observe_workspace_manifest
+
+    user = access.current_user()
+    invocation = access.invocation() or {}
+    webspace_id = str(invocation.get("webspace_id") or "")
+    manifest = observe_workspace_manifest(webspace_id) if webspace_id else None
+    if not user or not manifest or not manifest.current_scenario_overlay:
+        raise ProjectArchiveError("Select the Drive location from the current desktop")
+    return DriveProjectPicker.from_context().resolve(
+        selection, mode=mode, user=user["id"], webspace_id=webspace_id,
+        scenario_id=manifest.current_scenario_overlay, selection_revision=manifest.selection_revision,
+    )
+
+
+def export_project(adapter: ProjectArchiveAdapter, project_id: str, *, drive_selection: str | None = None) -> dict:
     """Export one revision as a private .adaosproj attachment in the current edition.
 
     Requires workspace.write and the skill's storage.blob capability. The adapter
@@ -62,12 +79,13 @@ def export_project(adapter: ProjectArchiveAdapter, project_id: str) -> dict:
     """
     access.require("workspace.write")
     _declare(adapter)
+    destination = _drive_path(drive_selection, "export") if drive_selection else None
     snapshot = adapter.capture(project_id)
     if snapshot.project_id != project_id:
         raise ProjectArchiveError("Capture returned a different project")
     subnet_id = runtime_scope()["subnet_id"]
     subnet_ref = f"subnet:{subnet_id.removeprefix('subnet:')}" if subnet_id else None
-    with NamedTemporaryFile(dir=_staging(), suffix=ARCHIVE_SUFFIX, delete=False) as output:
+    with NamedTemporaryFile(dir=destination or _staging(), suffix=".partial", delete=False) as output:
         path = Path(output.name).resolve()
         try:
             snapshot_id = write_project_archive(
@@ -81,6 +99,21 @@ def export_project(adapter: ProjectArchiveAdapter, project_id: str) -> dict:
                 digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
             access._recheck_current("workspace.write")
             filename = snapshot.project_id + ARCHIVE_SUFFIX
+            if destination is not None:
+                # The completed archive is linked into place on the Drive volume.
+                # A failed write never replaces a previously exported archive.
+                if _drive_path(drive_selection, "export") != destination:
+                    raise ProjectArchiveError("The chosen Drive folder has changed")
+                filename = f"{snapshot.project_id}-{snapshot_id.removeprefix('sha256:')[:12]}{ARCHIVE_SUFFIX}"
+                target = destination / filename
+                try:
+                    os.link(path, target)
+                except FileExistsError:
+                    with target.open("rb") as stream:
+                        if digest != "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest():
+                            raise ProjectArchiveError("An archive with the same name already exists")
+                return {"filename": filename, "snapshot_id": snapshot_id, "digest": digest,
+                        "size_bytes": size, "destination": "adaos_drive"}
             staged = StagedToolUpload(path=path, size_bytes=size, digest=digest)
             receipt = blob.store(EXPORT_STORE)._put_staged_upload(filename, staged, media_type=ARCHIVE_MEDIA_TYPE)
             return {**receipt, "filename": filename, "snapshot_id": snapshot_id}
@@ -132,7 +165,8 @@ def read_attachment(ref: str, *, uploaded: bool = False) -> dict:
     return {"ok": True, "ref": ref}
 
 
-def import_project(adapter: ProjectArchiveAdapter, ref: str) -> ProjectImport:
+def import_project(adapter: ProjectArchiveAdapter, ref: str | None = None, *,
+                   drive_selection: str | None = None) -> ProjectImport:
     """Validate the attached archive and restore it transactionally as a copy.
 
     Requires workspace.write and storage.blob. Core verifies the full inventory
@@ -142,7 +176,10 @@ def import_project(adapter: ProjectArchiveAdapter, ref: str) -> ProjectImport:
     """
     access.require("workspace.write")
     _declare(adapter)
-    source = blob.store(IMPORT_STORE).materialize_digest(ref)
+    if bool(ref) == bool(drive_selection):
+        raise ProjectArchiveError("Select exactly one project archive")
+    source = (_drive_path(drive_selection, "import") if drive_selection
+              else blob.store(IMPORT_STORE).materialize_digest(ref))
     with TemporaryDirectory(dir=_staging(), prefix="project-import-") as temporary:
         with prepare_project_archive(
             source, Path(temporary), project_type=adapter.project_type, readable_versions=adapter.readable_versions,

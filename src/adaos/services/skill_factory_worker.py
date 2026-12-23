@@ -747,8 +747,13 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "adapter": "adaos.sdk.data.projects.ProjectArchiveAdapter declares project_type, data_version and readable_versions. capture(project_id) returns ProjectSnapshot(project_id, revision, data, assets). data is JSON and assets maps stable names to immutable owned files. restore(PreparedProject) returns ProjectImport(project_id, created).",
                 "export": "Use export_project(adapter, project_id) from a synchronous workspace.write tool. Return a download URL built from the receipt, the logical store project-exports and the normal owned attachment route. Use read_attachment(ref) in the workspace.read tool.",
                 "import": "Use stage_import(filename) in the verified binary upload tool, with a matching read tool using read_attachment(ref, uploaded=True). Confirm import in a separate workspace.write tool and pass the owned archive digest to import_project(adapter, ref). Declare storage.blob and the normal tool permissions.",
+                "drive_picker": {
+                    "action": "Use navigateModal with modalId adaos-drive-project-import or adaos-drive-project-export. Map selection to a local state key with resultBindings. A successful selection permits a followup callSkill action.",
+                    "tool": "Pass the opaque selection to import_project(adapter, drive_selection=selection) or export_project(adapter, project_id, drive_selection=selection). Bind it to the caller's current desktop and show the archive's file name on save.",
+                    "authority": "Core issues a selection receipt for a connected Drive location. Drive retains filesystem addresses and provider credentials.",
+                },
                 "transaction": "Save snapshot_id and the new local project ID with the domain records in one transaction. Retry returns that ID. Verify references and migrations before publication, scope capture to the selected project, and publish no active jobs or credentials. Declare attachment_ingress as a reconstructible directory when the skill uses data_lifecycle.",
-                "acceptance": "Use the ordinary download/upload/confirm entry points in separate DEV data roots representing Alpha and Beta. Verify repeat import, missing or damaged attachments, and continuing edits in the restored project.",
+                "acceptance": "Exercise the declared download/upload or Drive picker in separate data roots representing Alpha and Beta. Verify repeat import, missing or damaged attachments, and continuing edits in the restored project.",
             },
             "supervised_service_stop": {
                 "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},

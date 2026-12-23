@@ -56,6 +56,7 @@
       "rules": [
         "Use the public SDK and manifest_contracts.application_project_archives from public-sdk-contracts.json. Declare each versioned project type and implement capture and atomic restore in the owning skill.",
         "The portable archive holds only the selected project's authoritative data and attachments. For one snapshot_id, repeat import opens the same destination project. Keep the existing result export as its own application action.",
+        "Use the Drive picker modal and its selection receipt for a Drive import or export. Pass the receipt to the project SDK and keep filesystem addresses and provider credentials with Drive.",
         "Prove editing after export from one selected edition and import into a separate edition's data root. A damaged or incompatible archive must publish no project."
       ]
     },

@@ -28,7 +28,9 @@ def test_project_archive_restores_verified_snapshot_and_has_repeatable_identity(
     snapshot = ProjectSnapshot("meeting-1", "3", {"title": "Review", "revision": 3}, {"audio": recording})
     package = tmp_path / "review.adaosproj"
     snapshot_id = store_archive(package, snapshot)
-    assert store_archive(tmp_path / "review-copy.adaosproj", snapshot) == snapshot_id
+    copy = tmp_path / "review-copy.adaosproj"
+    assert store_archive(copy, snapshot) == snapshot_id
+    assert copy.read_bytes() == package.read_bytes()
 
     staging = tmp_path / "staging"
     staging.mkdir()
@@ -114,3 +116,66 @@ def test_sdk_moves_an_attachment_between_isolated_skill_datasets(_autocontext, m
     assert incoming["logical_name"] == projects.IMPORT_STORE
     assert projects.import_project(Adapter(), incoming["digest"]) == projects.ProjectImport("beta-project", True)
     assert {permission for permission in permissions} == {"workspace.read", "workspace.write"}
+
+
+def test_sdk_saves_to_and_restores_from_the_selected_drive_folder(tmp_path, monkeypatch):
+    destination = tmp_path / "drive"
+    destination.mkdir()
+    monkeypatch.setattr(projects.access, "require", lambda _: None)
+    monkeypatch.setattr(projects.access, "_recheck_current", lambda _: None)
+    monkeypatch.setattr(projects, "_declare", lambda _: None)
+    monkeypatch.setattr(projects, "_staging", lambda: tmp_path)
+    monkeypatch.setattr(projects, "runtime_scope", lambda: {"subnet_id": "test-subnet"})
+
+    class Adapter:
+        project_type = "meetings.event"
+        data_version = 1
+        readable_versions = (1,)
+
+        def capture(self, project_id):
+            return ProjectSnapshot(project_id, "1", {"title": "Review"}, {})
+
+        def restore(self, project):
+            assert project.snapshot.project_id == "meeting-1"
+            assert project.snapshot.data == {"title": "Review"}
+            return projects.ProjectImport("meeting-copy", True)
+
+    monkeypatch.setattr(projects, "_drive_path", lambda selection, mode: destination)
+    original = projects.export_project(Adapter(), "meeting-1", drive_selection="folder-selection")
+    assert original == projects.export_project(Adapter(), "meeting-1", drive_selection="folder-selection")
+    archive = destination / original["filename"]
+    assert list(destination.iterdir()) == [archive]
+    monkeypatch.setattr(projects, "_drive_path", lambda selection, mode: archive)
+    assert projects.import_project(Adapter(), drive_selection="archive-selection") == projects.ProjectImport(
+        "meeting-copy", True,
+    )
+
+
+def test_drive_picker_selection_authorizes_only_the_pinned_desktop(tmp_path):
+    from adaos.services.drive_project_picker import DriveProjectPicker, DriveProjectPickerError
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    source = drive / "meeting.adaosproj"
+    store_archive(source, ProjectSnapshot("meeting-1", "1", {"title": "Review"}, {}))
+    (drive / "ordinary.txt").write_text("Unrelated file", encoding="utf-8")
+    environment = tmp_path / "skill_env.json"
+    environment.write_text(json.dumps({"adaos_drive.state.v1.sources": [
+        {"id": "local", "label": "Drive folder", "path": str(drive)},
+    ]}), encoding="utf-8")
+    picker = DriveProjectPicker(tmp_path, environment)
+    assert picker.browse(None, "") == {"sources": [{"id": "local", "label": "Drive folder"}]}
+    assert picker.browse("local", "") == {
+        "entries": [{"name": source.name, "folder": False}], "truncated": False,
+    }
+    scope = {"mode": "import", "user": "owner", "webspace_id": "desktop",
+             "scenario_id": "meetings", "selection_revision": "alpha"}
+    selection = picker.select(source_id="local", relative=source.name, **scope)
+    assert picker.resolve(selection, **scope) == source.resolve()
+    with pytest.raises(DriveProjectPickerError):
+        picker.resolve(selection, **{**scope, "selection_revision": "beta"})
+    with pytest.raises(DriveProjectPickerError):
+        picker.select(source_id="local", relative="../skill_env.json", **scope)
+    environment.write_text("{}", encoding="utf-8")
+    with pytest.raises(DriveProjectPickerError):
+        picker.resolve(selection, **scope)

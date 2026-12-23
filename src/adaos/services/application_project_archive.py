@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping, Protocol
-from zipfile import ZIP_STORED, BadZipFile, ZipFile
+from zipfile import ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from adaos.services.storage.upload_context import MAX_STREAMED_TOOL_ATTACHMENT_BYTES
 
@@ -186,14 +186,14 @@ def write_project_archive(
     manifest["data"] = {"size_bytes": len(body), "digest": _digest(body)}
     inventory = {}
     with ZipFile(destination, "w", compression=ZIP_STORED) as archive:
-        archive.writestr("project.json", body)
+        archive.writestr(ZipInfo("project.json"), body)
         for asset_id, path, size in assets:
             with path.open("rb") as source, archive.open(f"assets/{asset_id}", "w", force_zip64=True) as target:
                 checksum = _copy(source, target, size)
             inventory[asset_id] = {"size_bytes": size, "digest": checksum}
         manifest["assets"] = inventory
         snapshot_id = _digest(_json_bytes(manifest))
-        archive.writestr("manifest.json", _json_bytes({**manifest, "snapshot_id": snapshot_id}))
+        archive.writestr(ZipInfo("manifest.json"), _json_bytes({**manifest, "snapshot_id": snapshot_id}))
     return snapshot_id
 
 
