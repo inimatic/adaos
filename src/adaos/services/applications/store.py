@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -405,20 +406,40 @@ class ApplicationStore:
         paths = list(self._current_definition_paths() if observed_digests is None else observed_digests)
         preferred_paths = {self._current_path("definitions", app_id) for app_id in preferred_applications}
         paths.sort(key=lambda path: path not in preferred_paths)
-        for path in paths:
-            check_cancelled()
+
+        def observe_source(path: Path) -> tuple[str | None, bytes | None]:
             digest = observed_digests.get(path) if observed_digests is not None else None
             previous = prepared.get(path)
-            content = None
-            if previous is None or previous[0] != digest:
-                try:
-                    content = path.read_bytes()
-                except FileNotFoundError:
-                    # A directory can retain older records without a current definition.
-                    continue
-                except OSError as exc:
-                    raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
-                digest = hashlib.sha256(content).hexdigest()
+            if previous is not None and previous[0] == digest:
+                return digest, None
+            try:
+                content = path.read_bytes()
+            except FileNotFoundError:
+                # A directory can retain older records without a current definition.
+                return None, None
+            except OSError as exc:
+                raise ApplicationStoreError(f"cannot read Application record {path.name}") from exc
+            return hashlib.sha256(content).hexdigest(), content
+
+        def source_observations():
+            if os.name != "nt" or len(paths) < 128 or observed_digests is not None:
+                for path in paths:
+                    check_cancelled()
+                    yield path, observe_source(path)
+                return
+            # Keep reads inside this reconciliation's source lock and bound the
+            # outstanding work. Only the owner thread validates and commits rows.
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="application-definition") as pool:
+                for start in range(0, len(paths), 16):
+                    check_cancelled()
+                    batch = paths[start:start + 16]
+                    yield from zip(batch, pool.map(observe_source, batch), strict=True)
+
+        for path, (digest, content) in source_observations():
+            check_cancelled()
+            if digest is None:
+                continue
+            previous = prepared.get(path)
             if previous is not None and previous[0] == digest:
                 payload = previous[1]
                 reused.add(payload["application_id"])
