@@ -47,6 +47,19 @@ def test_current_channel_reads_open_only_existing_native_state(tmp_path, monkeyp
     assert not observed.transition_pending
 
 
+def test_catalog_channel_read_retains_the_transition_fence(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    with channel._connection() as con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending"}),))
+    with pytest.raises(RuntimeChannelConflict, match="transition has no native source channel"):
+        channel.observe_snapshot()
+    with pytest.raises(RuntimeChannelConflict, match="transition has no native source channel"):
+        ApplicationRuntimeChannel.read_catalog_snapshot(
+            tmp_path, pending_application_ids=set(), record_keys={channel.path.stem},
+        )
+
+
 def test_one_channel_across_webspaces_and_cas(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     channel.select(selection(), expected_revision=0)

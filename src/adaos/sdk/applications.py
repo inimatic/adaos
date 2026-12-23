@@ -2099,6 +2099,8 @@ def _indexed_summary_page(
         return None
     address = exact_application_id if not include_workspace_compatibility else None
     card_cut = {"catalog_cards_only": True} if catalog_cards_only else {}
+    require_addressed = _application_registry_profile_required()
+    full_options = {"include_release_summaries": False, "include_runtime_sources": require_addressed} if full_models else {}
     for _attempt in range(2):
         page = projection.catalog_candidates(
             installed_only=installed_only, catalog_only=catalog_only,
@@ -2113,6 +2115,7 @@ def _indexed_summary_page(
             marketplace=marketplace,
             installed_presentation=installed_presentation,
             candidate_ids=candidate_ids,
+            **full_options,
             **card_cut,
         )
         if page is None:
@@ -2122,18 +2125,21 @@ def _indexed_summary_page(
             if full_models:
                 values = service.list_catalog_models_for_ids(
                     page.application_ids, subscriber_subnet_ref=local_ref, summary=False,
-                    require_addressed=_application_registry_profile_required(),
+                    include_operations=include_operations, require_addressed=require_addressed,
+                    runtime_sources=page.runtime_sources,
                 )
             else:
                 values = service.list_summary_models_for_ids(
                     page.application_ids, subscriber_subnet_ref=local_ref,
                     release_summaries=page.release_summaries, include_operations=include_operations,
-                    require_addressed=_application_registry_profile_required(),
+                    require_addressed=require_addressed,
                 )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, NavigationProjectionUnavailable) as exc:
             if not projection.catalog_cut_current(page.generation, epoch_id=page.epoch_id,
                                                   exact_application_id=address, **card_cut):
                 continue
+            if isinstance(exc, NavigationProjectionUnavailable):
+                raise
             raise NavigationProjectionUnavailable("catalog_candidate_unavailable") from exc
         try:
             publishers = PublisherDirectory(require_ctx("sdk.applications"))

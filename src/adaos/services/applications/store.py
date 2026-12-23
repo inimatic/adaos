@@ -38,6 +38,7 @@ from .read_observation import observe_read, read_phase
 from .registry_source_validation import ApplicationRecordFact, InstallationProjectionRecord, NativeSourceValidation
 
 if TYPE_CHECKING:
+    from .registry_catalog import CatalogRuntimeSources, DesktopInstallationFact
     from .registry_channel_set_sources import ChannelSetSource
     from .registry_grants import AccessGrantReference, GrantReferenceSource
     from .registry_owner_operations import OperationSource, PreparedOperationSource
@@ -2168,7 +2169,7 @@ class ApplicationStore:
         preparation: RuntimeChannelCatalogPreparation | None = None,
         legacy_application_ids: tuple[str, ...] | None = None,
     ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
-        """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
+        """Read each native channel once, with exact record keys for serving."""
         snapshots: dict[str, RuntimeChannelSnapshot] = {}
         _, pending = self.runtime_selection_snapshot(
             include_pending=include_pending, pending_application_ids=pending_application_ids,
@@ -2178,6 +2179,32 @@ class ApplicationStore:
             **({"legacy_application_ids": legacy_application_ids} if legacy_application_ids is not None else {}),
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
+
+    def _verify_catalog_installations(
+        self, facts: tuple[DesktopInstallationFact, ...],
+    ) -> tuple[ApplicationInstallation, ...]:
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        installations = tuple(self.get_installation(fact.application_id) for fact in facts)
+        if any((value.revision, value.installed_release_digest, value.status) !=
+               (fact.revision, fact.installed_release_digest, fact.status)
+               for fact, value in zip(facts, installations, strict=True)):
+            raise NavigationProjectionUnavailable("installation_catalog_source_changed")
+        return installations
+
+    def observe_catalog_runtime_sources(
+        self, application_ids: tuple[str, ...], sources: CatalogRuntimeSources, *, pending_application_ids: set[str],
+    ) -> tuple[tuple[ApplicationInstallation, ...], tuple[RuntimeChannelSnapshot, ...]]:
+        """Verify the page's native installation and channel candidates."""
+        from .runtime_channel import runtime_channel_record_key
+
+        installations = self._verify_catalog_installations(sources.installations)
+        snapshots, _ = self.runtime_channel_catalog_snapshot(
+            include_pending=False, pending_application_ids=pending_application_ids,
+            channel_record_keys={runtime_channel_record_key(identity) for identity in sources.channel_application_ids},
+            legacy_application_ids=application_ids,
+        )
+        return installations, snapshots
 
     def observe_installed_catalog(
         self, *, pending_application_ids: set[str], require_addressed: bool = False, include_all_channels: bool = False,
@@ -2198,12 +2225,7 @@ class ApplicationStore:
                 if cut.pending_installations:
                     reason = "installation_catalog_membership_changing"
                     continue
-                installations = tuple(self.get_installation(fact.application_id) for fact in cut.installations)
-                if any((value.revision, value.installed_release_digest, value.status) !=
-                       (fact.revision, fact.installed_release_digest, fact.status)
-                       for fact, value in zip(cut.installations, installations, strict=True)):
-                    reason = "installation_catalog_source_changed"
-                    continue
+                installations = self._verify_catalog_installations(cut.installations)
                 pending: set[str] = set()
                 identities = set(cut.channel_application_ids) | {value.application_id for value in installations}
                 snapshots, _ = self.runtime_channel_catalog_snapshot(
