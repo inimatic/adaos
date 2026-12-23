@@ -83,31 +83,6 @@ def prepare_logical_operation(
     return binding
 
 
-def observe_local_logical_target(
-    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
-    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
-) -> LogicalInvocationTarget:
-    """Resolve placement only after current actor and IIA policy admission.
-
-    A remote-only result does not enter the legacy instance executor or
-    acquire a different caller. It remains unavailable until remote IIA is
-    qualified. No route record or bearer token is created.
-    """
-    target, _ = _observe_logical_target(ctx, application, address, binding,
-                                       expected_binding_digest=expected_binding_digest, transport="local")
-    return target
-
-
-def observe_member_logical_target(
-    ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
-    binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,
-) -> LogicalInvocationTarget:
-    """Resolve the same operation at the current addressed member."""
-    target, _ = _observe_logical_target(ctx, application, address, binding,
-                                       expected_binding_digest=expected_binding_digest, transport="member")
-    return target
-
-
 def observe_logical_execution_target(
     ctx: Any, application: ApplicationExecutionIdentity, address: LogicalOperationAddress,
     binding: ComponentBinding | ActiveApplicationBindingObservation, *, expected_binding_digest: str,

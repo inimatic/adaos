@@ -352,7 +352,6 @@ def test_trial_materialization_uses_selected_package_as_exact_application_author
         "_skill_sources_fingerprint_for_materialization",
         lambda *_args, **_kwargs: "skills",
     )
-    monkeypatch.setattr(runtime_selection, "selection_snapshot", lambda *_args: [])
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_args: trial)
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
 
@@ -384,7 +383,7 @@ def test_dev_materialization_does_not_read_production_runtime_selections(
         "_skill_sources_fingerprint_for_materialization",
         lambda *_args, **_kwargs: "dev-skills",
     )
-    monkeypatch.setattr(runtime_selection, "selection_snapshot", unexpected)
+    monkeypatch.setattr(runtime_selection.ApplicationStore, "list_webspace_runtime_selections", unexpected)
     monkeypatch.setattr(runtime_selection, "selected_trial", unexpected)
     monkeypatch.setattr(runtime_selection, "selected_application", unexpected)
 

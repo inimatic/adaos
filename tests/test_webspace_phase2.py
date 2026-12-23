@@ -62,7 +62,6 @@ def no_application_selection(monkeypatch):
 
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *args: None)
     monkeypatch.setattr(runtime_selection, "trial_launcher_entries", lambda *args: [])
-    monkeypatch.setattr(runtime_selection, "selection_snapshot", lambda *args: [])
 
 
 def _clear_member_snapshot_task_state() -> None:

@@ -660,7 +660,7 @@ def test_member_authorization_binds_live_grant_route_and_connection(logical_exec
     from uuid import uuid4
 
     from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt
-    from adaos.services.applications.logical_invocation import observe_member_logical_target
+    from adaos.services.applications.logical_invocation import observe_logical_execution_target
     from adaos.services.applications.member_invocation import (
         MEMBER_AUTHORIZATION_METHOD, MemberAuthorizationRequest, authorize_member_dispatch,
     )
@@ -684,8 +684,9 @@ def test_member_authorization_binds_live_grant_route_and_connection(logical_exec
     source, = observed
     assert source.logical_target.node_ref == source.admitted_by
     drain(f)
-    member_target = observe_member_logical_target(f.ctx, source.application, source.logical_target.address,
+    member_target, route = observe_logical_execution_target(f.ctx, source.application, source.logical_target.address,
         source.binding, expected_binding_digest=source.logical_target.binding_digest)
+    assert route.selected is not None and route.selected.transport == "member"
     invocation_id = "inv:" + uuid4().hex
     envelope = replace(source, invocation_id=invocation_id, root_invocation_id=invocation_id,
         logical_target=member_target, created_at=time.time(), control=replace(source.control,

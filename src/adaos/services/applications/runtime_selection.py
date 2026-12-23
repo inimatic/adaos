@@ -452,11 +452,6 @@ def presentation_metadata(ctx: AgentContext, webspace_id: str, kind: str,
             "release_digest": authority.release_digest}
 
 
-def selection_snapshot(ctx: AgentContext, webspace_id: str) -> list[dict]:
-    store = ApplicationStore(Path(ctx.paths.state_dir()))
-    return [item.to_dict() for item in store.list_webspace_runtime_selections(webspace_id)]
-
-
 def application_workspace_is_dev(ctx: AgentContext, webspace_id: str) -> bool | None:
     """Read the host classification once for a batch of Application lookups."""
     from adaos.services.agent_context import use_ctx
@@ -1023,12 +1018,6 @@ def verify_bound_trial_scenario_source(
     with read_phase("scenario_package"):
         runtime.verified_source(runtime.component("scenario", scenario_id))
     return True
-
-
-def addressed_scenario_release_authority(ctx: AgentContext, webspace_id: str, scenario_id: str,
-                                         *, workspace_is_dev: bool | None = None):
-    observed = addressed_scenario_release_observation(ctx, webspace_id, scenario_id, workspace_is_dev=workspace_is_dev)
-    return observed.authority if observed is not None else None
 
 
 def selected_trial(ctx: AgentContext, webspace_id: str, kind: str, component_id: str):

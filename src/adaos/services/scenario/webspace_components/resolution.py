@@ -371,10 +371,6 @@ def _selected_ui_authority(
     return authority, provider
 
 
-def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
-    return _selected_ui_authority(ctx, webspace_id, kind, component_id, workspace_is_dev=workspace_is_dev)[1]
-
-
 def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, declarations,
                                  *, required_skills: set[str] | None = None,
                                  workspace_is_dev: bool | None = None, require_addressed: bool = False):

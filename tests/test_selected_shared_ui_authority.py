@@ -25,13 +25,15 @@ def scoped_provider(monkeypatch, resolve):
 
 @pytest.mark.parametrize("authority", [None, SimpleNamespace(runtime_root_ref="workspace")])
 def test_workspace_shared_ui_cannot_inherit_a_beta_from_another_host(monkeypatch, authority):
-    from adaos.services.scenario.webspace_components.resolution import _selected_ui_trial
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *args, **kwargs: authority)
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_:
         pytest.fail("Foreign Beta cannot override selected Workspace"))
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", lambda *_:
         pytest.fail("Workspace must not admit a Trial"))
-    assert _selected_ui_trial(object(), "stable-host", "skill", "provider") is None
+    runtime = SimpleNamespace(ctx=object())
+    operations = SimpleNamespace(local_node_id=lambda: "local")
+    declarations = [{"skill": "provider", "ui_owner": "shared"}]
+    assert _selected_shared_skill_decls(runtime, operations, "stable-host", "workspace", declarations) == declarations
 
 
 def test_shared_ui_uses_selected_provider_without_preparing_executor(monkeypatch):

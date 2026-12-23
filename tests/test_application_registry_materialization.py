@@ -664,8 +664,9 @@ def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, 
             yield con
 
     monkeypatch.setattr(ApplicationNavigationProjection, "_read", tracked)
-    observed = runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
-    assert (observed.application_id, observed.release_digest) == (app.application_id, value.release_digest)
+    observed = runtime_selection.addressed_scenario_release_observation(ctx, "desktop", "editor", workspace_is_dev=False)
+    assert observed is not None
+    assert (observed.authority.application_id, observed.authority.release_digest) == (app.application_id, value.release_digest)
     assert reads == [True, True]
 
     # A change after authoritative hydration cannot certify the earlier cut.
@@ -683,7 +684,7 @@ def test_exact_stable_open_uses_one_discovery_cut_and_one_final_fence(tmp_path, 
 
     monkeypatch.setattr(ApplicationStore, "get_installation", concurrent_change)
     with pytest.raises(TrialRuntimeUnavailable, match="addressed_projection_pending"):
-        runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor", workspace_is_dev=False)
+        runtime_selection.addressed_scenario_release_observation(ctx, "desktop", "editor", workspace_is_dev=False)
 
 
 def test_release_bound_materialization_fences_exact_edition_placement_and_source(tmp_path, monkeypatch):
@@ -1360,10 +1361,11 @@ def test_release_precondition_observes_only_addressed_authority_without_warming(
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
     monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("executor warming"))
     room = "second" if trial else "desktop"  # unbound Trial witness uses the existing admitted release
-    authority = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
-    assert authority.application_id == app.application_id
-    assert authority.release_digest == value.release_digest
-    assert runtime_selection.addressed_scenario_release_authority(ctx, room, "missing") is None
+    observed = runtime_selection.addressed_scenario_release_observation(ctx, room, "editor")
+    assert observed is not None
+    assert observed.authority.application_id == app.application_id
+    assert observed.authority.release_digest == value.release_digest
+    assert runtime_selection.addressed_scenario_release_observation(ctx, room, "missing") is None
 
 
 def test_unplaced_trial_has_logical_discovery_but_no_scoped_materialization_owner(tmp_path, monkeypatch):
@@ -1381,7 +1383,9 @@ def test_unplaced_trial_has_logical_discovery_but_no_scoped_materialization_owne
     monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *_: pytest.fail("passive executor warming"))
     assert runtime_selection.selected_application(ctx, "", "scenario", "editor", require_addressed=True) == edition
     assert runtime_selection.selected_application(ctx, "desktop", "scenario", "editor", require_addressed=True) is None
-    assert runtime_selection.addressed_scenario_release_authority(ctx, "desktop", "editor") == edition
+    observed = runtime_selection.addressed_scenario_release_observation(ctx, "desktop", "editor")
+    assert observed is not None
+    assert observed.authority == edition
     assert not hasattr(edition, "webspace_id")
 
 
@@ -1443,7 +1447,9 @@ def test_unbound_desktop_observes_the_beta_it_will_open_not_its_old_stable_view(
     # explicit Open joins the current exact Beta channel in the other room.
     old = webspace_runtime._scenario_switch_materialization_identity(webspace_id=room, scenario_id="editor", source_mode="workspace")
     assert old["application_release_digest"] == stable.release_digest
-    intended = runtime_selection.addressed_scenario_release_authority(ctx, room, "editor")
+    observed = runtime_selection.addressed_scenario_release_observation(ctx, room, "editor")
+    assert observed is not None
+    intended = observed.authority
     assert intended == store.read_application_runtime_channel(app.application_id).selected_edition
     assert not hasattr(intended, "webspace_id")
     basis = webspace_runtime.prepare_scenario_switch_identity_basis(room, "workspace", workspace_row=row)

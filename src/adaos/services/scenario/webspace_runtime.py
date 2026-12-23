@@ -4505,7 +4505,7 @@ def _scenario_switch_materialization_identity(
         open_started = time.perf_counter()
         # The explicit Open owner starts with the selected application, not
         # a global Trial inferred from a component dependency. Keep the same
-        # destination resolution as addressed_scenario_release_authority.
+        # destination resolution as addressed_scenario_release_observation.
         intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application,
             indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None,
             authority_observation=intended_observations)
