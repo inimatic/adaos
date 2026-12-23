@@ -54,6 +54,7 @@ class CatalogCandidates:
     workspace_project_generation: int | None = None
     card_change_sequence: int = 0
     workspace_project_journal_generation: int | None = None
+    runtime_sources: CatalogRuntimeSources | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +78,12 @@ class DesktopInstallationFact:
     installed_release_digest: str
     revision: int
     status: str
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogRuntimeSources:
+    installations: tuple[DesktopInstallationFact, ...]
+    channel_application_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +541,8 @@ def catalog_candidates(
     marketplace: Mapping[str, Any] | None = None,
     installed_presentation: Mapping[str, Any] | None = None,
     candidate_ids: tuple[str, ...] | None = None,
+    include_release_summaries: bool = True,
+    include_runtime_sources: bool = False,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
@@ -597,8 +606,9 @@ def catalog_candidates(
         application_rows = [(identity, raw) for source, identity, raw in rows if source == APPLICATION_STORE_SOURCE_KIND]
         projects = tuple(json.loads(raw) for source, _, raw in rows if source == WORKSPACE_PROJECT_SOURCE_KIND)
     else:
+        candidate_payload = "a.payload_json" if include_release_summaries else "NULL"
         application_rows = () if exact_project_id is not None else con.execute(
-            f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
+            f"""SELECT a.application_id,{candidate_payload} FROM application_index a WHERE {clause}
                 ORDER BY {order_by} LIMIT ? OFFSET ?""", (*args, limit, offset),
         ).fetchall()
     application_ids = tuple(row[0] for row in application_rows)
@@ -606,12 +616,24 @@ def catalog_candidates(
     # current membership cut. Exact-id fallback remains available if an
     # immutable summary is not prepared. Never enumerate release history.
     release_refs = set()
-    for app_id, raw in application_rows:
-        header = json.loads(raw)
-        digests = set((header.get("channels") or {}).values())
-        digests.add((header.get("installation") or {}).get("installed_release_digest"))
-        digests.add((header.get("selected_edition") or {}).get("release_digest"))
-        release_refs.update((app_id, str(digest)) for digest in digests if digest)
+    if include_release_summaries:
+        for app_id, raw in application_rows:
+            header = json.loads(raw)
+            digests = set((header.get("channels") or {}).values())
+            digests.add((header.get("installation") or {}).get("installed_release_digest"))
+            digests.add((header.get("selected_edition") or {}).get("release_digest"))
+            release_refs.update((app_id, str(digest)) for digest in digests if digest)
+    runtime_sources = None
+    if include_runtime_sources and application_ids:
+        runtime_sources = CatalogRuntimeSources(
+            installations=installation_facts(con, application_ids=application_ids, include_removed=False),
+            channel_application_ids=tuple(row[0] for row in con.execute(
+                """SELECT e.application_id FROM json_each(?) ids
+                   JOIN application_selected_edition_index e ON e.application_id=ids.value
+                   ORDER BY e.application_id""",
+                (json.dumps(application_ids),),
+            )),
+        )
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and
     # is excluded by the catalog or managed-project filter. The Installed
@@ -666,7 +688,7 @@ def catalog_candidates(
         if row is not None:
             local_definition = json.loads(row[0]).get("application")
     return CatalogCandidates(application_ids, projects, local_definition, generation,
-                             tuple(sorted(release_refs)), record_order=record_order)
+                             tuple(sorted(release_refs)), record_order=record_order, runtime_sources=runtime_sources)
 
 
 def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,

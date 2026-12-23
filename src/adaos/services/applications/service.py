@@ -5,7 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -38,6 +38,9 @@ from .lifecycle_contract import INSTALL_ACCESS_REVIEW_REASON
 from .store import ApplicationStore, ApplicationStoreError, ReleaseAccessDeclarations
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
+
+if TYPE_CHECKING:
+    from .registry_catalog import CatalogRuntimeSources
 
 
 class ApplicationServiceError(RuntimeError):
@@ -3190,35 +3193,39 @@ class ApplicationService:
         _current_operations: Mapping[str, Any] | None = None,
         _release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
         _include_relationships: bool = True,
+        _catalog_runtime: tuple[ApplicationInstallation | None, RuntimeChannelSnapshot, bool] | None = None,
     ) -> dict[str, Any]:
         application = self.store.get_application(application_id)
-        try:
-            installation = self.store.get_installation(application_id)
-            if installation.status == "removed":
+        if _catalog_runtime is not None:
+            installation, runtime_channel, transition_pending = _catalog_runtime
+        else:
+            try:
+                installation = self.store.get_installation(application_id)
+                if installation.status == "removed":
+                    installation = None
+            except FileNotFoundError:
                 installation = None
-        except FileNotFoundError:
-            installation = None
+            observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
+            transition_pending = None
+            if callable(observe_channel):
+                profile = {"require_addressed": True} if require_addressed else {}
+                observation = observe_channel(application_id, **profile)
+                runtime_channel = observation.snapshot
+                transition_pending = observation.transition_pending
+            else:
+                # Explicit historical adapter, not the native selected-edition path.
+                read_channel = getattr(self.store, "read_application_runtime_channel", None)
+                if callable(read_channel):
+                    runtime_channel = read_channel(application_id)
+                else:
+                    addressed = getattr(self.store, "list_application_runtime_selections", None)
+                    values = addressed(application_id) if callable(addressed) else [
+                        item for item in self.store.list_runtime_selections() if item.application_id == application_id]
+                    runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         try:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
-        transition_pending = None
-        if callable(observe_channel):
-            profile = {"require_addressed": True} if require_addressed else {}
-            observation = observe_channel(application_id, **profile)
-            runtime_channel = observation.snapshot
-            transition_pending = observation.transition_pending
-        else:
-            # Explicit historical adapter, not the native selected-edition path.
-            read_channel = getattr(self.store, "read_application_runtime_channel", None)
-            if callable(read_channel):
-                runtime_channel = read_channel(application_id)
-            else:
-                addressed = getattr(self.store, "list_application_runtime_selections", None)
-                values = addressed(application_id) if callable(addressed) else [
-                    item for item in self.store.list_runtime_selections() if item.application_id == application_id]
-                runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         if _current_operations is not None:
             operation = _current_operations.get(application_id)
         else:
@@ -3285,6 +3292,7 @@ class ApplicationService:
         self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
         release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
         summary: bool = True, include_operations: bool = True, require_addressed: bool = False,
+        runtime_sources: CatalogRuntimeSources | None = None,
     ) -> list[dict[str, Any]]:
         """Hydrate only the catalog page selected before model expansion.
 
@@ -3304,12 +3312,28 @@ class ApplicationService:
                 operations = {item.application_id: item for item in self.store.list_latest_operations_for_ids(
                     application_ids, require_addressed=require_addressed,
                 )}
+        runtime_by_id = {}
+        if runtime_sources is not None:
+            pending_ids: set[str] = set()
+            installations, snapshots = self.store.observe_catalog_runtime_sources(
+                tuple(application_ids), runtime_sources, pending_application_ids=pending_ids,
+            )
+            installation_by_id = {row.application_id: row for row in installations}
+            channel_by_id = {row.application_id: row for row in snapshots}
+            runtime_by_id = {
+                identity: (
+                    installation_by_id.get(identity),
+                    channel_by_id.get(identity) or RuntimeChannelSnapshot.from_legacy(identity, ()),
+                    identity in pending_ids,
+                )
+                for identity in application_ids
+            }
         return [
             self.get_model(
                 application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=summary,
                 require_addressed=require_addressed,
                 _current_operations=operations, _release_summaries=release_summaries,
-                _include_relationships=False,
+                _include_relationships=False, _catalog_runtime=runtime_by_id.get(application_id),
             )
             for application_id in application_ids
         ]

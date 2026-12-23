@@ -145,10 +145,14 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
     monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("full page traversed all definitions"))
     monkeypatch.setattr(store, "list_operations", lambda **_: pytest.fail("full page loaded operations separately"))
     monkeypatch.setattr(store, "get_channels", lambda *_: pytest.fail("full page reopened a hydrated definition"))
+    monkeypatch.setattr(store, "observe_application_runtime_channel",
+                        lambda *_args, **_kwargs: pytest.fail("full page observed a channel separately"))
     expanded = []
     batches = []
+    runtime_batches = []
     original_model = service.get_model
     original_operations = store.list_latest_operations_for_ids
+    observe_runtime = store.observe_catalog_runtime_sources
 
     def observe(application_id, **options):
         expanded.append(application_id)
@@ -159,15 +163,49 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
         assert require_addressed
         return original_operations(application_ids, require_addressed=True)
 
+    def observe_runtime_batch(application_ids, sources, *, pending_application_ids):
+        runtime_batches.append(application_ids)
+        assert set(sources.channel_application_ids) <= set(application_ids)
+        assert {item.application_id for item in sources.installations} <= set(application_ids)
+        return observe_runtime(application_ids, sources, pending_application_ids=pending_application_ids)
+
     monkeypatch.setattr(service, "get_model", observe)
     monkeypatch.setattr(store, "list_latest_operations_for_ids", observe_operations)
+    monkeypatch.setattr(store, "observe_catalog_runtime_sources", observe_runtime_batch)
     for case, expected in zip(cases, previous):
         expanded.clear()
         batches.clear()
+        runtime_batches.clear()
         assert sdk.list_applications(view="full", include_development=False, **case) == expected
         assert expanded == [row["application"]["application_id"] for row in expected
                             if row["application"]["aggregate_backed"]]
         assert batches == ([tuple(expanded)] if expanded else [])
+        assert runtime_batches == batches
+
+
+def test_full_catalog_page_repeats_when_a_channel_enters_its_cut(catalog, monkeypatch):
+    store, projection, _ = catalog
+    projection.navigation.rebuild_operations(store)
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+    release_digest = store.get_installation("beta").installed_release_digest
+    placement = selection(store.get_release("beta", release_digest))
+    observe_runtime = store.observe_catalog_runtime_sources
+    channel_scopes = []
+
+    def change_after_observation(application_ids, sources, *, pending_application_ids):
+        values = observe_runtime(application_ids, sources, pending_application_ids=pending_application_ids)
+        assert application_ids == ("beta",)
+        channel_scopes.append(sources.channel_application_ids)
+        if len(channel_scopes) == 1:
+            store.save_runtime_selection(placement, expected_revision=0)
+        return values
+
+    monkeypatch.setattr(store, "observe_catalog_runtime_sources", change_after_observation)
+    (model,) = sdk.list_applications(query="claimed_legacy", view="full", include_development=False)
+    assert model["application"]["application_id"] == "beta"
+    assert model["local_beta_active"] is True
+    assert model["selected_edition"]["release_digest"] == release_digest
+    assert channel_scopes == [(), ("beta",)]
 
 
 def test_full_catalog_page_reads_only_the_requested_authoring_states(catalog, monkeypatch):

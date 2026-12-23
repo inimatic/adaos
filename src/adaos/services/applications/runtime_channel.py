@@ -500,9 +500,10 @@ class ApplicationRuntimeChannel:
             paths = (root / f"{key}.sqlite3" for key in sorted(record_keys))
         if preparation is not None and preparation.preferred_keys:
             paths = sorted(paths, key=lambda path: path.stem not in preparation.preferred_keys)
+        read_pending = include_pending or pending_application_ids is not None
         read_channel = ("""SELECT document, EXISTS(SELECT 1 FROM sqlite_master
                               WHERE type='table' AND name='transitions') FROM channel WHERE id=1"""
-                        if include_pending or pending_application_ids is not None
+                        if read_pending
                         else "SELECT document, 0 FROM channel WHERE id=1")
         for path in paths:
             file_identity = None
@@ -531,12 +532,16 @@ class ApplicationRuntimeChannel:
                     try:
                         row = connection.execute(read_channel).fetchone()
                     except sqlite3.OperationalError as exc:
-                        if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
-                                and not connection.execute(
-                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
-                                ).fetchone()):
-                            continue
-                        raise
+                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                            raise
+                        tables = {name for (name,) in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')",
+                        )}
+                        if "channel" in tables:
+                            raise
+                        if read_pending and "transitions" in tables and cls._pending_transitions(connection):
+                            raise RuntimeChannelConflict("Application transition has no native source channel") from exc
+                        continue
                     if row is None:
                         raise RuntimeChannelConflict("Application channel record is missing")
                     try:
