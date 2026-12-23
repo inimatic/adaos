@@ -2930,8 +2930,15 @@ async def test_native_installation_notification_reconciles_the_exact_address(reg
 
         async def projection():
             while True:
-                if await asyncio.to_thread(r.store.addressed_component_installations, refs) == (installed,):
-                    return
+                try:
+                    observed = await asyncio.to_thread(r.store.addressed_component_installations, refs)
+                except NavigationProjectionUnavailable as exc:
+                    # The notification may commit between the reader's two cuts.
+                    if exc.reason_code not in {"addressed_projection_pending", "installed_component_membership_changed"}:
+                        raise
+                else:
+                    if observed == (installed,):
+                        return
                 await asyncio.sleep(.05)
 
         await asyncio.wait_for(projection(), timeout=8)

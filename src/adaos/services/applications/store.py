@@ -2082,7 +2082,10 @@ class ApplicationStore:
                          if item.application_id == application_id)
         # Migration-era JSON selections are addressed by Webspace and
         # Application after indexed discovery, never a prepared global scan.
-        values = tuple(self.get_runtime_selection(item.webspace_id, application_id) for item in candidates)
+        return self._verify_indexed_legacy_selections(candidates)
+
+    def _verify_indexed_legacy_selections(self, candidates: tuple[RuntimeSelection, ...]) -> tuple[RuntimeSelection, ...]:
+        values = tuple(self.get_runtime_selection(item.webspace_id, item.application_id) for item in candidates)
         if values != candidates:
             raise ApplicationStoreError("RuntimeSelection changed during indexed lookup")
         return values
@@ -2121,6 +2124,7 @@ class ApplicationStore:
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
         channel_record_keys: set[str] | None = None,
         preparation: RuntimeChannelCatalogPreparation | None = None,
+        legacy_application_ids: tuple[str, ...] | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Combine live channels and legacy projections with one channel scan."""
         from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot, runtime_channel_record_key
@@ -2137,7 +2141,15 @@ class ApplicationStore:
         legacy_keys = (channel_record_keys - {runtime_channel_record_key(identity) for identity in native_application_ids}
                        if channel_record_keys is not None else None)
         legacy = []
-        if legacy_keys is None or legacy_keys:
+        if legacy_application_ids is not None:
+            from .registry_navigation import NavigationProjectionUnavailable
+
+            missing = tuple(identity for identity in legacy_application_ids if identity not in native_application_ids)
+            candidates = self._navigation_projection().selections_for_applications(missing)
+            if candidates is None:
+                raise NavigationProjectionUnavailable("application_selection_projection_unprepared")
+            legacy = list(self._verify_indexed_legacy_selections(candidates))
+        elif legacy_keys is None or legacy_keys:
             legacy = [item for item in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
                       if item.application_id not in native_application_ids
                       and (legacy_keys is None or runtime_channel_record_key(item.application_id) in legacy_keys)]
@@ -2154,6 +2166,7 @@ class ApplicationStore:
         self, *, include_pending: bool = True, pending_application_ids: set[str] | None = None,
         channel_record_keys: set[str] | None = None,
         preparation: RuntimeChannelCatalogPreparation | None = None,
+        legacy_application_ids: tuple[str, ...] | None = None,
     ) -> tuple[tuple[RuntimeChannelSnapshot, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...]]:
         """Maintenance discovery reads each native channel once; not a hot-path registry scan."""
         snapshots: dict[str, RuntimeChannelSnapshot] = {}
@@ -2162,6 +2175,7 @@ class ApplicationStore:
             channel_snapshots=snapshots,
             channel_record_keys=channel_record_keys,
             preparation=preparation,
+            **({"legacy_application_ids": legacy_application_ids} if legacy_application_ids is not None else {}),
         )
         return tuple(snapshots[identity] for identity in sorted(snapshots)), pending
 
@@ -2195,6 +2209,7 @@ class ApplicationStore:
                 snapshots, _ = self.runtime_channel_catalog_snapshot(
                     include_pending=False, pending_application_ids=pending,
                     channel_record_keys={runtime_channel_record_key(identity) for identity in identities},
+                    **({"legacy_application_ids": tuple(sorted(identities))} if require_addressed else {}),
                 )
                 if navigation.catalog_cut_current(cut.generation, epoch_id=cut.epoch_id):
                     pending_application_ids.update(pending)
