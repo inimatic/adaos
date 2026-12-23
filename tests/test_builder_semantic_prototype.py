@@ -2900,6 +2900,19 @@ def test_collections_of_one_resource_keep_independent_view_selection():
         compile_semantic_prototype(semantic, brief=brief)
 
 
+@pytest.mark.parametrize("view_variants", [False, True])
+def test_provider_selection_projection_preserves_the_candidate_scope_contract(view_variants):
+    candidate = semantic_prototype_candidate_contract(version="v2")["$defs"]["selectionPolicy"]
+    provider = semantic_prototype_provider_contract(version="v2", _view_variants=view_variants)
+    wire = provider["$defs"]["selectionPolicy"]
+    scope = candidate["properties"]["scope"]
+
+    assert "scope" not in candidate["required"]
+    for variant in wire.get("anyOf", [wire]):
+        assert variant["properties"]["scope"]["enum"] == scope["enum"]
+        assert "scope" in variant["required"]
+
+
 def test_explicit_workspace_layout_and_initial_selection_compile_to_runtime() -> None:
     _brief, semantic = _multi_resource_fixture()
     candidate = _multi_resource_candidate(semantic)

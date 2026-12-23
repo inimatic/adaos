@@ -895,7 +895,12 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
         if version == "v2"
         else "builder.semantic_prototype_candidate.v1.schema.json"
     )
-    return copy.deepcopy(_validator(filename).schema)
+    contract = copy.deepcopy(_validator(filename).schema)
+    if version == "v2":
+        document_selection = _validator("webui.semantic.v2.schema.json").schema["$defs"]["selectionPolicy"]
+        if contract["$defs"]["selectionPolicy"] != document_selection:
+            raise BuilderWorkflowError("The candidate and semantic document selection contracts have diverged")
+    return contract
 
 
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
@@ -974,6 +979,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             for name in OWNER_SCHEMAS:
                 if name in contract["$defs"]:
                     contract["$defs"][name]["required"].append("fulfills")
+            contract["$defs"]["selectionPolicy"]["required"].append("scope")
         if requirement_mode in {"owner_local", "total"}:
             contract["properties"]["requirement_bindings"]["maxItems"] = 0
         transitions = (brief or {}).get("task_contract", {}).get("transitions", [])

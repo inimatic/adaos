@@ -2202,7 +2202,11 @@
       "properties": {
         "mode": { "enum": ["none", "single", "multiple"] },
         "indicator": { "enum": ["none", "radio", "row_accent", "checkbox"] },
-        "row_activation": { "enum": ["none", "select", "open_details"] }
+        "row_activation": { "enum": ["none", "select", "open_details"] },
+        "scope": {
+          "enum": ["resource", "view", null],
+          "description": "Use view for collections that browse the same resource with independent selection. Otherwise share the resource cursor."
+        }
       }
     },
     "previewAction": {

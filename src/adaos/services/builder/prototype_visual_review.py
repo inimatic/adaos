@@ -16,7 +16,6 @@ from jsonschema import Draft202012Validator
 from adaos.sdk.llm import llm_client
 from adaos.sdk.llm.media import image_input
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock, read_atomic_json
-from adaos.services.core_update_policy import current_env_type
 from adaos.services.development_feedback import DevelopmentFeedbackService
 from adaos.services.personalization_runtime import current_subnet_id
 
@@ -99,7 +98,7 @@ def _mock_profile(scope):
 
 def enqueue_review(workbench: BuilderWorkbenchService, *, publication_ref: str,
                    source: str, preview: str, scenario: str, revision: str, operation_id: str) -> None:
-    if current_env_type() != "dev" or os.getenv("ADAOS_BUILDER_PROTOTYPE_VISUAL_REVIEW", "1") == "0":
+    if os.getenv("ADAOS_BUILDER_PROTOTYPE_VISUAL_REVIEW", "1") == "0":
         return
     studio = BuilderUIStudioService.from_context()
     publication = generation_publication_projection(studio.workflow, publication_ref=publication_ref)
