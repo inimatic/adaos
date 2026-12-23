@@ -7836,11 +7836,13 @@ async def node_yjs_builder_materialize(
         response["preview_operation_id"] = operation["operation_id"]
         if (response["accepted"] and payload.preview_stage == "prototype"
                 and str(payload.revision or "").isdigit() and payload.visual_review_publication_ref):
-            _enqueue_prototype_visual_review(service, payload, target_webspace_id, operation["operation_id"])
+            _enqueue_prototype_visual_review(service, payload, target_webspace_id, operation["operation_id"],
+                                             response.get("materialization_identity"))
     return response
 
 
-def _enqueue_prototype_visual_review(workbench, payload, preview: str, operation_id: str) -> None:
+def _enqueue_prototype_visual_review(workbench, payload, preview: str, operation_id: str,
+                                     materialization_identity=None) -> None:
     from adaos.services.builder.prototype_visual_review import enqueue_review
 
     try:
@@ -7848,6 +7850,7 @@ def _enqueue_prototype_visual_review(workbench, payload, preview: str, operation
             workbench, publication_ref=payload.visual_review_publication_ref,
             source=payload.source_webspace_id, preview=preview, scenario=payload.scenario_id,
             revision=payload.revision, operation_id=operation_id,
+            materialization_identity=materialization_identity,
         )
     except Exception as exc:
         _log.warning("Prototype delivery could not queue a visual review: %s", type(exc).__name__)

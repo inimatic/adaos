@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from typing import Any
 
@@ -779,6 +781,7 @@ def get_preview(preview_id: str, service: BuilderWorkspaceService = Depends(_get
 @router.post("/workbench/ensure")
 async def ensure_workbench(
     body: BuilderWorkbenchEnsureRequest,
+    request: Request,
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
     try:
@@ -788,6 +791,17 @@ async def ensure_workbench(
             await service.ensure_dev_webspace(body.webspace_id, runtime_scenario_id=body.runtime_scenario_id,
                 prototype_review_revision=body.prototype_review_revision, wait_for_rebuild=False)
             review = service.observed_prototype_preview(body.webspace_id, body.runtime_scenario_id, body.prototype_review_revision)
+            if review["status"] == "ready":
+                from adaos.services.builder.prototype_visual_review import enqueue_review
+
+                preview = review["evidence"]["preview_webspace_id"]
+                try:
+                    _require_prototype_preview_access(request, preview)
+                    await asyncio.to_thread(enqueue_review, service, source=body.webspace_id, preview=preview,
+                        scenario=body.runtime_scenario_id, revision=body.prototype_review_revision,
+                        operation_id=review["operation_id"], retry=True)
+                except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+                    logging.getLogger(__name__).debug('Visual review could not resume: %s', type(exc).__name__)
             return {"ok": bool(review.get("operation_id") and review["status"] not in {"failed", "drifted"}), "review": review}
         binding = await service.ensure_dev_webspace(body.webspace_id, active_draft_id=body.active_draft_id,
                                                     runtime_scenario_id=body.runtime_scenario_id)

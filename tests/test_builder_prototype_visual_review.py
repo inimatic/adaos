@@ -7,6 +7,34 @@ from adaos.services.builder import prototype_visual_review as visual
 from adaos.services.development_feedback import DevelopmentFeedbackService
 
 
+def test_review_uses_the_rendered_preview_digest(tmp_path, monkeypatch):
+    source, preview, scenario, revision = "desktop", "desktop-dev", "drive", "002"
+    canonical_digest = "sha256:" + "a" * 64
+    rendered_digest = "sha256:" + "b" * 64
+    publication = {"is_current": True, "project_ref": "scenario:drive", "revision": revision,
+                   "webui_digest": canonical_digest}
+    submitted = []
+    workbench = SimpleNamespace(state_dir=tmp_path, relationships=SimpleNamespace(
+        require_preview_target=lambda _: SimpleNamespace(source_webspace_id=source)),
+        observed_prototype_preview=lambda *_: {"status": "ready", "operation_id": "preview-1",
+                                                "evidence": {"ui_digest": rendered_digest}})
+    studio = SimpleNamespace(workflow=SimpleNamespace(lifecycle_state=lambda *_: {
+        "prototype": {"publication_ref": "publication:test"},
+    }))
+    monkeypatch.setattr(visual.BuilderUIStudioService, "from_context", lambda: studio)
+    monkeypatch.setattr(visual, "generation_publication_projection", lambda *a, **k: publication)
+    monkeypatch.setattr(visual, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(visual, "_ACTIVE", set())
+    monkeypatch.setattr(visual, "_EXECUTOR", SimpleNamespace(submit=lambda _, *values: submitted.append(values)))
+
+    visual.enqueue_review(workbench, source=source, preview=preview, scenario=scenario,
+                          revision=revision, operation_id="preview-1")
+
+    assert visual.review_status(tmp_path, preview, scenario, revision, canonical_digest) == {"status": "idle"}
+    assert visual.review_status(tmp_path, preview, scenario, revision, rendered_digest)["status"] == "queued"
+    assert submitted[0][3] is publication
+
+
 def test_review_sends_exact_browser_images_and_stages_only_once(tmp_path, monkeypatch):
     source = "desktop"
     preview = "desktop-dev"
