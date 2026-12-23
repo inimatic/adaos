@@ -65,9 +65,14 @@ def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, b
     rename_menu = next(item for item in menu["actions"] if item["on"] == "select:file:rename")
     for key in ("type", "params", "enabledIf"):
         assert rename_button[key] == rename_menu[key]
-    assert set(rename_button["params"]["statePatch"]) == {"source", "record"}
     copy = next(item for item in footer["actions"] if item["on"] == "click:copy")
-    assert set(copy["params"]["statePatch"]) == {"source", "destination", "count"}
+    for action, expected in ((rename_button, {"source", "record"}), (copy, {"source", "destination", "count"})):
+        params = action["params"]
+        details = next(item for item in app["modals"][params["modalId"]]["schema"]["widgets"] if item["type"] == "item.details")
+        bindings = details["dataSource"]["value"]
+        assert set(bindings) == expected
+        assert all(value.startswith("$state.") and value != "$state." + key for key, value in bindings.items())
+        assert {value.removeprefix("$state.") for value in bindings.values()} == params["statePatch"].keys()
     assert len(result["source_map"]["operation:rename"]) == 3
 
 

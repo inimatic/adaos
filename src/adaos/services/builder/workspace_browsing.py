@@ -21,6 +21,7 @@ _REVEAL = "workspace_browser_reveal"
 _LOCATIONS = "workspace_browser_locations"
 _JOBS = "workspace_browser_jobs"
 _QUEUE_OPEN = "workspace_browser_queue_open"
+_REVIEW = "workspace_browser_review_"
 _RESERVED_KEYS = {"constructor", "prototype", "__proto__"}
 
 
@@ -336,7 +337,7 @@ def _review_modal(identifier, label, label_i18n, operation, text):
     labels = {"record": "Current record", "source": "Location", "destination": "Destination", "count": "Selected"}
     title = {"id": identifier + "-context", "type": "item.details", "area": "main",
              "inputs": {"fields": [{"id": key, "label": labels[key]} for key in visible]},
-             "dataSource": {"kind": "static", "value": {key: _state(key) for key in visible}}}
+             "dataSource": {"kind": "static", "value": {key: _state(_REVIEW + key) for key in visible}}}
     note = operation["description"] or {"en": "Prototype review", "ru": "Просмотр прототипа"}
     description, localized = text(note, "review." + operation["id"])
     content = _group(identifier + "-description", "main", "stack", description=description, description_i18n=localized)
@@ -347,7 +348,7 @@ def _review_modal(identifier, label, label_i18n, operation, text):
         add, add_i18n = text({"en": "Queue demonstration", "ru": "В демонстрационную очередь"}, "enqueue")
         buttons.insert(0, {"id": "queue", "label": add, "label_i18n": add_i18n})
         actions.insert(0, _action("click:queue", "closeModal", {"role": "select", "data": {
-            "jobs": [{"job": label, "destination": "$state.destination", "status": "Queued · Prototype"}], "open": True,
+            "jobs": [{"job": label, "destination": _state(_REVIEW + "destination"), "status": "Queued · Prototype"}], "open": True,
         }}))
     layout = {"version": 2, "pattern": "document", "density": "compact", "contentWidth": "reading", "scroll": "page",
               "regions": [{"id": "main", "role": "main", "priority": 100, "scroll": "none",
@@ -380,7 +381,7 @@ def _invocation(event, operation, panes, name_field, modal, guard):
         fields["count"] = _active_value(panes, "count")
     if target == "marked_records_to_peer":
         fields["destination"] = _active_value(panes, "location", ".path", peer=True)
-    params = {"modalId": modal, "statePatch": fields}
+    params = {"modalId": modal, "statePatch": {_REVIEW + key: value for key, value in fields.items()}}
     if kind == "enqueue":
         params["resultBindings"] = {_JOBS: "jobs", _QUEUE_OPEN: "open"}
     return _action(event, "navigateModal", params, guard)
