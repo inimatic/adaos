@@ -38,6 +38,9 @@ With `layout.scroll: "regions"`, toolbar and command regions stay outside panel
 scrolling. Set `sizing: "fill"` on a widget that should consume the remaining
 panel height, including an image comparison or a composition group.
 
+Set `layout.appearance: "framed"` in a WebUI page or layout variant to give
+the bands and panes a shared, theme-aware frame. The active peer gets an accent.
+
 Use `layout.compactPeers` for two or more labeled file lists, editors or other
 body panes that should share one visible region on a phone. An optional
 `activeStateKey` binds the chosen pane to page-local state so commands can use
@@ -45,18 +48,29 @@ the same active pane. An optional `revealStateKey` can temporarily show a
 different compact pane, such as a preview. Selecting a pane clears the
 temporary override. Both keys change local presentation state.
 
+A widget can declare `visibleAt: "wide"` or `visibleAt: "compact"` to show a
+control only in that workspace presentation. This works for children in a
+composition group, for example when a desktop command row and a compact menu
+share the same actions and state.
+
 ## Selection and commands
 
-A semantic table collection can declare selection mode `multiple` with
-indicator `checkbox` and row activation `select`. Builder gives the table
-its own selection array. In WebUI, `selectionBehavior: "modifiers"` on
-`ui.table` uses that array as `selectedStateKey`. Click to select one row,
+In WebUI, set `selectionBehavior: "modifiers"` and `selectionIndicator: "checkbox"`
+on `ui.table`. Set `selectedStateKey` to the page state key for its array of
+selected row IDs. Click to select one row,
 Ctrl or Command to toggle a row, and Shift to select an inclusive range in
 the visible order. The markers toggle individual rows on touch. The
 `select` event carries `selectedIds`, `selectionCount` and `selectedItem`
 when exactly one item is selected. An optional boolean `selectionDisabledKey`
 excludes rows such as a parent-folder entry. Enter and double-click emit
 `activate` independently.
+
+For a dense file or record list, set `ui.table.inputs.rowDensity` to `compact`.
+Standard rows are 34 CSS px high with a fine pointer and 44 CSS px with a
+coarse pointer. Set `compactVisibility: "hide"` on supplementary columns such
+as the modification date. The compact table hides them at 400 CSS px or less,
+based on its container width.
+An icon column can use `iconToneKey` to read a theme tone from its record.
 
 An `autoOverflow` command bar can declare a function key from F2 through F12
 with `buttons[].shortcut`. The shortcut uses the same actions and conditions
@@ -70,7 +84,8 @@ handle options without an exact declaration.
 `layout.group` composes ordinary widgets. Its `inputs.layout` is `row`, `stack`,
 `grid`, `section` or `disclosure`. Grid columns can be fixed with `columns` or
 adapt to `minItemWidthPx`. Rows wrap by default. Use the bounded gap tokens
-`none`, `xs`, `sm`, `md` and `lg`.
+`none`, `xs`, `sm`, `md` and `lg`. Set `justify: "space-between"` on a row
+to align its children at opposite edges.
 
 ```json
 {

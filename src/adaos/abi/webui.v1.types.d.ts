@@ -550,6 +550,7 @@ export interface WebUiStepInputs {
 export interface WebUiGroupInputs {
   layout?: 'row' | 'stack' | 'grid' | 'section' | 'disclosure'
   gap?: 'none' | 'xs' | 'sm' | 'md' | 'lg'
+  justify?: 'space-between'
   columns?: number
   minItemWidthPx?: number
   wrap?: boolean
@@ -686,6 +687,7 @@ export interface WebUiLayout {
   version: 2
   pattern: WebUiLayoutPattern
   density: 'compact' | 'comfortable' | 'spacious'
+  appearance?: 'framed'
   contentWidth?: 'fluid' | 'bounded' | 'reading'
   maxContentWidthPx?: number
   scroll?: 'page' | 'regions'
@@ -749,6 +751,7 @@ export interface WebUiWidgetConfig {
   dataSource?: Record<string, unknown>
   inputs?: WebUiFormInputs | WebUiListInputs | WebUiStepInputs | WebUiGroupInputs | WebUiOutlineInputs | WebUiDetailsInputs | WebUiChatInputs | WebUiActionsInputs | Record<string, unknown>
   actions?: readonly WebUiAction[]
+  visibleAt?: 'wide' | 'compact'
   [key: string]: unknown
 }
 
