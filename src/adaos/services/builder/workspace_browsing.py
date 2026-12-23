@@ -31,7 +31,7 @@ def browsing_authoring_context():
         "placement": "A command bar's band states where it must appear. For a menu above both panes use top. For a context strip, key bar or transfers below both panes use bottom and assign order. Match region_ref to an effective band. The utility role alone remains in body.",
         "panes": "Name two existing table views of one local fixture resource owned by this browser. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders. Give other views and record relationships their own resources.",
         "location_fixtures": "A root location has parent_ref=null. A folder entry can reference a direct child location. A regular entry uses null for that field. Keep icon metadata in the resource and opt into the table name field's leading_icon decoration. Registered table glyphs include folder-outline, document-text-outline, grid-outline, archive-outline, image-outline, film-outline, and musical-notes-outline.",
-        "commands": "Declare an operation once with its target, then reference its ID from command bars. A menu item and a button can invoke that same operation. Put shortcut on the button invocation. Each key can appear at most once per viewport. Bind a keyboard behavior to the operation, and bind a menu or bar layout to its command_bar.",
+        "commands": "A navigation-only workspace can leave operations and command_bars empty. Declare an operation once with its target, then reference its ID from command bars. A menu item and a button can invoke that same operation. Put shortcut on the button invocation. Each key can appear at most once per viewport. Bind a keyboard behavior to the operation, and bind a menu or bar layout to its command_bar.",
         "invocation_example": {
             "operation": {"id": "inspect", "label": {"en": "Preview"}, "operation": "preview",
                           "target": "current_record", "description": None},
@@ -410,6 +410,8 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
     resource = next(item for item in document["resources"] if item["id"] == views[tables[0]["id"]]["resource_ref"])
     fields = {field["id"]: field for field in resource["fields"]}
     name_field = browsing["name_field_ref"]
+    operations = {item["id"]: item for item in browsing["operations"]}
+    effects = {operation["operation"] for operation in operations.values()}
     prefix = "ui.application.desktop.pageSchema.widgets.@"
 
     def text(localized, key):
@@ -430,7 +432,7 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
         position = widgets.index(table)
         widgets[position:position + 1] = [before, path, table, count]
         source_map.setdefault(f"view:{table['id']}", []).extend(prefix + item["id"] for item in (before, path, count))
-        if browsing["preview_field_refs"]:
+        if "preview" in effects:
             close, close_i18n = text({"en": "Close preview", "ru": "Закрыть предпросмотр"}, "close_preview")
             preview = {"id": _PREFIX + pane["region"] + "-preview", "type": "item.details", "area": pane["region"],
                        "dataSource": {"kind": "static", "value": _state(panes[1 - index]["current"])},
@@ -463,7 +465,7 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
             summary.update(visibleIf=f"$state.{_ACTIVE} === {pane['region']!r}", children=[current, destination])
             widgets.append(summary)
 
-    if region := browsing["queue_region_ref"]:
+    if effects.intersection({"enqueue", "toggle_queue"}) and (region := browsing["queue_region_ref"]):
         state.update({_JOBS: [], _QUEUE_OPEN: False})
         queue = {"id": _PREFIX + "queue", "type": "ui.table", "area": region, "visibleIf": _state(_QUEUE_OPEN),
                  "dataSource": {"kind": "static", "value": _state(_JOBS)}, "inputs": {
@@ -473,7 +475,6 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
     else:
         queue = None
 
-    operations = {item["id"]: item for item in browsing["operations"]}
     labels = {identity: text(operation["label"], "operation." + identity) for identity, operation in operations.items()}
     modals = {}
     for identity, operation in operations.items():

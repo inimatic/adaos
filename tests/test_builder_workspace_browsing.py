@@ -86,6 +86,18 @@ def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, b
     assert published_page["initialState"]["workspace_browser_locations"] == page["initialState"]["workspace_browser_locations"]
 
 
+def test_navigation_only_workspace_matches_provider_and_compiler(candidate, brief):
+    browsing = candidate["layout"]["workspace"]["browsing"]
+    browsing.update(operations=[], command_bars=[])
+    provider = workspace_exploration_provider_contract(brief=brief, locales=("en",), review_details=True)
+    Draft202012Validator(provider).validate(candidate)
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = result["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = {widget["id"] for widget in flatten_widgets(page["widgets"])}
+    assert {"left_files", "right_files"} <= widgets
+    assert not any(widget.startswith("workspace-browser-controls-") for widget in widgets)
+
+
 @pytest.mark.parametrize("fault, message", [
     ("region", "Use a bottom band"),
     ("target", "preview requires one of"),
