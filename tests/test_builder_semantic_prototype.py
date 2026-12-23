@@ -1515,7 +1515,7 @@ def test_provider_collection_requires_a_presentation_and_inline_surface() -> Non
     view.update(surface="inline", media=None, compact_presentation=None, preview_actions=[],
                 presentation_options=None,
                 field_display=[], section=None, scope_filters=[],
-                selection={"mode": "single", "indicator": "radio", "row_activation": "select"},
+                selection={"mode": "single", "indicator": "radio", "row_activation": "select", "scope": None},
                 selection_filter=None)
     contract = semantic_prototype_provider_contract(version="v2")
     validator = jsonschema.Draft202012Validator({"$ref": "#/$defs/view", "$defs": contract["$defs"]})
