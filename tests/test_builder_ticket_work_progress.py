@@ -17,6 +17,29 @@ from adaos.services.builder.ticket_progress import observe_ticket_work_progress,
 from adaos.services.development_tickets import DevelopmentTicketService
 
 
+def test_ticket_discovery_loads_builder_services_on_demand():
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", """
+import sys
+from adaos.services import builder
+from adaos.services.root_mcp.service import list_tool_contracts
+
+ticket = next(contract for contract in list_tool_contracts() if contract.id == 'dev_ticket.show')
+assert 'work_progress' in ticket.input_schema['properties']['projection']['enum']
+for name in ('automation', 'workflow', 'workbench'):
+    assert f'adaos.services.builder.{name}' not in sys.modules, name
+assert 'BuilderWorkbenchService' in dir(builder)
+from adaos.services.builder import BuilderWorkbenchService
+from adaos.services.builder.workbench import BuilderWorkbenchService as owner_service
+from adaos.services.builder.workflow import BuilderWorkflowError
+assert BuilderWorkbenchService is owner_service
+assert BuilderWorkflowError is builder.BuilderWorkflowError
+"""],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _session(status="queued", *, ticket_id="dticket.exact", task_id="task.exact"):
     return {
         "object_type": "scenario", "object_id": "example",

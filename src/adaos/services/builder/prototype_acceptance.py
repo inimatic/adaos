@@ -15,8 +15,8 @@ from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.ui_capabilities import evaluate_ui_request
 from adaos.services.ui_widget_inputs import flatten_widgets
 
-from .workflow import BuilderWorkflowError
 from .cbs_intent import validate_cbs_intent
+from .errors import BuilderWorkflowError
 from .prototype_stage import (
     prototype_automation_requirements,
     prototype_builder_metadata,

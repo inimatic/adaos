@@ -26,6 +26,7 @@ from adaos.services.builder.action_contracts import build_builder_action
 from adaos.services.builder.activity_executors import (
     builder_lifecycle_executor_registrations,
 )
+from adaos.services.builder.errors import BuilderWorkflowError as BuilderWorkflowError
 from adaos.services.builder.governed import (
     admit_legacy_transition,
     canonical_command,
@@ -243,10 +244,6 @@ def _reset_compatibility_head_for_new_change(
             }
         )
         workflow["prototype"] = prototype
-
-
-class BuilderWorkflowError(ValueError):
-    """Raised when a Builder lifecycle transition is not permitted."""
 
 
 def _file_signature(path: Path) -> tuple[int, int]:

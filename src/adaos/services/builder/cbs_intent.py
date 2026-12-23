@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from .workflow import BuilderWorkflowError
+from .errors import BuilderWorkflowError
 
 
 BUILDER_CBS_INTENT_SCHEMA = "adaos.builder.cbs_intent.v1"

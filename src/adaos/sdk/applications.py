@@ -86,8 +86,6 @@ from adaos.services.applications.update_batches import (
     ApplicationUpdateBatchStore,
     update_batch_id,
 )
-from adaos.services.builder.workbench import BuilderWorkbenchService
-from adaos.services.builder.workflow import BuilderWorkflowError, BuilderWorkflowService
 from adaos.services.io_web.desktop import (
     WebDesktopInstalled,
     WebDesktopService,
@@ -1772,6 +1770,7 @@ def get_current_builder_application(
     Filesystem paths, mutable bindings, credentials and private workflow state
     are never returned.
     """
+    from adaos.services.builder.workbench import BuilderWorkbenchService
 
     _admit_active_skill_capability("workspace.read")
     requested = str(builder_webspace_id or "").strip()
@@ -1996,6 +1995,8 @@ def _development_workflow_summary(
     object_type: str,
     object_id: str,
 ) -> dict[str, Any] | None:
+    from adaos.services.builder.workflow import BuilderWorkflowError, BuilderWorkflowService
+
     try:
         return BuilderWorkflowService.from_context().development_summary(
             object_type,
@@ -2464,6 +2465,8 @@ def _enrich_application_models(
                 local.pop("source_webspace_id", None) or ""
             ).strip()
             if not source_webspace_id and object_type and object_id:
+                from adaos.services.builder.workbench import BuilderWorkbenchService
+
                 source_webspace_id = str(
                     BuilderWorkbenchService(
                         state_dir=_state_dir()
