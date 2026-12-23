@@ -825,6 +825,15 @@
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "role": { "enum": ["navigation", "toolbar", "collection", "main", "detail", "inspector", "utility", "status", "commands"] },
+        "placement": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["band", "order"],
+          "properties": {
+            "band": { "enum": ["top", "body", "bottom"] },
+            "order": { "type": "integer", "minimum": 0, "maximum": 100 }
+          },
+          "description": "Place a region in a full-width band above or below the body panes, or order it within the body of a split/workbench layout. Null retains role-based placement."
+        },
         "priority": { "type": "integer", "minimum": 0, "maximum": 100,
           "description": "Higher numbers place implicitly ordered inline regions earlier when they stack on compact screens." },
         "scroll": { "enum": ["page", "region", "none"] },

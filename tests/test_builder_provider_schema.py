@@ -13,6 +13,7 @@ def test_inline_delivery_preserves_grammar_assertions_and_input_bytes(monkeypatc
     _, task, proposal = prepared()
     for row in proposal['requirements']:
         row['statement'] = next(c['text'].strip() for c in task['clauses'] if c['id'] == row['clause_ids'][0])
+        row['reaffirms'] = []
     monkeypatch.setenv('ADAOS_BUILDER_INTERPRETATION_SCHEMA_DELIVERY', 'references')
     original = interpretation_contract(provider=True, task=task)
     before = copy.deepcopy(original)
@@ -60,6 +61,7 @@ def test_primitive_union_delivery_preserves_the_complete_interpretation_language
     _,task,proposal=prepared()
     for row in proposal['requirements']:
         row['statement']=next(c['text'].strip() for c in task['clauses'] if c['id']==row['clause_ids'][0])
+        row['reaffirms'] = []
     monkeypatch.setenv('ADAOS_BUILDER_INTERPRETATION_SCHEMA_DELIVERY','references')
     original=interpretation_contract(provider=True,task=task)
     before=copy.deepcopy(original)

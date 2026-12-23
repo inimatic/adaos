@@ -3002,7 +3002,10 @@ def test_explicit_workspace_layout_and_initial_selection_compile_to_runtime() ->
         },
     )
 
-    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    provider_candidate = copy.deepcopy(candidate)
+    for region in provider_candidate["layout"]["regions"]:
+        region["placement"] = None
+    compiled = compile_semantic_prototype_candidate(provider_candidate, brief=brief)
 
     semantic_layout = compiled["semantic_document"]["layout"]
     assert semantic_layout == candidate["layout"]

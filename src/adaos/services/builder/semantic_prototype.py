@@ -980,6 +980,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                 if name in contract["$defs"]:
                     contract["$defs"][name]["required"].append("fulfills")
             contract["$defs"]["selectionPolicy"]["required"].append("scope")
+            contract["$defs"]["layoutRegion"]["required"].append("placement")
         if requirement_mode in {"owner_local", "total"}:
             contract["properties"]["requirement_bindings"]["maxItems"] = 0
         transitions = (brief or {}).get("task_contract", {}).get("transitions", [])
@@ -2024,6 +2025,7 @@ def _runtime_layout_v2(
                         "wide": str(region["wide"]),
                         "compact": str(region["compact"]),
                     },
+                    **({"placement": copy.deepcopy(region["placement"])} if region.get("placement") else {}),
                     **({"size": size} if size else {}),
                 }
             )
@@ -4207,9 +4209,17 @@ def _lookup_only_resource_ids(document: Mapping[str, Any]) -> set[str]:
 
 
 def _layout_reference_findings(document):
-    regions = document.get("layout", {}).get("regions") or []
+    layout = document.get("layout", {})
+    regions = layout.get("regions") or []
     allowed = {row["id"] for row in regions} if regions else _LEGACY_REGION_ROLES
     findings = []
+    if any(region.get("placement") for region in regions):
+        from adaos.services.webui_layout import placement_findings
+
+        def report(code, path, detail):
+            findings.append({"code": code.replace("ui.layout.", "semantic.layout_"), "path": path, "detail": detail})
+
+        placement_findings(_runtime_layout_v2(document, region_roles=allowed), report=report, path="$.layout")
     for group in ("views", "capability_surfaces"):
         for index, item in enumerate(document.get(group) or []):
             if item["region_role"] in allowed:
@@ -4571,6 +4581,14 @@ def _semantic_v2_model_findings(
     return findings
 
 
+def _layout_without_default_placement(layout: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(dict(layout))
+    for region in normalized.get("regions") or []:
+        if isinstance(region, dict) and region.get("placement") is None:
+            region.pop("placement", None)
+    return normalized
+
+
 def _validate_semantic_prototype_v2(
     value: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -4582,6 +4600,7 @@ def _validate_semantic_prototype_v2(
         path = ".".join(str(item) for item in exc.absolute_path)
         suffix = f" at {path}" if path else ""
         _fail(f"{exc.message}{suffix}")
+    document["layout"] = _layout_without_default_placement(document["layout"])
 
     related_findings = related_precondition_findings(document, valid_value=_field_value_is_valid)
     if related_findings:
@@ -4595,7 +4614,7 @@ def _validate_semantic_prototype_v2(
     )
     if interface_context is not None:
         expected_layout = interface_context.get("layout")
-        if isinstance(expected_layout, Mapping) and document["layout"] != expected_layout:
+        if isinstance(expected_layout, Mapping) and document["layout"] != _layout_without_default_placement(expected_layout):
             _fail(
                 "semantic layout must match the accepted Prototype interface context"
             )
@@ -5592,6 +5611,8 @@ def _compile_semantic_prototype_v2(
                 target_region = region_by_widget.get(widget_id.removeprefix("open-"))
             if target_region is not None:
                 widget["area"] = target_region
+            if widget["type"] == "ui.table" and document["layout"].get("density") == "compact":
+                widget["inputs"]["rowDensity"] = "compact"
         if lookups:
             properties = page["meta"]["builder"]["prototype_record_schemas"][runtime_type]["properties"]
             for field in resource["fields"]:

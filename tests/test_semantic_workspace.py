@@ -57,8 +57,14 @@ def workspace_document():
     return document
 
 
-def test_semantic_workspace_lowers_groups_modes_and_peers_without_losing_resource_commands():
-    document = validate_semantic_prototype(workspace_document())
+@pytest.mark.parametrize("density", ["comfortable", "compact"])
+def test_semantic_workspace_lowers_groups_modes_and_peers_without_losing_resource_commands(density):
+    source = workspace_document()
+    source["layout"]["density"] = density
+    inspector = next(region for region in source["layout"]["regions"] if region["id"] == "inspector")
+    inspector["placement"] = {"band": "bottom", "order": 30}
+    inspector["compact"] = "stack"
+    document = validate_semantic_prototype(source)
     compiled = compile_semantic_prototype(document, project_ref="project:workspace-test")
     assert compiled["validation"]["ok"]
     page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
@@ -67,11 +73,15 @@ def test_semantic_workspace_lowers_groups_modes_and_peers_without_losing_resourc
     assert variants["basic"]["default"] is True
     assert variants["pro"]["when"] == "$state.workspace_mode === 'pro'"
     assert {item["id"] for item in variants["pro"]["regions"]} - {item["id"] for item in variants["basic"]["regions"]} == {"inspector"}
+    compiled_inspector = next(region for region in variants["pro"]["regions"] if region["id"] == "inspector")
+    assert compiled_inspector["role"] == "inspector"
+    assert compiled_inspector["placement"] == inspector["placement"]
     assert variants["basic"]["compactPeers"]["regionIds"] == ["primary", "supporting"]
     group = next(widget for widget in page["widgets"] if widget["id"] == "workspace-group-records")
     assert [widget["id"] for widget in group["children"]] == ["queries-records-list", "records-list"]
     assert all(widget["slot"] == "body" for widget in group["children"])
     table = group["children"][1]
+    assert table["inputs"].get("rowDensity", "comfortable") == density
     assert table["dataSource"]["query"]["filters"]["team_id"] == "team-1"
     assert any(action["on"].startswith("click:") for action in table["actions"])
     assert "layout.group" == group["type"]
@@ -116,7 +126,8 @@ def test_multiple_selection_lowers_to_view_local_table_state():
     ("duplicate_member", "member_duplicate"), ("wrong_region", "member_unresolved"),
     ("modal_member", "member_composition_conflict"), ("missing_toolbar", "mode_region_unreachable"),
     ("unreachable", "region_never_reachable"), ("unknown_mode", "mode_identity_invalid"),
-    ("bad_peers", "peer_identity_invalid"), ("columns", "group_columns_invalid"),
+    ("bad_peers", "peer_identity_invalid"), ("peer_band", "peer_region_invalid"),
+    ("columns", "group_columns_invalid"),
 ])
 def test_workspace_semantic_admission_rejects_lossy_composition(fault, code):
     document = workspace_document()
@@ -132,6 +143,9 @@ def test_workspace_semantic_admission_rejects_lossy_composition(fault, code):
     elif fault == "unreachable": workspace["mode_switcher"]["modes"][1]["region_refs"].remove("inspector")
     elif fault == "unknown_mode": workspace["mode_switcher"]["initial_mode"] = "absent"
     elif fault == "bad_peers": workspace["compact_peers"]["default_region_ref"] = "absent"
+    elif fault == "peer_band":
+        peer = next(region for region in document["layout"]["regions"] if region["id"] == "supporting")
+        peer["placement"] = {"band": "bottom", "order": 20}
     elif fault == "columns": group["columns"] = 2
     with pytest.raises(SemanticPrototypeValidationError) as exc:
         validate_semantic_prototype(document)
@@ -157,6 +171,12 @@ def test_workspace_provider_profile_is_opt_in_and_the_three_wire_shapes_match():
         expected = schemas[0]["$defs"][name]
         assert schemas[1]["$defs"][name] == expected
         assert json.loads(json.dumps(schemas[2]["$defs"][name]).replace("#/$defs/interfaceId", "#/$defs/id")) == expected
+    placements = [schema["$defs"][name]["properties"]["placement"] for schema, name in
+                  zip(schemas, ("layoutRegion", "layoutRegion", "interfaceRegion"), strict=True)]
+    assert placements[0] == placements[1] == placements[2]
+    wire_region = provider["$defs"]["layoutRegion"]
+    assert "placement" in wire_region["required"]
+    assert wire_region["properties"]["placement"]["properties"]["band"]["enum"] == ["top", "body", "bottom"]
     for schema in schemas:
         Draft202012Validator.check_schema(schema)
 
@@ -166,6 +186,8 @@ def test_exploration_accepts_an_ordinary_layout_or_a_real_workspace():
     Draft202012Validator.check_schema(provider)
     validator = Draft202012Validator({"$defs": provider["$defs"], **provider["properties"]["layout"]})
     layout = workspace_document()["layout"]
+    for region in layout["regions"]:
+        region["placement"] = None
     workspace = layout["workspace"]
     assert validator.is_valid("flow")
     assert validator.is_valid(layout)
@@ -189,6 +211,7 @@ def test_exploration_accepts_an_ordinary_layout_or_a_real_workspace():
     layout["workspace"]["groups"][0]["members"][0]["ref"] = "review"
     assert not validator.is_valid(layout)
     bad_group_id = workspace_document()["layout"]
+    bad_group_id["regions"] = layout["regions"]
     bad_group_id["workspace"]["groups"][0]["id"] = "launchQueue"
     assert not validator.is_valid(bad_group_id)
 

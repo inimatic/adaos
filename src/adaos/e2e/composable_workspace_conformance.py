@@ -174,7 +174,12 @@ def native_reference_candidate(candidate: Mapping[str, Any], prepared: Mapping[s
     # duplicate or change that proof.
     for surface in projected["capability_surfaces"]:
         surface["fulfills"] = []
-    Draft202012Validator(prepared["provider_output_schema"]).validate(projected)
+    provider_schema = prepared["provider_output_schema"]
+    region_schema = provider_schema.get("$defs", {}).get("layoutRegion", {})
+    if "placement" in region_schema.get("required", []):
+        for region in projected["layout"].get("regions", []):
+            region.setdefault("placement", None)
+    Draft202012Validator(provider_schema).validate(projected)
     return projected
 
 

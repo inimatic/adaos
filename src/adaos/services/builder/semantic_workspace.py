@@ -240,6 +240,7 @@ def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Ma
         for index, member in enumerate(members):
             region = regions.get(member, {})
             if (region.get("role") not in {"main", "collection", "detail", "inspector", "utility"}
+                    or (region.get("placement") or {}).get("band", "body") != "body"
                     or region.get("wide") != "pane" or region.get("compact") != "stack"):
                 report("peer_region_invalid", f".compact_peers.members[{index}]", "Peer members must be body panes/compact stacks, not bands or disclosures")
             if owners is not None and not any(owner.get("region_role") == member for owner in owners.values()):
