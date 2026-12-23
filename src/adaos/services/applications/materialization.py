@@ -22,7 +22,7 @@ _MAX_ADDRESS_BATCH = 32
 
 
 class MaterializationWakeup:
-    """Coalesce in-process hints for already durable materialization requests."""
+    """Wake lifecycle reconciliation for committed navigation and UI work."""
 
     def __init__(self, state: Path) -> None:
         self.state = Path(state).absolute()
@@ -30,6 +30,7 @@ class MaterializationWakeup:
         self._event = asyncio.Event()
         self._lock = Lock()
         self._pending: set[str] = set()
+        self._navigation_ready = False
 
     def register(self) -> None:
         _WAKEUPS[self.state] = self
@@ -49,15 +50,36 @@ class MaterializationWakeup:
                     return
             self._pending.add(application_id)
 
+    def notify_navigation_ready(self) -> None:
+        def wake() -> None:
+            self._navigation_ready = True
+            self._event.set()
+
+        try:
+            self._loop.call_soon_threadsafe(wake)
+        except RuntimeError:
+            return
+
     async def wait(self, timeout: float) -> set[str] | None:
         try:
             await asyncio.wait_for(self._event.wait(), timeout=timeout)
         except TimeoutError:
             return None
         with self._lock:
+            if self._navigation_ready:
+                # Resume the full pass while retaining any addressed UI work.
+                self._navigation_ready = False
+                if not self._pending:
+                    self._event.clear()
+                return None
             pending, self._pending = self._pending, set()
             self._event.clear()
         return pending
+
+
+def wake_reconciliation_after_navigation(state: Path) -> None:
+    if (wakeup := _WAKEUPS.get(state.absolute())) is not None:
+        wakeup.notify_navigation_ready()
 
 
 @dataclass(slots=True)

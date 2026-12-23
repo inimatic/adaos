@@ -19,7 +19,7 @@ from .lifecycle import EXPIRING_SECONDS, observe_effective_runtime_admission, ti
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
-    recover_materialization_requests, request_path,
+    recover_materialization_requests, request_path, wake_reconciliation_after_navigation,
 )
 from .runtime_channel import runtime_channel_record_key
 from .store import ApplicationStore, ApplicationStoreError
@@ -285,7 +285,10 @@ def prepare_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
     projection = ApplicationRegistryProjection(state).navigation
     if projection.interactive_navigation_readiness(require_prepared=True) == "ready":
         return {"status": "ready", "reused": True}
-    return projection.rebuild(ApplicationStore(state), cancelled=cancelled, only_if_unprepared=True)
+    result = projection.rebuild(ApplicationStore(state), cancelled=cancelled, only_if_unprepared=True)
+    if result.get("status") == "ready" and not cancelled():
+        wake_reconciliation_after_navigation(state)
+    return result
 
 
 def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
