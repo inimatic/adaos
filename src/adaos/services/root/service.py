@@ -1001,7 +1001,7 @@ def _rewrite_scenario_template_identity(root: Path, name: str) -> None:
         if not path.is_file() or path.suffix.lower() not in text_suffixes:
             continue
         text = path.read_text(encoding="utf-8")
-        rewritten = text.replace("template-id", name).replace("New Scenario", label)
+        rewritten = text.replace("template-id", name).replace("New Scenario", label).replace("New Application", label)
         if rewritten != text:
             path.write_text(rewritten, encoding="utf-8")
 
