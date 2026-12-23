@@ -38,7 +38,7 @@ from adaos.domain.application import (
 )
 from adaos.domain.application_access import ApplicationAccessGrant, canonical_payload_digest
 from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
-from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_json_file_identity, mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
 from adaos.services.application_registry_projection import (
     APPLICATION_STORE_SOURCE_KIND,
@@ -574,7 +574,7 @@ class ApplicationNavigationProjection:
                 con.close()
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection | None]:
+    def _read_connection(self) -> Iterator[sqlite3.Connection | None]:
         path = self.registry.db_path
         try:
             with read_phase("apreg.sqlite_open", measure_thread_cpu=True):
@@ -592,15 +592,32 @@ class ApplicationNavigationProjection:
             if connection is None:
                 yield None
                 return
-            with closing(connection) as con, read_phase("apreg.sqlite_read", measure_thread_cpu=True):
+            with closing(connection) as con:
                 con.row_factory = sqlite3.Row
-                con.execute("BEGIN")
+                yield con
+        except sqlite3.DatabaseError as exc:
+            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+
+    @staticmethod
+    @contextmanager
+    def _read_transaction(con: sqlite3.Connection | None) -> Iterator[sqlite3.Connection | None]:
+        if con is None:
+            yield None
+            return
+        with read_phase("apreg.sqlite_read", measure_thread_cpu=True):
+            con.execute("BEGIN")
+            try:
                 exists = con.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='application_navigation_state'"
                 ).fetchone()
                 yield con if exists else None
-        except sqlite3.DatabaseError as exc:
-            raise NavigationProjectionUnavailable("registry_read_failed") from exc
+            finally:
+                con.rollback()
+
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection | None]:
+        with self._read_connection() as connection, self._read_transaction(connection) as current:
+            yield current
 
     @staticmethod
     def _state(con: sqlite3.Connection) -> sqlite3.Row:
@@ -1957,41 +1974,80 @@ class ApplicationNavigationProjection:
             if subject_refs is not None:
                 raise ValueError("choose a single grant subject or a subject set")
             subject_refs = (subject_ref,)
+        with self._read() as con:
+            return self._access_grant_cut_in_transaction(con, application_id, subject_refs, previous)
+
+    def _access_grant_cut_in_transaction(
+        self, con: sqlite3.Connection | None, application_id: str, subject_refs: tuple[str, ...] | None,
+        previous: AccessGrantReferenceCut | None = None,
+    ) -> AccessGrantReferenceCut | None:
         outcome = "unavailable"
         try:
-            with self._read() as con:
-                state = self._current_state(con)
-                if state is None:
-                    outcome = "profile_unprepared"
-                    return None
-                epoch, generation = str(state["change_epoch_id"] or ""), int(state["access_generation"])
-                if (previous is not None and epoch and previous.epoch_id == epoch and previous.generation == generation
-                        and previous.application_id == application_id and previous.subject_refs == subject_refs):
-                    # The intent and commit each advance this generation. A
-                    # fresh header can confirm the same verified references.
-                    outcome = "indexed"
-                    return previous
-                if subject_refs is None:
-                    pending = con.execute(
-                        """SELECT 1 FROM application_navigation_intent
-                           WHERE application_id=? AND fact LIKE 'grant:%' LIMIT 1""",
-                        (application_id,),
-                    ).fetchone()
-                else:
-                    pending = con.execute(
-                        """SELECT 1 FROM application_navigation_dirty_ref
-                           WHERE application_id=? AND view='access_grant_subject'
-                             AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
-                        (application_id, _json(subject_refs)),
-                    ).fetchone()
-                if pending:
-                    raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+            state = self._current_state(con)
+            if state is None:
+                outcome = "profile_unprepared"
+                return None
+            epoch, generation = str(state["change_epoch_id"] or ""), int(state["access_generation"])
+            if (previous is not None and epoch and previous.epoch_id == epoch and previous.generation == generation
+                    and previous.application_id == application_id and previous.subject_refs == subject_refs):
+                # The intent and commit each advance this generation. A
+                # fresh header can confirm the same verified references.
                 outcome = "indexed"
-                references = grant_references(con, application_id, subject_refs)
-                return AccessGrantReferenceCut(application_id, subject_refs, epoch, generation, references)
+                return previous
+            if subject_refs is None:
+                pending = con.execute(
+                    """SELECT 1 FROM application_navigation_intent
+                       WHERE application_id=? AND fact LIKE 'grant:%' LIMIT 1""",
+                    (application_id,),
+                ).fetchone()
+            else:
+                pending = con.execute(
+                    """SELECT 1 FROM application_navigation_dirty_ref
+                       WHERE application_id=? AND view='access_grant_subject'
+                         AND presentation_ref IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (application_id, _json(subject_refs)),
+                ).fetchone()
+            if pending:
+                raise NavigationProjectionUnavailable("addressed_grant_projection_pending")
+            references = grant_references(con, application_id, subject_refs)
+            outcome = "indexed"
+            return AccessGrantReferenceCut(application_id, subject_refs, epoch, generation, references)
         finally:
             with _LOOKUP_LOCK:
                 _LOOKUP_COUNTS[(str(self.registry.db_path), "access_grant", outcome)] += 1
+
+    def observe_verified_access_grants(
+        self, application_id: str, subject_refs: tuple[str, ...] | None,
+        verify: Callable[[tuple[AccessGrantReference, ...]], tuple[ApplicationAccessGrant, ...]],
+    ) -> tuple[ApplicationAccessGrant, ...] | None:
+        """Verify native grants between two fresh transactions on this registry file."""
+        path = self.registry.db_path
+
+        def file_identity():
+            try:
+                device, inode = atomic_json_file_identity(path)[:2]
+            except OSError:
+                return None
+            return (device, inode) if inode else None
+
+        identity = file_identity()
+        with self._read_connection() as connection:
+            with read_phase("indexed_references"), self._read_transaction(connection) as con:
+                observed = self._access_grant_cut_in_transaction(con, application_id, subject_refs)
+            if observed is None:
+                return None
+            with read_phase("native_grant_verification", measure_thread_cpu=True):
+                grants = verify(observed.references)
+            with read_phase("reference_recheck"):
+                with self._read_transaction(connection) as con:
+                    current = self._access_grant_cut_in_transaction(con, application_id, subject_refs, observed)
+                # The open handle pins this instance while we check the path.
+                # A replacement needs the latest file's own references.
+                if identity is None or file_identity() != identity:
+                    current = self.access_grant_reference_cut(application_id, subject_refs=subject_refs)
+                if current is None or current.references != observed.references:
+                    raise NavigationProjectionUnavailable("access_grant_membership_changed")
+        return grants
 
     @observe_read("application_registry.access_grant_references_by_application")
     def access_grant_references_by_application(

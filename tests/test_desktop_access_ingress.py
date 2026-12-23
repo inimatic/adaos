@@ -143,9 +143,10 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
     assert len(seen) == 1
     phases = seen[0]
     assert {"ingress.authentication.queue", "ingress.authentication.run",
-            "ingress.attachment.queue", "ingress.attachment.run", "ingress.total",
+            "ingress.total",
             "ingress.to_handler", "interactive_queue", "access_before", "access_after",
             "authenticated_core_total"} <= phases.keys()
+    assert "ingress.attachment.run" not in phases
     assert all(value >= 0 for value in phases.values())
     assert phases["authenticated_core_total"] >= phases["ingress.total"]
 
@@ -156,6 +157,7 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
 
     from adaos.apps.api import desktop_access, node_api
     from adaos.services.scenario import application_switch_observation
+    from adaos.services.workspaces import index
 
     owner = authority.access.owner
     guest = SubjectRef("user", "switch-batch-guest")
@@ -164,11 +166,16 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
     guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
     generation = 1
     native_reads: list[int] = []
+    manifest_reads: list[str] = []
     first_started = asyncio.Event()
     followers_admitted = asyncio.Event()
     release_first = threading.Event()
     loop = asyncio.get_running_loop()
     admitted = 0
+
+    def observe_manifest(webspace_id):
+        manifest_reads.append(webspace_id)
+        return index.WebspaceManifest(webspace_id, "", 1)
 
     def observe(webspace_id, *, timing_sink, workspace_row):
         assert workspace_row.workspace_id == webspace_id == "a"
@@ -189,6 +196,7 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
     batch = desktop_access.coalesce_owner_observation
     monkeypatch.setattr(desktop_access, "coalesce_owner_observation", record_admission)
     monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe_manifest)
     monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
     monkeypatch.setattr(application_switch_observation, "observe_delegated_application_switches",
                         lambda *_args, **_kwargs: {"state": "ready", "entries": []})
@@ -206,6 +214,7 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
             assert paired.json() == {"state": "ready", "entries": []}
             await asyncio.wait_for(followers_admitted.wait(), 5)
             assert native_reads == [1]
+            assert manifest_reads == ["a", "a"]
             followers[0].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await followers[0]
@@ -216,10 +225,40 @@ async def test_switch_observation_batches_waiting_owner_reads_before_the_native_
         for response in await asyncio.gather(*followers[1:]):
             assert response.json()["entries"] == [{"scenario_id": "owner-2"}]
         assert native_reads == [1, 2]
+        assert manifest_reads == ["a", "a", "a"]
         generation = 3
         assert (await client.get(path, headers=owner_headers)).json()["entries"] == [{"scenario_id": "owner-3"}]
         assert native_reads == [1, 2, 3]
         assert app.state.desktop_owner_observations == {}
+
+
+@pytest.mark.parametrize("role", ["hub", "member"])
+def test_switch_owner_observation_checks_current_and_compatibility_workspaces(authority, monkeypatch, role):
+    from adaos.apps.api import node_api
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import webspace
+
+    addresses = []
+
+    def observe_manifest(workspace_id):
+        addresses.append(workspace_id)
+        return index.WebspaceManifest("desktop", "", 1) if workspace_id == "desktop" else None
+
+    monkeypatch.setattr(webspace, "_DEFAULT_WEBSPACE_ID", "desktop")
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe_manifest)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role=role))
+    app = FastAPI()
+    app.add_api_route(
+        "/api/node/yjs/webspaces/{webspace_id}/application-switches",
+        node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)],
+    )
+    headers = {"X-AdaOS-Token": "owner-node-secret"}
+    with TestClient(app) as client:
+        for requested in ("missing", "default"):
+            response = client.get(f"/api/node/yjs/webspaces/{requested}/application-switches", headers=headers)
+            assert response.status_code == 403
+            assert response.json()["detail"] == "desktop_access_denied"
+    assert addresses == ["missing", "default"]
 
 
 @pytest.mark.parametrize("caller", ["paired_owner", "desktop_guest", "rebound_owner", "revoked_owner"])
