@@ -165,8 +165,10 @@ immutable reference material. The prototype SDK operations `add_reference` and
 and content hashes. A chat submission supplies the returned receipts through
 `_meta.builder_reference_receipts`. The reference text participates in input
 budget checks and is retained with the exact model request.
-Validation repairs receive the same verified reference text. Existing widget
-contracts are retained during incremental edits; exact capability IDs in a
+WebUI validation repairs receive the verified reference text. Semantic
+Prototype repairs use the retained candidate, the brief and the validation
+findings. Review the repaired Prototype against the original reference.
+Incremental edits retain existing widget contracts. Exact capability IDs in a
 request take priority over inferred component suggestions.
 
 References describe the desired layout and interactions. Builder translates
