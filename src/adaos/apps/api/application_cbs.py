@@ -16,7 +16,6 @@ from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmiss
 from adaos.services.applications.cbs_browser import browser_cbs_admission, browser_cbs_requirement_source
 from adaos.services.artifact_pipeline.activation import ActivationError
 from adaos.services.artifact_pipeline.channels import ChannelError
-from adaos.services.builder.workflow import BuilderWorkflowError
 from adaos.services.capability_binding_state import (
     LocalIdentityConflict,
     LocalIdentityStore,
@@ -77,7 +76,7 @@ def compile_application_cbs(
         )
     except ApplicationCBSConflict as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except (BuilderWorkflowError, ValueError) as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     return {"ok": True, "compilation": compilation, "activation_performed": False}
 
@@ -91,7 +90,7 @@ def inspect_application_cbs(
         service = _service(ctx)
         compilation = service.inspect_requirement_source(application_ref)
         admission = service.inspect_admission(application_ref)
-    except (ApplicationCBSConflict, BuilderWorkflowError, OSError, ValueError) as exc:
+    except (ApplicationCBSConflict, OSError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="cbs_requirement_source_unavailable") from exc
     if compilation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="CBS compilation not found")
@@ -125,7 +124,7 @@ def assess_application_cbs(
         )
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="CBS compilation not found") from exc
-    except (ApplicationCBSConflict, BuilderWorkflowError, ValueError) as exc:
+    except (ApplicationCBSConflict, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
 

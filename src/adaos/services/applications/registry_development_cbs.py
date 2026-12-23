@@ -16,7 +16,7 @@ from adaos.services.builder.cbs import (
     ProjectWithoutCBSRequirements,
     compile_project_cbs,
 )
-from adaos.services.builder.workflow import BuilderWorkflowError
+from adaos.services.builder.errors import BuilderWorkflowError
 
 
 DEVELOPMENT_CBS_PROFILE_KEY = "development_cbs_profile"

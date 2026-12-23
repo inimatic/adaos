@@ -13,6 +13,7 @@ from adaos.services.applications import (
     compile_setup_contract,
     register_development_report_service,
 )
+from adaos.services.builder import workbench as builder_workbench
 
 
 class _StubService:
@@ -526,7 +527,7 @@ def test_current_builder_application_returns_selected_work_and_preview(
     monkeypatch.setattr(
         applications, "_admit_active_skill_capability", required.append
     )
-    monkeypatch.setattr(applications, "BuilderWorkbenchService", Workbench)
+    monkeypatch.setattr(builder_workbench, "BuilderWorkbenchService", Workbench)
     monkeypatch.setattr(
         applications,
         "_development_workflow_summary",
@@ -590,7 +591,7 @@ def test_current_builder_application_refuses_to_guess_between_hosts(
     monkeypatch.setattr(
         applications, "_admit_active_skill_capability", lambda _capability: None
     )
-    monkeypatch.setattr(applications, "BuilderWorkbenchService", Workbench)
+    monkeypatch.setattr(builder_workbench, "BuilderWorkbenchService", Workbench)
 
     result = applications.get_current_builder_application()
 

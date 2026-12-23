@@ -15,8 +15,8 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import ApplicationRequirement
 
 from .cbs_intent import validate_cbs_intent
+from .errors import BuilderWorkflowError
 from .prototype_acceptance import admit_prototype_acceptance
-from .workflow import BuilderWorkflowError
 
 
 BUILDER_CBS_COMPILATION_SCHEMA = "adaos.builder.cbs_compilation.v1"
