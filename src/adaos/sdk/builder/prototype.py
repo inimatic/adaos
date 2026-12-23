@@ -307,7 +307,7 @@ def candidate_status(
 
 def add_reference(*, project_ref: str, name: str, media_type: str, text: str,
                   selected_variant: str | None = None, source_reference: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Retain an explicit text/HTML design reference; never execute or fetch it."""
+    """Retain an explicit text, HTML, or inline PNG design reference."""
     from adaos.sdk import access
     access.require('applications.develop')
     access.require('workspace.write')
@@ -351,6 +351,12 @@ def reference_context(*, project_ref: str, receipts: list[Mapping[str, Any]]) ->
     access.require('workspace.read')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().resolve(project_ref=project_ref, receipts=receipts)
+
+
+def reference_model_inputs(artifacts: list[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    from adaos.services.builder.reference_artifacts import model_reference_inputs
+
+    return model_reference_inputs(artifacts)
 
 
 def model_context(brief: Mapping[str, Any], *, compact: bool = False) -> dict[str, Any]:

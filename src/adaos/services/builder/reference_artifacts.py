@@ -1,6 +1,7 @@
-"""Immutable, project-scoped design reference text. Content is never executed."""
+"""Immutable, project-scoped design references supplied as text or PNG data."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -8,13 +9,37 @@ from collections.abc import Mapping, Sequence
 from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Any
+from adaos.sdk.llm.media import image_input
 from adaos.services.context_control import ContextControlService
 
 SCHEMA = 'adaos.builder.reference_text.v1'
 MAX_FILE_BYTES = 262144
 MAX_TOTAL_BYTES = 524288
 MEDIA_TYPES = frozenset({'text/html', 'text/css', 'text/javascript', 'application/javascript',
-                         'application/json', 'text/plain', 'text/markdown'})
+                         'application/json', 'text/plain', 'text/markdown', 'image/png'})
+_PNG_PREFIX = 'data:image/png;base64,'
+
+
+def _png_data_url(text: str) -> str:
+    if not text.startswith(_PNG_PREFIX) or len(text) > MAX_FILE_BYTES:
+        raise ValueError('Provide a PNG screenshot as bounded inline data')
+    raw = base64.b64decode(text[len(_PNG_PREFIX):], validate=True)
+    return image_input(raw, media_type='image/png', detail='high')['data_url']
+
+
+def model_reference_inputs(artifacts: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Keep text references in the task and send screenshot bytes as image parts."""
+    references, parts = [], []
+    for artifact in artifacts:
+        reference = dict(artifact)
+        if reference.get('media_type') == 'image/png':
+            data_url = _png_data_url(reference.pop('text'))
+            parts.extend([
+                {'type': 'input_text', 'text': f"Visual design reference: {reference['name']}"},
+                {'type': 'input_image', 'image_url': data_url, 'detail': 'high'},
+            ])
+        references.append(reference)
+    return references, parts
 
 
 def _project(value):
@@ -45,9 +70,11 @@ class BuilderReferenceArtifacts:
                 or any(ord(c) < 32 for c in name)):
             raise ValueError('Reference name must be a plain file name')
         if media_type not in MEDIA_TYPES:
-            raise ValueError('Unsupported reference text media type')
+            raise ValueError('Unsupported design reference media type')
         if not isinstance(text, str) or not text or len(text.encode('utf-8')) > MAX_FILE_BYTES:
-            raise ValueError('Reference text must be nonempty UTF-8 within 256 KiB')
+            raise ValueError('Reference content must be nonempty and within 256 KiB')
+        if media_type == 'image/png':
+            text = _png_data_url(text)
         selection = {}
         if selected_variant is not None:
             if (media_type != 'text/html' or not isinstance(selected_variant, str) or not selected_variant

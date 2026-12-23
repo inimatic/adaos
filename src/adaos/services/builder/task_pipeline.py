@@ -213,12 +213,18 @@ def _project_has_admitted_meaning(request,metadata,journal_dir):
 
 
 def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal_dir, timeout, run_observer=None, output_mode=None,
-               reviewed_prototype_plan=None):
+               reviewed_prototype_plan=None, reference_image_parts=None):
     from .interpretation_delivery import request_packet,decode_proposal
     packet=request_packet(task,previous_brief=prior_brief,output_mode=output_mode)
     messages,contract = packet['messages'],packet['wire_schema']
     if reviewed_prototype_plan:
         messages = [*messages, {"role": "user", "content": canonical({"reviewed_prototype_plan": reviewed_prototype_plan})}]
+    if reference_image_parts:
+        messages = [*messages, {"role": "user", "content": [
+            {"type": "input_text", "text": "Use these images to understand the arrangement and visible controls. "
+             "The written brief supplies the binding requirements and fixture facts."},
+            *reference_image_parts,
+        ]}]
     options = {"model": model, "reasoning": reasoning, "text": {"format": {
         "type": "json_schema", "name": packet['wire_name'], "strict": True, "schema": contract}},
         "tools": [], "tool_choice": "none", "stream": False, "profile_scope": "development",
@@ -570,6 +576,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         task, brief, receipt = _interpret(provider, task, intent, model=model, reasoning=reasoning,
             prior_brief=previous_brief, journal_dir=journal_dir, timeout=timeout,run_observer=run_observer,
             output_mode=metadata.get('builder_interpretation_output_mode'),
+            **({"reference_image_parts": result["reference_image_parts"]} if result.get("reference_image_parts") else {}),
             **({"reviewed_prototype_plan": reviewed_plan} if reviewed_plan else {}))
         route = "two_stage"
     from adaos.services.ui_capabilities import selected_ui_capabilities

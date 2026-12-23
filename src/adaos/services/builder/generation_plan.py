@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Mapping
 
@@ -196,6 +197,17 @@ def admit_generation_input(messages, *, model, text=None, reasoning=None, tools=
             if reference_digest is not None and digest(request.get('reference_artifacts')) != reference_digest:
                 raise GenerationInputRejected('context.design_reference_conflict',
                     'Generation must keep the exact design reference selected for the admitted task')
+            expected_images = [reference['content_sha256'] for reference in request.get('reference_artifacts') or []
+                               if reference.get('media_type') == 'image/png']
+            if expected_images:
+                delivered_images = [hashlib.sha256(str(part.get('image_url') or '').encode('utf-8')).hexdigest()
+                                    for message in messages if message.get('role') == 'user'
+                                    and isinstance(message.get('content'), list)
+                                    for part in message['content'] if isinstance(part, dict)
+                                    and part.get('type') == 'input_image']
+                if delivered_images != expected_images:
+                    raise GenerationInputRejected('context.design_image_conflict',
+                        'Generation must deliver the admitted screenshots as ordered image inputs')
             output = (text or {}).get('format') or {}
             discriminator = (output.get('schema') or {}).get('properties', {}).get('schema', {})
             identity = discriminator.get('const') or next(iter(discriminator.get('enum', [])), None)
