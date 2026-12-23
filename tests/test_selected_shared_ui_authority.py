@@ -64,6 +64,22 @@ def test_dev_ui_never_uses_production_shared_selection(monkeypatch):
     assert _selected_shared_skill_decls(object(), object(), "desktop-dev", "dev", declarations) is declarations
 
 
+def test_bound_materialization_waits_for_the_prepared_ui_owner_profile(monkeypatch, tmp_path):
+    ctx = SimpleNamespace(
+        paths=SimpleNamespace(state_dir=lambda: tmp_path),
+        application_registry_profile_required=True,
+    )
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(runtime_selection, "_observe_selection_fingerprint",
+                        lambda *_: pytest.fail("bound UI read expanded the legacy Application inventory"))
+    with pytest.raises(TrialRuntimeUnavailable, match="component projection is not prepared"):
+        WebspaceResolutionService().prepare_external_inputs(
+            SimpleNamespace(ctx=ctx), object(), "desktop", "chat",
+            source_mode="workspace", skill_decls=(), skill_decls_fingerprint="bound",
+            materialization_identity={"application_id": "chat", "application_release_digest": "sha256:" + "a" * 64},
+        )
+
+
 @pytest.mark.parametrize("source", ["local_trial", "stable_installation"])
 def test_review_candidate_only_comes_from_the_local_immutable_modal(monkeypatch, source):
     from adaos.services.scenario.webspace_components.resolution import _apply_component_metadata
