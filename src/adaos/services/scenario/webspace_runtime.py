@@ -3237,10 +3237,6 @@ def _materialized_webspace_disk_cache_limit() -> int:
     return _RUNTIME.disk_cache.limit()
 
 
-def _materialized_webspace_cache_dir() -> Path | None:
-    return _RUNTIME.disk_cache.root()
-
-
 def _materialized_webspace_cache_key(
     identity: Mapping[str, Any] | None,
     *,
@@ -3264,10 +3260,6 @@ def _materialized_webspace_cache_key(
     return hashlib.sha1(
         f"shared-ui-authority-v1:builder-stage-authority-v1:scenario-defaults-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
     ).hexdigest()[:16]
-
-
-def _materialized_webspace_disk_cache_path(cache_key: str) -> Path | None:
-    return _RUNTIME.disk_cache.path_for(cache_key)
 
 
 def _encode_cache_bytes(value: bytes) -> str:
@@ -3416,10 +3408,6 @@ def _load_materialized_worker_result_from_disk(
         return None
     _remember_materialized_worker_result_in_memory(cache_key, value)
     return cloned
-
-
-def _prune_materialized_disk_cache(root: Path) -> None:
-    _RUNTIME.disk_cache.prune(root)
 
 
 def _remember_materialized_worker_result_on_disk(
@@ -8751,63 +8739,8 @@ async def _sync_webspace_listing(
     }
 
 
-async def _sync_webspace_listing_target(webspace_id: str) -> dict[str, Any] | None:
-    """Call the targeted catalog projection with legacy test/plugin fallback."""
-    try:
-        return await _sync_webspace_listing([webspace_id])
-    except TypeError as exc:
-        if "positional argument" not in str(exc) and "given" not in str(exc):
-            raise
-        return await _sync_webspace_listing()
-
-
-def _schedule_webspace_listing_sync(
-    *,
-    reason: str,
-    webspace_id: str | None = None,
-) -> dict[str, Any]:
-    task_key = "listing"
-    current = _RUNTIME.tasks.active_task(_RUNTIME.tasks.WEBSPACE_LISTING, task_key)
-    if current is not None:
-        return {
-            "scheduled": True,
-            "coalesced": True,
-            "reason": reason,
-            "task": current.get_name(),
-        }
-
-    async def _runner() -> None:
-        started = time.perf_counter()
-        try:
-            if webspace_id:
-                await _sync_webspace_listing_target(webspace_id)
-            else:
-                await _sync_webspace_listing()
-            _log.info(
-                "post-ready webspace listing sync completed reason=%s duration_ms=%.3f",
-                reason,
-                _elapsed_ms(started),
-            )
-        except Exception:
-            _log.warning("post-ready webspace listing sync failed reason=%s", reason, exc_info=True)
-        finally:
-            _RUNTIME.tasks.pop_task(
-                _RUNTIME.tasks.WEBSPACE_LISTING,
-                task_key,
-                expected=task,
-            )
-
-    task = asyncio.create_task(
-        _runner(),
-        name=f"webspace-listing-sync:{str(reason or 'background')[:40]}",
-    )
-    _RUNTIME.tasks.put_task(_RUNTIME.tasks.WEBSPACE_LISTING, task_key, task)
-    return {
-        "scheduled": True,
-        "coalesced": False,
-        "reason": reason,
-        "task": task.get_name(),
-    }
+async def _sync_webspace_listing_target(webspace_id: str) -> dict[str, Any]:
+    return await _sync_webspace_listing([webspace_id])
 
 
 def _live_room_refresh_stats(webspace_id: str) -> Dict[str, Any]:
@@ -10304,22 +10237,6 @@ async def reload_webspace_from_scenario(
         }
     )
     return result
-
-
-def _builder_preview_content_override(
-    scenario_id: str,
-    *,
-    stage: str,
-    revision: str | None,
-    label: str | None,
-) -> tuple[dict[str, Any] | None, str | None]:
-    return _RUNTIME.builder_publication.preview_content_override(
-        scenario_id,
-        stage=stage,
-        revision=revision,
-        label=label,
-        operations=_builder_publication_operations(),
-    )
 
 
 async def apply_builder_revision_materialization(

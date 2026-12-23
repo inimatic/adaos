@@ -44,11 +44,10 @@ _ENSURED_WORKSPACE_SCHEMA_REVISIONS: set[tuple[str, str]] = set()
 _WARNED_UNRESOLVED_WORKSPACE_IDS: set[str] = set()
 @dataclass(frozen=True, slots=True)
 class _PendingScenarioOverlay:
-    scenario_id: Any
+    scenario_id: str | None
     requested_at: float
     reason: str
-    navigation_id: str | None = None
-    deferred_selection: DeferredWorkspaceSelection | None = None
+    deferred_selection: DeferredWorkspaceSelection
 
 
 _PENDING_CURRENT_SCENARIO_OVERLAYS: dict[str, _PendingScenarioOverlay] = {}
@@ -2296,30 +2295,23 @@ def _current_scenario_overlay_retry_worker() -> None:
             _INFLIGHT_CURRENT_SCENARIO_OVERLAYS[webspace_id] = pending
         deferred = pending.deferred_selection
         try:
-            if deferred is not None:
-                _persist_navigation_selector(deferred.receipt, deferred=deferred)
-            elif pending.navigation_id:
-                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id, navigation_id=pending.navigation_id)
-            else:
-                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id)
+            _persist_navigation_selector(deferred.receipt, deferred=deferred)
         except NavigationSuperseded:
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
         except (_WorkspaceSelectionChanged, WorkspaceDeletedError, CallerAccessDenied) as exc:
-            if deferred is not None:
-                _discard_deferred_selection(deferred)
-                reason = "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "workspace_selection_changed"
-                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
+            _discard_deferred_selection(deferred)
+            reason = "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "workspace_selection_changed"
+            mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
         except (sqlite3.OperationalError, WorkspaceSelectionRecoveryUnavailable) as exc:
             if isinstance(exc, sqlite3.OperationalError) and "locked" not in str(exc).lower():
-                if deferred is not None:
-                    mark_navigation_selector_persistence(deferred.receipt, "failed", reason="selector_storage_error")
+                mark_navigation_selector_persistence(deferred.receipt, "failed", reason="selector_storage_error")
                 with _WORKSPACE_SCHEMA_LOCK:
                     _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                     diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -2347,9 +2339,8 @@ def _current_scenario_overlay_retry_worker() -> None:
             retry_delay_s = min(2.0, retry_delay_s * 2.0)
             continue
         except Exception as exc:
-            if deferred is not None:
-                reason = "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError) else "selector_storage_error"
-                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
+            reason = "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError) else "selector_storage_error"
+            mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -2373,23 +2364,7 @@ def _current_scenario_overlay_retry_worker() -> None:
             diagnostics["last_overlay_error"] = ""
 
 
-def defer_workspace_current_scenario_overlay(
-    workspace_id: str,
-    scenario_id: Any,
-    *,
-    reason: str,
-    navigation_id: str | None = None,
-) -> dict[str, Any]:
-    from adaos.services.yjs.projection_convergence import navigation_commit
-    token = _normalize_workspace_id(workspace_id)
-    normalized_reason = str(reason or "sqlite.locked").strip() or "sqlite.locked"
-    with navigation_commit(token, navigation_id):
-        return _enqueue_current_scenario_overlay(
-            token, _PendingScenarioOverlay(scenario_id, time.time(), normalized_reason, navigation_id),
-        )
-
-
-def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverlay) -> dict[str, Any]:
+def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverlay) -> None:
     global _CURRENT_SCENARIO_OVERLAY_WORKER
     with _WORKSPACE_SCHEMA_LOCK:
         coalesced = (
@@ -2412,15 +2387,6 @@ def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverl
                 daemon=True,
             )
             _CURRENT_SCENARIO_OVERLAY_WORKER.start()
-    return {
-        "accepted": True,
-        "pending": True,
-        "coalesced": coalesced,
-        "webspace_id": token,
-        "scenario_id": str(pending.scenario_id or "").strip() or None,
-        "reason": pending.reason,
-        "requested_at": pending.requested_at,
-    }
 
 
 def _set_workspace_desktop_field(workspace_id: str, field: str, value: Any) -> WebspaceManifest:

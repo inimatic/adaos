@@ -1281,7 +1281,7 @@ def test_webspace_reload_emits_reloaded_event_after_rebuild(monkeypatch, tmp_pat
     ) -> None:
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     async def _fake_rebuild(self, webspace_id: str, **kwargs):  # noqa: ARG002

@@ -2239,7 +2239,7 @@ def _patch_switch_dependencies(monkeypatch, *, state: dict[str, _FakeMap] | None
         workflows.append((scenario_id, webspace_id))
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_listing_calls.append(True)
 
     async def _fake_live_refresh(webspace_id: str, **kwargs):
@@ -3093,7 +3093,7 @@ def test_switch_webspace_scenario_deprecated_pointer_env_keeps_dev_home_unchange
     sync_listing_calls: list[bool] = []
     scheduled: list[tuple[str, str]] = []
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_listing_calls.append(True)
 
     monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", lambda _webspace_id: _FakeAsyncDoc(fake_state))
@@ -3237,7 +3237,7 @@ def test_switch_webspace_scenario_same_current_ready_skips_rebuild_and_only_pers
     }
     sync_listing_calls: list[bool] = []
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_listing_calls.append(True)
 
     monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", lambda _webspace_id: _FakeAsyncDoc(fake_state))
@@ -3890,7 +3890,7 @@ def test_switch_webspace_scenario_same_current_pending_rebuild_is_deduplicated(m
     }
     sync_listing_calls: list[bool] = []
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_listing_calls.append(True)
 
     monkeypatch.setattr(webspace_runtime_module, "async_get_ydoc", lambda _webspace_id: _FakeAsyncDoc(fake_state))
@@ -4109,7 +4109,7 @@ def test_scenario_switch_rebuild_can_defer_listing_sync(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_WEBSPACE_REBUILD_REFRESH_LIVE_ROOM", "0")
     sync_calls: list[bool] = []
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_calls.append(True)
 
     async def _fake_refresh(
@@ -4262,33 +4262,20 @@ def test_skill_lifecycle_rebuild_uses_process_isolated_payload(monkeypatch) -> N
     assert live_refresh_calls[0]["materialized_payload"]["scenario_id"] == "web_desktop"
 
 
-def test_deferred_webspace_listing_sync_coalesces(monkeypatch) -> None:
-    sync_calls: list[str] = []
+def test_targeted_webspace_listing_propagates_catalog_errors(monkeypatch) -> None:
+    scopes = []
 
-    async def _fake_sync_listing() -> None:
-        sync_calls.append("sync")
-        await asyncio.sleep(0)
+    async def sync_listing(targets=None):
+        scopes.append(targets)
+        if targets is not None:
+            raise TypeError("Unexpected positional argument in the catalog writer")
+        return {}
 
-    monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", _fake_sync_listing)
-    state = webspace_runtime_module._RUNTIME.tasks  # noqa: SLF001
-    state.clear_tasks(state.WEBSPACE_LISTING, cancel=True)
+    monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", sync_listing)
+    with pytest.raises(TypeError, match="catalog writer"):
+        asyncio.run(webspace_runtime_module._sync_webspace_listing_target("desktop"))
 
-    async def _run() -> tuple[dict[str, object], dict[str, object]]:
-        first = webspace_runtime_module._schedule_webspace_listing_sync(reason="test")
-        second = webspace_runtime_module._schedule_webspace_listing_sync(reason="test")
-        task = state.get_task(state.WEBSPACE_LISTING, "listing")
-        assert task is not None
-        await task
-        return first, second
-
-    try:
-        first, second = asyncio.run(_run())
-    finally:
-        state.clear_tasks(state.WEBSPACE_LISTING, cancel=True)
-
-    assert sync_calls == ["sync"]
-    assert first["coalesced"] is False
-    assert second["coalesced"] is True
+    assert scopes == [["desktop"]]
 
 
 def test_phase3_stale_rebuild_request_does_not_apply_effective_branches() -> None:
@@ -5061,7 +5048,7 @@ def test_webspace_service_set_home_scenario_updates_manifest(monkeypatch) -> Non
         home_scenario="web_desktop",
     )
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", _fake_sync_listing)
@@ -5086,7 +5073,7 @@ def test_webspace_service_update_metadata_updates_title_and_home(monkeypatch) ->
         home_scenario="web_desktop",
     )
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_sync_webspace_listing", _fake_sync_listing)
@@ -5135,7 +5122,7 @@ def test_ensure_dev_webspace_for_scenario_creates_missing_dev_space(monkeypatch)
     async def _fake_seed(webspace_id: str, scenario_id: str, *, dev=None) -> None:  # noqa: ARG001
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_seed_webspace_from_scenario", _fake_seed)
@@ -6604,7 +6591,7 @@ def test_builder_revision_apply_persists_dev_home_without_listing_sync(monkeypat
         assert not persist_fails, "Do not publish a candidate with inconsistent persisted identity"
         return {"ok": True, "accepted": True, "action": "builder_revision_apply"}
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         sync_listing_calls.append(True)
 
     monkeypatch.setattr(
@@ -6743,17 +6730,19 @@ def test_builder_preview_sources_exact_prototype_and_retained_automation(monkeyp
     )
     monkeypatch.setattr("adaos.services.runtime_paths.current_state_dir", lambda: state_dir)
 
-    prototype_content, prototype_space = webspace_runtime_module._builder_preview_content_override(
+    prototype_content, prototype_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="prototype",
         revision="002",
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
-    automation_content, automation_space = webspace_runtime_module._builder_preview_content_override(
+    automation_content, automation_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="automation",
         revision="task.current",
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     assert prototype_space == "dev"
@@ -6792,11 +6781,12 @@ def test_builder_publication_preview_reads_workspace_snapshot(monkeypatch) -> No
 
     monkeypatch.setattr(webspace_runtime_module.scenarios_loader, "read_content", _read_content)
 
-    content, source_space = webspace_runtime_module._builder_preview_content_override(
+    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="publication",
         revision="0.2.0",
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     assert calls == [("recipes", "workspace")]
@@ -6856,11 +6846,12 @@ def test_builder_trial_preview_reads_exact_runtime_activation(monkeypatch, tmp_p
         lambda scenario_id, space: installed_scenario,
     )
 
-    content, source_space = webspace_runtime_module._builder_preview_content_override(
+    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="trial",
         revision="0.2.0",
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     assert source_space == "trial"
@@ -6971,11 +6962,12 @@ def test_builder_publication_preview_reads_verified_installed_package_when_slot_
     )
     monkeypatch.setattr("adaos.services.runtime_paths.current_state_dir", lambda: state_dir)
 
-    content, source_space = webspace_runtime_module._builder_preview_content_override(
+    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="publication",
         revision="0.2.0",
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     assert source_space == "workspace"
@@ -7002,11 +6994,12 @@ def test_builder_prototype_preview_synthesizes_an_empty_canvas_for_legacy_defaul
         lambda scenario_id, *, space: {"id": scenario_id, "name": "Recipe Book"},
     )
 
-    content, source_space = webspace_runtime_module._builder_preview_content_override(
+    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "test01_recipes",
         stage="prototype",
         revision=None,
         label=None,
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     page = content["ui"]["application"]["desktop"]["pageSchema"]
@@ -7045,11 +7038,12 @@ def test_builder_prototype_preview_repairs_an_existing_zero_widget_empty_canvas(
         lambda scenario_id, *, space: empty_canvas,
     )
 
-    content, source_space = webspace_runtime_module._builder_preview_content_override(
+    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "test02_recipes",
         stage="prototype",
         revision=None,
         label="proto: test02_recipes · current",
+        operations=webspace_runtime_module._builder_publication_operations(),
     )
 
     page = content["ui"]["application"]["desktop"]["pageSchema"]
@@ -7071,11 +7065,12 @@ def test_legacy_automation_preview_requires_exact_retained_snapshot(monkeypatch,
     )
 
     with pytest.raises(ValueError, match="exact retained task revision|no DEV fallback is allowed"):
-        webspace_runtime_module._builder_preview_content_override(
+        webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
             "legacy-recipes",
             stage="automation",
             revision="current",
             label=None,
+            operations=webspace_runtime_module._builder_publication_operations(),
         )
 
 
@@ -8446,7 +8441,7 @@ def test_phase3_reload_reuses_live_runtime_without_reset(monkeypatch) -> None:
         self._last_apply_summary = {"changed_branches": 1, "unchanged_branches": 0}
         return SimpleNamespace(scenario_id="prompt_engineer_scenario", apps=[], widgets=[])
 
-    async def _fake_listing() -> None:
+    async def _fake_listing(_webspace_ids=None) -> None:
         listing_syncs.append("default")
 
     async def _fake_reset_live_room(
@@ -8548,7 +8543,7 @@ def test_phase3_reset_keeps_hard_runtime_reset(monkeypatch) -> None:
         self._last_apply_summary = {"changed_branches": 1, "unchanged_branches": 0}
         return SimpleNamespace(scenario_id="prompt_engineer_scenario", apps=[], widgets=[])
 
-    async def _fake_listing() -> None:
+    async def _fake_listing(_webspace_ids=None) -> None:
         return None
 
     async def _fake_reset_live_room(
