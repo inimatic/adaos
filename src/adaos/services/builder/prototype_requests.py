@@ -188,7 +188,6 @@ def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revisio
     references = meta.get("builder_reference_receipts") or []
     meta.update(
         builder_reference_receipts=[basis["reference"], *references],
-        builder_llm_reasoning_effort="high",
         builder_llm_output_mode="semantic_v2",
     )
     if head.get("publication_ref") and head["head_revision"] == expected_revision:

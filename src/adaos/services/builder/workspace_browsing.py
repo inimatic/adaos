@@ -29,7 +29,7 @@ def browsing_authoring_context():
     return {
         "applies_when": "Use layout.workspace.browsing for two independently navigable tables with a current record, marked rows, and shared commands. Keep ordinary collections for simple lists and CRUD.",
         "placement": "A command bar's band states where it must appear. For a menu above both panes use top. For a context strip, key bar or transfers below both panes use bottom and assign order. Match region_ref to an effective band. The utility role alone remains in body.",
-        "panes": "Name two existing table views of one local fixture resource owned by this browser. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders. Give other views and record relationships their own resources.",
+        "panes": "Name two existing table views of one local fixture resource owned by this browser. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. Builder supplies a draggable divider on desktop and a pane switch on compact screens. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders. Give other views and record relationships their own resources.",
         "location_fixtures": "A root location has parent_ref=null. A folder entry can reference a direct child location. A regular entry uses null for that field. Keep icon metadata in the resource and opt into the table name field's leading_icon decoration. Registered table glyphs include folder-outline, document-text-outline, grid-outline, archive-outline, image-outline, film-outline, and musical-notes-outline.",
         "commands": "A navigation-only workspace can leave operations and command_bars empty. Declare an operation once with its target, then reference its ID from command bars. A menu item and a button can invoke that same operation. Put shortcut on the button invocation. Each key can appear at most once per viewport. Bind a keyboard behavior to the operation, and bind a menu or bar layout to its command_bar.",
         "invocation_example": {
@@ -407,6 +407,15 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
     widgets = page["widgets"]
     views = {item["id"]: item for item in document["views"]}
     tables = [next(widget for widget in widgets if widget["id"] == pane["view_ref"]) for pane in browsing["panes"]]
+    pane_areas = {table["area"] for table in tables}
+    # Layout regions are ordered by the renderer. Both peers can own the
+    # divider so the behavior survives changes in order or primary role.
+    for region in page["layout"]["regions"]:
+        if region["id"] in pane_areas:
+            size = region.setdefault("size", {})
+            size.setdefault("grow", 1)
+            size.setdefault("maxPx", 2400)
+            size.update(resizable=True, remember=True)
     resource = next(item for item in document["resources"] if item["id"] == views[tables[0]["id"]]["resource_ref"])
     fields = {field["id"]: field for field in resource["fields"]}
     name_field = browsing["name_field_ref"]

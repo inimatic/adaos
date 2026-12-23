@@ -244,7 +244,7 @@ def contracts() -> list[RootMcpToolContract]:
             id="users_access.builder_conversation_defaults",
             title="Read Builder conversation model preferences",
             surface=RootMcpSurface.OPERATIONS,
-            summary="Show the caller's default conversation model and currently advertised funding routes.",
+            summary="Show the caller's default model, reasoning effort and advertised funding routes.",
             input_schema=schema_object(properties={}),
             output_schema=deepcopy(response),
             required_capability="profile.read.self",
@@ -254,10 +254,11 @@ def contracts() -> list[RootMcpToolContract]:
             id="users_access.set_builder_conversation_default",
             title="Set the default Builder conversation model",
             surface=RootMcpSurface.OPERATIONS,
-            summary="Choose an advertised model and funding route for this user, or use the system default.",
+            summary="Choose an advertised model, funding route and reasoning effort for this user.",
             input_schema=schema_object(properties={
                 **context,
                 "choice_id": {"type": "string", "minLength": 1, "maxLength": 240},
+                "reasoning_effort": {"type": "string", "minLength": 1, "maxLength": 40},
                 "subscription_output_accepted": {"type": "boolean"},
             }, required=["choice_id", "idempotency_key"]),
             output_schema=deepcopy(response),
@@ -863,6 +864,7 @@ def _handle_set_conversation_default(arguments: dict[str, Any], *, dry_run: bool
     from adaos.services.ai.conversation_defaults import set_default
 
     return {"settings": set_default(get_ctx(), _actor(arguments), arguments["choice_id"],
+                                    reasoning_effort=arguments.get("reasoning_effort"),
                                     subscription_output_accepted=arguments.get("subscription_output_accepted", False),
                                     dry_run=dry_run)}
 

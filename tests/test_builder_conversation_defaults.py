@@ -7,6 +7,7 @@ from adaos.sdk.developer import prompt_context
 from adaos.sdk.llm import llm_client
 from adaos.services import agent_context
 from adaos.services.ai import conversation_defaults as defaults
+from adaos.services.ai.models import descriptor
 from adaos.services.policy.caller import verified_caller
 from adaos.services.root_mcp import users_access_plane as plane
 
@@ -150,3 +151,34 @@ def test_project_inheritance_is_read_only_scoped_and_can_be_restored(context, mo
     for actor in (None, SubjectRef("agent", "worker"), SubjectRef("user", "two")):
         with verified_caller(actor):
             assert prompt_context.get("scenario", "demo")["builder_llm_selection_source"] == "system"
+
+
+def test_reasoning_defaults_and_changes_follow_model_and_account(context, monkeypatch):
+    ctx, profiles, connection = context
+    owner = SubjectRef("user", "one")
+    provider = defaults.ai_service(ctx).provider
+    provider_model = descriptor({"slug": "shared", "default_reasoning_level": "low",
+                                 "supported_reasoning_levels": [{"effort": level} for level in ("low", "high", "xhigh", "max")]})
+    assert provider_model["capabilities"]["source"] == "provider.models"
+    assert provider_model["capabilities"]["default"] == "low"
+    monkeypatch.setattr(provider, "models", lambda: [provider_model,
+        {"id": "another", "capabilities": {"efforts": ["medium", "high"]}}])
+    settings = defaults.set_default(ctx, owner, "personal::shared", subscription_output_accepted=True)
+    assert settings["reasoning_effort"] == "auto" and settings["effective_reasoning_effort"] == "max"
+    model = next(row for row in settings["options"] if row["id"] == "personal::shared")
+    assert {row["value"] for row in model["reasoning_options"]} == {"auto", "default", "low", "high", "xhigh", "max"}
+    with pytest.raises(ValueError, match="does not advertise"):
+        defaults.set_default(ctx, owner, "personal::another", reasoning_effort="max", subscription_output_accepted=True)
+    defaults.set_default(ctx, owner, "personal::shared", reasoning_effort="low", subscription_output_accepted=True)
+    with verified_caller(owner):
+        selection = defaults.project_selection({})
+        assert selection["builder_llm_selected_reasoning_effort"] == "low"
+        project = {"builder_llm_model": "shared", "llm_profile": selection["llm_profile"]}
+        assert defaults.project_selection(project)["builder_llm_selected_reasoning_effort"] == "low"
+        other = {"builder_llm_model": "another", "llm_profile": {**selection["llm_profile"], "model": "another"}}
+        assert defaults.project_selection(other)["builder_llm_selected_reasoning_effort"] == "high"
+        assert defaults.project_selection({"builder_llm_model": "shared"})["builder_llm_selected_reasoning_effort"] is None
+        del profiles.values[owner.id][defaults.PREFERENCE]["reasoning_effort"]
+        assert defaults.project_selection({})["builder_llm_selected_reasoning_effort"] == "max"
+        connection["binding_ref"] = "account-b"
+        assert defaults.project_selection({})["builder_llm_selected_reasoning_effort"] == "default"

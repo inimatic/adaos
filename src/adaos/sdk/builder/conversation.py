@@ -27,6 +27,9 @@ def _dialog_model(project):
         if (profile["resource_ref"] != ai.RESOURCE_REF or not profile.get("binding_ref")
                 or profile.get("subscription_output_policy") != "provider_default" or not model):
             raise ValueError("Select and confirm the ChatGPT account in Development")
+    effort = state.get("builder_llm_selected_reasoning_effort")
+    if effort and effort != "default":
+        profile = {**profile, "reasoning_effort": effort}
     return model, profile, state.get("builder_llm_selection_source")
 
 
@@ -92,6 +95,7 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     except ValueError:
         return unavailable("select_dialogue_model")
     transport = "personal" if profile.get("resource_ref") else "root"
+    effort = profile.get("reasoning_effort")
     messages = [{"role": "user", "content": text}]
     try:
         if transport == "personal":
@@ -101,12 +105,14 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
                                        cancelled=cancelled, request_id=request_id,
                                        on_admission=conversation_inference.observer(request_id, locale=language, dialogue_transport="personal"),
                                        toolset={"id": dialogue.TOOLSET, "view": tools.view, "history": tools.history, "evidence": tools.evidence},
-                                       on_tool_telemetry=receipt.update))
+                                       on_tool_telemetry=receipt.update,
+                                       **({"reasoning_effort": effort} if effort else {})))
             receipt["reads"] = [{key: entry[key] for key in ("name", "sections", "project_ref") if key in entry}
                                 for entry in receipt.get("tool_calls", ())]
         else:
             output, receipt = _root_dialogue(messages, model=model, tools=tools, request_id=request_id,
-                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id, locale=language)
+                                             cancelled=cancelled, spend_scope=spend_scope, spend_run_id=spend_run_id, locale=language,
+                                             **({"reasoning": {"effort": effort}} if effort else {}))
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Builder dialogue cancelled")
         result = dialogue.inspect_reply(output, tools, locale=language)
@@ -396,7 +402,7 @@ def invoke_confirmed_workflow(response_id: str) -> dict[str, Any]:
     return dialogue_decisions.invoke_confirmed_workflow(response_id)
 
 
-def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None):
+def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None, reasoning=None):
     import json
     from adaos.sdk.llm.llm_client import send_response
     from adaos.services.builder import dialogue
@@ -418,7 +424,7 @@ def _root_dialogue(messages, *, model, tools, request_id, cancelled, spend_scope
                                on_admission=conversation_inference.observer(request_id, step=step, locale=locale,
                                    dialogue_transport="root", context_read=any(r["name"] == dialogue.READ["name"] for r in reads)),
                                spend_scope=spend_scope, spend_run_id=spend_run_id, text=tools.reply_format(),
-                               tools=definitions, tool_choice=choice, parallel_tool_calls=False)
+                               tools=definitions, tool_choice=choice, parallel_tool_calls=False, reasoning=reasoning)
         output = (result.get("response") or result).get("output") or []
         calls = [item for item in output if item.get("type") == "function_call"]
         if not calls:
@@ -459,18 +465,21 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
     tools = TurnTools(turn_view(frame, projects=projects, reviews=reviews, run=run, route=route,
                                reply_to=reply_to, project_matches=project_matches))
     model, selection, source = _dialog_model(project)
+    effort = selection.get("reasoning_effort")
     messages = [{"role": "user", "content": text}]
     if selection.get("resource_ref"):
         from adaos.sdk import ai
         output = "".join(ai.stream(model=model, inputs=messages, instructions=INSTRUCTIONS,
                                    expected_binding=selection["binding_ref"], text=FORMAT, cancelled=cancelled,
                                    request_id=request_id, toolset={"id": TOOLSET, "view": tools.view},
-                                   on_admission=conversation_inference.observer(request_id, locale=locale)))
+                                   on_admission=conversation_inference.observer(request_id, locale=locale),
+                                   **({"reasoning_effort": effort} if effort else {})))
         transport = "personal"
         receipt = {"tool": "read_builder_turn", "provider_calls": 2}
     else:
         output, receipt = _root_turn(messages, model=model, tools=tools, request_id=request_id, cancelled=cancelled, locale=locale,
-                                     spend_scope=spend_scope, spend_run_id=spend_run_id)
+                                     spend_scope=spend_scope, spend_run_id=spend_run_id,
+                                     **({"reasoning": {"effort": effort}} if effort else {}))
         transport = "root"
     result = inspect_proposal(output, tools, locale=locale or (frame.get("locale_context") or {}).get("locale"))
     if observe_proposal is not None:
@@ -480,7 +489,7 @@ def interpret_turn(text: str, *, frame, request_id: str, project=None, projects=
             "selection_source": source, "context_read": receipt}
 
 
-def _root_turn(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None):
+def _root_turn(messages, *, model, tools, request_id, cancelled, spend_scope, spend_run_id, locale=None, reasoning=None):
     import json
     from adaos.sdk.llm.llm_client import send_response
     from adaos.services.builder.conversation_turn import FORMAT, INSTRUCTIONS, READ
@@ -493,7 +502,7 @@ def _root_turn(messages, *, model, tools, request_id, cancelled, spend_scope, sp
                              max_tokens=1250, timeout=60, request_id=f"{request_id}.{suffix}",
                              durable=True, cancelled=cancelled,
                              on_admission=conversation_inference.observer(request_id, step=int(suffix=="propose"), locale=locale),
-                             spend_scope=spend_scope, spend_run_id=spend_run_id, **kwargs)
+                             spend_scope=spend_scope, spend_run_id=spend_run_id, reasoning=reasoning, **kwargs)
 
     history = [{"role": "developer", "content": INSTRUCTIONS}, *messages]
     first = request(history, "read", tools=[READ], tool_choice="required", parallel_tool_calls=False)

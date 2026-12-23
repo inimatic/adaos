@@ -47,6 +47,9 @@ def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, b
     peers = page["layout"]["compactPeers"]
     assert peers["regionIds"] == ["left", "right"]
     assert peers["activeStateKey"] != peers["revealStateKey"]
+    assert all(regions[name]["size"]["resizable"] and regions[name]["size"]["remember"] for name in peers["regionIds"])
+    assert all("size" not in regions[name] or "resizable" not in regions[name]["size"]
+               for name in ("toolbar", "context", "commands", "transfers"))
 
     widgets = {item["id"]: item for item in flatten_widgets(page["widgets"])}
     left, right = widgets["left_files"], widgets["right_files"]

@@ -392,6 +392,48 @@ def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en
     return retain_task(state, statement=statement, locale=locale)
 
 
+def design_history_reference(scenario_id: str) -> dict[str, Any]:
+    """Retain the selected application's source and available history for a design pass."""
+    import json
+
+    from adaos.sdk import access
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES
+    from adaos.services.builder.ui_studio import BuilderUIStudioService, compact_webui_inventory
+    from adaos.services.builder_context import digest
+
+    _require_authoring_access(effect='mutate')
+    access.require('applications.develop')
+    access.require('workspace.read')
+    access.require('workspace.write')
+    project_ref = f'scenario:{scenario_id}'
+    studio = BuilderUIStudioService.from_context()
+    _, _, webui, revision = studio._base(project_ref)
+    state = _generation_workflow().lifecycle_state('scenario', scenario_id)
+    revisions = history('scenario', scenario_id, limit=8)
+    style = studio.latest(project_ref).get('approved_projection') or {}
+    value = {
+        'project_ref': project_ref,
+        'base_revision': revision,
+        'presentation_digest': digest(webui),
+        'purpose': 'Use the current application for existing tasks. Read history for earlier decisions and preserve those still applicable.',
+        'prototype_revisions': [{key: row.get(key) for key in ('revision', 'availability', 'webui_digest', 'publication_ref')}
+                                for row in revisions['items']],
+        'prototype_revision_count': revisions['total'],
+        'recent_workflow': [{key: item[key] for key in ('action', 'reason') if isinstance(item.get(key), str)}
+                            for item in (state.get('history') or [])[-8:]],
+        'approved_projection': {key: style[key] for key in ('revision', 'webui_digest', 'style') if key in style},
+        'webui': webui,
+    }
+    text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > MAX_FILE_BYTES:
+        del value['webui']
+        value['webui_inventory'] = compact_webui_inventory(webui)
+        text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    return add_reference(project_ref=project_ref, name='application-design-history.json',
+                         media_type='application/json', text=text)
+
+
 def validate_design_handoff(scenario_id: str, *, task: Mapping[str, Any],
                             reference: Mapping[str, Any]) -> dict[str, Any]:
     """Check the exact task base and retained project design before execution."""
