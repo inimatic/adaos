@@ -84,7 +84,16 @@
         "label": { "type": "string", "minLength": 1, "maxLength": 240 },
         "profile_ref": { "type": "string", "minLength": 1, "maxLength": 96 },
         "primary_ref": { "type": "string", "pattern": "^view:[A-Za-z0-9_.-]{1,128}$" },
-        "layout_pattern": { "enum": ["collection-detail", "master-detail", "workbench"] },
+        "layout_pattern": { "enum": ["document", "collection", "collection-detail", "master-detail", "dashboard", "board", "task-flow", "settings", "workbench"] },
+        "style": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["density", "emphasis"],
+          "properties": {
+            "density": { "enum": ["compact", "comfortable"] },
+            "emphasis": { "enum": ["standard", "quiet"] }
+          }
+        },
         "candidate_digest": { "$ref": "#/$defs/digest" },
         "candidate_ref": { "type": "string", "pattern": "^candidate:[A-Za-z0-9_.-]{1,160}$" },
         "evaluation": { "$ref": "#/$defs/evaluation" }

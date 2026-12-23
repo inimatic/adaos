@@ -405,6 +405,51 @@ def studio(tmp_path: Path) -> tuple[BuilderUIStudioService, Path]:
     )
 
 
+def test_approved_style_transfers_to_another_application(studio):
+    service, source = studio
+    requests = []
+
+    def submit(**request):
+        requests.append(request)
+        return {"job_id": "style-job"}
+
+    service.submit = submit
+    service.wait = lambda *args, **kwargs: {
+        "status": "succeeded", "output_text": '{"density":"compact","emphasis":"quiet"}',
+    }
+    proposal = service.propose(project_ref="scenario:towns", prompt="Style: dense and quiet", model="test-model")
+    experiment = proposal["experiment"]
+    assert experiment["selected_option_id"] == "compact_quiet"
+    assert {item["option_id"] for item in experiment["options"]} == {
+        "compact_quiet", "compact_standard", "comfortable_quiet", "comfortable_standard",
+    }
+    assert all(item["evaluation"]["passed"] for item in experiment["options"])
+    staged = service.stage(experiment["experiment_id"])
+    approved = service.approve_projection(experiment["experiment_id"], "style", source_revision=staged["revision"])
+    assert approved["style"] == {"density": "compact", "emphasis": "quiet"}
+    assert (source / "ui_revisions" / "current.txt").read_text(encoding="utf-8").strip() == "001"
+
+    second = source.parent / "meetings"
+    second.mkdir()
+    (second / "scenario.yaml").write_text("id: meetings\nversion: 0.1.0\n", encoding="utf-8")
+    webui = _webui()
+    widget = _widgets(webui)["overview-table"]
+    widget["inputs"]["title"] = "Meetings"
+    (second / "webui.json").write_text(json.dumps(webui), encoding="utf-8")
+    transferred = service.propose(
+        project_ref="scenario:meetings", prompt="Style: reuse " + approved["revision"], model="test-model",
+    )
+    assert transferred["model_calls"] == 0
+    assert len(requests) == 1
+    result = transferred["experiment"]
+    assert result["intent"]["provenance"]["request_id"] == approved["revision"]
+    candidate = _widgets(service.candidate(result["experiment_id"]))["overview-table"]
+    assert candidate["inputs"]["title"] == "Meetings"
+    assert candidate["inputs"]["rowDensity"] == "compact"
+    assert candidate["dataSource"] == widget["dataSource"]
+    assert candidate["actions"] == widget["actions"]
+
+
 def _widgets(document: dict) -> dict[str, dict]:
     result: dict[str, dict] = {}
 

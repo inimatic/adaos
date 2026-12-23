@@ -1095,7 +1095,8 @@ def deliver_generation_publication(
             webspace_id=preview_id, scenario_id=scenario_id, revision=revision,
             preview_stage="prototype", preview_label=_plain(refreshed.get("target")).get("label"),
             event_payload={"source": "sdk.builder.preview.deliver_generation_publication",
-                           "source_webspace_id": source, "exact_preview_operation": True},
+                           "source_webspace_id": source, "exact_preview_operation": True,
+                           "visual_review_publication_ref": publication_ref},
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return {**result, "error": "preview_owner_delivery_unconfirmed", "error_type": type(exc).__name__}
@@ -1661,6 +1662,8 @@ def materialize_revision_via_owner(
     }
     if source_event.get("exact_preview_operation") is True:
         body["exact_preview_operation"] = True
+    if source_event.get("visual_review_publication_ref"):
+        body["visual_review_publication_ref"] = str(source_event["visual_review_publication_ref"])
     _require_owner_materialization_access(webspace_id, body)
     base_url = resolve_control_base_url(prefer_local=True)
     token = resolve_control_token(base_url=base_url)

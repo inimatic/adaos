@@ -302,6 +302,7 @@ class BuilderBrowserFeedbackService:
         space_kind: str = "development",
         require_materialization_identity: bool = False,
         expected_materialization_identity: Mapping[str, Any] | None = None,
+        capture_only: bool = False,
         implementation_paths: Sequence[Path] = (),
         change: Mapping[str, Any] | None = None,
         source_message_ids: Sequence[str] = (),
@@ -351,13 +352,15 @@ class BuilderBrowserFeedbackService:
         implementation_before = _implementation_snapshot(implementation_roots)
         semantic_digest = _file_digest(webui_path.parent / "semantic.webui.json")
         expected_materialization = {}
-        if require_materialization_identity:
+        if require_materialization_identity or capture_only:
             identity = dict(expected_materialization_identity or {})
-            if identity.get("revision") != str(task_id) or not identity.get("source_fingerprint"):
+            expected_revision = str(identity.get("revision") or "") if capture_only else str(task_id)
+            if (not expected_revision or identity.get("revision") != expected_revision
+                    or not identity.get("source_fingerprint")):
                 raise ValueError("Browser gate requires the trusted materialization owner's exact revision and fingerprint")
             expected_materialization = {key: identity[key] for key in ("revision", "source_fingerprint")}
-        record_editor_workflows = _record_editor_workflows(source)
-        local_stack_navigation = _local_stack_navigation(webui_path)
+        record_editor_workflows = [] if capture_only else _record_editor_workflows(source)
+        local_stack_navigation = [] if capture_only else _local_stack_navigation(webui_path)
         record_editor_commands = [
             str(item["open_command"]) for item in record_editor_workflows
         ]
@@ -396,6 +399,7 @@ class BuilderBrowserFeedbackService:
             "ADAOS_E2E_OUTPUT": str(output),
             "ADAOS_E2E_SOURCE_DIGEST": str(source_digest or ""),
             "ADAOS_E2E_EXPECTED_MATERIALIZATION": json.dumps(expected_materialization),
+            "ADAOS_E2E_CAPTURE_ONLY": "1" if capture_only else "0",
             "ADAOS_E2E_TIMEOUT_MS": str(max(30, int(self.timeout_seconds)) * 1000),
             "ADAOS_E2E_COMMAND_SEQUENCE": ",".join(record_editor_commands),
             "ADAOS_E2E_RECORD_EDITOR_COMMANDS": ",".join(record_editor_commands),
@@ -529,7 +533,7 @@ class BuilderBrowserFeedbackService:
         )
         application_journey = None
         from .journey_profiles import automatic_profile_for, evaluate_registered_application
-        if passed and automatic_profile_for(scenario) is not None:
+        if passed and not capture_only and automatic_profile_for(scenario) is not None:
             application_journey = evaluate_registered_application(repo_root=self.repo_root, scenario_id=scenario,
                 task_id=str(task_id), implementation_paths=implementation_paths, environment=env,
                 implementation_snapshot=implementation_before, expected_materialization=expected_materialization,
@@ -554,6 +558,7 @@ class BuilderBrowserFeedbackService:
             "scenario_id": scenario,
             "webspace_id": webspace,
             "space_kind": normalized_space_kind,
+            "capture_only": capture_only,
             "runtime_url": control_url,
             "source": {
                 "path": webui_path.resolve().as_posix(),

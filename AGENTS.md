@@ -1,5 +1,13 @@
 # Repository Instructions
 
+## Language
+
+- Write source code, comments, and documentation in English. This includes
+  every architecture document in `docs-development/platform/architecture/`.
+- Use Russian content in AdaOS locale resources and internationalization
+  test inputs when it exercises localization. Use Russian in the conversation
+  when the user writes in Russian.
+
 ## Temporary Working Files (Required)
 
 - Store agent-created temporary files under the repository-root `.tmp/`

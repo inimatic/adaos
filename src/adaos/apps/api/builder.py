@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -878,6 +879,73 @@ def get_reviewed_prototype_views(request: Request, preview_webspace_id: str, rev
 @router.post("/workbench/prototype-views")
 def record_reviewed_prototype_view(request: Request, body: PrototypeViewportRequest) -> dict:
     return _prototype_views(request, **body.model_dump())
+
+
+def _require_prototype_preview_access(request: Request, preview_webspace_id: str) -> BuilderWorkbenchService:
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    actor = request.state.adaos_verified_caller
+    if actor.kind != "user":
+        raise HTTPException(status_code=403, detail="prototype_reviewer_required")
+    principal = getattr(request.state, "adaos_desktop_principal", None) or DesktopPrincipal(actor)
+    workbench = _get_workbench_service()
+    try:
+        source = workbench.relationships.require_preview_target(preview_webspace_id).source_webspace_id
+        access = DesktopAccessService()
+        access.require(principal, source, administer=True)
+        access.require_attachment(principal, source)
+        access.require_attachment(principal, preview_webspace_id)
+        return workbench
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="prototype_review_access_denied") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="prototype_preview_unavailable") from exc
+
+
+@router.get("/workbench/prototype-visual-review", dependencies=[Depends(require_desktop_caller)])
+def get_prototype_visual_review(request: Request, preview_webspace_id: str, scenario_id: str,
+                                revision: str, ui_digest: str) -> dict[str, Any]:
+    from adaos.services.builder.prototype_visual_review import review_status
+
+    workbench = _require_prototype_preview_access(request, preview_webspace_id)
+    try:
+        if not revision.isdigit() or len(revision) > 6 or not re.fullmatch(r"sha256:[a-f0-9]{64}", ui_digest):
+            raise ValueError("Invalid Prototype review identity")
+        status = review_status(workbench.state_dir, preview_webspace_id, scenario_id, revision, ui_digest)
+        return {"ok": True, "review": status}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="prototype_review_unavailable") from exc
+
+
+class BuilderStyleReviewRequest(BaseModel):
+    preview_webspace_id: str = Field(min_length=1, max_length=128)
+    revision: str = Field(min_length=1, max_length=128)
+    experiment_id: str = Field(pattern=r"^UIX-[A-F0-9]{12}$")
+
+
+@router.post("/ui-studio/approve-style", dependencies=[Depends(require_desktop_caller)])
+def approve_reviewed_style(request: Request, body: BuilderStyleReviewRequest) -> dict[str, Any]:
+    from adaos.services.builder.ui_studio import STAGED_REVISION
+    from adaos.services.yjs.gateway_ws import live_webspace_materialization_identity
+
+    _require_prototype_preview_access(request, body.preview_webspace_id)
+    studio = _get_ui_studio_service()
+    try:
+        match = STAGED_REVISION.fullmatch(body.revision)
+        if match is None or body.experiment_id != f"UIX-{match[1]}":
+            raise ValueError("Open the staged style in Preview")
+        experiment = studio.inspect(body.experiment_id)
+        scenario = experiment["project_ref"].removeprefix("scenario:")
+        identity = live_webspace_materialization_identity(body.preview_webspace_id)
+        if (not identity or identity.get("scenario_id") != scenario
+                or identity.get("revision") != body.revision):
+            raise ValueError("The style preview has changed")
+        return {"ok": True, "projection": studio.approve_projection(
+            body.experiment_id, "style", option_id=match[2].lower(), source_revision=body.revision,
+        )}
+    except (ValueError, BuilderUIStudioError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/workbench/context-inspector")

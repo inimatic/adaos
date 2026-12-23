@@ -43,7 +43,7 @@
     },
     "views": {
       "type": "array",
-      "minItems": 2,
+      "minItems": 1,
       "maxItems": 40,
       "items": { "$ref": "#/$defs/view" }
     },
@@ -79,6 +79,12 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "profile_ref": { "const": "application_style.v1" } } },
+      "else": { "properties": { "views": { "minItems": 2 } } }
+    }
+  ],
   "$defs": {
     "viewRef": {
       "type": "string",

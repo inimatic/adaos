@@ -4165,6 +4165,7 @@ class BuilderRevisionMaterializationRequest(BaseModel):
     request_id: str | None = Field(default=None, max_length=256)
     prewarm_room: bool = False
     exact_preview_operation: bool = False
+    visual_review_publication_ref: str | None = Field(default=None, max_length=128)
     recover_preview_operation_id: str | None = Field(default=None, pattern=r"^preview-[a-f0-9]{16}$")
 
 
@@ -7833,7 +7834,23 @@ async def node_yjs_builder_materialize(
     response["delivery"] = "owner_control_api"
     if operation is not None:
         response["preview_operation_id"] = operation["operation_id"]
+        if (response["accepted"] and payload.preview_stage == "prototype"
+                and str(payload.revision or "").isdigit() and payload.visual_review_publication_ref):
+            _enqueue_prototype_visual_review(service, payload, target_webspace_id, operation["operation_id"])
     return response
+
+
+def _enqueue_prototype_visual_review(workbench, payload, preview: str, operation_id: str) -> None:
+    from adaos.services.builder.prototype_visual_review import enqueue_review
+
+    try:
+        enqueue_review(
+            workbench, publication_ref=payload.visual_review_publication_ref,
+            source=payload.source_webspace_id, preview=preview, scenario=payload.scenario_id,
+            revision=payload.revision, operation_id=operation_id,
+        )
+    except Exception as exc:
+        _log.warning("Prototype delivery could not queue a visual review: %s", type(exc).__name__)
 
 
 @router.post(
@@ -8019,6 +8036,8 @@ async def node_yjs_builder_materialization_observe(
         if (qualified.get("status") != "ready" or qualified.get("operation_id") != operation_id
                 or evidence.get("revision") != revision or evidence.get("stage") != stage):
             return absent
+        if payload.visual_review_publication_ref:
+            _enqueue_prototype_visual_review(workbench, payload, target, operation_id)
     return {
         **result,
         "status": "observed",

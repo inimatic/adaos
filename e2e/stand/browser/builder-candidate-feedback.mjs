@@ -20,6 +20,7 @@ const hub = String(process.env.ADAOS_E2E_HUB_URL || 'http://127.0.0.1:8777').rep
 const client = String(process.env.ADAOS_E2E_CLIENT_URL || 'http://127.0.0.1:8100/')
 const sourceDigest = String(process.env.ADAOS_E2E_SOURCE_DIGEST || '').trim()
 const expectedMaterialization = JSON.parse(process.env.ADAOS_E2E_EXPECTED_MATERIALIZATION || '{}')
+const captureOnly = process.env.ADAOS_E2E_CAPTURE_ONLY === '1'
 const requiredInitialDataWidgets = JSON.parse(process.env.ADAOS_E2E_REQUIRED_INITIAL_DATA_WIDGETS || '[]')
 const localStackNavigation = JSON.parse(process.env.ADAOS_E2E_LOCAL_STACK_NAVIGATION || '[]')
 const spaceKind = String(process.env.ADAOS_E2E_SPACE_KIND || 'development').trim()
@@ -91,7 +92,10 @@ const report = {
   samples: [],
   passed: false,
 }
-const browser = await chromium.launch({ headless: true })
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.ADAOS_BUILDER_BROWSER_CHANNEL ? {channel: process.env.ADAOS_BUILDER_BROWSER_CHANNEL} : {}),
+})
 
 const blockingTextPatterns = [
   /renderer failed to load/i,
@@ -477,6 +481,15 @@ try {
   for (const [layout, viewport] of Object.entries(layouts)) {
     console.error(`[builder-browser-feedback] ${layout}:context:start`)
     const context = await browser.newContext({ viewport })
+    if (captureOnly) {
+      await context.route('**/api/tools/call', route => {
+        const request = route.request()
+        if (request.method() !== 'POST') return route.continue()
+        let body
+        try { body = request.postDataJSON() } catch {}
+        return body?.intent === 'read' ? route.continue() : route.abort('blockedbyclient')
+      })
+    }
     await context.addInitScript(({ hub, token, subnet, webspace }) => {
       window.__ADAOS_DEBUG__ = true
       window.__ADAOS_BASE__ = hub
@@ -703,8 +716,13 @@ try {
       paintTimings.first_useful_data_ms = Date.now()-navigationStartedAt
       paintTimings.paint_entries = await page.evaluate(() => performance.getEntriesByType('paint')
         .map(entry => ({name:entry.name,start_ms:Math.round(entry.startTime)})))
-      await page.screenshot({ path: path.join(output, `${layout}-initial.png`), fullPage: true })
+      await page.screenshot({ path: path.join(output, `${layout}-initial.png`), fullPage: !captureOnly })
       console.error(`[builder-browser-feedback] ${layout}:initial:captured`)
+      if (captureOnly) {
+        sample.authoritative_data_settled = authoritativeDataSettled
+        sample.observed_materialization = await readMaterialization()
+        continue
+      }
 
       const disposableRecords = []
       let commandJourneyError = null
