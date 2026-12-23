@@ -3209,3 +3209,32 @@ def test_startup_prepares_interactive_navigation_before_operation_history(tmp_pa
     monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("repeated authority scan"))
     assert projection.navigation.rebuild(store, only_if_unprepared=True)["reused"] is True
     assert prepare_navigation_projection(owner) == {"status": "ready", "reused": True}
+
+
+@pytest.mark.asyncio
+async def test_committed_startup_navigation_wakes_the_operation_owner(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection, reconcile_navigation_projection
+    from adaos.services.applications.materialization import MaterializationWakeup
+
+    store = ApplicationStore(tmp_path)
+    store.save_application(application(), expected_revision=0)
+    projection = ApplicationRegistryProjection(tmp_path)
+    projection.start_epoch(runtime_instance_id="starting")
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    wakeup = MaterializationWakeup(tmp_path)
+    wakeup.register()
+    try:
+        wakeup.notify("sample")
+        result = await asyncio.to_thread(prepare_navigation_projection, owner)
+        assert result["status"] == "ready"
+        assert projection.navigation.work_state() == "operations_unprepared"
+        assert await wakeup.wait(0.5) is None
+
+        result = await asyncio.to_thread(reconcile_navigation_projection, owner)
+        assert result["status"] == "ready"
+        assert projection.navigation.work_state() == "ready"
+        assert await wakeup.wait(0.5) == {"sample"}
+    finally:
+        wakeup.close()
