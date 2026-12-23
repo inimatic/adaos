@@ -5951,7 +5951,8 @@ def test_scenarios_synced_routes_through_semantic_rebuild_helper(monkeypatch) ->
 
 
 def test_phase4_collect_resolver_inputs_does_not_refresh_projection_registry(monkeypatch) -> None:
-    monkeypatch.setattr("adaos.services.scenario.webspace_components.resolution._selected_ui_authority", lambda *_: (None, None))
+    monkeypatch.setattr("adaos.services.scenario.webspace_components.resolution._selected_ui_authority",
+                        lambda *_, **__: (None, None))
     monkeypatch.setattr("adaos.services.applications.runtime_selection.presentation_metadata", lambda *a, **k: None)
     projection_calls: list[str] = []
 

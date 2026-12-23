@@ -350,11 +350,20 @@ def _merge_trial_and_ambient_skill_decls(
     return merged
 
 
-def _selected_ui_authority(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
+def _requires_addressed_ui_selection(ctx, identity: Mapping[str, Any] | None) -> bool:
+    return bool(
+        getattr(ctx, "application_registry_profile_required", False) and identity
+        and identity.get("application_id") and identity.get("application_release_digest")
+    )
+
+
+def _selected_ui_authority(
+    ctx, webspace_id, kind, component_id, *, workspace_is_dev=None, require_addressed=False,
+):
     """UI follows this host's exact channel, never another host's legacy Trial."""
     from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
     authority = selected_application(ctx, webspace_id, kind, component_id,
-        installed_compatibility=False, workspace_is_dev=workspace_is_dev)
+        installed_compatibility=False, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
     if authority is None or authority.runtime_root_ref == "workspace":
         return None, None
     provider = selected_trial_exact(ctx, webspace_id, authority.application_id,
@@ -368,7 +377,7 @@ def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev
 
 def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, declarations,
                                  *, required_skills: set[str] | None = None,
-                                 workspace_is_dev: bool | None = None):
+                                 workspace_is_dev: bool | None = None, require_addressed: bool = False):
     """Read shared UI from the host-selected immutable provider, without starting it."""
     # Only a local, selected immutable provider may mint this render receipt.
     # Mutable and member declarations can contain arbitrary application UI.
@@ -390,7 +399,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
 
         try:
             authority, provider = _selected_ui_authority(runtime.ctx, webspace_id, "skill", skill,
-                workspace_is_dev=workspace_is_dev)
+                workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
             if provider is None:
                 result.append(declaration)
                 continue
@@ -464,13 +473,14 @@ class WebspaceResolutionService:
         ]
         effective_fingerprint = str(skill_decls_fingerprint or "").strip()
         effective_identity = dict(materialization_identity or {})
+        require_addressed = _requires_addressed_ui_selection(runtime.ctx, effective_identity)
         scenario_content: dict[str, Any] | None = None
         verified_scenario_root = None
         # The workspace read normalizes the UI overlay. Share this classification
         # across the scenario and its providers within this materialization.
         workspace_is_dev = application_workspace_is_dev(runtime.ctx, webspace_id)
         trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id,
-            workspace_is_dev=workspace_is_dev)
+            workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
         if trial is not None:
             verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
             scenario_content = json.loads(
@@ -504,7 +514,7 @@ class WebspaceResolutionService:
             # the desktop has no explicit runtime selection for this scenario.
             authority = selected_application(
                 runtime.ctx, webspace_id, "scenario", scenario_id,
-                installed_compatibility=True, workspace_is_dev=workspace_is_dev,
+                installed_compatibility=True, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed,
             )
             if authority is not None:
                 store = ApplicationStore(Path(runtime.ctx.paths.state_dir()))
@@ -515,7 +525,7 @@ class WebspaceResolutionService:
                 }
         effective_decls = _selected_shared_skill_decls(
             runtime, operations, webspace_id, source_mode, effective_decls,
-            required_skills=required_skills, workspace_is_dev=workspace_is_dev,
+            required_skills=required_skills, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed,
         )
         effective_fingerprint = operations.fingerprint_json_like(effective_decls)
         source_timings["shared_ui"] = round((time.perf_counter() - stage_started) * 1000, 3)
@@ -590,7 +600,10 @@ class WebspaceResolutionService:
             if isinstance(prepared_identity, Mapping):
                 materialization_identity = dict(prepared_identity)
         else:
-            trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id)
+            trial_authority, trial = _selected_ui_authority(
+                runtime.ctx, webspace_id, "scenario", scenario_id,
+                require_addressed=_requires_addressed_ui_selection(runtime.ctx, materialization_identity),
+            )
             trial_active = trial is not None
         if external_inputs is None and trial_active:
             ambient_skill_decls = skill_decls_override
