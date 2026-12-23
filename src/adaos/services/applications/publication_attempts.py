@@ -165,6 +165,31 @@ class StableAdoptionAttempts:
     def current(self):
         return self._read(self.root / "current.json")
 
+    def _retired_preflight(self, binding):
+        from .store import ApplicationStore
+
+        review_id = binding.get("review_id")
+        if not isinstance(review_id, str) or not review_id.startswith("applifecycle."):
+            return False
+        try:
+            operation = ApplicationStore(self.lifecycle.state).get_operation(review_id)
+        except FileNotFoundError:
+            return False
+        plan = operation.plan
+        execution = operation.result.get("execution") or {}
+        return (operation.application_id == binding["application_id"]
+                and operation.status == "failed"
+                and operation.recovery_reason == "PublicationPreflightRejected"
+                and plan.get("action") == "promote_stable"
+                and plan.get("candidate_id") == binding["candidate_id"]
+                and plan.get("release_digest") == binding["release_digest"]
+                and operation.actor_ref == binding.get("actor_ref")
+                and canonical_payload_digest(plan) == operation.plan_digest
+                and operation.result.get("confirmation") == {"confirmed": True, "plan_digest": operation.plan_digest,
+                    "actor_ref": operation.actor_ref, "subnet_ref": operation.subnet_ref}
+                and execution.get("effects_started") is False
+                and execution.get("failure") == {"code": "SelectedTrialChanged", "stage": "preflight"})
+
     def select(self):
         review = _REVIEW.get()
         point = self.lifecycle.recovery
@@ -199,14 +224,23 @@ class StableAdoptionAttempts:
                     "area": area, "previous_operation_id": operation_id,
                     "recovery_digest": canonical_payload_digest(previous)}
             elif current:
-                # Continue the same unfinished cutover; never fork an unknown effect.
+                binding = dict(current)
                 if current["review_id"] != review["operation_id"]:
                     if previous and previous.get("completed"):
                         return current
-                    raise RuntimeChannelConflict("Another reviewed publication owns the current Stable attempt")
-                binding = dict(current)
+                    if previous or not self._retired_preflight(current):
+                        raise RuntimeChannelConflict("Another reviewed publication owns the current Stable attempt")
+                    if current.get("area"):
+                        area = hashlib.sha256(review["operation_id"].encode()).hexdigest()
+                        binding.update(area=area, operation_id=self.base + ":attempt:" + area)
             else:
                 binding = {**self._identity(), "operation_id": self.base, "area": None}
+            if previous is None:
+                reviewed = current_publication_channel_review(self.lifecycle.application_id, self.lifecycle.candidate_id)
+                if reviewed is not None:
+                    actual = self.lifecycle.channel.read_snapshot()
+                    if actual is None or not actual.matches_review(reviewed.placements, reviewed.review_payload()):
+                        raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
             if binding.get("review_id") != review["operation_id"]:
                 binding.update(review_id=review["operation_id"], actor_ref=review["actor_ref"], created_at=utc_now())
             binding.pop("binding_digest", None)

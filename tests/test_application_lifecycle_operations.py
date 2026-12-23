@@ -192,6 +192,65 @@ def test_legacy_publication_error_can_only_release_proven_preflight_fence(verifi
     assert ops.store.get_channels("example") == channels
 
 
+@pytest.mark.parametrize("promotion_started", [False, True])
+def test_stale_stable_review_releases_only_an_unstarted_cutover(verified_operations, monkeypatch, promotion_started):
+    from adaos.services.applications.data_lifecycle import LocalApplicationDataLifecycle
+    from adaos.services.applications.finalization_recovery import settle_recovered_finalization
+    from adaos.services.applications.publication_attempts import StableAdoptionAttempts, reviewed_publication
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    ops, subnet, activations, candidate = verified_operations
+    channel = ApplicationRuntimeChannel(ops.state, "example")
+    channel_before = channel.read_snapshot()
+    shared = channel_before.selected_edition.place("shared")
+    channel.select(shared, expected_revision=0, join_existing=True,
+                   expected_edition_revision=channel_before.edition_revision)
+
+    def confirm(key):
+        return ops.finalize("example", candidate_id=candidate.candidate_id, release_digest=candidate.release_digest,
+                            expected_revision=ops.observer.snapshot("example")["revision"], actor_ref="user:owner",
+                            subnet_ref=subnet, capability="applications.publish", idempotency_key=key)
+
+    original = confirm("original-finalize")
+    plan = original["plan"]
+    lifecycle = LocalApplicationDataLifecycle(state_root=ops.state, private_root=ops.workspace.parent,
+        application_id="example", candidate_id=candidate.candidate_id, release_digest=candidate.release_digest,
+        stable_digest=plan["stable_release_digest"], components=())
+    attempts = StableAdoptionAttempts(lifecycle)
+    with reviewed_publication({**original, "action": "promote_stable"}):
+        reservation = attempts.select()
+    cut = channel.read_snapshot()
+    assert channel.detach_placement(cut.placement("shared"), expected_channel=cut.review_payload()) == "detached"
+    op = ops.store.get_operation(original["operation_id"])
+    blocked = ops.service._transition_operation(op, "unknown", recovery_reason="RuntimeChannelConflict", result={
+        **op.result, "execution": {"attempts": 5, "status": "blocked", "effects_started": True,
+                                   "failure": {"code": "FinalizationBlocked"}}})
+    if promotion_started:
+        candidate_path = CandidateStore(ops.state / "artifact_pipeline/candidates").path(candidate.candidate_id)
+        atomic_write_json(ops.state / "artifact_pipeline/promotions" / candidate_path.name, {"phase": "channel_moved"})
+        assert settle_recovered_finalization(ops, blocked) is None
+        assert ops.store.get_operation(op.operation_id).status == "unknown"
+        assert attempts.current() == reservation
+        return
+
+    retained_beta = activations.load(candidate.candidate_id)
+    retained_cut = channel.read_snapshot()
+    retained_channels = ops.store.get_channels("example")
+    monkeypatch.setattr(ops, "_effect", lambda *_: pytest.fail("A stale review must never execute publication"))
+    result = ops.apply(op.operation_id, plan_digest=op.plan_digest, actor_ref="user:owner",
+                       subnet_ref=subnet, capability="applications.recover", recover=True)
+    assert result["status"] == "failed"
+    assert result["result"]["execution"]["failure"] == {"code": "SelectedTrialChanged", "stage": "preflight"}
+    assert channel.read_snapshot() == retained_cut
+    assert activations.load(candidate.candidate_id) == retained_beta
+    assert ops.store.get_channels("example") == retained_channels
+    fresh = confirm("fresh-finalize")
+    with reviewed_publication({**fresh, "action": "promote_stable"}):
+        assert attempts.select()["review_id"] == fresh["operation_id"]
+    assert attempts.current()["review_id"] == fresh["operation_id"]
+    assert channel.pending_transitions() == ()
+
+
 def test_installed_local_beta_does_not_edit_trial_lease_or_publish(operations):
     ops, subnet, activations, candidate = operations
     before = activations.load(candidate.candidate_id)

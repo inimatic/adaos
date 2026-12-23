@@ -18,7 +18,7 @@ def _reviewed_trial_source(application_id, candidate_id, release_digest, source)
 
 
 def _settle_publication_preflight(operations, operation, runner, base):
-    """Recognize older one-attempt failures before publication or data adoption."""
+    """Close verified preflight failures before publication or data adoption."""
     execution = operation.result.get("execution") or {}
     failure = execution.get("failure") or {}
     legacy_failure = (failure.get("code") == "FinalizationBlocked"
@@ -26,10 +26,15 @@ def _settle_publication_preflight(operations, operation, runner, base):
                       and operation.recovery_reason in {"ValueError", "PublicationError"})
     test_rejection = failure.get("code") == "CandidateTestsUnverified"
     plan = operation.plan
+    stale_placement_review = (operation.recovery_reason == "RuntimeChannelConflict"
+                              and failure.get("code") == "FinalizationBlocked"
+                              and execution.get("effects_started") is True
+                              and plan.get("expected_channel") is not None)
     already_settled = (operation.status == "failed" and operation.recovery_reason == "PublicationPreflightRejected"
                        and failure.get("stage") == "preflight" and execution.get("effects_started") is not False)
-    if (not (operation.status == "unknown" or already_settled) or execution.get("status") != "blocked" or execution.get("attempts") != 1
-            or not (legacy_failure or test_rejection) or "stable_release_digest" not in plan):
+    if (not (operation.status == "unknown" or already_settled) or execution.get("status") != "blocked"
+            or not (stale_placement_review or execution.get("attempts") == 1 and (legacy_failure or test_rejection))
+            or "stable_release_digest" not in plan):
         return None
 
     application_id, candidate_id = operation.application_id, plan["candidate_id"]
@@ -57,7 +62,13 @@ def _settle_publication_preflight(operations, operation, runner, base):
             return None
         store = operations.store
         actual = store.read_application_runtime_channel(application_id)
-        if not actual.matches_review(expected, review):
+        if stale_placement_review:
+            # The effect boundary can be recorded before the cutover owns a
+            # journal. Placement churn alone cannot authorize an old review.
+            if actual.selected_edition != source.selected_edition or actual.matches_review(expected, review):
+                return None
+            failure = {"code": "SelectedTrialChanged"}
+        elif not actual.matches_review(expected, review):
             # A legacy preflight rejection may outlive attachment of the same
             # Trial to new Webspaces. This only releases the rejected review;
             # it never authorizes publication under an expanded review scope.

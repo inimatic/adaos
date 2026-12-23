@@ -29,6 +29,7 @@ class PublicationPreconditionFailed(ValueError):
         "CandidateTestEnvironmentChanged": "The test environment changed during validation. Resume publication to repeat checks for this release.",
         "CandidateTestExecutionUnavailable": "The full test plan could not run in this environment. Inspect the test execution.",
         "PublicationVerificationRequired": "Verify the exact active Beta for publication and retry.",
+        "SelectedTrialChanged": "The selected Beta or its desktop placements changed after review. Review the current selection before accepting Stable.",
         "RecoveryRelocationInProgress": "Application recovery relocation is in progress. The confirmed acceptance will resume after storage admission reopens.",
     }
 

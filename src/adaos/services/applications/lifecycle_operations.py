@@ -752,7 +752,7 @@ class ApplicationLifecycleOperations:
         def require_current_review():
             actual = self.store.read_application_runtime_channel(operation.application_id)
             if not actual.matches_review(expected, review):
-                raise RuntimeChannelConflict("SelectedTrialChanged")
+                raise PublicationPreconditionFailed("SelectedTrialChanged")
         require_current_review()
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
