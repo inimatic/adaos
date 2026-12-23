@@ -392,13 +392,13 @@ def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en
     return retain_task(state, statement=statement, locale=locale)
 
 
-def design_history_reference(scenario_id: str) -> dict[str, Any]:
+def design_history_reference(scenario_id: str, *, explicit_references: list[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
     """Retain the selected application's source and available history for a design pass."""
     import json
 
     from adaos.sdk import access
     from adaos.sdk.core.authoring import _require_authoring_access
-    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES
+    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES, MAX_REFERENCE_COUNT, MAX_TOTAL_BYTES
     from adaos.services.builder.ui_studio import BuilderUIStudioService, compact_webui_inventory
     from adaos.services.builder_context import digest
 
@@ -407,11 +407,17 @@ def design_history_reference(scenario_id: str) -> dict[str, Any]:
     access.require('workspace.read')
     access.require('workspace.write')
     project_ref = f'scenario:{scenario_id}'
+    references = reference_context(project_ref=project_ref, receipts=explicit_references) if explicit_references else []
+    limit = min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - sum(row['receipt']['content_bytes'] for row in references))
+    if len(explicit_references or ()) >= MAX_REFERENCE_COUNT or limit < 1024:
+        return None
     studio = BuilderUIStudioService.from_context()
     _, _, webui, revision = studio._base(project_ref)
     state = _generation_workflow().lifecycle_state('scenario', scenario_id)
     revisions = history('scenario', scenario_id, limit=8)
     style = studio.latest(project_ref).get('approved_projection') or {}
+    change_history = [record['change'] for record in (state.get('change_portfolio') or {}).values() if record.get('change')]
+    recent_changes = sorted(change_history, key=lambda change: change.get('updated_at') or '', reverse=True)[:4]
     value = {
         'project_ref': project_ref,
         'base_revision': revision,
@@ -422,14 +428,17 @@ def design_history_reference(scenario_id: str) -> dict[str, Any]:
         'prototype_revision_count': revisions['total'],
         'recent_workflow': [{key: item[key] for key in ('action', 'reason') if isinstance(item.get(key), str)}
                             for item in (state.get('history') or [])[-8:]],
+        'recent_changes': [{key: row.get(key) for key in ('change_id', 'status', 'request')} for row in recent_changes],
         'approved_projection': {key: style[key] for key in ('revision', 'webui_digest', 'style') if key in style},
         'webui': webui,
     }
     text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-    if len(text.encode('utf-8')) > MAX_FILE_BYTES:
+    if len(text.encode('utf-8')) > limit:
         del value['webui']
         value['webui_inventory'] = compact_webui_inventory(webui)
         text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > limit:
+        return None
     return add_reference(project_ref=project_ref, name='application-design-history.json',
                          media_type='application/json', text=text)
 

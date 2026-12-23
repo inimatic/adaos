@@ -80,7 +80,9 @@ def test_design_reference_captures_the_selected_application_and_history(monkeypa
                              latest=lambda ref: {'approved_projection': {'revision': 'EXP-STYLE'}})
     monkeypatch.setattr(BuilderUIStudioService, 'from_context', lambda: studio)
     monkeypatch.setattr(sdk, '_generation_workflow', lambda: SimpleNamespace(lifecycle_state=lambda *_: {
-        'history': [{'action': 'change_planned', 'reason': 'Preserve the review workflow'}]}))
+        'history': [{'action': 'change_planned', 'reason': 'Preserve the review workflow'}],
+        'change_portfolio': {'old': {'change': {'change_id': 'old', 'status': 'published', 'request': 'Preserve search.'}}},
+    }))
     monkeypatch.setattr(sdk, 'history', lambda *args, **kwargs: {
         'total': 1, 'items': [{'revision': '002', 'availability': 'retained'}]})
     monkeypatch.setattr(access, 'require', lambda *_: None)
@@ -94,4 +96,5 @@ def test_design_reference_captures_the_selected_application_and_history(monkeypa
     assert context['webui'] == webui
     assert context['prototype_revisions'][0]['availability'] == 'retained'
     assert context['recent_workflow'][0]['reason'] == 'Preserve the review workflow'
+    assert context['recent_changes'] == [{'change_id': 'old', 'status': 'published', 'request': 'Preserve search.'}]
     assert context['approved_projection']['revision'] == 'EXP-STYLE'

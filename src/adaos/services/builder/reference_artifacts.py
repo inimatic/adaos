@@ -15,6 +15,7 @@ from adaos.services.context_control import ContextControlService
 SCHEMA = 'adaos.builder.reference_text.v1'
 MAX_FILE_BYTES = 262144
 MAX_TOTAL_BYTES = 524288
+MAX_REFERENCE_COUNT = 8
 MEDIA_TYPES = frozenset({'text/html', 'text/css', 'text/javascript', 'application/javascript',
                          'application/json', 'text/plain', 'text/markdown', 'image/png'})
 _PNG_PREFIX = 'data:image/png;base64,'
@@ -106,7 +107,7 @@ class BuilderReferenceArtifacts:
 
     def resolve(self, *, project_ref: str, receipts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         _project(project_ref)
-        if not isinstance(receipts, (list, tuple)) or len(receipts) > 8:
+        if not isinstance(receipts, (list, tuple)) or len(receipts) > MAX_REFERENCE_COUNT:
             raise ValueError('At most eight explicit reference receipts are supported')
         result = []; seen = set(); total = 0
         for receipt in receipts:
