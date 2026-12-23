@@ -329,17 +329,19 @@ def moment_members(moment: Mapping[str, Any]) -> Iterator[tuple[str, list[str]]]
 def compile_bound_activity_navigation(
     moments: list[Mapping[str, Any]], *,
     identifier: str, region: str, owner_state: str, inspected_key: str,
-    subject_key: str, generation_key: str,
+    subject_key: str, generation_key: str, scope_bindings: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Trusted source/Automation lowering over an existing owner state read.
 
     A model-facing Prototype still uses only the fixture grammar. This helper
     does not grant tools or create a dataSource for an arbitrary owner; the
     caller must bind the exact typed activity observation through its existing
-    admitted owner read. Only local inspection is generated.
+    admitted owner read. Scope bindings match fields from that read against
+    the current selection. Only local inspection is generated.
     """
     path_pattern = r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*"
-    for value in (owner_state, subject_key, generation_key):
+    scope = tuple((scope_bindings or {}).items())
+    for value in (owner_state, subject_key, generation_key, *(path for pair in scope for path in pair)):
         if not re.fullmatch(path_pattern, value):
             raise BuilderWorkflowError("Activity owner binding needs a bounded state path")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", inspected_key):
@@ -351,8 +353,10 @@ def compile_bound_activity_navigation(
     cursor = "$state." + inspected_key
     # A late or foreign project read cannot make decisions or new inspection
     # states visible in the currently selected subject.
+    scope_guard = "".join(f" && $state.{observed} === $state.{selected}" for observed, selected in scope)
     authority = (f"{owner}.state === 'ready' && {owner}.schema === 'adaos.ui.activity_observation.v1' && "
-                 f"{owner}.subject_ref === $state.{subject_key} && {owner}.generation === $state.{generation_key}")
+                 f"{owner}.subject_ref === $state.{subject_key}{scope_guard} && "
+                 f"{owner}.generation === $state.{generation_key}")
     rows, guards, decisions = [], {}, {}
     for moment in moments:
         identity = moment["id"]
