@@ -7,6 +7,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from adaos.services.builder.errors import BuilderWorkflowError
+from adaos.services.builder.prototype_publications import PrototypePublications
 from adaos.services.builder.semantic_graph_model import semantic_document_to_graph, semantic_graph_to_document
 from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
 from adaos.services.builder.semantic_workspace import workspace_exploration_provider_contract
@@ -28,7 +29,7 @@ def brief():
     return compile_prototype_brief("Place the primary pane on the left.")
 
 
-def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, brief):
+def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, brief, tmp_path):
     wire = workspace_exploration_provider_contract(brief=brief, locales=("en",), review_details=True)
     Draft202012Validator(wire).validate(candidate)
     result = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref="fixture:drive-browser")
@@ -74,6 +75,15 @@ def test_drive_browsing_candidate_expresses_the_reference_structure(candidate, b
         assert all(value.startswith("$state.") and value != "$state." + key for key, value in bindings.items())
         assert {value.removeprefix("$state.") for value in bindings.values()} == params["statePatch"].keys()
     assert len(result["source_map"]["operation:rename"]) == 3
+    assert result["prototype_resources"] == []
+    assert page["meta"]["builder"]["prototype_record_schemas"] == {}
+    published = PrototypePublications(tmp_path).prepare(
+        document, brief=brief, project_ref="scenario:drive_browsing_witness", change_id="drive-browser",
+        revision="001", base_revision=None, previous_publication_ref=None,
+    )
+    assert published["resource_specs"] == []
+    published_page = published["compiled"]["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    assert published_page["initialState"]["workspace_browser_locations"] == page["initialState"]["workspace_browser_locations"]
 
 
 @pytest.mark.parametrize("fault, message", [

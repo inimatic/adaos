@@ -29,7 +29,7 @@ def browsing_authoring_context():
     return {
         "applies_when": "Use layout.workspace.browsing for two independently navigable tables with a current record, marked rows, and shared commands. Keep ordinary collections for simple lists and CRUD.",
         "placement": "A command bar's band states where it must appear. For a menu above both panes use top. For a context strip, key bar or transfers below both panes use bottom and assign order. Match region_ref to an effective band. The utility role alone remains in body.",
-        "panes": "Name two existing table views of one fixture resource. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders.",
+        "panes": "Name two existing table views of one local fixture resource owned by this browser. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders. Give other views and record relationships their own resources.",
         "location_fixtures": "A root location has parent_ref=null. A folder entry can reference a direct child location. A regular entry uses null for that field. Keep icon metadata in the resource and opt into the table name field's leading_icon decoration. Registered table glyphs include folder-outline, document-text-outline, grid-outline, archive-outline, image-outline, film-outline, and musical-notes-outline.",
         "commands": "Declare an operation once with its target, then reference its ID from command bars. A menu item and a button can invoke that same operation. Put shortcut on the button invocation. Each key can appear at most once per viewport. Bind a keyboard behavior to the operation, and bind a menu or bar layout to its command_bar.",
         "invocation_example": {
@@ -92,6 +92,12 @@ def browsing_findings(document):
     selected_resources = {pane.get("resource_ref") for pane in panes}
     if len(selected_resources) != 1 or None in selected_resources:
         report(".panes", "Both panes must browse the same fixture resource.")
+    pane_ids = {pane.get("id") for pane in panes}
+    other_owners = {view["id"] for view in views.values() if view.get("resource_ref") in selected_resources} - pane_ids
+    related = any(related.get(key) in selected_resources for related in document.get("relationships") or []
+                  for key in ("from_resource_ref", "to_resource_ref"))
+    if other_owners or related:
+        report(".panes", "The local fixture resource belongs to the two browser tables. Use separate resources for other views and record relationships.")
     for index, pane in enumerate(panes):
         if any(pane.get(key) for key in ("query_controls", "scope_filters", "filter", "selection_filter", "preview_actions", "section")):
             report(f".panes[{index}]", "Pane filtering and visibility are owned by the declared locations and preview.")
@@ -410,6 +416,7 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
         return localize({"key": f"workspace.browsing.{document['document_id']}.{key}", **localized}, dictionaries)
 
     locations = _locations(browsing, resource["records"], text)
+    source_map[f"resource:{resource['id']}"] = ["ui.application.desktop.pageSchema.initialState." + _LOCATIONS]
     panes = [_pane_keys(index, table["area"], table["inputs"]["selectedStateKey"]) for index, table in enumerate(tables)]
     state = page["initialState"]
     state.update({_LOCATIONS: locations, _ACTIVE: document["layout"]["workspace"]["compact_peers"]["default_region_ref"],

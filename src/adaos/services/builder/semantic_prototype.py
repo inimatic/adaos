@@ -5514,6 +5514,9 @@ def _compile_semantic_prototype_v2(
     resources = {str(item["id"]): dict(item) for item in document["resources"]}
     views = {str(item["id"]): dict(item) for item in document["views"]}
     commands = {str(item["id"]): dict(item) for item in document["commands"]}
+    from .workspace_browsing import browsing_declaration
+    browsing = browsing_declaration(document)
+    fixture_ref = views[browsing["panes"][0]["view_ref"]]["resource_ref"] if browsing else None
     primary_locale = primary_locale or _brief_primary_locale(brief)
     dictionaries: dict[str, dict[str, str]] = {
         locale: {}
@@ -5602,7 +5605,7 @@ def _compile_semantic_prototype_v2(
         ]
         if relationships:
             policy["relationships"] = relationships
-        if policy:
+        if policy and resource_id != fixture_ref:
             resource_policies[runtime_type] = policy
         if not resource_views:
             validated = _validate_semantic_prototype_v1(slice_document, require_primary=False, lookup_only=True)
@@ -5669,7 +5672,6 @@ def _compile_semantic_prototype_v2(
                         target_id = next(identifier for identifier in resources if _runtime_resource_type(identifier, project_ref, runtime_scope_ref) == target_type)
                         source_map.setdefault(f"resource:{target_id}", []).append(
                             f"ui.application.desktop.pageSchema.widgets.@{widget['id']}.inputs.fields.@{field['id']}.optionsDataSource.resourceType")
-        record_schemas.update(page["meta"]["builder"]["prototype_record_schemas"])
         widgets.extend(copy.deepcopy(page["widgets"]))
         initial_state.update(copy.deepcopy(page.get("initialState") or {}))
         _merge_locale_dictionaries(dictionaries, compiled["locale_dictionaries"])
@@ -5686,13 +5688,15 @@ def _compile_semantic_prototype_v2(
                 source_map.get(f"state:{check['state_id']}") or []
             )
             state_checks.append(check)
-        prototype_resources.append(
-            {
-                "resource_ref": resource_id,
-                "resource_type": _runtime_resource_type(resource_id, project_ref, runtime_scope_ref),
-                "records": copy.deepcopy(compiled["prototype_records"]),
-            }
-        )
+        if resource_id != fixture_ref:
+            record_schemas.update(page["meta"]["builder"]["prototype_record_schemas"])
+            prototype_resources.append(
+                {
+                    "resource_ref": resource_id,
+                    "resource_type": _runtime_resource_type(resource_id, project_ref, runtime_scope_ref),
+                    "records": copy.deepcopy(compiled["prototype_records"]),
+                }
+            )
 
     for relationship in document["relationships"]:
         relationship_ref = f"relationship:{relationship['id']}"
