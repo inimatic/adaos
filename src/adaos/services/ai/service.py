@@ -5,6 +5,7 @@ another user. CBS selects an implementation; it does not grant access to it.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -24,6 +25,36 @@ RESOURCE_REF = 'ai-resource:personal-chatgpt'
 TERMINAL = frozenset(('completed', 'failed', 'cancelled', 'interrupted'))
 _SERVICES = {}
 _LOCK = threading.Lock()
+
+
+def _validate_builder_image_input(rows):
+    from adaos.sdk.llm.media import image_input
+
+    screenshot_count = 0
+    prefix = 'data:image/png;base64,'
+    for row in rows:
+        parts = row['content']
+        if isinstance(parts, str):
+            continue
+        if row['role'] != 'user' or not isinstance(parts, list) or not parts:
+            raise ValueError('ai_builder_image_user_content_required')
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ValueError('ai_builder_image_part_invalid')
+            if (part.get('type') == 'input_text' and set(part) == {'type', 'text'}
+                    and isinstance(part.get('text'), str)):
+                continue
+            data_url = part.get('image_url')
+            if (part.get('type') != 'input_image' or set(part) != {'type', 'image_url', 'detail'}
+                    or part.get('detail') not in ('auto', 'low', 'high')
+                    or not isinstance(data_url, str) or not data_url.startswith(prefix)
+                    or len(data_url) > 256 * 1024):
+                raise ValueError('ai_builder_inline_png_required')
+            image_input(base64.b64decode(data_url[len(prefix):], validate=True), media_type='image/png',
+                        detail=part['detail'])
+            screenshot_count += 1
+    if not 1 <= screenshot_count <= 3:
+        raise ValueError('ai_builder_screenshot_count_invalid')
 
 
 class _Cancellation(threading.Event):
@@ -115,8 +146,15 @@ class AIService:
         if not isinstance(request.get('expected_binding'), str) or not request['expected_binding']:
             raise ValueError('ai_connection_binding_required')
         inputs = request.get('inputs')
-        if not isinstance(inputs, list) or any(not isinstance(row, dict) or set(row) != {'role', 'content'} or row.get('role') not in ('user', 'assistant', 'developer') or not isinstance(row.get('content'), str) for row in inputs):
+        if not isinstance(inputs, list) or any(not isinstance(row, dict) or set(row) != {'role', 'content'}
+                or row.get('role') not in ('user', 'assistant', 'developer') for row in inputs):
             raise ValueError('ai_text_input_array_required')
+        if any(not isinstance(row['content'], str) for row in inputs):
+            from adaos.services.policy.invocation import current_invocation
+
+            if consumer != 'skill:builder_skill' or not (current_invocation() or {}).get('request_id'):
+                raise ValueError('ai_text_input_array_required')
+            _validate_builder_image_input(inputs)
         if not isinstance(request.get('instructions', ''), str) or type(request.get('web_search', False)) is not bool:
             raise ValueError('ai_invalid_request')
         if 'reasoning_effort' in request and (not isinstance(request['reasoning_effort'], str) or not 1 <= len(request['reasoning_effort']) <= 40):
