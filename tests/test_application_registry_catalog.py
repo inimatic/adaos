@@ -444,6 +444,7 @@ def test_serving_full_catalog_preserves_all_models_without_opening_retired_insta
     assert by_id["beta"]["runtime_selections"] == []
     monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
     monkeypatch.setattr(store, "list_installations", lambda: pytest.fail("full catalog opened retired records"))
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("full catalog walked the definition inventory"))
     monkeypatch.setattr(store, "_operation_summaries", lambda: pytest.fail("serving catalog scanned operation history"))
     with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
         sdk.list_applications(**options)
@@ -491,6 +492,24 @@ def test_serving_full_catalog_preserves_all_models_without_opening_retired_insta
     ready(projection, 0)
     with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
         sdk.list_applications(**options)
+
+
+def test_full_catalog_definitions_repeat_after_a_concurrent_application_creation(catalog, monkeypatch):
+    store, _, _ = catalog
+    get_application = store.get_application
+    opened = []
+
+    def create_after_first_observation(application_id):
+        value = get_application(application_id)
+        opened.append(application_id)
+        if len(opened) == 1:
+            store.save_application(application("new_application"), expected_revision=0)
+        return value
+
+    monkeypatch.setattr(store, "get_application", create_after_first_observation)
+    definitions = store.observe_catalog_definitions()
+    assert [value.application_id for value in definitions] == ["alpha", "beta", "managed", "new_application", "trial_app"]
+    assert opened.count("alpha") == 2
 
 
 def test_full_catalog_reobserves_a_retired_channel_after_concurrent_selection(catalog, monkeypatch):

@@ -335,6 +335,38 @@ class ApplicationStore:
             applications.append(application)
         return tuple(sorted(applications, key=lambda item: item.application_id))
 
+    @observe_read("application_registry.catalog_definitions")
+    def observe_catalog_definitions(self) -> tuple[Application, ...]:
+        """Verify native definitions for one prepared catalog membership."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        navigation = self._navigation_projection()
+        for _attempt in range(2):
+            cut = navigation.lifecycle_definition_view()
+            if cut is None:
+                raise NavigationProjectionUnavailable("catalog_definition_projection_unprepared")
+            failure = None
+            definitions: tuple[Application, ...] = ()
+            try:
+                definitions = tuple(self.get_application(fact.application_id) for fact in cut.facts)
+            except (OSError, ApplicationStoreError, TypeError, ValueError) as exc:
+                failure = exc
+            latest = navigation.lifecycle_definition_view(cut)
+            if latest is None:
+                raise NavigationProjectionUnavailable("catalog_definition_projection_unprepared")
+            if latest.facts != cut.facts:
+                continue
+            if failure is not None:
+                raise NavigationProjectionUnavailable("catalog_definition_source_unavailable") from failure
+            if any(
+                (value.revision, value.publisher_ref, value.publisher)
+                != (fact.revision, fact.publisher_ref, fact.publisher)
+                for value, fact in zip(definitions, cut.facts, strict=True)
+            ):
+                raise NavigationProjectionUnavailable("catalog_definition_source_changed")
+            return definitions
+        raise NavigationProjectionUnavailable("catalog_definition_membership_changed")
+
     def application_definitions_for_identities(self, tokens: Iterable[str]) -> tuple[Application, ...]:
         """Hydrate only the current definitions matching the supplied identities."""
         from .registry_navigation import NavigationProjectionUnavailable
@@ -2192,6 +2224,7 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("installation_catalog_source_changed")
         return installations
 
+    @observe_read("application_registry.catalog_runtime_sources")
     def observe_catalog_runtime_sources(
         self, application_ids: tuple[str, ...], sources: CatalogRuntimeSources, *, pending_application_ids: set[str],
     ) -> tuple[tuple[ApplicationInstallation, ...], tuple[RuntimeChannelSnapshot, ...]]:

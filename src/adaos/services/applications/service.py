@@ -3405,6 +3405,8 @@ class ApplicationService:
                     applications.append(self.store.get_application(identity))
                 except FileNotFoundError:
                     continue
+        elif require_addressed:
+            applications = self.store.observe_catalog_definitions()
         else:
             applications = self.store.list_applications()
         observe_publisher_channels = getattr(self.store, "observe_publisher_channels", None) if require_addressed else None
