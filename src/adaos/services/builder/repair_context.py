@@ -11,10 +11,36 @@ from .generation_plan import GenerationInputRejected
 from .task_spec import seal, verify_identity
 
 
+def _retained_model_context(root, record, parent, parent_request_id):
+    expected = parent.get("model_context_digest")
+    if not expected:
+        return None
+    context = record.get("model_context")
+    if context is None and re.fullmatch(r"[a-zA-Z0-9_.-]{1,240}", parent_request_id):
+        # Older admissions kept the exact projection in the original wire artifact.
+        path = root / (parent_request_id + ".request.json")
+        if path.is_file():
+            request = json.loads(path.read_text(encoding="utf-8"))
+            for message in request.get("messages") or []:
+                try:
+                    body = json.loads(message.get("content") or "")
+                except (TypeError, ValueError):
+                    continue
+                candidate = body.get("builder_request") if isinstance(body, dict) else None
+                if isinstance(candidate, dict) and candidate.get("generation_plan_ref") == parent["generation_plan_id"]:
+                    context = candidate.get("prototype_brief")
+                    break
+    if not isinstance(context, dict) or digest(context) != expected:
+        raise GenerationInputRejected(
+            "context.model_context_conflict", "Recover the exact admitted task model context before repair",
+        )
+    return copy.deepcopy(context)
+
+
 def prepare_repair_context(*, job_id, candidate, findings, brief, journal_dir, generation_run_observer=None):
     root = Path(journal_dir)
-    wires = [json.loads(path.read_text(encoding='utf-8')) for path in root.glob('wire-*.json')]
-    wires = [row for row in wires if row.get('job_id') == job_id]
+    retained_wires = [json.loads(path.read_text(encoding='utf-8')) for path in root.glob('wire-*.json')]
+    wires = [row for row in retained_wires if row.get('job_id') == job_id]
     if not wires:
         if not (brief or {}).get('task_contract'):
             return None  # Explicit legacy compatibility, not a TaskSpec fallback.
@@ -40,6 +66,10 @@ def prepare_repair_context(*, job_id, candidate, findings, brief, journal_dir, g
     record = json.loads(path.read_text(encoding='utf-8'))
     parent = record['generation_plan']
     verify_identity(parent,id_key='generation_plan_id',prefix='generation-plan:')
+    root_requests = [row["request_id"] for row in retained_wires
+                     if (row.get("context_admission") or {}).get("generation_plan_ref") == root_ref]
+    original_request_id = root_requests[0] if root_requests else parent_request_id
+    model_context = _retained_model_context(root, record, parent, original_request_id)
     if parent.get('execution_run_required') and (not callable(getattr(generation_run_observer,'reserve',None))
             or not record.get('execution_origin') or not record.get('task_spec')):
         raise GenerationInputRejected('context.repair_execution_unavailable','Qualified repair needs the retained task/origin and Core execution observer')
@@ -146,4 +176,5 @@ def prepare_repair_context(*, job_id, candidate, findings, brief, journal_dir, g
         'kind':kind,'scope':copy.deepcopy(scope),'output_schema':output_schema,'generation_plan':plan,
         'system_prompt':instructions,
         'repair_instructions':repair_instructions(scope),
+        'model_context':model_context,
         'preservation_baseline':copy.deepcopy(baseline)}

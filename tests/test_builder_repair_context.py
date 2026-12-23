@@ -13,9 +13,11 @@ from test_builder_task_interpretation import prepared
 from adaos.services.builder.task_interpretation import admit_interpretation
 
 
-def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=None, scoped=False, requirement_mode=None):
+def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=None, scoped=False,
+          requirement_mode=None, legacy_model_context=False):
     parent,messages,text=envelope('personal')
     body=json.loads(messages[-1]['content'])['builder_request']
+    body['prototype_brief']['related_record_preconditions'] = 'Use the declared parent field condition.'
     intent,task,proposal=prepared()
     _,brief=admit_interpretation(task,proposal,intent)
     if requirement_mode:
@@ -33,7 +35,13 @@ def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=No
         'model_context_digest':digest(body['prototype_brief']), 'output_locales':['en','ru'],
         'write_scope':{'baseline_digest':digest(baseline),'writes':[]}},id_key='generation_plan_id',prefix='generation-plan:')
     (tmp_path/(parent['generation_plan_id'].replace(':','-')+'.json')).write_text(json.dumps({
-        'generation_plan':parent,'provider_output_schema':text['format']['schema'],'baseline':baseline}),encoding='utf-8')
+        'generation_plan':parent,'provider_output_schema':text['format']['schema'],'baseline':baseline,
+        **({} if legacy_model_context else {'model_context': body['prototype_brief']})}),encoding='utf-8')
+    if legacy_model_context:
+        body['generation_plan_ref'] = parent['generation_plan_id']
+        (tmp_path/'original-primary.request.json').write_text(json.dumps({
+            'messages': [{'role': 'user', 'content': json.dumps({'builder_request': body})}],
+        }), encoding='utf-8')
     (tmp_path/'wire-primary.json').write_text(json.dumps({'job_id':'primary','request_id':'original-primary',
         'context_admission':{'generation_plan_ref':parent['generation_plan_id']}}),encoding='utf-8')
     candidate={'schema':'adaos.builder.semantic_prototype_candidate.v2','title':{'ru':'Candidate'}}
@@ -44,7 +52,7 @@ def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=No
     context=prepare_repair_context(job_id='primary',candidate=candidate,
         findings=findings,brief=brief,journal_dir=tmp_path)
     plan=context['generation_plan']
-    repair={**context['repair_instructions'],'instruction':intent['statement'],'prototype_brief':body['prototype_brief'],
+    repair={**context['repair_instructions'],'instruction':intent['statement'],'prototype_brief':context['model_context'],
         'validation_findings':findings,
         'repair_diagnosis_ref':context['diagnosis']['diagnosis_id'],
         'generation_plan_ref':plan['generation_plan_id'],'write_scope':plan['write_scope'],
@@ -76,6 +84,13 @@ def test_repair_has_exact_parent_child_lineage_and_durable_original_schema(tmp_p
     assert receipt['parent_generation_plan_ref']==parent['generation_plan_id']
     assert receipt['parent_request_id']=='original-primary'
     assert receipt['required_retrieval_refs']==[]
+
+
+def test_repair_recovers_the_enriched_model_context_from_a_legacy_request(tmp_path):
+    context, _, messages, text = setup(tmp_path, legacy_model_context=True)
+    assert context['model_context']['related_record_preconditions'] == 'Use the declared parent field condition.'
+    admit_generation_input(messages, model='selected', text=text, transport='personal',
+                           plan=context['generation_plan'])
 
 
 @pytest.mark.parametrize('scoped',[False,True])

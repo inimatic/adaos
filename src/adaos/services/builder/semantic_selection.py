@@ -119,12 +119,8 @@ def selection_findings(document):
     return findings
 
 
-def _isolate_linked_projection_selection(document, webui, selections, actions_by_selection, source_map):
-    """A linked projection owns its cursor, not another view's resource cursor.
-
-    Unlinked representations retain their resource-shared compatibility. Runtime
-    keys are a lowering concern, never model-authored state identifiers.
-    """
+def _isolate_projection_selection(document, webui, selections, actions_by_selection, source_map):
+    """Assign independent runtime state to view-scoped and linked collections."""
     page = webui['ui']['application']['desktop']['pageSchema']
     all_widgets = [*page['widgets'], *[widget for modal in webui['ui']['application'].get('modals', {}).values()
                                      for widget in modal.get('schema', {}).get('widgets', [])]]
@@ -154,10 +150,12 @@ def _isolate_linked_projection_selection(document, webui, selections, actions_by
     for view in document['views']:
         ref = view['id']
         old = selections.get(ref)
-        if not view.get('selection_filter') or not old or len(shared[old]) < 2:
+        view_scoped = (view.get('selection') or {}).get('scope') == 'view'
+        linked_peer = old and view.get('selection_filter') and len(shared[old]) >= 2
+        if not old or not (view_scoped or linked_peer):
             continue
         new = private_key(old, ref)
-        initial[new] = initial.get(old, '') if view.get('initial_selection_id') else ''
+        initial[new] = ''
         widget = widgets[ref]
         widget['inputs']['selectedStateKey'] = new
         actions = [action for action in widget.get('actions', []) if action.get('on') == 'select'
@@ -180,7 +178,7 @@ def _isolate_linked_projection_selection(document, webui, selections, actions_by
             if ref not in owners:
                 continue
             if owners != {ref}:
-                raise BuilderWorkflowError('linked selection projection requires an explicit single editor invocation owner')
+                raise BuilderWorkflowError('view selection requires an explicit single editor invocation owner')
             rebind(widgets[editor['id']], old, new)
             events = {'click:' + command['id'] for command in commands}
             for owner in all_widgets:
@@ -189,10 +187,40 @@ def _isolate_linked_projection_selection(document, webui, selections, actions_by
                         action['params'][new] = action['params'].pop(old)
 
 
+def _seed_initial_selections(document, state, selections, table_selections):
+    from .semantic_prototype import SemanticPrototypeValidationError
+
+    resources = {resource['id']: resource for resource in document['resources']}
+    seeded = {}
+    owners = {}
+    for index, view in enumerate(document['views']):
+        if (record_id := view.get('initial_selection_id')) is None:
+            continue
+        single = selections.get(view['id'])
+        key = single or table_selections.get(view['id'])
+        if key is None:
+            raise BuilderWorkflowError(f"initial selection requires a selectable collection: {view['id']}")
+        resource = resources[view['resource_ref']]
+        record = next(item for item in resource['records'] if item['id'] == record_id)
+        runtime_id = '::'.join(str(record[field]).strip() for field in resource['identity_field_refs'])
+        value = runtime_id if single else [runtime_id]
+        owner = owners.setdefault(key, view['id'])
+        if seeded.setdefault(key, value) != value:
+            raise SemanticPrototypeValidationError([{
+                'code': 'semantic.selection_initial_conflict',
+                'path': f'$.views[{index}].selection.scope',
+                'semantic_refs': [f'view:{owner}', f"view:{view['id']}"],
+                'detail': f"collections of resource {resource['id']!r} declare conflicting initial selections. "
+                          "Use selection.scope=view for independent cursors.",
+            }])
+    state.update(seeded)
+
+
 def compile_selection_filters(document, webui, source_map):
     page = webui['ui']['application']['desktop']['pageSchema']
     widgets = {widget['id']: widget for widget in page['widgets']}
     selections, actions_by_selection = {}, {}
+    table_selections = {}
     for view in document['views']:
         if view['role'] != 'collection':
             continue
@@ -205,7 +233,8 @@ def compile_selection_filters(document, webui, source_map):
             initial = page.setdefault('initialState', {})
             if key in initial:
                 raise BuilderWorkflowError('table selection key collides with existing state')
-            initial[key] = [view['initial_selection_id']] if view.get('initial_selection_id') else []
+            initial[key] = []
+            table_selections[view['id']] = key
             widget.setdefault('inputs', {}).update(
                 rowKey='id', selectedStateKey=key, selectionIndicator='checkbox', selectionBehavior='modifiers'
             )
@@ -246,7 +275,8 @@ def compile_selection_filters(document, webui, source_map):
                         f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.selectedStateKey"
                     )
 
-    _isolate_linked_projection_selection(document, webui, selections, actions_by_selection, source_map)
+    _isolate_projection_selection(document, webui, selections, actions_by_selection, source_map)
+    _seed_initial_selections(document, page.setdefault('initialState', {}), selections, table_selections)
     detail_activation_state_key = '__adaos_active_detail_source'
     for view in document['views']:
         source_ref = view.get('activation_source_view_ref')

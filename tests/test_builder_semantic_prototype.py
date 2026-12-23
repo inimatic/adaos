@@ -2872,6 +2872,34 @@ def test_implicit_unknown_region_is_rejected_with_actionable_semantic_finding() 
     }]
 
 
+def test_collections_of_one_resource_keep_independent_view_selection():
+    brief, semantic = _multi_resource_fixture()
+    left = next(view for view in semantic["views"]
+                if view["resource_ref"] == "work_items" and view["role"] == "collection")
+    right = copy.deepcopy(left)
+    right.update(id="other_work_items", region_role="supporting")
+    resource = next(item for item in semantic["resources"] if item["id"] == "work_items")
+    records = resource["records"][:2]
+    for view, record in zip([left, right], records, strict=True):
+        view["selection"] = {"mode": "single", "indicator": "radio", "row_activation": "select", "scope": "view"}
+        view["initial_selection_id"] = record["id"]
+    semantic["views"].append(right)
+    compiled = compile_semantic_prototype(semantic, brief=brief)
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = {widget["id"]: widget for widget in page["widgets"]}
+    keys = [widgets[view["id"]]["inputs"]["selectedStateKey"] for view in (left, right)]
+    assert keys[0] != keys[1]
+    for view, record, key in zip([left, right], records, keys, strict=True):
+        assert page["initialState"][key] == "::".join(str(record[field]) for field in resource["identity_field_refs"])
+        actions = [item["params"] for item in widgets[view["id"]]["actions"] if item["on"] == "select"]
+        assert any(params.get(key) == "$event.id" for params in actions)
+        assert all(other not in params for params in actions for other in set(keys) - {key})
+    for view in (left, right):
+        view["selection"].pop("scope")
+    with pytest.raises(SemanticPrototypeValidationError, match="conflicting initial selections"):
+        compile_semantic_prototype(semantic, brief=brief)
+
+
 def test_explicit_workspace_layout_and_initial_selection_compile_to_runtime() -> None:
     _brief, semantic = _multi_resource_fixture()
     candidate = _multi_resource_candidate(semantic)
