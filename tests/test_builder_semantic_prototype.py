@@ -1417,6 +1417,26 @@ def test_provider_references_have_no_sibling_keywords(version) -> None:
         )["$defs"]["presentationOptions"]["required"]
 
 
+def test_provider_table_multiselect_survives_candidate_admission_and_compilation():
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    view = next(view for view in candidate['views'] if view['id'] == 'people-list')
+    view.update(
+        selection={'mode': 'multiple', 'indicator': 'checkbox', 'row_activation': 'select'},
+        initial_selection_id='person-1',
+    )
+
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = result['webui']['ui']['application']['desktop']['pageSchema']
+    table = next(widget for widget in page['widgets'] if widget['id'] == view['id'])
+    assert table['inputs']['selectionBehavior'] == 'modifiers'
+    assert table['inputs']['selectionIndicator'] == 'checkbox'
+    key = table['inputs']['selectedStateKey']
+    assert page['initialState'][key] == ['person-1']
+    action = next(action for action in table['actions'] if action['on'] == 'select')
+    assert action['params'] == {key: '$event.selectedIds'}
+
+
 @pytest.mark.parametrize("role", ["details", "editor"])
 def test_provider_record_views_cannot_claim_collection_presentations(role) -> None:
     import jsonschema

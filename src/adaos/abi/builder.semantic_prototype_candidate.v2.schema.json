@@ -2200,8 +2200,8 @@
       "type": "object", "additionalProperties": false,
       "required": ["mode", "indicator", "row_activation"],
       "properties": {
-        "mode": { "enum": ["none", "single"] },
-        "indicator": { "enum": ["none", "radio", "row_accent"] },
+        "mode": { "enum": ["none", "single", "multiple"] },
+        "indicator": { "enum": ["none", "radio", "row_accent", "checkbox"] },
         "row_activation": { "enum": ["none", "select", "open_details"] }
       }
     },

@@ -55,6 +55,10 @@ share the same actions and state.
 
 ## Selection and commands
 
+A semantic table can declare `multiple` selection with a `checkbox` indicator
+and `select` row activation. Builder compiles this policy to a page-local
+array of selected records.
+
 In WebUI, set `selectionBehavior: "modifiers"` and `selectionIndicator: "checkbox"`
 on `ui.table`. Set `selectedStateKey` to the page state key for its array of
 selected row IDs. Click to select one row,
