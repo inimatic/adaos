@@ -1,4 +1,6 @@
 import copy
+import hashlib
+import json
 
 import pytest
 from test_builder_authoring_scope import scoped_project as _scoped_project
@@ -9,8 +11,11 @@ from test_builder_workflow import workflow_project as _workflow_project
 
 from adaos.sdk.builder import prototype
 from adaos.services.builder.generation_authoring import prepare_generation_publication
+from adaos.services.builder.generation_journals import GenerationJournals
 from adaos.services.builder.generation_submissions import GenerationSubmissions
 from adaos.services.builder.interpretation_runs import InterpretationRunRejected
+from adaos.services.builder.llm_input_attribution import retain_llm_evidence
+from adaos.services.builder.prototype_recovery import _sources, prepare_initial_replay, replay_base_ref
 from adaos.services.builder.workflow_authority import WorkflowAuthority
 
 workflow_project = _workflow_project
@@ -36,6 +41,45 @@ def source_bytes(root):
         str(path.relative_to(root)): path.read_bytes()
         for path in root.rglob("*")
         if path.is_file()
+    }
+
+
+def test_initial_replay_resolves_the_retained_provider_output(workflow_project, tmp_path):
+    service, root = workflow_project
+    project = "scenario:recipes"
+    journals = GenerationJournals(service)
+    owner = journals.prepare(project)
+    journal = journals.resolve(owner["journal_ref"])
+    result = setup(service, journal, project_ref=project, statement="Show a list.")
+    job = result["wire"]["job_id"]
+    request = result["wire"]["request_id"]
+    ref = result["plan"]["generation_plan_id"]
+    record = json.loads((journal / (ref.replace(":", "-") + ".json")).read_bytes())
+    brief = record["brief"]
+    statement = record["task_spec"]["source"]["statement"]
+    carrier = {"instruction": statement, "generation_plan_ref": ref,
+               "prototype_brief": {"brief_ref": brief["brief_id"], "brief_digest": brief["digest"]}}
+    source = {"schema": "adaos.builder.llm_job_input.v1", "job_id": job, "request_id": request,
+              "scenario_id": "recipes", "source_inputs": _sources(root),
+              "messages": [{"role": "user", "content": json.dumps({"builder_request": carrier})}]}
+    evidence = tmp_path / "evidence"
+    receipt = retain_llm_evidence(source, state_dir=evidence)
+    retained = json.dumps({**source, "evidence_receipt": receipt}).encode("utf-8")
+    (journal / f"{job}.request.json").write_bytes(retained)
+    final = {"status": "failed", "job_id": job, "request_id": request, "scenario_id": "recipes",
+             "input_artifact": {"path": f"llm_jobs/{job}.request.json", "evidence_receipt": receipt,
+                                "sha256": hashlib.sha256(retained).hexdigest()}}
+    (journal / f"{job}.json").write_text(json.dumps(final), encoding="utf-8")
+
+    recovered = prepare_initial_replay(
+        project_ref=project, artifact_root=root, journal_dir=journal, job_id=job, request_text=statement,
+        expected_base_ref=replay_base_ref(project_ref=project, artifact_root=root),
+        evidence_state_dir=evidence, workflow=service,
+    )
+    assert recovered["provider_calls"] == 0
+    assert recovered["core_generation_result"] == {
+        "journal_ref": owner["journal_ref"], "request_id": request, "output_ref": result["output_ref"],
+        "binding_ref": result["binding"]["binding_id"],
     }
 
 
