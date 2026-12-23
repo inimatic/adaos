@@ -35,7 +35,7 @@ def test_review_uses_the_rendered_preview_digest(tmp_path, monkeypatch):
     assert submitted[0][3] is publication
 
 
-def test_review_sends_exact_browser_images_and_stages_only_once(tmp_path, monkeypatch):
+def test_review_migrates_a_retired_default_model_and_stages_only_once(tmp_path, monkeypatch):
     source = "desktop"
     preview = "desktop-dev"
     digest = "sha256:" + "a" * 64
@@ -44,7 +44,9 @@ def test_review_sends_exact_browser_images_and_stages_only_once(tmp_path, monkey
     path = visual._review_path(tmp_path, preview, "drive", revision, digest)
     scope = {"source": source, "preview": preview, "scenario": "drive", "revision": revision,
              "ui_digest": digest, "publication_ref": "publication:test", "operation_id": "preview-1"}
-    atomic_write_json(path, {"status": "queued", "scope": scope, "model": "vision-test"})
+    monkeypatch.delenv("ADAOS_BUILDER_VISUAL_REVIEW_MODEL", raising=False)
+    atomic_write_json(path, {"status": "queued", "scope": scope, "model": None,
+                             "job_id": "retired-model-job"})
     requests = []
     stages = []
 
@@ -59,7 +61,7 @@ def test_review_sends_exact_browser_images_and_stages_only_once(tmp_path, monkey
         return evidence
 
     def submit(messages, **kwargs):
-        requests.append(messages)
+        requests.append((messages, kwargs))
         return {"job_id": "review-job"}
 
     response = {
@@ -77,14 +79,22 @@ def test_review_sends_exact_browser_images_and_stages_only_once(tmp_path, monkey
     monkeypatch.setattr(visual, "_capture", capture)
     monkeypatch.setattr(visual, "compact_webui_inventory", lambda webui: {})
     monkeypatch.setattr(visual.llm_client, "submit_response_job", submit)
-    monkeypatch.setattr(visual.llm_client, "wait_response_job", lambda *args, **kwargs: {
-        "status": "succeeded", "output_text": json.dumps(response),
-    })
+    def wait(job_id, **kwargs):
+        if job_id == "retired-model-job":
+            return {"status": "failed", "error": {"error": {"code": "model_not_found"}}}
+        return {"status": "succeeded", "output_text": json.dumps(response)}
+
+    monkeypatch.setattr(visual.llm_client, "wait_response_job", wait)
     visual._run_review(path, workbench, studio, publication, "subnet")
     visual._run_review(path, workbench, studio, publication, "subnet")
     assert len(requests) == len(stages) == 1
-    images = requests[0][1]["content"][1:]
+    messages, options = requests[0]
+    images = messages[1]["content"][1:]
     assert len(images) == 2 and all(part["image_url"].startswith("data:image/png;base64,") for part in images)
+    assert options["model"] == "gpt-6-astra"
+    assert options["reasoning"] == {"effort": "high"}
+    assert options["request_id"].endswith("-replacement")
+    assert read_atomic_json(path)["unavailable_model_job_id"] == "retired-model-job"
     assert visual.review_status(tmp_path, preview, "drive", revision, digest)["staged_revision"] == "EXP-test"
     records = read_atomic_json(DevelopmentFeedbackService(tmp_path).state_path)["records"]
     finding = next(iter(records.values()))
