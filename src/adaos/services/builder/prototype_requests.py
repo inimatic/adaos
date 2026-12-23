@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
@@ -66,6 +66,7 @@ def submit_request(
     expected_ui_revision: str | None = None,
     auto_apply: bool = True,
     timeout_seconds: float = 300.0,
+    reviewed_context: Callable[[dict[str, Any], str, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Admit one user turn before delegating execution through a named port."""
 
@@ -150,6 +151,8 @@ def submit_request(
         }
         if matches_reviewed_edit(submission):
             payload["_meta"]["reviewed_native_edit"] = True
+            if reviewed_context is not None and selected.get("object_type") == "scenario":
+                reviewed_context(payload["_meta"], selected["object_id"], payload.get("expected_ui_revision"))
     with request_target(target_ref):
         execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
     if not isinstance(execution, Mapping):
@@ -169,6 +172,25 @@ def submit_request(
         **dict(execution),
         "sdk": receipt,
     }
+
+
+def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revision: str | None) -> None:
+    """Deliver the application's retained design basis on a confirmed Prototype turn."""
+    from adaos.sdk.developer import prompt_context
+    from .workflow import BuilderWorkflowService
+
+    basis = prompt_context.get("scenario", scenario_id).get("prototype_basis")
+    if not basis:
+        return
+    references = meta.get("builder_reference_receipts") or []
+    meta.update(
+        builder_reference_receipts=[basis["reference"], *references],
+        builder_llm_reasoning_effort="high",
+        builder_llm_output_mode="semantic_v2",
+    )
+    head = BuilderWorkflowService.from_context().lifecycle_state("scenario", scenario_id)["prototype"]
+    if head.get("publication_ref") and head["head_revision"] == expected_revision:
+        meta["builder_revision_design_mode"] = "redesign"
 
 
 def candidate_status(

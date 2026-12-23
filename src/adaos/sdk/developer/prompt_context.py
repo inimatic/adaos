@@ -243,6 +243,26 @@ def append_addendum(
     return {"ok": True, "addendum": item, **state}
 
 
+def _retain_prototype_basis(project_id: str, basis: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep the original design context on retries of a new application's setup."""
+    from adaos.services.builder.workflow import _LOCK
+
+    with _LOCK:
+        state = _read("scenario", project_id)
+        retained = state.get("prototype_basis")
+        if retained is not None:
+            if retained["project_ref"] != basis["project_ref"]:
+                raise projects.DeveloperProjectError("This application has a different Prototype basis")
+            return retained
+        retained = dict(basis)
+        _update("scenario", project_id, {
+            "prototype_basis": retained,
+            "prototype_generation_profile": "s2-inline-typed-v1",
+            "updated_at": _now(),
+        })
+        return retained
+
+
 def set_preferences(
     kind: str,
     project_id: str,

@@ -160,6 +160,37 @@ def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
     assert meta["message_id"] == "response.signed-decision"
 
 
+@pytest.mark.parametrize(("confirmed", "head", "redesign"), [
+    (False, {"head_revision": "001"}, False),
+    (True, {"head_revision": "001"}, False),
+    (True, {"head_revision": "001", "publication_ref": "prototype-publication:current"}, True),
+    (True, {"head_revision": "002", "publication_ref": "prototype-publication:newer"}, False),
+])
+def test_design_basis_reaches_only_confirmed_prototype_turns(monkeypatch, confirmed, head, redesign):
+    from types import SimpleNamespace
+
+    from adaos.sdk.developer import prompt_context
+    from adaos.services.builder import semantic_request_scope
+    from adaos.services.builder.prototype_requests import _apply_design_basis
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    port = FakePrototypeExecution()
+    reference = {"ref": "application-design-basis"}
+    monkeypatch.setattr(semantic_request_scope, "matches_reviewed_edit", lambda _: confirmed)
+    monkeypatch.setattr(prompt_context, "get", lambda kind, identity: {"prototype_basis": {"reference": reference}})
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
+        lifecycle_state=lambda kind, identity: {"prototype": head},
+    ))
+    submit_request(port, "Redesign the existing workspace.", webspace_id="desktop", locale="en",
+        source_kind="chat", expected_ui_revision="001", reviewed_context=_apply_design_basis, metadata={
+            "builder_selected_target": {"object_type": "scenario", "object_id": "study"},
+        })
+    meta = port.turns[0][0]["_meta"]
+    assert meta.get("builder_reference_receipts") == ([reference] if confirmed else None)
+    assert meta.get("builder_llm_reasoning_effort") == ("high" if confirmed else None)
+    assert meta.get("builder_revision_design_mode") == ("redesign" if redesign else None)
+
+
 def test_candidate_status_keeps_backend_addressing_below_service() -> None:
     port = FakePrototypeExecution()
 

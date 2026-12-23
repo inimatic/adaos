@@ -85,7 +85,7 @@ _bind_authoring(prototype, (
     "finish_generation_failure", "generation_publication_projection",
     "resolve_generation_candidate",
     "configure_generation_profile",
-    "add_reference", "reference_context", "reconcile_semantic_revision"),
+    "add_reference", "reference_context", "retain_application_basis", "reconcile_semantic_revision"),
     observe=("history", "read_revision", "generation_publication_projection", "reference_context"))
 _bind_authoring(observability, (
     "retain_llm_evidence", "read_llm_evidence", "configure_usd_budget", "usd_budget"),

@@ -221,7 +221,7 @@ def submit_request(
     compatibility backend until generation ownership moves fully into Core.
     """
 
-    from adaos.services.builder.prototype_requests import submit_request as submit
+    from adaos.services.builder.prototype_requests import _apply_design_basis, submit_request as submit
 
     global _WORKSPACE_PORT, _PERSONAL_PORT
     # Scope this cutover to the admitted semantic proposer. General generation
@@ -257,6 +257,7 @@ def submit_request(
         expected_ui_revision=expected_ui_revision,
         auto_apply=auto_apply,
         timeout_seconds=timeout_seconds,
+        reviewed_context=_apply_design_basis,
     )
 
 
@@ -314,6 +315,67 @@ def add_reference(*, project_ref: str, name: str, media_type: str, text: str,
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type,
                                           text=text, selected_variant=selected_variant, source_reference=source_reference)
+
+
+def retain_application_basis(project_id: str, *, source_project_id: str) -> dict[str, Any]:
+    """Reference an existing application's exact DEV presentation from a design draft."""
+    import json
+
+    from adaos.sdk import access
+    from adaos.sdk.developer import compositions, projects, prompt_context
+    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES
+    from adaos.services.builder_context import digest
+    from .applications import _application_for_project, _local_subnet_ref
+
+    access.require("applications.develop")
+    access.require("workspace.read")
+    access.require("workspace.write")
+    target = compositions.get(project_id)
+    if source_project_id == project_id or not any(
+        row["ref"] == f"scenario:{project_id}" and row.get("role") == "primary"
+        for row in target["components"]["owned"]
+    ):
+        raise ValueError("Create a separate desktop application for the Prototype study")
+    application = _application_for_project(source_project_id)
+    if application is None or application.publisher_ref != _local_subnet_ref() or application.lifecycle != "active":
+        raise PermissionError("The local publisher cannot use this application as a design basis")
+    source_ref = f"project:{source_project_id}"
+    retained = prompt_context.get("scenario", project_id).get("prototype_basis")
+    if retained is not None:
+        if retained["project_ref"] != source_ref:
+            raise ValueError("This application has a different Prototype basis")
+        return retained
+    if _application_for_project(project_id) is not None:
+        raise ValueError("Choose a new application ID for the Prototype study")
+    source = compositions.get(source_project_id)
+    primary = next((row["ref"] for row in source["components"]["owned"] if row.get("role") == "primary"), "")
+    kind, _, scenario_id = primary.partition(":")
+    if kind != "scenario":
+        raise ValueError("The source application must have a desktop presentation")
+    manifest = projects.describe(kind, scenario_id)
+    path = (manifest.get("ui") or {}).get("manifest") or "webui.json"
+    file = projects.read_file(kind, scenario_id, path, max_bytes=MAX_FILE_BYTES)
+    if file["truncated"]:
+        raise ValueError("The source presentation exceeds the Builder reference limit")
+    webui = json.loads(file["content"].lstrip("\ufeff"))
+    basis = {
+        "project_ref": source_ref,
+        "presentation_ref": primary,
+        "presentation_version": manifest.get("version"),
+        "presentation_digest": digest(webui),
+    }
+    receipt = add_reference(
+        project_ref=f"scenario:{project_id}", name="application-design-basis.json",
+        media_type="application/json", text=json.dumps({
+            **basis,
+            "title": source["catalog"]["title"],
+            "description": source["catalog"].get("description"),
+            "purpose": "Preserve the user's tasks during interface redesign. Existing composition is free to change. "
+                       "Runtime bindings describe existing behavior and grant no authority to execute it in this Prototype.",
+            "webui": webui,
+        }, ensure_ascii=False, separators=(",", ":")),
+    )
+    return prompt_context._retain_prototype_basis(project_id, {**basis, "reference": receipt})
 
 
 def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en') -> dict[str, Any]:
