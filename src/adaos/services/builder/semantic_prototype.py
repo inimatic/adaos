@@ -968,7 +968,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         elif _strict_objects:
             contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
         workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate,
-                                   candidate_untitled_groups=_workspace_candidate_untitled)
+                                   candidate_untitled_groups=_workspace_candidate_untitled, strict=_strict_objects)
         activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
         surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
         # Bounded repair uses the unpartitioned view grammar, but still sends
@@ -981,6 +981,14 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                     contract["$defs"][name]["required"].append("fulfills")
             contract["$defs"]["selectionPolicy"]["required"].append("scope")
             contract["$defs"]["layoutRegion"]["required"].append("placement")
+            display = contract["$defs"]["fieldDisplay"]
+            plain_display = copy.deepcopy(display)
+            plain_display["properties"].pop("table")
+            display["required"].append("table")
+            contract["$defs"]["plainFieldDisplay"] = plain_display
+            contract["$defs"]["fieldDisplay"] = {"anyOf": [
+                {"$ref": "#/$defs/plainFieldDisplay"}, display,
+            ]}
         if requirement_mode in {"owner_local", "total"}:
             contract["properties"]["requirement_bindings"]["maxItems"] = 0
         transitions = (brief or {}).get("task_contract", {}).get("transitions", [])
@@ -1165,13 +1173,13 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
     # Workspace-specific omitted assertions travel in the selected C2 units,
     # sealed with the accepted Brief, rather than in all resource tasks.
     from .semantic_surfaces import SURFACE_DEFINITIONS
-    from .semantic_workspace import WORKSPACE_DEFINITIONS
+    from .semantic_workspace import BROWSING_DEFINITIONS, WORKSPACE_DEFINITIONS
     from .semantic_activity import ACTIVITY_DEFINITIONS
     guidance_schema = copy.deepcopy(contract)
     guidance_schema.pop("if", None)
     guidance_schema.pop("else", None)
     guidance_schema["properties"]["capability_surfaces"]["maxItems"] = 8
-    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *ACTIVITY_DEFINITIONS):
+    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *BROWSING_DEFINITIONS, *ACTIVITY_DEFINITIONS):
         guidance_schema["$defs"].pop(name, None)
     constraints = provider_schema_bounds(guidance_schema)
     return {
@@ -1205,6 +1213,12 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
                 "view_region_role": "Exact declared layout.regions[].id, NOT its role. IDs and roles are different namespaces.",
                 "allowed_region_roles": copy.deepcopy(contract["$defs"]["layoutRegion"]["properties"]["role"]["enum"]),
                 "primary_region": "Exactly ONE region whose role is main OR collection; it must contain a view or surface. Other regions use non-primary roles from allowed_region_roles; secondary is not a role.",
+                "placement": {
+                    "rule": "Role describes purpose. placement.band determines geometry: top and bottom span the workbench, and body places a region alongside the panes. wide describes presentation inside the band. With placement=null, toolbar goes to top, commands and status go to bottom, and all other roles go to body.",
+                    "order": "Within one band, a smaller explicit order comes first. Top and bottom regions remain visible on compact screens with compact=stack. Compact peer members belong in body.",
+                    "witness": {"role": "utility", "wide": "stack", "compact": "stack", "placement": {"band": "bottom", "order": 20}},
+                    "outcome": "This utility occupies a full-width band beneath the panes. Without placement it becomes another body column.",
+                },
             },
             "repair_preservation": "Do not change layout or activation links when repairing an unrelated validation error.",
         },
@@ -1237,7 +1251,7 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
             "collection_presentations": "Use list plus presentation_options.draggable=true and order_field_ref for a user-ordered flat collection backed by one editable numeric rank field; filtered, grouped and paginated collections are not reorderable. Use board for lanes of a choice field; board dragging persists moves between lanes, not ordering inside a lane. List/card/board titles use the first projected short_text or long_text field in field_refs (id fallback), not a field-name heuristic. Put the intended card title before other text fields; this view-role choice does not impose an ordering on another table. Use tree for nullable parent record ids, accordion for expandable groups, chart for one numeric point per record (group_field_ref=x, value_field_ref=y). Include rank/lane/group/x/y fields in field_refs; a chart has only x and y. Charts do not calculate aggregates. Plain lists/tables/cards remain valid choices. For a dense CRUD collection that should stay tabular on wide screens and become labeled cards only on narrow screens, use presentation=table with compact_presentation=cards. These are capabilities, not a mandatory checklist. When interface_context.region_content_budgets is present, treat wide_inner_width_px as the real content box, keep tables within max_table_columns, choose only collection_presentations listed for that region, and keep forms within form_columns.",
             "sections": "Plan the requested content partitions before filling views. view.section is a visibility partition, NOT a resource or application category. If the user requests separate views of the same records, give each requested tab its own section.id and title while reusing resource_ref. Views with the SAME section.id are visible TOGETHER; null is visible across ALL tabs. Put contextual details and editor openers in the appropriate section unless intentionally shared. Settings contain real local resources/commands, not automatically implemented external effects; even a single settings record currently needs a collection for selection plus its editor. Do not invent additional sections just to fill the screen.",
             "query_toolbar": "Each collection's query_controls compile into one compact responsive search/filter toolbar with disclosure, active values and reset. Do not create separate resources or views for filter widgets.",
-            "text": "Text wraps by default in list/card metadata and table cells. field_display can explicitly request wrap or truncate and start/center/end alignment per visible field on list/table/cards/accordion collections ONLY; other presentations, details and editors use field_display=[]. Keep essential values readable; use truncation only for compact summaries with details available.",
+            "text": "Text wraps by default in list/card metadata and table cells. field_display can request wrap or truncate and alignment per visible field on lists, cards, tables and accordions. A table field display can set width_px, compact_visibility=hide and sortable. To show a type icon before a name, attach table.leading_icon to the visible name field and bind the icon, optional tooltip and theme tone to read-only record fields. Keep these decoration fields out of field_refs.",
             "query_scope": "scope_filters define permanent equality constraints for a collection, not user filter defaults. They survive reset. Use them when a tab must always show only a subset. Query controls narrow that scope on other fields; never reuse its field for a resettable filter. Representative states count records inside the permanent scope. A section title alone does not filter records.",
             "editor_inputs": "Only fields consumed by this editor's command input_field_refs are writable here. Other listed fields are read-only context; fixed_values are not editable inputs. A field may be writable in one editor and read-only in another.",
             "layout": "A legacy layout string remains valid for simple flow/split/grid/focus-detail screens. For a workspace, use the explicit layout object and name each region. Sizes are usable inline pixels after the application shell: choose min/preferred/max from the content that must fit, keep one main region flexible with grow>0, and ensure fixed preferred widths leave that main region at least 480px at the target wide viewport. region_role references the exact region id. Use compact drawer/sheet/route for secondary panes that cannot remain alongside main content.",
@@ -3428,9 +3442,14 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 for key, ref in raw_view["presentation_options"].items()
             } if raw_view.get("presentation_options") else None
             normalized_view["field_display"] = [
-                {**entry, "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
+                {**copy.deepcopy(entry), "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
                 for entry in raw_view.get("field_display") or []
             ]
+            for entry in normalized_view["field_display"]:
+                icon = (entry.get("table") or {}).get("leading_icon") or {}
+                for key, ref in icon.items():
+                    if ref is not None:
+                        icon[key] = field_refs_by_resource[raw_resource_id].get(ref, ref)
             normalized_view["scope_filters"] = [
                 {**entry, "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
                 for entry in raw_view.get("scope_filters") or []
@@ -3748,8 +3767,10 @@ def _canonicalize_semantic_prototype_candidate_v2(
 
     from .semantic_workspace import normalize_workspace_members, workspace_refs
     from .semantic_activity import normalize_activity_members, activity_refs
+    from .workspace_browsing import normalize_browsing
     normalize_workspace_members(candidate.get("layout"), view_ids, surface_ids)
     normalize_activity_members(candidate.get("layout"), view_ids, surface_ids)
+    normalize_browsing(candidate, view_ids, field_refs_by_resource)
     for command in normalized_commands:
         related = command.get("related_record_precondition")
         if related is None:
@@ -4239,12 +4260,14 @@ def _semantic_v2_model_findings(
     findings: list[dict[str, Any]] = _layout_reference_findings(document)
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
     from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    from .workspace_browsing import browsing_findings
     layout_owners = {
         **{f"view:{item['id']}": item for item in document.get("views") or []},
         **{f"surface:{item['id']}": item for item in document.get("capability_surfaces") or []},
     }
     findings.extend(workspace_layout_findings(document["layout"], layout_owners))
     findings.extend(activity_layout_findings(document["layout"], layout_owners, list(document.get("commands") or [])))
+    findings.extend(browsing_findings(document))
     from .semantic_surfaces import surface_fixture_findings
     findings.extend(surface_fixture_findings(document))
     findings.extend(related_precondition_findings(document, valid_value=_field_value_is_valid))
@@ -4586,6 +4609,9 @@ def _layout_without_default_placement(layout: Mapping[str, Any]) -> dict[str, An
     for region in normalized.get("regions") or []:
         if isinstance(region, dict) and region.get("placement") is None:
             region.pop("placement", None)
+    workspace = normalized.get("workspace") or {}
+    if workspace.get("browsing") is None:
+        workspace.pop("browsing", None)
     return normalized
 
 
@@ -4686,11 +4712,13 @@ def _validate_semantic_prototype_v2(
     states = _unique(document["representative_states"], "state")
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
     from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    from .workspace_browsing import browsing_findings
     layout_owners = {
         **{f"view:{key}": value for key, value in views.items()},
         **{f"surface:{key}": value for key, value in surfaces.items()},
     }
     workspace_findings = workspace_layout_findings(document["layout"], layout_owners) + activity_layout_findings(document["layout"], layout_owners, list(commands.values()))
+    workspace_findings.extend(browsing_findings(document))
     if workspace_findings:
         raise SemanticPrototypeValidationError(workspace_findings)
     from .semantic_record_copy import record_title_findings
@@ -6014,6 +6042,8 @@ def compile_semantic_prototype_candidate(
         model_findings.extend(binding_findings(semantic_document, brief))
         from .task_acceptance import task_candidate_findings
         model_findings.extend(task_candidate_findings(semantic_document, brief, previous=previous))
+        from .workspace_browsing import shortcut_findings
+        model_findings.extend(shortcut_findings(semantic_document, brief))
         model_findings.extend(retained_related_precondition_findings(previous, semantic_document))
         from .semantic_reaffirmation import candidate_findings as reaffirmation_findings
         model_findings.extend(reaffirmation_findings(semantic_document, brief, previous))

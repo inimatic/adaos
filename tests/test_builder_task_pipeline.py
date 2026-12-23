@@ -181,6 +181,11 @@ def test_semantic_input_preparation_pins_owner_local_output_before_generation(tm
     assert prepared_request['generation_plan']['route'] == 'two_stage'
     assert schema['properties']['requirement_bindings']['maxItems'] == 0
     assert prepared_request['generation_plan']['output_schema_digest'] == digest(schema)
+    brief_context = json.loads(prepared_request['user_prompt'])['builder_request']['prototype_brief']
+    browsing_context = brief_context['workspace_browsing']
+    assert browsing_context['invocation_example']['command_bar']['band'] == 'bottom'
+    assert browsing_context['operation_targets']['preview'] == ['current_record']
+    assert 'workspaceBrowsing' in schema['$defs']
     assert len(provider.submissions) == 1  # Interpretation only; no candidate call or repair.
 
 

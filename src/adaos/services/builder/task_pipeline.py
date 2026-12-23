@@ -621,6 +621,9 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
         dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
+    if explore_workspaces and not (brief.get("interface_context") or {}).get("layout"):
+        from .workspace_browsing import browsing_authoring_context
+        dynamic["prototype_brief"]["workspace_browsing"] = browsing_authoring_context()
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,

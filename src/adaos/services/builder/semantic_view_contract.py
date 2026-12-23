@@ -32,6 +32,8 @@ def collection_variants(collection, definitions):
         props['presentation'] = {'type': 'string', 'enum': [presentation]}
         if presentation != 'table':
             props['compact_presentation'] = {'type': 'null'}
+            if 'plainFieldDisplay' in definitions:
+                props['field_display']['items'] = {'$ref': '#/$defs/plainFieldDisplay'}
         if presentation not in {'list', 'table', 'cards', 'accordion'}:
             props['field_display'] = {'type': 'array', 'items': {'type': 'null'}, 'maxItems': 0}
         if presentation in {'tree', 'chart'}:

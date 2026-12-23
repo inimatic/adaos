@@ -36,6 +36,13 @@ LAYOUT_PRESENTATIONS = frozenset(
 )
 
 
+def region_band(region: Mapping[str, Any]) -> str:
+    placement = region.get("placement") or {}
+    if placement.get("band"):
+        return placement["band"]
+    return {"toolbar": "top", "status": "bottom", "commands": "bottom"}.get(region.get("role"), "body")
+
+
 def placement_findings(config: Mapping[str, Any], *, report, path: str = "") -> None:
     """The split renderer supports ordered bands without changing region roles."""
     for index, region in enumerate(config.get("regions") or []):

@@ -95,6 +95,30 @@ def test_explicit_text_policy_survives_candidate_normalization():
     assert next(meta for meta in widget['inputs']['meta'] if meta['key'] == 'status')['align'] == 'end'
 
 
+def test_table_icon_is_a_decoration_and_preserves_field_provenance():
+    brief, semantic = _multi_resource_fixture()
+    resource = semantic['resources'][0]
+    for key in ('entry_icon', 'entry_tooltip'):
+        resource['fields'].append(dict(id=key, value_type='short_text', label=_text(key, key, key),
+                                       required=False, editable=False))
+    for record in resource['records']:
+        record.update(entry_icon='document-outline', entry_tooltip='Document')
+    view = semantic['views'][0]
+    view.update(presentation='table', field_display=[{
+        'field_ref': 'title', 'overflow': 'truncate', 'align': 'start',
+        'table': {'width_px': 220, 'compact_visibility': None, 'sortable': True,
+                  'leading_icon': {'icon_field_ref': 'entry_icon', 'tooltip_field_ref': 'entry_tooltip', 'tone_field_ref': None}},
+    }])
+    result = compile_semantic_prototype_candidate(_multi_resource_candidate(semantic), brief=brief)
+    page = result['webui']['ui']['application']['desktop']['pageSchema']
+    widget = next(item for item in page['widgets'] if item['id'] == 'work-list')
+    columns = widget['inputs']['columns']
+    assert columns[0] == {'key': 'entry_icon', 'label': ' ', 'kind': 'icon', 'width': '26px', 'tooltipKey': 'entry_tooltip'}
+    assert columns[1]['key'] == 'title' and columns[1]['sortable'] and columns[1]['width'] == '220px'
+    assert any(path.endswith('inputs.columns.0.key') for path in result['source_map']['field:entry_icon'])
+    assert any(path.endswith('inputs.columns.1') for path in result['source_map']['field:title'])
+
+
 def test_card_title_uses_first_projected_text_role_not_a_field_name_guess():
     from adaos.services.builder.semantic_prototype import semantic_prototype_generation_guidance
     brief, semantic = _multi_resource_fixture()

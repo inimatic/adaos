@@ -102,7 +102,7 @@
         {
           "type": "object", "additionalProperties": false, "required": ["kind", "id"],
           "properties": {
-            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode",
+            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode", "operation", "command_bar",
               "activity",
               "moment"] },
             "id": { "$ref": "#/$defs/id" }
@@ -595,6 +595,94 @@
         }
       }
     },
+    "workspaceBrowsing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["panes", "locations", "entry_location_field_ref", "entry_child_location_field_ref", "name_field_ref", "description_field_ref", "preview_field_refs", "summary_region_ref", "queue_region_ref", "operations", "command_bars"],
+      "description": "Bounded fixture browsing for two existing table views. Resource records supply entries. The declared locations provide a hierarchy, independent pane state, current rows, and marked groups.",
+      "properties": {
+        "panes": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/workspaceBrowsingPane"}},
+        "locations": {"type": "array", "minItems": 2, "maxItems": 30, "items": {"$ref": "#/$defs/workspaceLocation"}},
+        "entry_location_field_ref": {"$ref": "#/$defs/workspaceId"},
+        "entry_child_location_field_ref": {"type": ["string", "null"]},
+        "name_field_ref": {"$ref": "#/$defs/workspaceId"},
+        "description_field_ref": {"type": ["string", "null"]},
+        "preview_field_refs": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceId"}},
+        "summary_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
+        "queue_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
+        "operations": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"$ref": "#/$defs/workspaceOperation"}},
+        "command_bars": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceCommandBar"}}
+      }
+    },
+    "workspaceBrowsingPane": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view_ref", "initial_location_ref"],
+      "description": "A table view in one compact peer region and its initial location.",
+      "properties": {
+        "view_ref": {"$ref": "#/$defs/workspaceId"},
+        "initial_location_ref": {"$ref": "#/$defs/workspaceId"}
+      }
+    },
+    "workspaceLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "parent_ref"],
+      "description": "A localized location. A root location has a null parent.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "parent_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]}
+      }
+    },
+    "workspaceOperation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "operation", "target", "description"],
+      "description": "An operation names its effect and target. Its invocation surfaces and keys are declared by command bars. A review is an explicitly simulated operation with contextual information.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "operation": {"type": "string", "enum": ["preview", "clear_selection", "review", "enqueue", "toggle_queue"]},
+        "target": {"type": "string", "enum": ["workspace", "current_record", "active_location", "marked_records", "marked_records_to_peer"]},
+        "description": {"anyOf": [{"$ref": "#/$defs/workspaceText"}, {"type": "null"}]}
+      }
+    },
+    "workspaceCommandBar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "region_ref", "band", "visibility", "buttons", "menus"],
+      "description": "A set of buttons or grouped menus in one declared region. Menu options and buttons can reference the same operation.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "region_ref": {"$ref": "#/$defs/workspaceId"},
+        "band": {"type": "string", "enum": ["top", "bottom"]},
+        "visibility": {"type": "string", "enum": ["all", "wide", "compact"]},
+        "buttons": {"type": "array", "minItems": 0, "maxItems": 14, "items": {"$ref": "#/$defs/workspaceCommandButton"}},
+        "menus": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceCommandMenu"}}
+      }
+    },
+    "workspaceCommandButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_ref", "shortcut"],
+      "description": "Invoke an operation with a button and an optional function key.",
+      "properties": {
+        "operation_ref": {"$ref": "#/$defs/workspaceId"},
+        "shortcut": {"anyOf": [{"type": "string", "enum": ["F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]}, {"type": "null"}]}
+      }
+    },
+    "workspaceCommandMenu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "operation_refs"],
+      "description": "A menu grouping declared operations. Each menu item invokes the referenced operation.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "operation_refs": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/workspaceId"}}
+      }
+    },
     "workspaceComposition": {
       "type": "object",
       "additionalProperties": false,
@@ -604,6 +692,7 @@
         "compact_peers"
       ],
       "properties": {
+        "browsing": { "anyOf": [{ "$ref": "#/$defs/workspaceBrowsing" }, { "type": "null" }] },
         "mode_switcher": {
           "anyOf": [
             {
@@ -2258,9 +2347,31 @@
       "properties": {
         "field_ref": { "$ref": "#/$defs/id" },
         "overflow": { "enum": ["wrap", "truncate"] },
-        "align": { "enum": ["start", "center", "end"] }
+        "align": { "enum": ["start", "center", "end"] },
+        "table": { "$ref": "#/$defs/tableFieldPresentation" }
       },
       "description": "Optional per-visible-field text policy for lists/cards/tables. Wrap is the default; truncate is an explicit compact summary with full text available on hover."
+    },
+    "tableFieldPresentation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["width_px", "compact_visibility", "sortable", "leading_icon"],
+      "properties": {
+        "width_px": { "type": ["integer", "null"], "minimum": 48, "maximum": 480 },
+        "compact_visibility": { "enum": ["hide", null] },
+        "sortable": { "type": "boolean" },
+        "leading_icon": { "anyOf": [{ "$ref": "#/$defs/tableLeadingIcon" }, { "type": "null" }] }
+      },
+      "description": "Presentation of a table column. A leading icon uses invisible record fields and precedes the named field in a narrow unlabeled cell."
+    },
+    "tableLeadingIcon": {
+      "type": "object", "additionalProperties": false,
+      "required": ["icon_field_ref", "tooltip_field_ref", "tone_field_ref"],
+      "properties": {
+        "icon_field_ref": { "$ref": "#/$defs/id" },
+        "tooltip_field_ref": { "type": ["string", "null"] },
+        "tone_field_ref": { "type": ["string", "null"] }
+      },
+      "description": "Bind the icon name and optional tooltip and theme tone to short text fields on the same record. Keep the icon field out of visible field_refs."
     },
     "media": {
       "type": "object", "additionalProperties": false,
@@ -2388,7 +2499,7 @@
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode",
+        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode", "operation", "command_bar",
               "activity",
               "moment"] },
         "id": { "$ref": "#/$defs/id" }

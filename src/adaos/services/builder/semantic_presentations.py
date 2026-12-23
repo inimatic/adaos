@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import re
 from collections.abc import Mapping
 
 from adaos.services.ui_component_contracts import semantic_realization_choices
@@ -88,6 +89,22 @@ def presentation_findings(document: Mapping) -> list[dict]:
         display_refs = [entry["field_ref"] for entry in view.get("field_display") or []]
         if len(display_refs) != len(set(display_refs)) or any(ref not in visible for ref in display_refs):
             reject("field_display must reference unique visible fields")
+        table_displays = [entry["table"] for entry in view.get("field_display") or [] if "table" in entry]
+        if table_displays and presentation != "table":
+            reject("Table field presentation requires a table collection")
+        icons = [item["leading_icon"] for item in table_displays if item["leading_icon"] is not None]
+        icon_fields = [icon["icon_field_ref"] for icon in icons]
+        if len(set(icon_fields)) != len(icon_fields) or set(icon_fields).intersection(visible):
+            reject("Leading icon fields must be distinct and omitted from visible columns")
+        for icon in icons:
+            for ref in icon.values():
+                if ref is not None and (fields.get(ref, {}).get("value_type") != "short_text"
+                                        or fields[ref].get("editable")):
+                    reject(f"Table icon decoration requires an owned read-only short text field: {ref}")
+            if any(not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", str(value))
+                   for record in resources[view["resource_ref"]]["records"]
+                   if (value := record.get(icon["icon_field_ref"])) is not None):
+                reject("Leading icon fixture names must be icon tokens")
         if presentation == "list" and options:
             order = options.get("order_field_ref")
             if not options.get("draggable") or not order or order not in fields:
@@ -147,6 +164,43 @@ def presentation_findings(document: Mapping) -> list[dict]:
             if len([ref for ref in visible if ref != parent]) > 3:
                 reject("Tree renders a title, subtitle and value; use a details view for additional fields")
     return findings
+
+
+def _compile_table_columns(view: Mapping, inputs: dict, source_map: dict, root: str) -> None:
+    presentations = {entry["field_ref"]: entry["table"] for entry in view.get("field_display") or [] if "table" in entry}
+    if not presentations:
+        return
+    path = root + ".inputs.columns."
+    columns, moved, icon_refs = [], {}, []
+    for index, column in enumerate(inputs["columns"]):
+        presentation = presentations.get(column["key"])
+        if presentation:
+            if presentation["width_px"] is not None:
+                column["width"] = f"{presentation['width_px']}px"
+            if presentation["compact_visibility"] is not None:
+                column["compactVisibility"] = presentation["compact_visibility"]
+            column["sortable"] = presentation["sortable"]
+            if icon := presentation["leading_icon"]:
+                icon_column = {"label": " ", "width": "26px", "kind": "icon"}
+                if column.get("compactVisibility"):
+                    icon_column["compactVisibility"] = column["compactVisibility"]
+                for semantic_key, runtime_key in (("icon_field_ref", "key"), ("tooltip_field_ref", "tooltipKey"),
+                                                  ("tone_field_ref", "iconToneKey")):
+                    if field := icon[semantic_key]:
+                        icon_column[runtime_key] = field
+                        icon_refs.append((field, f"{path}{len(columns)}.{runtime_key}"))
+                columns.append(icon_column)
+        moved[str(index)] = str(len(columns))
+        columns.append(column)
+    for refs in source_map.values():
+        for index, ref in enumerate(refs):
+            if ref.startswith(path):
+                column, separator, suffix = ref[len(path):].partition(".")
+                if column in moved:
+                    refs[index] = path + moved[column] + separator + suffix
+    for field, ref in icon_refs:
+        source_map.setdefault(f"field:{field}", []).append(ref)
+    inputs["columns"] = columns
 
 
 def compile_presentations(document: Mapping, webui: dict, source_map: dict) -> None:
@@ -270,3 +324,5 @@ def compile_presentations(document: Mapping, webui: dict, source_map: dict) -> N
             else:
                 target = next(meta for meta in inputs["meta"] if meta["key"] == ref)
             target.update(overflow=display["overflow"], align=display["align"])
+        if widget["type"] == "ui.table":
+            _compile_table_columns(view, widget["inputs"], source_map, root)

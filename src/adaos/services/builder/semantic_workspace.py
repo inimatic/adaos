@@ -18,6 +18,10 @@ WORKSPACE_DEFINITIONS = (
     "workspaceMode", "workspaceGroup", "workspaceMember", "workspaceCompactPeers",
     "workspacePeerMember",
 )
+BROWSING_DEFINITIONS = (
+    "workspaceBrowsing", "workspaceBrowsingPane", "workspaceLocation", "workspaceOperation",
+    "workspaceCommandBar", "workspaceCommandButton", "workspaceCommandMenu",
+)
 STRUCTURAL_GROUP_LAYOUTS = ("stack", "row", "grid")
 STRUCTURAL_GROUP_PROFILE = "1.10.0"
 
@@ -38,8 +42,16 @@ def workspace_group_definition(definitions: Mapping[str, Any], *, untitled: bool
     return group
 
 
+def retained_workspace_definitions(definitions: Mapping[str, Any], *, untitled: bool) -> dict[str, Any]:
+    shapes = {key: copy.deepcopy(definitions[key]) for key in WORKSPACE_DEFINITIONS}
+    shapes["workspaceComposition"]["properties"].pop("browsing", None)
+    shapes["workspaceGroup"] = workspace_group_definition(definitions, untitled=untitled)
+    return shapes
+
+
 def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
-                               *, candidate_workspace: bool = False, candidate_untitled_groups: bool = False) -> None:
+                               *, candidate_workspace: bool = False, candidate_untitled_groups: bool = False,
+                               strict: bool = True) -> None:
     """Expose this additive grammar only for an accepted workspace design.
 
     Existing provider requests retain their exact smaller layout vocabulary.
@@ -48,14 +60,14 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     layout = ((brief or {}).get("interface_context") or {}).get("layout") or {}
     if not candidate_workspace and not isinstance(layout.get("workspace"), Mapping):
         contract["$defs"]["layout"]["properties"].pop("workspace", None)
-        for name in WORKSPACE_DEFINITIONS:
+        for name in (*WORKSPACE_DEFINITIONS, *BROWSING_DEFINITIONS):
             contract["$defs"].pop(name, None)
         for name in ("semanticRef", "coverageTarget"):
             schema = contract["$defs"][name]
             if name == "coverageTarget":
                 schema = schema["anyOf"][0]
             kinds = schema["properties"]["kind"]["enum"]
-            schema["properties"]["kind"]["enum"] = [kind for kind in kinds if kind not in {"group", "mode"}]
+            schema["properties"]["kind"]["enum"] = [kind for kind in kinds if kind not in {"group", "mode", "operation", "command_bar"}]
         return
     contract["$defs"]["layout"]["required"].append("workspace")
     # An accepted explicit design is not interchangeable with a shorthand
@@ -67,6 +79,12 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     # grammar. Specialize their closed shapes from those reviewed slots.
     text = contract["$defs"]["workspaceText"]
     composition = layout.get("workspace") or {}
+    if strict:
+        workspace_schema = contract["$defs"]["workspaceComposition"]
+        if composition.get("browsing"):
+            workspace_schema["required"].append("browsing")
+        else:
+            workspace_schema["properties"].pop("browsing", None)
     # Local schema can use if/then. Strict providers keep the historic
     # labeled syntax unless this exact admitted/local source uses absence.
     group = workspace_group_definition(contract["$defs"], untitled=False)
@@ -152,6 +170,11 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
         alternative = copy.deepcopy(composition)
         alternative["properties"][member] = schema
         variants.append(alternative)
+    browsing = copy.deepcopy(composition)
+    browsing["required"].append("browsing")
+    browsing["properties"].update(browsing={"$ref": "#/$defs/workspaceBrowsing"},
+                                  compact_peers={"$ref": "#/$defs/workspaceCompactPeers"})
+    variants.append(browsing)
     definitions["workspaceComposition"] = {"anyOf": variants}
     return contract
 
@@ -255,9 +278,12 @@ def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Ma
 
 def workspace_refs(layout: Mapping[str, Any]) -> dict[str, dict[str, str]]:
     workspace = layout.get("workspace") or {}
+    browsing = workspace.get("browsing") or {}
     return {
         "group": {group["id"]: group["id"] for group in workspace.get("groups") or []},
         "mode": {mode["id"]: mode["id"] for mode in (workspace.get("mode_switcher") or {}).get("modes") or []},
+        "operation": {item["id"]: item["id"] for item in browsing.get("operations") or []},
+        "command_bar": {item["id"]: item["id"] for item in browsing.get("command_bars") or []},
     }
 
 
@@ -279,9 +305,12 @@ def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any],
                              dictionaries: dict[str, dict[str, str]], *, localize: Any) -> None:
     if not document["layout"].get("workspace"):
         return
+    from .workspace_browsing import compile_browsing
+
+    navigation = compile_browsing(document, webui, source_map, dictionaries, localize=localize)
     page = webui["ui"]["application"]["desktop"]["pageSchema"]
     compile_workspace_page(document, page, source_map, dictionaries, localize=localize,
-                           prefix="ui.application.desktop.pageSchema")
+                           prefix="ui.application.desktop.pageSchema", **navigation)
 
 
 def compile_workspace_page(document: Mapping[str, Any], page: dict[str, Any], source_map: dict[str, list[str]],

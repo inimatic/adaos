@@ -1377,6 +1377,22 @@ def _page_schemas(webui: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]
     return result
 
 
+def _literal_state_values(value: Any) -> set[str] | None:
+    if isinstance(value, (str, int, float, bool)) and not str(value).startswith("$"):
+        return {str(value)}
+    if not isinstance(value, Mapping) or value.get("kind") != "expression" or value.get("op") != "if":
+        return None
+    if any(key in value for key in ("condition", "then", "else")):
+        branches = (value.get("then"), value.get("else"))
+    else:
+        args = value.get("args")
+        if not isinstance(args, list) or len(args) != 3:
+            return None
+        branches = (args[1], args[2])
+    positive, negative = (_literal_state_values(branch) for branch in branches)
+    return positive | negative if positive is not None and negative is not None else None
+
+
 def _read_path(value: Any, path: str) -> Any:
     current = value
     for token in str(path or "").split("."):
@@ -1576,12 +1592,8 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                                 and isinstance(_read_path(row, event_field), (str, int))
                             }
                             controlled_state_values.setdefault(str(state_key), set()).update(eligible_values)
-                    if isinstance(value, (str, int, float, bool)) and not str(
-                        value
-                    ).startswith("$"):
-                        controlled_state_values.setdefault(str(state_key), set()).add(
-                            str(value)
-                        )
+                    if values := _literal_state_values(value):
+                        controlled_state_values.setdefault(str(state_key), set()).update(values)
         layout = page.get("layout") if isinstance(page.get("layout"), Mapping) else {}
         variants = layout.get("variants") if isinstance(layout.get("variants"), list) else []
         simple_variant_guard = re.compile(

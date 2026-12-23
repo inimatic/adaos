@@ -45,7 +45,7 @@ def compiler_digest():
         'task_interpretation.py', 'task_spec.py', 'prototype_context.py','task_realization.py', 'prototype_stage.py', 'prototype_contracts.py',
         'source_literals.py', 'source_operators.py', 'source_relations.py', 'source_obligations.py', 'timestamp_labels.py',
         'source_field_bindings.py', 'deterministic_task.py', 'operation_contract.py', 'interpretation_boundary.py',
-        'prototype_additive_evolution.py'))
+        'prototype_additive_evolution.py', 'workspace_browsing.py'))
     paths.extend(source / name for name in ('publication_edit_basis.py', 'publication_semantic_edits.py',
                                             'activity_design_proposal.py', 'activity_required_notice.py',
                                             'activity_order_revision.py', 'activity_advice_revision.py'))

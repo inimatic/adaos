@@ -250,9 +250,8 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
         definitions = json.loads(text)["$defs"]
-        from .builder.semantic_workspace import WORKSPACE_DEFINITIONS, workspace_group_definition
-        shapes[name] = {key: definitions[key] for key in WORKSPACE_DEFINITIONS}
-        shapes[name]["workspaceGroup"] = workspace_group_definition(definitions, untitled=untitled)
+        from .builder.semantic_workspace import retained_workspace_definitions
+        shapes[name] = retained_workspace_definitions(definitions, untitled=untitled)
         if runtime is not None:
             from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
             shapes[name].update(activity_definition_shapes(definitions, geometry=geometry,deferred_content=deferred_content,
@@ -329,11 +328,10 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
                 if any(mapping["id"] == surface["mapping_id"] for mapping in content["mappings"])}
             if component.get("context_mapping_refs"):
                 from .builder.semantic_schema_bounds import provider_schema_bounds
-                from .builder.semantic_workspace import WORKSPACE_DEFINITIONS, workspace_group_definition
+                from .builder.semantic_workspace import retained_workspace_definitions
                 definitions = json.loads(CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json")
                                          .read_text(encoding="utf-8"))["$defs"]
-                composition = {name: definitions[name] for name in WORKSPACE_DEFINITIONS}
-                composition["workspaceGroup"] = workspace_group_definition(definitions, untitled=workspace_level >= 10)
+                composition = retained_workspace_definitions(definitions, untitled=workspace_level >= 10)
                 content["composition_authoring_bounds"] = provider_schema_bounds({
                     "$defs": composition
                 })
