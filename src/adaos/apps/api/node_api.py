@@ -6848,7 +6848,9 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
 
     target = _coerce_node_webspace_id(webspace_id)
     principal = current_desktop_principal()
-    if str(getattr(load_config(), "role", "") or "").strip().lower() != "hub":
+    owner_observation = request is not None and getattr(request.state, "adaos_owner_switch_webspace", None) == target
+    is_hub = str(getattr(load_config(), "role", "") or "").strip().lower() == "hub"
+    if not is_hub and not owner_observation:
         return unavailable_application_switches(target, "hub_role_required")
 
     submitted = time.perf_counter()
@@ -6860,17 +6862,19 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
         timings["ingress.to_handler"] = round((submitted - ingress.finished) * 1000, 3)
     admitted_manifest = getattr(request.state, "adaos_switch_workspace_manifest", None) if request is not None else None
 
-    def read(*, refresh_manifest: bool = False):
+    def read():
         timings["interactive_queue"] = round((time.perf_counter() - submitted) * 1000, 3)
         started = time.perf_counter()
         policy = DesktopAccessService()
         subject, _ = policy.invocation_subject(principal)
-        # The HTTP ingress already authorized the exact manifest. Internal calls
-        # and a differently normalized address still need their own admission.
+        # Owner observations admit the Workspace at the current read boundary.
+        # Other ingress paths can pass the native manifest they already read.
         workspace_row = admitted_manifest
-        if refresh_manifest or workspace_row is None or workspace_row.workspace_id != target:
+        if workspace_row is None or workspace_row.workspace_id != target:
             workspace_row = policy.require_attachment_manifest(principal, target)
         timings["access_before"] = round((time.perf_counter() - started) * 1000, 3)
+        if not is_hub:
+            return unavailable_application_switches(target, "hub_role_required")
         if subject == policy.access.owner:
             result = observe_application_switches(target, timing_sink=timings, workspace_row=workspace_row)
         else:
@@ -6885,11 +6889,9 @@ async def node_yjs_application_switches(webspace_id: str, request: Request = Non
             return unavailable_application_switches(target, "visibility_profile_unqualified")
         return result
 
-    if (admitted_manifest is not None and admitted_manifest.workspace_id == target
-            and getattr(request.state, "adaos_owner_node_credential", False) is True
-            and principal.session_id is None):
+    if owner_observation:
         result, shared = await coalesce_owner_observation(
-            request, target, principal, "application-switches", partial(read, refresh_manifest=True),
+            request, target, principal, "application-switches", read,
             run_runtime_interactive_observation,
         )
         if shared:

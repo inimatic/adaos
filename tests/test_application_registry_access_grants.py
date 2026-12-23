@@ -61,7 +61,7 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert calls == [grants.alice.grant_id]
 
 
-def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grants, monkeypatch):
+def test_prepared_grant_observation_only_checks_registry_file_identity(grants, monkeypatch):
     root = grants.store.root
     grant_path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
     watched = {root, grant_path, grants.nav.registry.db_path}
@@ -82,7 +82,7 @@ def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grant
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "mkdir", mkdir)
     assert addressed(grants, "user:alice") == (grants.alice,)
-    assert checks == []
+    assert checks == [("stat", grants.nav.registry.db_path.name)] * 2
 
 
 def test_desktop_navigation_reports_each_current_application_grant_read(grants, authority, monkeypatch):
@@ -280,6 +280,35 @@ def test_membership_change_between_owner_reads_cannot_deliver_old_cut(grants, mo
     with pytest.raises(NavigationProjectionUnavailable, match="access_grant_membership_changed"):
         addressed(grants, "user:alice")
     assert {item.grant_id for item in addressed(grants, "user:alice")} == {grants.alice.grant_id, extra.grant_id}
+
+
+@pytest.mark.parametrize("file_replaced", [False, True])
+def test_current_grant_read_reuses_only_the_same_registry_file(grants, monkeypatch, file_replaced):
+    from adaos.services.applications import registry_navigation
+
+    connect = registry_navigation.sqlite3.connect
+    identity = registry_navigation.atomic_json_file_identity
+    uri = grants.nav.registry.db_path.absolute().as_uri() + "?mode=ro"
+    opens = []
+    observations = []
+
+    def observe_connection(target, *args, **kwargs):
+        if target == uri:
+            opens.append(target)
+        return connect(target, *args, **kwargs)
+
+    def observe_file(path):
+        observed = identity(path)
+        observations.append(observed)
+        if file_replaced and len(observations) == 2:
+            return (observed[0], observed[1] + 1, *observed[2:])
+        return observed
+
+    monkeypatch.setattr(registry_navigation.sqlite3, "connect", observe_connection)
+    monkeypatch.setattr(registry_navigation, "atomic_json_file_identity", observe_file)
+    assert addressed(grants, "user:alice") == (grants.alice,)
+    assert len(observations) == 2
+    assert len(opens) == (2 if file_replaced else 1)
 
 
 def test_existing_reference_checks_actual_record_digest(grants):

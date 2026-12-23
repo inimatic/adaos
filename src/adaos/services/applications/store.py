@@ -2752,20 +2752,13 @@ class ApplicationStore:
         changed prepared view fails closed rather than scanning unrelated
         files or returning a previous grant decision.
         """
-        from .registry_navigation import NavigationProjectionUnavailable
-
-        navigation = self._navigation_projection()
-        with read_phase("indexed_references"):
-            observed = navigation.access_grant_reference_cut(application_id, subject_ref, subject_refs=subject_refs)
-        if observed is None:
-            return None
-        with read_phase("native_grant_verification", measure_thread_cpu=True):
-            grants = self._verified_application_access_grants(observed.references)
-        with read_phase("reference_recheck"):
-            current = navigation.access_grant_reference_cut(application_id, subject_ref, subject_refs=subject_refs, previous=observed)
-            if current is None or current.references != observed.references:
-                raise NavigationProjectionUnavailable("access_grant_membership_changed")
-        return grants
+        if subject_ref is not None:
+            if subject_refs is not None:
+                raise ValueError("choose a single grant subject or a subject set")
+            subject_refs = (subject_ref,)
+        return self._navigation_projection().observe_verified_access_grants(
+            application_id, subject_refs, self._verified_application_access_grants,
+        )
 
     def _verified_application_access_grants(
         self, references: tuple[AccessGrantReference, ...],

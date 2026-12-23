@@ -205,9 +205,17 @@ async def require_desktop_caller(request: Request):
                 await asyncio.to_thread(policy.require, principal, desktop, administer=True)
             if desktop:
                 if request.method == "GET" and suffix == f"/{desktop}/application-switches":
-                    request.state.adaos_switch_workspace_manifest = await _observed_desktop_thread(
-                        timings, "attachment", policy.require_attachment_manifest, principal, desktop,
-                    )
+                    from adaos.services.yjs.webspace import coerce_webspace_id
+
+                    if (request.state.adaos_owner_node_credential and principal.session_id is None
+                            and desktop == coerce_webspace_id(desktop)):
+                        # The next shared observation admits this exact Workspace
+                        # just before reading it. Each request authenticated above.
+                        request.state.adaos_owner_switch_webspace = desktop
+                    else:
+                        request.state.adaos_switch_workspace_manifest = await _observed_desktop_thread(
+                            timings, "attachment", policy.require_attachment_manifest, principal, desktop,
+                        )
                 else:
                     await _observed_desktop_thread(timings, "attachment", policy.require_attachment, principal, desktop)
         if request.method in {'POST', 'PATCH'} and request.headers.get('content-type', '').startswith('application/json'):
