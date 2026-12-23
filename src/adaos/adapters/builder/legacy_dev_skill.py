@@ -14,7 +14,9 @@ from typing import Any
 _PROTOTYPE_ENTRIES = ("prototype_execute", "chat")
 
 
-def observe_prototype_attempt(project_root: Path, scenario_id: str, attempt_id: str) -> dict[str, Any]:
+def observe_prototype_attempt(
+    project_root: Path, scenario_id: str, attempt_id: str, *, owner_journal: Path | None = None,
+) -> dict[str, Any]:
     """Compatibility result port for one admitted Prototype execution.
 
     A provider's completed response alone does not establish that Builder
@@ -24,8 +26,8 @@ def observe_prototype_attempt(project_root: Path, scenario_id: str, attempt_id: 
     result = {"attempt_id": attempt_id, "status": "submitted"}
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,149}", attempt_id or ""):
         return {**result, "status": "observation_unavailable"}
-    directory = (project_root / "llm_jobs").resolve()
-    if directory.parent != project_root.resolve():
+    directory = owner_journal if owner_journal is not None else (project_root / "llm_jobs").resolve()
+    if owner_journal is None and directory.parent != project_root.resolve():
         return {**result, "status": "observation_unavailable"}
     path = directory / (attempt_id + ".json")
     if not path.is_file():

@@ -410,7 +410,8 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
 
 
 def _current_prototype_dispatch(focus, recent_actions):
-    latest = next((row for row in recent_actions if row.get("operation") == "builder.prototype.edit"
+    latest = next((row for row in recent_actions
+                   if (row.get("execution_operation") or row.get("operation")) == "builder.prototype.edit"
                    and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
     if (not latest or latest.get("status") != "dispatched" or not latest.get("attempt_id")
             or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")):
@@ -430,11 +431,14 @@ def observe_prototype_edit_failure(focus, recent_actions, thread_id):
 
     from adaos.adapters.builder.legacy_dev_skill import observe_prototype_attempt
     from adaos.sdk.core.authoring import _authoring_context
+    from .generation_journals import GenerationJournals
     from .workflow import BuilderWorkflowService
 
     with _authoring_context("builder.dialogue.prototype_edit_outcome", effect="observe"):
         owner = BuilderWorkflowService.from_context()
-        attempt = observe_prototype_attempt(owner.project_root(kind, identity), identity, latest["attempt_id"])
+        journal = GenerationJournals(owner).find(project)
+        attempt = observe_prototype_attempt(owner.project_root(kind, identity), identity, latest["attempt_id"],
+                                            owner_journal=journal)
     if attempt.get("status") in {"failed", "cancelled", "canceled", "interrupted"}:
         return attempt
     return None

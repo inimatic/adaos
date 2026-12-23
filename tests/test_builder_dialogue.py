@@ -105,10 +105,12 @@ def test_current_submission_can_answer_from_the_receipt_and_expires_when_the_rev
         frame["context"][key] = before
 
 
-def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_topic(monkeypatch, tmp_path):
+@pytest.mark.parametrize("native", [False, True])
+def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_topic(monkeypatch, tmp_path, native):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
+    from adaos.services.builder.generation_journals import GenerationJournals
     from adaos.services.builder.workflow import BuilderWorkflowService
 
     project = "scenario:checklist"
@@ -116,8 +118,15 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
     focus = {"project_ref": project, "change_ref": "change:checked", "prototype_revision": "001"}
     action = {"operation": "builder.prototype.edit", "status": "dispatched", "attempt_id": "ai-checked",
               "change_ref": "change:checked", "base_revision": "001"}
-    journal = tmp_path / "llm_jobs"
-    journal.mkdir()
+    workflow = SimpleNamespace(state_dir=tmp_path / "state", project_root=lambda kind, identity: tmp_path)
+    if native:
+        journals = GenerationJournals(workflow)
+        assert journals.find(project) is None
+        assert not journals.root.exists()
+        journal = journals.resolve(journals.prepare(project)["journal_ref"])
+    else:
+        journal = tmp_path / "llm_jobs"
+        journal.mkdir()
     result = journal / "ai-checked.json"
     owner_result = {"schema": "adaos.builder.llm_job_result.v1", "scenario_id": "checklist", "job_id": "ai-checked",
                     "status": "failed", "finished_at": "2026-12-13T21:14:08Z", "detail": "PrototypeResourceConflict"}
@@ -127,8 +136,7 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
         return nullcontext()
 
     monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", authorize)
-    monkeypatch.setattr(BuilderWorkflowService, "from_context",
-                        lambda: SimpleNamespace(project_root=lambda kind, identity: tmp_path))
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: workflow)
 
     assert dialogue.observe_prototype_edit_failure(focus, [action], thread) is None
     result.write_text(json.dumps({**owner_result, "scenario_id": "another"}), encoding="utf-8")
@@ -136,6 +144,8 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
     result.write_text(json.dumps(owner_result), encoding="utf-8")
     attempt = dialogue.observe_prototype_edit_failure(focus, [action], thread)
     assert attempt["status"] == "failed" and attempt["detail"] == "PrototypeResourceConflict"
+    launch = {**action, "operation": "builder.change.plan_and_start", "execution_operation": "builder.prototype.edit"}
+    assert dialogue.observe_prototype_edit_failure(focus, [launch], thread) == attempt
     assert dialogue.prototype_submission(focus, {"recent_actions": [action], "prototype_attempt": attempt}) is None
     assert dialogue.observe_prototype_edit_failure({**focus, "prototype_revision": "002"}, [action], thread) is None
     assert dialogue.observe_prototype_edit_failure(focus, [action], "prompt-project:scenario:another") is None

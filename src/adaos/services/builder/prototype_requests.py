@@ -176,19 +176,21 @@ def submit_request(
 
 def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revision: str | None) -> None:
     """Deliver the application's retained design basis on a confirmed Prototype turn."""
+    from adaos.sdk.core.authoring import _authoring_context
     from adaos.sdk.developer import prompt_context
     from .workflow import BuilderWorkflowService
 
-    basis = prompt_context.get("scenario", scenario_id).get("prototype_basis")
-    if not basis:
-        return
+    with _authoring_context("builder.prototype.design_basis", effect="observe"):
+        basis = prompt_context.get("scenario", scenario_id).get("prototype_basis")
+        if not basis:
+            return
+        head = BuilderWorkflowService.from_context().lifecycle_state("scenario", scenario_id)["prototype"]
     references = meta.get("builder_reference_receipts") or []
     meta.update(
         builder_reference_receipts=[basis["reference"], *references],
         builder_llm_reasoning_effort="high",
         builder_llm_output_mode="semantic_v2",
     )
-    head = BuilderWorkflowService.from_context().lifecycle_state("scenario", scenario_id)["prototype"]
     if head.get("publication_ref") and head["head_revision"] == expected_revision:
         meta["builder_revision_design_mode"] = "redesign"
 

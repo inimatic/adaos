@@ -415,8 +415,11 @@ def _start_discussion_change(choice, app, change_id, review):
         result = prototype.submit_request(statement, webspace_id=choice["webspace_id"], locale=choice["locale"],
             source_kind="chat", expected_ui_revision=revision, metadata=metadata,
             conversation_context={key: choice[key] for key in ("conversation_id", "thread_id")})
-    return (result.get("sdk") or {}).get("decision_outcome") or {
+    outcome = (result.get("sdk") or {}).get("decision_outcome") or {
         "status": "input_required", "reason_code": "prototype_result_unconfirmed"}
+    if outcome["status"] == "dispatched":
+        outcome = {**outcome, "prototype_dispatch": {"change_ref": "change:" + change_id, "base_revision": revision}}
+    return outcome
 
 
 def handle_confirmed_action(response_id, apply, *, expected_operation=None):
@@ -466,6 +469,9 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
         if status == "dispatched" and initial_canvas_revision is not None:
             outcome["base_revision"] = initial_canvas_revision
+        if (status == "dispatched" and choice["operation"] == "builder.change.plan_and_start"
+                and choice["command"] == "plan_prototype_change" and receipt.get("prototype_dispatch")):
+            outcome["prototype_dispatch"] = receipt["prototype_dispatch"]
         question = receipt.get("message")
         if status == "input_required" and isinstance(question, str) and question.strip():
             outcome["requested_input"] = question.strip()[:1000]

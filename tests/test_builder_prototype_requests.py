@@ -167,6 +167,7 @@ def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
     (True, {"head_revision": "002", "publication_ref": "prototype-publication:newer"}, False),
 ])
 def test_design_basis_reaches_only_confirmed_prototype_turns(monkeypatch, confirmed, head, redesign):
+    from contextlib import nullcontext
     from types import SimpleNamespace
 
     from adaos.sdk.developer import prompt_context
@@ -178,6 +179,7 @@ def test_design_basis_reaches_only_confirmed_prototype_turns(monkeypatch, confir
     reference = {"ref": "application-design-basis"}
     monkeypatch.setattr(semantic_request_scope, "matches_reviewed_edit", lambda _: confirmed)
     monkeypatch.setattr(prompt_context, "get", lambda kind, identity: {"prototype_basis": {"reference": reference}})
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
         lifecycle_state=lambda kind, identity: {"prototype": head},
     ))

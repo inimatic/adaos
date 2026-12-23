@@ -5126,11 +5126,18 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
         con.row_factory = sqlite3.Row
         rows = con.execute(
             """SELECT d.status, json_extract(r.payload_json, '$.consumed_command.value') AS operation,
+                      CASE WHEN json_extract(r.payload_json, '$.consumed_command.command')='plan_prototype_change'
+                                AND json_type(d.payload_json, '$.outcome.prototype_dispatch')='object'
+                           THEN 'builder.prototype.edit' END AS execution_operation,
                       CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
-                           THEN json_extract(i.payload_json, '$.metadata.decision_context.change_ref') END AS change_ref,
+                           THEN json_extract(i.payload_json, '$.metadata.decision_context.change_ref')
+                           WHEN json_extract(r.payload_json, '$.consumed_command.command')='plan_prototype_change'
+                           THEN json_extract(d.payload_json, '$.outcome.prototype_dispatch.change_ref') END AS change_ref,
                       CASE WHEN json_extract(r.payload_json, '$.consumed_command.value')='builder.prototype.edit'
                            THEN COALESCE(json_extract(i.payload_json, '$.metadata.decision_context.prototype_revision'),
-                                         json_extract(d.payload_json, '$.outcome.base_revision')) END AS base_revision,
+                                         json_extract(d.payload_json, '$.outcome.base_revision'))
+                           WHEN json_extract(r.payload_json, '$.consumed_command.command')='plan_prototype_change'
+                           THEN json_extract(d.payload_json, '$.outcome.prototype_dispatch.base_revision') END AS base_revision,
                       json_extract(d.payload_json, '$.outcome.receipt_ref') AS receipt_ref,
                       json_extract(d.payload_json, '$.outcome.attempt_id') AS attempt_id,
                       json_extract(d.payload_json, '$.outcome.reason_code') AS reason_code,

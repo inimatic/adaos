@@ -524,18 +524,14 @@ def prepare_initial_replay(*, project_ref, artifact_root, journal_dir, job_id,
                            request_text, expected_base_ref) -> dict[str, Any] | None:
     """Recover only retained Core meaning and acknowledged original input."""
     from adaos.services.builder.prototype_recovery import prepare_initial_replay as prepare
-    from adaos.sdk.builder.workflow import _service
-    return prepare(project_ref=project_ref,artifact_root=artifact_root,journal_dir=journal_dir,workflow=_service(),
+    return prepare(project_ref=project_ref,artifact_root=artifact_root,journal_dir=journal_dir,workflow=_generation_workflow(),
         job_id=job_id,request_text=request_text,expected_base_ref=expected_base_ref)
 
 
 def retained_generation_meaning(*, project_ref, journal_dir, job_id, request_text, expected_revision):
     """Read the exact admitted meaning of a retained failed generation turn."""
-    from adaos.sdk import access
-    from adaos.sdk.builder.workflow import _service
     from adaos.services.builder.generation_authoring import retained_generation_meaning as read
-    access.require('applications.develop')
-    return read(_service(), project_ref=project_ref, journal_dir=journal_dir, job_id=job_id,
+    return read(_generation_workflow(), project_ref=project_ref, journal_dir=journal_dir, job_id=job_id,
         request_text=request_text, expected_revision=expected_revision)
 
 
