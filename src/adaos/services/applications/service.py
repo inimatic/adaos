@@ -3205,7 +3205,8 @@ class ApplicationService:
         observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
         transition_pending = None
         if callable(observe_channel):
-            observation = observe_channel(application_id)
+            profile = {"require_addressed": True} if require_addressed else {}
+            observation = observe_channel(application_id, **profile)
             runtime_channel = observation.snapshot
             transition_pending = observation.transition_pending
         else:
@@ -3226,7 +3227,14 @@ class ApplicationService:
                           else self.store.list_operations(application_id, latest_only=True, **operation_profile))
             operation = operations[0] if operations else None
         reader = self._read_summary_model if summary else self._read_model
-        reader_options = {"channels": self.store.get_channels(application_id).get("channels", {})} if summary else {}
+        observe_channels = (getattr(self.store, "observe_publisher_channels", None)
+                            if require_addressed and not _include_relationships else None)
+        reader_options = {}
+        if callable(observe_channels):
+            # The prepared page verifies its cut after hydrating the candidates.
+            reader_options["channels"] = observe_channels(application)
+        elif summary:
+            reader_options["channels"] = self.store.get_channels(application_id).get("channels", {})
         if summary and _release_summaries is not None:
             reader_options["prepared_release_summaries"] = _release_summaries
         model = reader(
@@ -3299,6 +3307,7 @@ class ApplicationService:
         return [
             self.get_model(
                 application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=summary,
+                require_addressed=require_addressed,
                 _current_operations=operations, _release_summaries=release_summaries,
                 _include_relationships=False,
             )

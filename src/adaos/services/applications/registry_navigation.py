@@ -2850,50 +2850,67 @@ class ApplicationNavigationProjection:
             return tuple(result)
 
     def selections_for_application(self, application_id: str) -> tuple[RuntimeSelection, ...] | None:
-        """Exact scoped legacy selection candidates; not an execution lease."""
+        return self.selections_for_applications((application_id,))
+
+    def selections_for_applications(self, application_ids: tuple[str, ...]) -> tuple[RuntimeSelection, ...] | None:
+        """Verify the prepared placement rows of the addressed Application channels."""
+        from .registry_catalog import selected_edition_from_row, selected_placement_from_row
+
+        if not application_ids:
+            return ()
+        addresses = (_json(application_ids),)
         with self._read() as con:
             if self._current_state(con) is None:
                 return None
             if con.execute(
-                "SELECT 1 FROM application_navigation_intent WHERE application_id=? AND fact='selection'",
-                (application_id,),
+                """SELECT 1 FROM application_navigation_intent WHERE fact='selection'
+                   AND application_id IN (SELECT value FROM json_each(?)) LIMIT 1""", addresses,
             ).fetchone():
                 raise NavigationProjectionUnavailable("addressed_projection_pending")
-            from .registry_catalog import selected_edition_from_row, selected_placement_from_row
-
-            header = con.execute(
+            headers = con.execute(
                 """SELECT e.application_id,e.edition_revision,e.placements_revision,e.payload_json AS edition_json,
                           s.release_digest,s.selection_digest
                    FROM application_selected_edition_index e
                    LEFT JOIN application_selected_release_index s ON s.application_id=e.application_id
-                   WHERE e.application_id=?""",
-                (application_id,),
-            ).fetchone()
-            rows = con.execute(
+                   WHERE e.application_id IN (SELECT value FROM json_each(?))
+                   ORDER BY e.application_id""", addresses,
+            ).fetchall()
+            placements_by_application = defaultdict(list)
+            for row in con.execute(
                 """SELECT application_id,webspace_id AS placement_webspace_id,revision AS placement_revision,
                           payload_json AS placement_json
-                   FROM application_selected_placement_index WHERE application_id=? ORDER BY webspace_id""",
-                (application_id,),
-            ).fetchall()
-            if header is None:
-                if rows or con.execute("SELECT 1 FROM application_selected_release_index WHERE application_id=?",
-                                       (application_id,)).fetchone():
+                   FROM application_selected_placement_index
+                   WHERE application_id IN (SELECT value FROM json_each(?))
+                   ORDER BY application_id,webspace_id""", addresses,
+            ):
+                placements_by_application[row["application_id"]].append(row)
+            missing = set(application_ids) - {header["application_id"] for header in headers}
+            if missing:
+                if placements_by_application.keys() & missing or con.execute(
+                    """SELECT 1 FROM application_selected_release_index
+                       WHERE application_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (_json(sorted(missing)),),
+                ).fetchone():
                     raise NavigationProjectionUnavailable("application_selection_projection_incomplete")
-                return ()
-            if header["edition_json"] is None:
-                if rows or header["release_digest"] is not None:
+            result = []
+            for header in headers:
+                application_id = header["application_id"]
+                rows = placements_by_application.get(application_id, ())
+                if header["edition_json"] is None:
+                    if rows or header["release_digest"] is not None:
+                        raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
+                    continue
+                edition = selected_edition_from_row(header)
+                placements = tuple(selected_placement_from_row(row, edition) for row in rows)
+                try:
+                    snapshot = RuntimeChannelSnapshot(application_id, header["edition_revision"], edition,
+                                                      placements, header["placements_revision"])
+                except RuntimeChannelConflict as exc:
+                    raise NavigationProjectionUnavailable("application_selection_projection_inconsistent") from exc
+                if snapshot.observation_digest() != header["selection_digest"]:
                     raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
-                return ()
-            edition = selected_edition_from_row(header)
-            placements = tuple(selected_placement_from_row(row, edition) for row in rows)
-            try:
-                snapshot = RuntimeChannelSnapshot(application_id, header["edition_revision"], edition,
-                                                  placements, header["placements_revision"])
-            except RuntimeChannelConflict as exc:
-                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent") from exc
-            if snapshot.observation_digest() != header["selection_digest"]:
-                raise NavigationProjectionUnavailable("application_selection_projection_inconsistent")
-            return placements
+                result.extend(placements)
+            return tuple(result)
 
     @observe_read("application_registry.workspace_selections")
     def selections_for_webspace(self, webspace_id: str) -> tuple[RuntimeSelection, ...] | None:

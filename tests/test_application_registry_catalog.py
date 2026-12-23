@@ -13,6 +13,7 @@ from adaos.services.application_registry_projection import ApplicationRegistryPr
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.service import ApplicationService
 from adaos.services.applications.store import ApplicationStore
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from test_application_registry_navigation import application, digest, installation, release, selection
 from test_application_registry_projection import _project, _write_project
 
@@ -143,6 +144,7 @@ def test_full_catalog_pages_hydrate_only_the_prepared_membership(catalog, monkey
     monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("full page hydrated the whole catalog"))
     monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("full page traversed all definitions"))
     monkeypatch.setattr(store, "list_operations", lambda **_: pytest.fail("full page loaded operations separately"))
+    monkeypatch.setattr(store, "get_channels", lambda *_: pytest.fail("full page reopened a hydrated definition"))
     expanded = []
     batches = []
     original_model = service.get_model
@@ -294,6 +296,34 @@ def test_serving_full_installed_catalog_uses_verified_current_installation_membe
     with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
         sdk.list_applications(view="full", installed_only=True, include_development=False)
     assert projection.navigation.diagnostics()["process_lookup_counts"]["installed_catalog.unprepared_fallback"] == 1
+
+
+def test_serving_full_catalog_reads_only_its_addressed_legacy_placements(catalog, monkeypatch):
+    store, projection, _ = catalog
+    app = store.save_application(application("legacy_trial", "legacy_screen"), expected_revision=0)
+    exact = store.put_release(release(app, "legacy_screen"))
+    placement = selection(exact, room="legacy_desktop")
+    current = store._current_path("runtime_selections", f"{placement.webspace_id}:{app.application_id}")
+    atomic_write_json(current, placement.to_dict())
+    projection.navigation.rebuild(store)
+    projection.navigation.rebuild_operations(store)
+
+    unrelated = store._current_path("runtime_selections", "unrelated:outside_catalog")
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("{", encoding="utf-8")
+    monkeypatch.setattr(sdk, "_application_registry_profile_required", lambda: True)
+
+    def observe():
+        return sdk.list_applications(view="full", installed_only=True, include_development=False)
+
+    rows = {model["application"]["application_id"]: model for model in observe()}
+    assert rows[app.application_id]["runtime_selections"] == [placement.to_dict()]
+    assert rows[app.application_id]["local_beta_active"]
+
+    changed = replace(placement, revision=placement.revision + 1)
+    atomic_write_json(current, changed.to_dict())
+    with pytest.raises(NavigationProjectionUnavailable, match="installation_catalog_source_unavailable"):
+        observe()
 
 
 def test_definition_identity_read_only_hydrates_matching_current_definitions(catalog, monkeypatch):
