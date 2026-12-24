@@ -42,6 +42,7 @@ _SKIP = {'.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_
          'node_modules', '.runtime', '.tmp', '.adaos', 'ui_revisions', *LOCAL_AUTHORING_STATE_DIRS,
          *WORKER_CONTEXT_ATTACHMENT_DIRS}
 _EPHEMERAL = {'.DS_Store', '.mutation.lock', *LOCAL_AUTHORING_STATE_FILES}
+_SOURCE_WRITER_RELEASED_STATES = {'remote_confirmed', 'rejected', 'deferred'}
 
 
 def _is_ephemeral_source(relative: Path) -> bool:
@@ -301,9 +302,10 @@ class ProjectSourceSync:
                     raise SourceSyncError('Active source operation lost its durable intent')
                 previous = self._reconcile(previous, previous_path)
                 same = active == {'scope': scope, 'operation_id': operation_id}
-                if previous['state'] not in {'remote_confirmed', 'rejected'} and not same:
+                writer_released = previous['state'] in _SOURCE_WRITER_RELEASED_STATES
+                if not writer_released and not same:
                     raise SourceSyncError('Previous source outcome requires reconciliation before another write')
-                if previous['state'] in {'remote_confirmed', 'rejected'}:
+                if writer_released:
                     atomic_write_json(active_path, {})
             intent_path, archive_path = self._paths(scope, operation_id)
             intent = self._read_json(intent_path)
@@ -345,29 +347,35 @@ class ProjectSourceSync:
             if intent['state'] != 'remote_confirmed':
                 atomic_write_json(active_path, {'scope': scope, 'operation_id': operation_id})
                 intent = {**intent, 'state': 'sending'}
+                intent.pop('defer_code', None)
                 atomic_write_json(intent_path, intent)
                 request = {**intent['request'], 'archive_b64': base64.b64encode(archive_path.read_bytes()).decode('ascii')}
                 try:
-                    # A response is a hint. Always perform an independent proof read.
                     self.transport.write(request)
-                    intent = self._reconcile(intent, intent_path)
-                    if intent['state'] != 'remote_confirmed':
-                        raise SourceSyncError('Source delivery remains unverified')
                 except Exception as exc:
                     # Only typed refusals guaranteed to precede Git mutation can
                     # release the writer. Transport/Git failures stay unknown.
                     code = getattr(exc, 'error_code', None)
-                    if getattr(exc, 'status_code', None) == 409 and code in {
-                        # Root checks branch identity and ancestry before any
-                        # commit. A stale base or writer needs a new admitted operation.
+                    if getattr(exc, 'status_code', None) != 409:
+                        raise
+                    if code == 'source_storage_reserve_required':
+                        intent = {**intent, 'state': 'deferred', 'defer_code': code}
+                    elif code in {
                         'source_base_revision_changed', 'source_remote_diverged',
                         'source_component_owner_transfer_required', 'source_project_context_transfer_required',
-                        'source_historical_custody_authority_required', 'source_historical_custody_owner_mismatch'}:
+                        'source_historical_custody_authority_required', 'source_historical_custody_owner_mismatch',
+                    }:
                         intent = {**intent, 'state': 'rejected', 'rejection_code': code}
-                        atomic_write_json(intent_path, intent)
-                        atomic_write_json(active_path, {})
-                    # Keep the original intent and snapshot; next observation/retry reads Git.
+                    else:
+                        raise
+                    atomic_write_json(intent_path, intent)
+                    atomic_write_json(active_path, {})
+                    # Preserve the frozen intent for the next proof read.
                     raise
+                # Even a successful reply needs an independent proof read.
+                intent = self._reconcile(intent, intent_path)
+                if intent['state'] != 'remote_confirmed':
+                    raise SourceSyncError('Source delivery remains unverified')
             atomic_write_json(active_path, {})
             return self._projection(scope, intent)
 
@@ -410,7 +418,7 @@ class ProjectSourceSync:
                 if active:
                     path, _ = self._paths(active['scope'], active['operation_id'])
                     observed = self._reconcile(self._read_json(path), path)
-                    if observed['state'] in {'remote_confirmed', 'rejected'}:
+                    if observed['state'] in _SOURCE_WRITER_RELEASED_STATES:
                         atomic_write_json(self.root / 'active.json', {})
                         active = {}
                     else:
