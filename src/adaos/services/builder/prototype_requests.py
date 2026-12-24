@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from hashlib import sha256
 from typing import Any, Literal, Protocol
 from uuid import uuid4
 
@@ -79,6 +80,7 @@ def submit_request(
     language = str(locale or "").strip().lower() or "en"
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
     meta.pop("reviewed_native_edit", None)
+    meta.pop("builder_reviewed_working_source_digest", None)
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
     source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
@@ -182,16 +184,44 @@ def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revisio
 
     with _authoring_context("builder.prototype.design_basis", effect="observe"):
         basis = prompt_context.get("scenario", scenario_id).get("prototype_basis")
-        if not basis:
-            return
-        head = BuilderWorkflowService.from_context().lifecycle_state("scenario", scenario_id)["prototype"]
+        workflow = BuilderWorkflowService.from_context()
+        state = workflow.lifecycle_state("scenario", scenario_id)
+        head = state["prototype"]
+        working_source_digest = None
+        change = state.get("change") or {}
+        if (not basis and expected_revision and head.get("head_revision") == expected_revision
+                and not head.get("publication_ref") and state.get("active_phase") == "prototype"
+                and "change:" + str(change.get("change_id") or "") == meta.get("builder_change_ref")):
+            evidence = {ref for run in change.get("runs", ()) if run.get("activity") == "prototype_revision_recorded"
+                        and f"ui_revision:{expected_revision}" in run.get("output_refs", ())
+                        for ref in run.get("evidence_refs", ()) if ref.startswith("sha256:")}
+            if evidence:
+                from adaos.services.resources.prototype import prototype_webui_digest
+                from .prototype_history import PrototypeHistoryService
+
+                source = workflow.project_root("scenario", scenario_id) / "webui.json"
+                if (not source.is_file() or source.stat().st_size > 32 * 1024 * 1024
+                        or "sha256:" + sha256(source.read_bytes()).hexdigest() not in evidence):
+                    raise ValueError("The reviewed working presentation changed before Prototype generation")
+                retained = PrototypeHistoryService(workflow).read("scenario", scenario_id, expected_revision)
+                working_source_digest = prototype_webui_digest(retained["after_webui"])
     references = meta.get("builder_reference_receipts") or []
-    meta.update(
-        builder_reference_receipts=[basis["reference"], *references],
-        builder_llm_output_mode="semantic_v2",
-    )
-    if head.get("publication_ref") and head["head_revision"] == expected_revision:
-        meta["builder_revision_design_mode"] = "redesign"
+    if basis:
+        meta.update(builder_reference_receipts=[basis["reference"], *references], builder_llm_output_mode="semantic_v2")
+        if head.get("publication_ref") and head["head_revision"] == expected_revision:
+            meta["builder_revision_design_mode"] = "redesign"
+    elif working_source_digest:
+        from adaos.sdk.builder import prototype
+
+        with _authoring_context("builder.prototype.working_source_reference", effect="mutate"):
+            history = prototype.design_history_reference(
+                scenario_id, explicit_references=references, expected_revision=expected_revision,
+                expected_webui_digest=working_source_digest,
+            )
+        if history is None:
+            raise ValueError("The existing application context exceeds the Prototype reference allowance")
+        meta.update(builder_reference_receipts=[*references, history], builder_llm_output_mode="semantic_v2",
+                    builder_task_pipeline="1", builder_reviewed_working_source_digest=working_source_digest)
 
 
 def candidate_status(

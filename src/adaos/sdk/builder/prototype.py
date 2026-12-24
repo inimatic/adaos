@@ -392,7 +392,9 @@ def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en
     return retain_task(state, statement=statement, locale=locale)
 
 
-def design_history_reference(scenario_id: str, *, explicit_references: list[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
+def design_history_reference(scenario_id: str, *, explicit_references: list[Mapping[str, Any]] | None = None,
+                             expected_revision: str | None = None,
+                             expected_webui_digest: str | None = None) -> dict[str, Any] | None:
     """Retain the selected application's source and available history for a design pass."""
     import json
 
@@ -413,6 +415,10 @@ def design_history_reference(scenario_id: str, *, explicit_references: list[Mapp
         return None
     studio = BuilderUIStudioService.from_context()
     _, _, webui, revision = studio._base(project_ref)
+    if expected_webui_digest is not None:
+        from adaos.services.resources.prototype import prototype_webui_digest
+        if revision != expected_revision or prototype_webui_digest(webui) != expected_webui_digest:
+            raise ValueError("The reviewed working presentation changed before Prototype generation")
     state = _generation_workflow().lifecycle_state('scenario', scenario_id)
     revisions = history('scenario', scenario_id, limit=8)
     style = studio.latest(project_ref).get('approved_projection') or {}

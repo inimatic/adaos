@@ -334,8 +334,16 @@ def _with_first_prototype_plan(request, metadata):
     """Deliver approved prototype checks across the chat-to-generation handoff."""
     from .issue_applicability import project_phase_issues
     from .prototype_stage import is_initial_canvas
-    if not metadata.get("reviewed_native_edit") or not is_initial_canvas(request.get("current_payload") or {}):
+    if not metadata.get("reviewed_native_edit"):
         return request
+    current = request.get("current_payload") or {}
+    if not is_initial_canvas(current):
+        source_digest = metadata.get("builder_reviewed_working_source_digest")
+        if not source_digest:
+            return request
+        from adaos.services.resources.prototype import prototype_webui_digest
+        if prototype_webui_digest(current) != source_digest:
+            raise ValueError("The reviewed working presentation changed before Prototype generation")
     packet = metadata.get("builder_context_packet") or {}
     if not packet and not metadata.get("builder_context_packet_digest"):
         return request

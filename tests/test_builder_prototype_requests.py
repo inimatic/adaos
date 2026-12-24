@@ -189,8 +189,52 @@ def test_design_basis_reaches_only_confirmed_prototype_turns(monkeypatch, confir
         })
     meta = port.turns[0][0]["_meta"]
     assert meta.get("builder_reference_receipts") == ([reference] if confirmed else None)
-    assert meta.get("builder_llm_reasoning_effort") == ("high" if confirmed else None)
+    assert "builder_llm_reasoning_effort" not in meta
     assert meta.get("builder_revision_design_mode") == ("redesign" if redesign else None)
+
+
+def test_reviewed_working_presentation_becomes_the_first_semantic_design_basis(tmp_path, monkeypatch):
+    import json
+    from contextlib import nullcontext
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from adaos.sdk.developer import prompt_context
+    from adaos.services.builder.prototype_history import PrototypeHistoryService
+    from adaos.services.builder.prototype_requests import _apply_design_basis
+    from adaos.services.builder.workflow import BuilderWorkflowService
+    from adaos.services.resources.prototype import prototype_webui_digest
+
+    webui = {"ui": {"application": {"desktop": {"pageSchema": {"widgets": [{"id": "existing"}]}}}}}
+    source = tmp_path / "webui.json"
+    source.write_text(json.dumps(webui), encoding="utf-8")
+    ref = "sha256:" + sha256(source.read_bytes()).hexdigest()
+    state = {"active_phase": "prototype", "prototype": {"head_revision": "001"}, "change": {
+        "change_id": "CH-new", "runs": [{"activity": "prototype_revision_recorded", "output_refs": ["ui_revision:001"],
+                                         "evidence_refs": [ref]}],
+    }}
+    history = {"ref": "retained-working-app"}
+    def retain(scenario, **options):
+        assert scenario == "study"
+        assert options["expected_revision"] == "001"
+        assert options["expected_webui_digest"] == prototype_webui_digest(webui)
+        return history
+
+    monkeypatch.setattr(prompt_context, "get", lambda *_: {})
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
+        lifecycle_state=lambda *_: state, project_root=lambda *_: tmp_path,
+    ))
+    monkeypatch.setattr(PrototypeHistoryService, "read", lambda *_: {"after_webui": webui})
+    monkeypatch.setattr(prototype, "design_history_reference", retain)
+    meta = {"builder_change_ref": "change:CH-new"}
+    _apply_design_basis(meta, "study", "001")
+    assert meta["builder_reference_receipts"] == [history]
+    assert meta["builder_llm_output_mode"] == "semantic_v2"
+    assert meta["builder_reviewed_working_source_digest"] == prototype_webui_digest(webui)
+    source.write_text('{"ui":{}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="reviewed working presentation changed"):
+        _apply_design_basis({"builder_change_ref": "change:CH-new"}, "study", "001")
 
 
 def test_candidate_status_keeps_backend_addressing_below_service() -> None:
