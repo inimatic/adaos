@@ -5688,6 +5688,16 @@ async def _call_tool_impl(
             # read-only is safe to replay after an Application channel cutover,
             # even when a conservative action classifier returned "unknown".
             "message": str(exc), "retryable": bool(trusted_read_only)}) from exc
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "tool_target_exists",
+                "tool": body.tool,
+                "message": exc.strerror or str(exc) or "Target already exists",
+                "retryable": False,
+            },
+        ) from exc
     except (FileNotFoundError, RuntimeError, KeyError) as e:
         if trial_runtime is not None:
             raise HTTPException(status_code=409, detail={"error": "trial_execution_failed", "message": str(e), "retryable": False}) from e

@@ -1525,8 +1525,12 @@ def test_call_tool_prepares_workspace_runtime_before_single_mutation(monkeypatch
     assert calls == ["prepare", "run"]
 
 
-@pytest.mark.parametrize("channel_conflict", [False, True])
-def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel_conflict) -> None:
+@pytest.mark.parametrize(("failure", "error_code"), [
+    ("write", "tool_execution_failed_no_retry"),
+    ("channel", "application_runtime_inactive"),
+    ("existing_file", "tool_target_exists"),
+])
+def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, failure, error_code) -> None:
     calls: list[str] = []
 
     class _FakeSkillManager:
@@ -1535,9 +1539,11 @@ def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel
 
         def run_tool(self, *_args, **_kwargs):
             calls.append("run")
-            if channel_conflict:
+            if failure == "channel":
                 from adaos.services.applications.runtime_channel import RuntimeChannelConflict
                 raise RuntimeChannelConflict("Application runtime is inactive")
+            if failure == "existing_file":
+                raise FileExistsError("Target name already exists")
             raise RuntimeError("write failed")
 
     monkeypatch.setattr(tool_bridge_module, "is_accepting_new_work", lambda: True)
@@ -1567,7 +1573,7 @@ def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel
         )
 
     assert excinfo.value.status_code == 409
-    assert excinfo.value.detail["error"] == ("application_runtime_inactive" if channel_conflict else "tool_execution_failed_no_retry")
+    assert excinfo.value.detail["error"] == error_code
     assert excinfo.value.detail["retryable"] is False
     assert calls == ["run"]
 
