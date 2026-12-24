@@ -433,7 +433,7 @@ def stage_prototype_review_evidence(object_type: str, object_id: str, *, expecte
 def get_prototype_review_plan(object_type: str, object_id: str) -> dict[str, Any]:
     from adaos.services.builder.human_review import review_plan
 
-    return review_plan(_service(), object_type, object_id)
+    return review_plan(_service(), object_type, object_id, include_blockers=True)
 
 
 def confirm_prototype_review(object_type: str, object_id: str, *, plan_digest: str, confirmed: bool,

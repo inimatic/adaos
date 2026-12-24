@@ -13,7 +13,7 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation
 from adaos.services.context_control import ContextControlService
 from adaos.services.resources.prototype import prototype_webui_digest
 
-from .prototype_acceptance import prototype_review_checklist
+from .prototype_acceptance import UnresolvedPrototypeCapabilities, prototype_review_checklist
 from .viewport_policy import review_viewport_profile, workspace_review_policy
 from .workflow import BuilderWorkflowError, BuilderWorkflowService
 
@@ -39,21 +39,35 @@ def _check_row(identity: str) -> dict[str, Any]:
     return {"id": identity, "title": en, "title_i18n": {"translations": {"en": en, "ru": ru}}}
 
 
-def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: str) -> dict[str, Any]:
+def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: str, *,
+                include_blockers: bool = False) -> dict[str, Any]:
     current = workflow.describe(object_type, object_id)
     prototype = current.get("prototype") or {}
     if current.get("active_phase") != "prototype" or not prototype.get("head_revision") or prototype.get("stable"):
         raise BuilderWorkflowError("The current Change has no Prototype waiting for review")
     source = workflow._prototype_assessment_inputs(object_type, object_id, current)
-    identities = prototype_review_checklist(source)
+    identity = {"project_ref": source["project_ref"], "change_id": source["change_id"],
+                "generation": current["generation"], "revision": source["revision"]}
+    try:
+        identities = prototype_review_checklist(source)
+    except UnresolvedPrototypeCapabilities as error:
+        if not include_blockers:
+            raise
+        en = "Resolve these prototype limitations before starting Automation."
+        ru = "Устраните эти ограничения прототипа перед запуском автоматизации."
+        checks = [{"id": "review.blocked", "title": en, "title_i18n": {"translations": {"en": en, "ru": ru}}}]
+        checks.extend({"id": f"review.gap.{index}", "title": str(row.get("detail") or row.get("code")),
+                       "code": row.get("code"), "requirement_ref": row.get("requirement_ref")}
+                      for index, row in enumerate(error.gaps, start=1) if isinstance(row, Mapping))
+        # A readable observation of a blocked revision carries no confirmation digest.
+        return {**identity, "status": "blocked", "reason": "unresolved_platform_capability_gaps", "checks": checks}
     resources = source["prototype_resources"]
     # Exercising the checklist can change runtime records in this exact
     # Preview. Keep the fixture definitions, seed bundles and translations in
     # the review scope, and capture the resulting records at confirmation.
     bundles = [{key: row[key] for key in ("resource_type", "bundle_digest", "definition_digest")}
                for row in resources]
-    scope = {"project_ref": source["project_ref"], "change_id": source["change_id"],
-            "generation": current["generation"], "revision": source["revision"],
+    scope = {**identity,
             "webui_digest": prototype_webui_digest(source["webui"]),
             "resource_bundles_digest": canonical_payload_digest(bundles),
             "request_digest": canonical_payload_digest({"request": source["request"]}),

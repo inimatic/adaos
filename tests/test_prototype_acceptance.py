@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +10,27 @@ from adaos.services.builder.prototype_acceptance import (
     build_prototype_acceptance,
 )
 from adaos.services.builder.workflow import BuilderWorkflowError
+
+
+def test_review_read_reports_capability_blockers_without_an_approval_plan():
+    from adaos.services.builder.human_review import review_plan
+
+    webui = _webui()
+    gap = {"code": "file_navigation_unsupported", "requirement_ref": "req:navigation",
+           "detail": "The two panels cannot show this navigation path."}
+    webui["ui"]["application"]["desktop"]["pageSchema"]["meta"] = {"builder": {"capability_gaps": [gap]}}
+    state = {"active_phase": "prototype", "prototype": {"head_revision": "006"}, "generation": 14}
+    source = {"project_ref": "scenario:files", "change_id": "change-2", "revision": "006", "webui": webui,
+              "request": "Show a navigation path", "prototype_resources": []}
+    workflow = SimpleNamespace(describe=lambda *_: state, _prototype_assessment_inputs=lambda *_: source)
+
+    blocked = review_plan(workflow, "scenario", "files", include_blockers=True)
+    assert blocked["status"] == "blocked" and blocked["revision"] == "006" and blocked["generation"] == 14
+    assert "digest" not in blocked
+    assert blocked["checks"][1] == {"id": "review.gap.1", "title": gap["detail"],
+                                    "code": gap["code"], "requirement_ref": gap["requirement_ref"]}
+    with pytest.raises(BuilderWorkflowError, match="unresolved platform capability gaps"):
+        review_plan(workflow, "scenario", "files")
 
 
 def test_shipped_canvas_becomes_reviewable_when_the_author_changes_its_content():
