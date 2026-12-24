@@ -5224,6 +5224,27 @@ class BuilderAutomationService:
             return Path(self.workspace_service.skills_root)
         return self.repo_root / ".adaos" / "workspace" / "skills"
 
+    def _installed_companion_contracts(
+        self, scenario_id: str, companion_ids: Sequence[str],
+    ) -> dict[str, tuple[Path, str]]:
+        """Locate published CBS reference material for the selected companions."""
+        skills_root = self._workspace_skills_root().resolve()
+        attachments = {}
+        for skill_id in sorted(set(companion_ids)):
+            contracts = skills_root / skill_id / "contracts"
+            if (
+                contracts.is_symlink()
+                or not contracts.resolve().is_relative_to(skills_root)
+                or not (contracts / "capability.contract.json").is_file()
+                or not (contracts / "binding.definition.json").is_file()
+            ):
+                continue
+            attachments[f"current_publication_cbs_{skill_id}"] = (
+                contracts,
+                f"scenarios/{scenario_id}/.builder_current_publication/components/skills/{skill_id}/contracts",
+            )
+        return attachments
+
     def _is_mutable_companion_skill(self, skill_id: str) -> bool:
         """Separate project-owned DEV sources from installed runtime dependencies."""
 
@@ -5990,6 +6011,9 @@ class BuilderAutomationService:
             for item in source_snapshot.get("attachments") or []
             if isinstance(item, Mapping)
         ]
+        source_attachment_names = {
+            str(item.get("name") or "").strip() for item in attachments
+        }
         current_attachments: dict[str, tuple[Path, str]] = {}
         if expected_type == "scenario" and expected_id:
             automation_snapshot = (
@@ -6017,6 +6041,11 @@ class BuilderAutomationService:
                     current_publication,
                     f"scenarios/{expected_id}/.builder_current_publication",
                 )
+            # Earlier snapshots have no companion publication attachment to verify.
+            if any(name.startswith("current_publication_cbs_") for name in source_attachment_names):
+                current_attachments.update(self._installed_companion_contracts(
+                    expected_id, self._session_companion_skill_ids(session),
+                ))
         development_session_id = str(
             session.get("development_session_id") or ""
         ).strip()
@@ -6047,9 +6076,6 @@ class BuilderAutomationService:
                 or "development attachment inputs are unavailable"
             ),
         )
-        source_attachment_names = {
-            str(item.get("name") or "").strip() for item in attachments
-        }
         attachment_set_matches = source_attachment_names == set(current_attachments)
         record(
             "source_snapshot_attachment_set",
@@ -13012,6 +13038,10 @@ class BuilderAutomationService:
                         f"scenarios/{project_id}/.builder_current_publication",
                     )
                 )
+            attachments.extend(
+                (name, source, target)
+                for name, (source, target) in self._installed_companion_contracts(project_id, companions).items()
+            )
         development_context: dict[str, Any] | None = None
         development_session_id = str(
             session.get("development_session_id") or ""

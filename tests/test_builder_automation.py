@@ -9082,6 +9082,8 @@ def test_scenario_automation_keeps_published_companions_outside_project_envelope
 def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope(
     tmp_path: Path,
 ) -> None:
+    from adaos.services.skill_factory_sources import materialize_source_snapshot
+
     service = _service(tmp_path)
     assert service.workspace_service is not None
     assert service.workspace_service.skills_root is not None
@@ -9103,6 +9105,14 @@ def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope
     service.workspace_service.create_draft(kind='skill', artifact_id='recipes_skill',
         source_idea='Create the initial explicitly selected owned implementation.')
 
+    published_companion = Path(service.workspace_service.skills_root) / "recipes_skill"
+    for installed_skill in (published_companion, workspace_skill):
+        contracts = installed_skill / "contracts"
+        contracts.mkdir(parents=True)
+        (contracts / "capability.contract.json").write_text('{"title":"Published"}', encoding="utf-8")
+        (contracts / "binding.definition.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+    (published_companion / "internal_notes.txt").write_text("Outside the contract directory", encoding="utf-8")
+
     started = service.start_from_execute(
         object_type="scenario",
         object_id="recipes",
@@ -9121,6 +9131,22 @@ def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope
     ]
     assert "skills/voice_chat_skill/" not in task["forge"]["sparse_paths"]
     assert not (service.dev_skills_root / "voice_chat_skill").exists()
+
+    snapshot = task["forge"]["source_snapshot"]
+    portable_attachments = [
+        row for row in snapshot["attachments"] if row["name"].startswith("current_publication_cbs_")
+    ]
+    assert [row["name"] for row in portable_attachments] == ["current_publication_cbs_recipes_skill"]
+    workbench = tmp_path / "prepared"
+    materialize_source_snapshot(state_dir=service.state_dir, reference=snapshot, workspace=workbench)
+    retained = workbench / portable_attachments[0]["target_path"]
+    assert sorted(path.name for path in retained.iterdir()) == [
+        "binding.definition.json", "capability.contract.json",
+    ]
+    assert (retained / "capability.contract.json").read_bytes() == (
+        published_companion / "contracts/capability.contract.json"
+    ).read_bytes()
+    assert not (workbench / "skills/recipes_skill/contracts/capability.contract.json").exists()
 
 
 def test_missing_known_project_source_is_not_replaced_by_automation_scaffold(tmp_path):
