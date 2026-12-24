@@ -14,12 +14,15 @@ from adaos.services.builder.task_interpretation import admit_interpretation
 
 
 def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=None, scoped=False,
-          requirement_mode=None, legacy_model_context=False):
+          requirement_mode=None, legacy_model_context=False, enrich_bare_context=False):
     parent,messages,text=envelope('personal')
     body=json.loads(messages[-1]['content'])['builder_request']
     body['prototype_brief']['related_record_preconditions'] = 'Use the declared parent field condition.'
     intent,task,proposal=prepared()
     _,brief=admit_interpretation(task,proposal,intent)
+    if enrich_bare_context:
+        body['prototype_brief'] = {**prototype.model_context(brief, compact=True),
+            'workspace_browsing': {'mode': 'browsing'}}
     if requirement_mode:
         text['format']['schema']=prototype.semantic_provider_contract(version='v2',brief=brief,
             requirement_mode=requirement_mode)
@@ -35,7 +38,7 @@ def setup(tmp_path, *, semantic_input_profile=None, capability_context_digest=No
         'model_context_digest':digest(body['prototype_brief']), 'output_locales':['en','ru'],
         'write_scope':{'baseline_digest':digest(baseline),'writes':[]}},id_key='generation_plan_id',prefix='generation-plan:')
     (tmp_path/(parent['generation_plan_id'].replace(':','-')+'.json')).write_text(json.dumps({
-        'generation_plan':parent,'provider_output_schema':text['format']['schema'],'baseline':baseline,
+        'generation_plan':parent,'provider_output_schema':text['format']['schema'],'baseline':baseline,'brief':brief,
         **({} if legacy_model_context else {'model_context': body['prototype_brief']})}),encoding='utf-8')
     if legacy_model_context:
         body['generation_plan_ref'] = parent['generation_plan_id']
@@ -91,6 +94,38 @@ def test_repair_recovers_the_enriched_model_context_from_a_legacy_request(tmp_pa
     assert context['model_context']['related_record_preconditions'] == 'Use the declared parent field condition.'
     admit_generation_input(messages, model='selected', text=text, transport='personal',
                            plan=context['generation_plan'])
+
+
+@pytest.mark.parametrize('modified', [False, True])
+def test_provider_jobs_restore_the_exact_legacy_repair_projection(tmp_path, modified):
+    from adaos.services.builder.provider_jobs import PlannedBuilderJobs
+
+    context, parent, messages, text = setup(tmp_path, enrich_bare_context=True)
+    plan = context['generation_plan']
+    body = json.loads(messages[-1]['content'])
+    bare = body['semantic_repair']['prototype_brief']
+    bare.pop('workspace_browsing')
+    if modified:
+        bare['knowledge_policy'] = 'Task meaning was replaced.'
+    messages[-1]['content'] = json.dumps(body)
+
+    class Transport:
+        def submit(self, messages, **options):
+            receipt = admit_generation_input(messages, model='selected', text=options['text'],
+                                             transport='personal', plan=options['generation_plan'])
+            repaired = json.loads(messages[-1]['content'])['semantic_repair']
+            assert digest(repaired['prototype_brief']) == parent['model_context_digest']
+            assert repaired['candidate'] == body['semantic_repair']['candidate']
+            return {'job_id': 'repair-job', 'context_admission': receipt}
+
+    jobs = PlannedBuilderJobs(Transport(), None, tmp_path)
+    if modified:
+        with pytest.raises(GenerationInputRejected, match='context.model_context_conflict'):
+            jobs.submit(messages, request_id='repair-request', generation_plan=plan, text=text)
+    else:
+        result = jobs.submit(messages, request_id='repair-request', generation_plan=plan, text=text)
+        assert result['context_admission']['parent_generation_plan_ref'] == parent['generation_plan_id']
+        assert json.loads(messages[-1]['content']) == body
 
 
 @pytest.mark.parametrize('scoped',[False,True])

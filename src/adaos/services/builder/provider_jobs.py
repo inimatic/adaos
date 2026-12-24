@@ -137,8 +137,11 @@ class PlannedBuilderJobs:
         return self._submit('reconcile_submission', messages, options, origin, binding)
 
     def _submit(self, operation, messages, options, origin, binding):
+        from .repair_context import restore_legacy_repair_model_context
         from .semantic_input import compose_semantic_input
-        messages = compose_semantic_input(messages, plan=options.get('generation_plan'), text=options.get('text'))
+        plan = options.get('generation_plan')
+        messages = restore_legacy_repair_model_context(messages, plan=plan, journal_dir=self.journal_dir)
+        messages = compose_semantic_input(messages, plan=plan, text=options.get('text'))
         if not binding:
             return self._record(getattr(self.delegate,operation)(messages,**options),options.get('request_id'),origin)
         from .generation_submissions import GenerationSubmissions

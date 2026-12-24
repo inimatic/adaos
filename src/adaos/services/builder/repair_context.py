@@ -37,6 +37,60 @@ def _retained_model_context(root, record, parent, parent_request_id):
     return copy.deepcopy(context)
 
 
+def restore_legacy_repair_model_context(messages, *, plan, journal_dir):
+    """Restore the pinned projection for older Builder packages that recompile a bare Brief."""
+    if (not journal_dir or not plan or plan.get('context_stage') != 'repair'
+            or plan.get('semantic_input_contract') or not plan.get('model_context_digest')):
+        return messages
+
+    carriers = []
+    for index, message in enumerate(messages):
+        if message.get('role') != 'user':
+            continue
+        try:
+            body = json.loads(message.get('content') or '')
+        except (TypeError, ValueError):
+            continue
+        if isinstance(body, dict) and isinstance(body.get('semantic_repair'), dict):
+            carriers.append((index, body))
+    if len(carriers) != 1:
+        return messages
+    index, body = carriers[0]
+    repair = body['semantic_repair']
+    supplied = repair.get('prototype_brief')
+    if (repair.get('generation_plan_ref') != plan['generation_plan_id']
+            or not isinstance(supplied, dict) or digest(supplied) == plan['model_context_digest']):
+        return messages
+
+    root_ref = plan.get('parent_generation_plan_ref')
+    if not isinstance(root_ref, str) or not re.fullmatch(r'generation-plan:[a-f0-9]{24}', root_ref):
+        return messages
+    root = Path(journal_dir)
+    source = root / (root_ref.replace(':', '-') + '.json')
+    child = root / ('repair-plan-' + plan['generation_plan_id'].partition(':')[2] + '.json')
+    if not source.is_file() or not child.is_file():
+        return messages
+    if json.loads(child.read_text(encoding='utf-8')).get('generation_plan') != plan:
+        return messages
+    record = json.loads(source.read_text(encoding='utf-8'))
+    parent = record['generation_plan']
+    verify_identity(parent, id_key='generation_plan_id', prefix='generation-plan:')
+    if (parent['generation_plan_id'] != root_ref or parent.get('brief_digest') != plan['brief_digest']
+            or parent.get('model_context_digest') != plan['model_context_digest']
+            or not isinstance(record.get('brief'), dict)):
+        return messages
+
+    from .prototype_context import compile_prototype_model_context
+    if supplied != compile_prototype_model_context(record['brief'], compact=True):
+        return messages  # Ordinary wire admission still rejects altered task context.
+    body['semantic_repair']['prototype_brief'] = _retained_model_context(
+        root, record, parent, plan['parent_request_id'],
+    )
+    result = list(messages)
+    result[index] = {**result[index], 'content': json.dumps(body, ensure_ascii=False)}
+    return result
+
+
 def prepare_repair_context(*, job_id, candidate, findings, brief, journal_dir, generation_run_observer=None):
     root = Path(journal_dir)
     retained_wires = [json.loads(path.read_text(encoding='utf-8')) for path in root.glob('wire-*.json')]
