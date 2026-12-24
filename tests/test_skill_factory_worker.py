@@ -13115,6 +13115,9 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert identity["verification_owner"] == "trusted_worker"
     prompt = (tmp_path / "input" / "task.md").read_text(encoding="utf-8")
     assert "Exact external MCP contracts" in prompt
+    assert "resolve its tool against the owned companion skill manifest before searching" in prompt
+    assert "Carry forward the accepted tool inputs, outputs, effects and access policy" in prompt
+    assert "Use a tool admission or validation result as evidence when an existing binding is blocked" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
     assert "Preserve any existing inline" in prompt

@@ -12460,6 +12460,8 @@ When `scenarios/{target_id}/.builder_previous_automation` exists, treat it as th
 ## Current Publication
 
 When `scenarios/{target_id}/.builder_current_publication` exists, treat it as immutable reference for established capabilities and bindings. The accepted Prototype, not that older publication, owns the current information architecture and layout. Reuse applicable behavior in the editable candidate without restoring the older UI. Never edit the retained publication directory itself. Tests that require obsolete widget identities must be migrated to preserve behavioral coverage under the accepted layout, not used to revert that layout.
+
+For each retained action, resolve its tool against the owned companion skill manifest before searching for an SDK method or an external MCP contract. The declared companion tool is the integration contract for the WebUI, including when its unchanged implementation uses an internal service. Carry forward the accepted tool inputs, outputs, effects and access policy. Apply the public SDK and dependency rules to any new or changed runtime dependency. Use a tool admission or validation result as evidence when an existing binding is blocked, and report any independent operation that can still be implemented.
 """
             if target_type == "scenario"
             else ""
