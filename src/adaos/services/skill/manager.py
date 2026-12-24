@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
@@ -87,6 +88,21 @@ if TYPE_CHECKING:
 _name_re = re.compile(r"^[a-zA-Z0-9_\-\/]+$")
 _log = logging.getLogger("adaos.skill.manager")
 _SKILL_MANIFEST_NAMES = ("skill.yaml",)
+_DEV_TOOL_SKILL: ContextVar[str | None] = ContextVar("adaos_dev_tool_skill", default=None)
+
+
+def executing_dev_tool(skill_name: str) -> bool:
+    """Observe the Core-selected executor for this call, independent of tool metadata."""
+    return _DEV_TOOL_SKILL.get() == skill_name
+
+
+@contextmanager
+def _tool_execution_origin(dev_skill: str | None):
+    token = _DEV_TOOL_SKILL.set(dev_skill)
+    try:
+        yield
+    finally:
+        _DEV_TOOL_SKILL.reset(token)
 
 
 def _skill_owner_identity(ctx: AgentContext) -> dict[str, str]:
@@ -3930,7 +3946,10 @@ class SkillManager:
             )
             entry_started = time.perf_counter()
             entry_cpu_started = time.thread_time()
-            with use_ctx(ctx), application_execution(ctx, name, timings=call_timings), invocation_execution_scope(), capture_skill_call_timings(call_timings):
+            with (
+                use_ctx(ctx), _tool_execution_origin(None), application_execution(ctx, name, timings=call_timings),
+                invocation_execution_scope(), capture_skill_call_timings(call_timings),
+            ):
                 call_timings["application_entry_ms"] = (time.perf_counter() - entry_started) * 1000.0
                 call_timings["application_entry_cpu_ms"] = (time.thread_time() - entry_cpu_started) * 1000.0
                 # Includes I/O, locks, GIL scheduling and OS preemption; not pure
@@ -4236,7 +4255,7 @@ class SkillManager:
         ctx.secrets = SecretsService(SkillSecretsBackend(slot_data_root / "files" / "secrets.json"), ctx.caps)
 
         def _call_tool() -> Any:
-            with use_ctx(ctx):
+            with use_ctx(ctx), _tool_execution_origin(name):
                 with (
                     bind_skill_projection_manifest(name, data),
                     bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),
