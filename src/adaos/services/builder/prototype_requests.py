@@ -177,13 +177,23 @@ def submit_request(
 
 
 def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revision: str | None) -> None:
-    """Deliver the application's retained design basis on a confirmed Prototype turn."""
+    """Carry retained design and effective reasoning into confirmed Prototype turns."""
     from adaos.sdk.core.authoring import _authoring_context
     from adaos.sdk.developer import prompt_context
+    from .generation_profiles import profile_metadata
     from .workflow import BuilderWorkflowService
 
     with _authoring_context("builder.prototype.design_basis", effect="observe"):
-        basis = prompt_context.get("scenario", scenario_id).get("prototype_basis")
+        preferences = prompt_context.get("scenario", scenario_id)
+        basis = preferences.get("prototype_basis")
+        effort = preferences.get("builder_llm_selected_reasoning_effort")
+        profile = preferences.get("llm_profile") or {}
+        effort_key = "builder_llm_reasoning_effort"
+        if (effort and meta.get("builder_llm_model") == preferences.get("builder_llm_model")
+                and meta.get("builder_ai_resource_ref") == profile.get("resource_ref")
+                and meta.get("builder_ai_expected_binding") == profile.get("binding_ref")
+                and effort_key not in profile_metadata(preferences.get("prototype_generation_profile"))):
+            meta.setdefault(effort_key, effort)
         workflow = BuilderWorkflowService.from_context()
         state = workflow.lifecycle_state("scenario", scenario_id)
         head = state["prototype"]

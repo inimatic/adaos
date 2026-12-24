@@ -237,6 +237,40 @@ def test_reviewed_working_presentation_becomes_the_first_semantic_design_basis(t
         _apply_design_basis({"builder_change_ref": "change:CH-new"}, "study", "001")
 
 
+@pytest.mark.parametrize("effort,generation_profile,explicit,expected", [
+    ("max", None, None, "max"),
+    ("default", None, None, "default"),
+    ("max", "s2-inline-fresh-first-pass-low-v1", None, None),
+    ("max", None, "high", "high"),
+])
+def test_reviewed_prototype_inherits_selected_reasoning(monkeypatch, effort, generation_profile, explicit, expected):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from adaos.sdk.developer import prompt_context
+    from adaos.services.builder.prototype_requests import _apply_design_basis
+    from adaos.services.builder.workflow import BuilderWorkflowService
+
+    model = "gpt-6.2-sol"
+    resource = "ai-resource:personal-chatgpt"
+    monkeypatch.setattr(prompt_context, "get", lambda *_: {
+        "builder_llm_model": model, "builder_llm_selected_reasoning_effort": effort,
+        "llm_profile": {"resource_ref": resource, "binding_ref": "bound-account"},
+        "prototype_generation_profile": generation_profile,
+    })
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: SimpleNamespace(
+        lifecycle_state=lambda *_: {"prototype": {"head_revision": "002"}},
+    ))
+    meta = {"builder_llm_model": model, "builder_ai_resource_ref": resource, "builder_ai_expected_binding": "bound-account"}
+    if explicit:
+        meta["builder_llm_reasoning_effort"] = explicit
+    _apply_design_basis(meta, "study", "002")
+    assert meta.get("builder_llm_reasoning_effort") == expected
+    if expected == "default":
+        assert prototype.model_reasoning(model, expected) is None
+
+
 def test_candidate_status_keeps_backend_addressing_below_service() -> None:
     port = FakePrototypeExecution()
 
