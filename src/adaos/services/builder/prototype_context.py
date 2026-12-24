@@ -527,7 +527,10 @@ def task_output_locales(brief, baseline=None):
     def visit(value, declaration):
         reference = declaration.get('$ref')
         if reference:
-            if reference in {'#/$defs/localizedText', '#/$defs/workspaceText', '#/$defs/surfaceText'}:
+            if reference in {
+                '#/$defs/localizedText', '#/$defs/workspaceText',
+                '#/$defs/workspaceOperationDescription', '#/$defs/surfaceText',
+            }:
                 if isinstance(value, Mapping):
                     existing.update(code for code in ('en','ru') if isinstance(value.get(code),str))
                 return

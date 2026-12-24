@@ -20,7 +20,7 @@ WORKSPACE_DEFINITIONS = (
 )
 BROWSING_DEFINITIONS = (
     "workspaceBrowsing", "workspaceBrowsingPane", "workspaceLocation", "workspaceOperation",
-    "workspaceCommandBar", "workspaceCommandButton", "workspaceCommandMenu",
+    "workspaceOperationDescription", "workspaceCommandBar", "workspaceCommandButton", "workspaceCommandMenu",
 )
 STRUCTURAL_GROUP_LAYOUTS = ("stack", "row", "grid")
 STRUCTURAL_GROUP_PROFILE = "1.10.0"
@@ -77,7 +77,6 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     # policy may admit more languages for new surface text, but cannot force a
     # model to translate or discard exact accepted labels to satisfy its wire
     # grammar. Specialize their closed shapes from those reviewed slots.
-    text = contract["$defs"]["workspaceText"]
     composition = layout.get("workspace") or {}
     if strict:
         workspace_schema = contract["$defs"]["workspaceComposition"]
@@ -104,10 +103,17 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     labels += [member["label"] for member in (composition.get("compact_peers") or {}).get("members", [])]
     signatures = sorted({tuple(code for code in ("en", "ru") if code in label) for label in labels})
     signatures = signatures or [tuple(locales)]
-    branches = [{"type": "object", "additionalProperties": False, "required": list(signature),
-                 "properties": {locale: text["properties"][locale] for locale in signature}}
-                for signature in signatures]
-    contract["$defs"]["workspaceText"] = branches[0] if len(branches) == 1 else {"anyOf": branches}
+    for name in ("workspaceText", "workspaceOperationDescription"):
+        definition = contract["$defs"][name]
+        branches = [
+            {"type": "object", "additionalProperties": False, "required": list(signature),
+             "properties": {locale: definition["properties"][locale] for locale in signature}}
+            for signature in signatures
+        ]
+        localized = branches[0] if len(branches) == 1 else {"anyOf": branches}
+        if description := definition.get("description"):
+            localized["description"] = description
+        contract["$defs"][name] = localized
 
 
 def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit", related_record_preconditions=False, review_details=False):

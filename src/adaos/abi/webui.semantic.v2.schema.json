@@ -603,6 +603,16 @@
         }
       }
     },
+    "workspaceOperationDescription": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Body copy for an operation review or transfer confirmation. Keep each translation within 600 characters.",
+      "anyOf": [{"required": ["en"]}, {"required": ["ru"]}],
+      "properties": {
+        "en": {"type": "string", "minLength": 1, "maxLength": 600},
+        "ru": {"type": "string", "minLength": 1, "maxLength": 600}
+      }
+    },
     "workspaceBrowsing": {
       "type": "object",
       "additionalProperties": false,
@@ -614,8 +624,8 @@
         "entry_location_field_ref": {"$ref": "#/$defs/workspaceId"},
         "entry_child_location_field_ref": {"type": ["string", "null"]},
         "name_field_ref": {"$ref": "#/$defs/workspaceId"},
-        "description_field_ref": {"type": ["string", "null"]},
-        "preview_field_refs": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceId"}},
+        "description_field_ref": {"type": ["string", "null"], "description": "Optional short text or choice field for the selected-record summary. Use null if no compact metadata applies."},
+        "preview_field_refs": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceId"}, "description": "Fields displayed in the preview pane, including any long text or file contents."},
         "summary_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
         "queue_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
         "operations": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/workspaceOperation"}},
@@ -653,7 +663,7 @@
         "label": {"$ref": "#/$defs/workspaceText"},
         "operation": {"type": "string", "enum": ["preview", "clear_selection", "review", "enqueue", "toggle_queue"]},
         "target": {"type": "string", "enum": ["workspace", "current_record", "active_location", "marked_records", "marked_records_to_peer"]},
-        "description": {"anyOf": [{"$ref": "#/$defs/workspaceText"}, {"type": "null"}]}
+        "description": {"anyOf": [{"$ref": "#/$defs/workspaceOperationDescription"}, {"type": "null"}]}
       }
     },
     "workspaceCommandBar": {

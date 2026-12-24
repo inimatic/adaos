@@ -4,12 +4,15 @@ import json
 from pathlib import Path
 
 import pytest
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
 from adaos.services.builder.errors import BuilderWorkflowError
 from adaos.services.builder.prototype_publications import PrototypePublications
 from adaos.services.builder.semantic_graph_model import semantic_document_to_graph, semantic_graph_to_document
-from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+from adaos.services.builder.semantic_prototype import (
+    compile_semantic_prototype_candidate,
+    semantic_prototype_candidate_contract,
+)
 from adaos.services.builder.semantic_workspace import workspace_exploration_provider_contract
 from adaos.services.builder.workspace_browsing import shortcut_findings
 from adaos.services.builder_intent import compile_prototype_brief
@@ -99,6 +102,31 @@ def test_navigation_only_workspace_matches_provider_and_compiler(candidate, brie
     widgets = {widget["id"] for widget in flatten_widgets(page["widgets"])}
     assert {"left_files", "right_files"} <= widgets
     assert not any(widget.startswith("workspace-browser-controls-") for widget in widgets)
+
+
+def test_operation_review_body_has_a_separate_budget_from_its_label(candidate, brief):
+    browsing = candidate["layout"]["workspace"]["browsing"]
+    rename = next(operation for operation in browsing["operations"] if operation["id"] == "rename")
+    description = (
+        "Check the selected file and confirm its new name. "
+        "The name must be unique in the current folder. "
+        "The prototype shows the change in this dialog for review. "
+        "It leaves the fixture data intact."
+    )
+    assert len(description) > 160
+    rename["description"] = {"en": description}
+    provider = Draft202012Validator(workspace_exploration_provider_contract(
+        brief=brief, locales=("en",), review_details=True,
+    ))
+    provider.validate(candidate)
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    modals = result["webui"]["ui"]["application"]["modals"]
+    assert any(widget["inputs"].get("description") == description
+               for modal in modals.values() for widget in flatten_widgets(modal["schema"]["widgets"]))
+
+    rename["label"] = {"en": description}
+    with pytest.raises(ValidationError):
+        Draft202012Validator(semantic_prototype_candidate_contract(version="v2")).validate(candidate)
 
 
 @pytest.mark.parametrize("fault, message", [
