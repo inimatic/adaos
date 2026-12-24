@@ -7,10 +7,14 @@ import re
 
 from adaos.services.webui_layout import region_band
 
+from .errors import BuilderWorkflowError
+
 
 OPERATION_TARGETS = {
     "preview": {"current_record"},
+    "select_all": {"active_location"},
     "clear_selection": {"marked_records"},
+    "open_view": {"workspace", "active_location"},
     "review": {"workspace", "current_record", "active_location", "marked_records"},
     "enqueue": {"marked_records_to_peer"},
     "toggle_queue": {"workspace"},
@@ -30,6 +34,7 @@ def browsing_authoring_context():
         "applies_when": "Use layout.workspace.browsing for two independently navigable tables with a current record, marked rows, and shared commands. Keep ordinary collections for simple lists and CRUD.",
         "placement": "A command bar's band states where it must appear. For a menu above both panes use top. For a context strip, key bar or transfers below both panes use bottom and assign order. Match region_ref to an effective band. The utility role alone remains in body.",
         "panes": "Name two existing table views of one local fixture resource owned by this browser. Set selection to multiple, checkbox, select, and scope=view. Use one mixed table per pane. Builder supplies a draggable divider on desktop and a pane switch on compact screens. The pane declarations bind initial locations, the resource field binds each entry to a location, and the optional child location field enables opening folders. Give other views and record relationships their own resources.",
+        "pane_chrome": "Use pane_chrome.show_titles=false to omit the table headings and their spacing. pane_chrome.navigation=inline places the source picker beside clickable source-relative breadcrumbs. Choosing the current source returns to its root. Inline navigation has no separate Up button.",
         "detail_fields": "Use description_field_ref for optional compact metadata in the selected-record summary. It accepts a short text or choice field, or null. Put file contents and other long text in preview_field_refs.",
         "location_fixtures": "A root location has parent_ref=null. A folder entry can reference a direct child location. A regular entry uses null for that field. Keep icon metadata in the resource and opt into the table name field's leading_icon decoration. Registered table glyphs include folder-outline, document-text-outline, grid-outline, archive-outline, image-outline, film-outline, and musical-notes-outline.",
         "commands": "A navigation-only workspace can leave operations and command_bars empty. Declare an operation once with its target, then reference its ID from command bars. A menu item and a button can invoke that same operation. Put shortcut on the button invocation. Each key can appear at most once per viewport. Bind a keyboard behavior to the operation, and bind a menu or bar layout to its command_bar.",
@@ -41,7 +46,7 @@ def browsing_authoring_context():
                             "buttons": [{"operation_ref": "inspect", "shortcut": "F3"}], "menus": []},
         },
         "operation_targets": {kind: sorted(targets) for kind, targets in OPERATION_TARGETS.items()},
-        "effects": "preview reads current_record and temporarily replaces the peer pane, including on compact screens. clear_selection clears marked records. review opens a contextual mock review. enqueue confirms marked records to the peer location and records a simulated transfer. toggle_queue toggles the queue without a record target. Use review descriptions to make deferred external effects explicit.",
+        "effects": "preview reads current_record and temporarily replaces the peer pane, including on compact screens. select_all marks the entries in the active location. clear_selection clears marked records. open_view uses view_ref (view:<id> or section:<id>) to open a declared create editor, a collection in settings, or the whole settings section. To expose one editor from a menu and a shortcut, reference that same operation twice. Use an actual view for an editor or list and review for a contextual mock review. enqueue confirms marked records to the peer location and records a simulated transfer. toggle_queue toggles the queue.",
     }
 
 
@@ -62,6 +67,10 @@ def normalize_browsing(candidate, view_ids, field_refs_by_resource):
         if ref := browsing[key]:
             browsing[key] = fields.get(ref, ref)
     browsing["preview_field_refs"] = [fields.get(ref, ref) for ref in browsing["preview_field_refs"]]
+    for operation in browsing["operations"]:
+        kind, _, ref = operation.get("view_ref", "").partition(":")
+        if kind == "view":
+            operation["view_ref"] = "view:" + view_ids.get(ref, ref)
 
 
 def browsing_findings(document):
@@ -157,6 +166,23 @@ def browsing_findings(document):
             report(at, "Queue operations require a declared queue region.")
         if kind == "preview" and not browsing["preview_field_refs"]:
             report(at, "Preview needs fields to show in the adjacent pane.")
+        if kind == "open_view":
+            namespace, _, ref = operation.get("view_ref", "").partition(":")
+            view = views.get(ref, {})
+            if namespace == "section" and operation["target"] == "workspace":
+                allowed = any((item.get("section") or {}).get("id") == ref
+                              and item["section"]["kind"] == "settings" for item in views.values())
+            elif namespace == "view" and operation["target"] == "active_location":
+                allowed = view.get("role") == "editor" and view.get("surface") in {"modal", "side_sheet"} and any(
+                    command.get("view_ref") == ref and command.get("kind") == "create" for command in document["commands"]
+                )
+            else:
+                allowed = (namespace == "view" and view.get("role") == "collection"
+                           and (view.get("section") or {}).get("kind") == "settings")
+            if not allowed:
+                report(at + ".view_ref", "Open a declared create editor for the active location, or a settings collection or section for the workspace.")
+        elif "view_ref" in operation:
+            report(at + ".view_ref", "Only open_view accepts a view reference.")
 
     for name in ("summary_region_ref", "queue_region_ref"):
         ref = browsing[name]
@@ -233,7 +259,7 @@ def _pane_keys(ordinal, region, selected):
             "current": prefix + "_current", "count": prefix + "_count"}
 
 
-def _locations(browsing, records, text):
+def _locations(browsing, records, text, *, select_all=False):
     values = {}
     for row in browsing["locations"]:
         label, localized = text(row["label"], "location." + row["id"])
@@ -252,6 +278,10 @@ def _locations(browsing, records, text):
         value["root"] = value["crumbs"][0]["id"]
         value["root_label"] = value["crumbs"][0]["label"]
         value["count"] = len(value["entries"])
+        if select_all:
+            value["entry_ids"] = [entry["id"] for entry in value["entries"]]
+        if (browsing.get("pane_chrome") or {}).get("navigation") == "inline":
+            value["source_relative_crumbs"] = value["crumbs"][1:]
     return values
 
 
@@ -278,6 +308,11 @@ def _navigate(pane, target):
 def _pane_chrome(widget, pane, browsing, locations, text):
     region, location = pane["region"], _state(pane["location"])
     visible = f"$state.{_REVEAL} !== {region!r}"
+    chrome = browsing.get("pane_chrome") or {}
+    inline = chrome.get("navigation") == "inline"
+    if chrome.get("show_titles") is False:
+        widget.pop("title", None)
+        widget.pop("title_i18n", None)
     widget.update(dataSource={"kind": "static", "value": location + ".entries"}, visibleIf=visible)
     widget["inputs"]["paginate"] = False
     replaced_actions = [item for item in widget.get("actions", []) if item["on"] not in {"select", "activate"}]
@@ -290,26 +325,30 @@ def _pane_chrome(widget, pane, browsing, locations, text):
                                         f"$event.{child} != null"))
     widget["actions"] = replaced_actions
 
-    parent_label, parent_i18n = text({"en": "Up", "ru": "Вверх"}, "parent_location")
-    parent = location
-    for item in locations.values():
-        if item["parent"] is not None:
-            parent = _expr("if", _expr("equals", location + ".id", item["id"]),
-                           f"$state.{_LOCATIONS}.{item['parent']}", parent)
-    up_guard = f"{location}.parent !== null"
-    locations_bar = _bar(region + "-locations", region, [
+    buttons = [
         {"id": "location", "label": location + ".root_label", "icon": "folder-open-outline",
          "options": [{key: value[key] for key in ("id", "label", "label_i18n")}
                      for value in locations.values() if value["parent"] is None],
          "selectedStateKey": pane["location"] + ".root", "overflow": "never"},
-        {"id": "up", "label": parent_label, "label_i18n": parent_i18n, "icon": "arrow-up-outline",
-         "enabledIf": up_guard, "overflow": "never"},
-    ], [_action(f"select:location:{item['id']}", "updateState", _navigate(pane, f"$state.{_LOCATIONS}.{item['id']}"))
-        for item in locations.values() if item["parent"] is None]
-        + [_action("click:up", "updateState", _navigate(pane, parent), up_guard)])
+    ]
+    actions = [_action(f"select:location:{item['id']}", "updateState", _navigate(pane, f"$state.{_LOCATIONS}.{item['id']}"))
+               for item in locations.values() if item["parent"] is None]
+    if not inline:
+        parent_label, parent_i18n = text({"en": "Up", "ru": "Вверх"}, "parent_location")
+        parent = location
+        for item in locations.values():
+            if item["parent"] is not None:
+                parent = _expr("if", _expr("equals", location + ".id", item["id"]),
+                               f"$state.{_LOCATIONS}.{item['parent']}", parent)
+        up_guard = f"{location}.parent !== null"
+        buttons.append({"id": "up", "label": parent_label, "label_i18n": parent_i18n, "icon": "arrow-up-outline",
+                        "enabledIf": up_guard, "overflow": "never"})
+        actions.append(_action("click:up", "updateState", _navigate(pane, parent), up_guard))
+    locations_bar = _bar(region + "-locations", region, buttons, actions)
     locations_bar["visibleIf"] = visible
     path = {"id": _PREFIX + region + "-path", "type": "navigation.breadcrumbs", "area": region,
-            "title": "Location", "visibleIf": visible, "dataSource": {"kind": "static", "value": location + ".crumbs"},
+            "title": "Location", "visibleIf": visible, "dataSource": {
+                "kind": "static", "value": location + (".source_relative_crumbs" if inline else ".crumbs")},
             "actions": [_action("click", "updateState", _navigate(pane, f"$state.{_LOCATIONS}.$event.id"))]}
     status = _group(region + "-count", region, "stack", surface="plain", descriptionPlacement="header",
                     description_i18n={"translations": {"en": "Items {total} · Selected {selected}",
@@ -317,7 +356,12 @@ def _pane_chrome(widget, pane, browsing, locations, text):
                                       "dataParams": {"total": {"source": "state", "path": pane["location"] + ".count", "fallback": 0},
                                                      "selected": {"source": "state", "path": pane["count"], "fallback": 0}}})
     status["visibleIf"] = visible
-    return locations_bar, path, status
+    navigation = [locations_bar, path]
+    if inline:
+        group = _group(region + "-navigation", region)
+        group.update(visibleIf=visible, children=navigation)
+        navigation = [group]
+    return navigation, status
 
 
 def _guard(operation, panes):
@@ -333,6 +377,39 @@ def _active_value(panes, key, suffix="", *, peer=False):
     values = (right, left) if peer else (left, right)
     return _expr("if", _expr("equals", _state(_ACTIVE), left["region"]),
                  _state(values[0][key]) + suffix, _state(values[1][key]) + suffix)
+
+
+def _view_modal(app, views, reference):
+    namespace, _, identifier = reference.partition(":")
+    modals = app["modals"]
+    if namespace == "section":
+        return {"id": "settings-" + identifier}
+    view = views[identifier]
+    if view["role"] == "editor":
+        modal_id = "editor-" + identifier
+        form = next(widget for widget in modals[modal_id]["schema"]["widgets"] if widget["id"] == identifier)
+        return {"id": modal_id, "selection_key": form["inputs"]["selectedStateKey"]}
+    settings = modals["settings-" + view["section"]["id"]]
+    widgets = [widget for widget in settings["schema"]["widgets"] if widget["id"] in {identifier, "queries-" + identifier}]
+    collection = next((widget for widget in widgets if widget["id"] == identifier), None)
+    if collection is None:
+        raise BuilderWorkflowError(f"Workspace operation has no compiled settings view {identifier!r}")
+    modal_id = _PREFIX + "view-" + identifier
+    modals[modal_id] = {"title": collection["title"], "title_i18n": collection["title_i18n"], "size": "md",
+                        "schema": {"id": modal_id, "layout": copy.deepcopy(settings["schema"]["layout"]),
+                                   "widgets": copy.deepcopy(widgets)}}
+    return {"id": modal_id}
+
+
+def _retain_unbound_settings(widgets, bound_sections):
+    settings = next((widget for widget in widgets if widget["id"] == "prototype-settings"), None)
+    if settings is None:
+        return
+    settings["inputs"]["buttons"] = [button for button in settings["inputs"]["buttons"] if button["id"] not in bound_sections]
+    settings["actions"] = [action for action in settings["actions"] if action["params"]["modalId"] not in {
+        "settings-" + identifier for identifier in bound_sections}]
+    if not settings["inputs"]["buttons"]:
+        widgets.remove(settings)
 
 
 def _review_modal(identifier, label, label_i18n, operation, text):
@@ -370,15 +447,23 @@ def _invocation(event, operation, panes, name_field, modal, guard):
         left, right = panes
         partner = _expr("if", _expr("equals", _state(_ACTIVE), left["region"]), right["region"], left["region"])
         return _action(event, "updateState", {_REVEAL: _expr("if", _expr("equals", _state(_REVEAL), ""), partner, "")}, guard)
-    if kind == "clear_selection":
+    if kind in {"select_all", "clear_selection"}:
         params = {}
         for pane in panes:
             active = _expr("equals", _state(_ACTIVE), pane["region"])
-            params[pane["selected"]] = _expr("if", active, [], _state(pane["selected"]))
-            params[pane["count"]] = _expr("if", active, 0, _state(pane["count"]))
+            location = _state(pane["location"])
+            selected = location + ".entry_ids" if kind == "select_all" else []
+            count = location + ".count" if kind == "select_all" else 0
+            params[pane["selected"]] = _expr("if", active, selected, _state(pane["selected"]))
+            params[pane["count"]] = _expr("if", active, count, _state(pane["count"]))
         return _action(event, "updateState", params, guard)
     if kind == "toggle_queue":
         return _action(event, "mutateState", {"operations": [{"op": "toggle", "path": _QUEUE_OPEN}]})
+    if kind == "open_view":
+        params = {"modalId": modal["id"]}
+        if selection_key := modal.get("selection_key"):
+            params["statePatch"] = {selection_key: "", _REVIEW + "source": _active_value(panes, "location", ".path")}
+        return _action(event, "navigateModal", params, guard)
     fields = {}
     if target != "workspace":
         fields["source"] = _active_value(panes, "location", ".path")
@@ -388,7 +473,7 @@ def _invocation(event, operation, panes, name_field, modal, guard):
         fields["count"] = _active_value(panes, "count")
     if target == "marked_records_to_peer":
         fields["destination"] = _active_value(panes, "location", ".path", peer=True)
-    params = {"modalId": modal, "statePatch": {_REVIEW + key: value for key, value in fields.items()}}
+    params = {"modalId": modal["id"], "statePatch": {_REVIEW + key: value for key, value in fields.items()}}
     if kind == "enqueue":
         params["resultBindings"] = {_JOBS: "jobs", _QUEUE_OPEN: "open"}
     return _action(event, "navigateModal", params, guard)
@@ -427,7 +512,7 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
     def text(localized, key):
         return localize({"key": f"workspace.browsing.{document['document_id']}.{key}", **localized}, dictionaries)
 
-    locations = _locations(browsing, resource["records"], text)
+    locations = _locations(browsing, resource["records"], text, select_all="select_all" in effects)
     source_map[f"resource:{resource['id']}"] = ["ui.application.desktop.pageSchema.initialState." + _LOCATIONS]
     panes = [_pane_keys(index, table["area"], table["inputs"]["selectedStateKey"]) for index, table in enumerate(tables)]
     state = page["initialState"]
@@ -438,10 +523,10 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
         selected = state[pane["selected"]]
         state.update({pane["location"]: first, pane["count"]: len(selected),
                       pane["current"]: next((row for row in first["entries"] if row["id"] in selected), None)})
-        before, path, count = _pane_chrome(table, pane, browsing, locations, text)
+        navigation, count = _pane_chrome(table, pane, browsing, locations, text)
         position = widgets.index(table)
-        widgets[position:position + 1] = [before, path, table, count]
-        source_map.setdefault(f"view:{table['id']}", []).extend(prefix + item["id"] for item in (before, path, count))
+        widgets[position:position + 1] = [*navigation, table, count]
+        source_map.setdefault(f"view:{table['id']}", []).extend(prefix + item["id"] for item in (*navigation, count))
         if "preview" in effects:
             close, close_i18n = text({"en": "Close preview", "ru": "Закрыть предпросмотр"}, "close_preview")
             preview = {"id": _PREFIX + pane["region"] + "-preview", "type": "item.details", "area": pane["region"],
@@ -487,11 +572,18 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
 
     labels = {identity: text(operation["label"], "operation." + identity) for identity, operation in operations.items()}
     modals = {}
+    settings_operations = {}
     for identity, operation in operations.items():
         if operation["operation"] in {"review", "enqueue"}:
             identifier = _PREFIX + "review-" + identity
             app.setdefault("modals", {})[identifier] = _review_modal(identifier, *labels[identity], operation, text)
-            modals[identity] = identifier
+            modals[identity] = {"id": identifier}
+        elif operation["operation"] == "open_view":
+            reference = operation["view_ref"]
+            modals[identity] = _view_modal(app, views, reference)
+            if reference.startswith("section:"):
+                settings_operations[identity] = reference.removeprefix("section:")
+    section_views = {section: set() for section in settings_operations.values()}
     for bar in browsing["command_bars"]:
         buttons, actions = [], []
         widget = _bar("controls-" + bar["id"], bar["region_ref"], buttons, actions)
@@ -508,6 +600,9 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
             controls.append(control)
             actions.append(_invocation(event, operation, panes, name_field, modals.get(identity), guard))
             source_map.setdefault(f"operation:{identity}", []).append(prefix + widget["id"])
+            if identity in settings_operations:
+                displays = ("wide", "compact") if bar["visibility"] == "all" else (bar["visibility"],)
+                section_views[settings_operations[identity]].update(displays)
 
         for menu in bar["menus"]:
             label, localized = text(menu["label"], "menu." + bar["id"] + "." + menu["id"])
@@ -522,6 +617,8 @@ def compile_browsing(document, webui, source_map, dictionaries, *, localize):
             widget["visibleAt"] = bar["visibility"]
         widgets.append(widget)
         source_map[f"command_bar:{bar['id']}"] = [prefix + widget["id"]]
+    if bound_sections := {section for section, displays in section_views.items() if displays == {"wide", "compact"}}:
+        _retain_unbound_settings(widgets, bound_sections)
     if queue:
         widgets.append(queue)
     return {"active_peer_state_key": _ACTIVE, "reveal_peer_state_key": _REVEAL}

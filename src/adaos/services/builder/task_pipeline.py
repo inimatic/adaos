@@ -633,7 +633,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
         dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
-    if (explore_workspaces or retained_browser) and not (brief.get("interface_context") or {}).get("layout"):
+    if retained_browser or (explore_workspaces and not (brief.get("interface_context") or {}).get("layout")):
         from .workspace_browsing import browsing_authoring_context
         browsing_context = browsing_authoring_context()
         if retained_browser:

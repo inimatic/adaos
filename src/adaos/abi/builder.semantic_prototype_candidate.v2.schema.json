@@ -612,6 +612,15 @@
       "description": "Bounded fixture browsing for two existing table views. Resource records supply entries. The declared locations provide a hierarchy, independent pane state, current rows, and marked groups.",
       "properties": {
         "panes": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/workspaceBrowsingPane"}},
+        "pane_chrome": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["show_titles", "navigation"],
+          "properties": {
+            "show_titles": {"type": "boolean", "description": "Show each table title above its rows. Pane switch labels and accessible names are independent."},
+            "navigation": {"type": "string", "enum": ["stacked", "inline"], "description": "Inline puts the source picker beside source-relative breadcrumbs. The picker returns to the source root, and breadcrumbs replace the separate Up button."}
+          }
+        },
         "locations": {"type": "array", "minItems": 2, "maxItems": 30, "items": {"$ref": "#/$defs/workspaceLocation"}},
         "entry_location_field_ref": {"$ref": "#/$defs/workspaceId"},
         "entry_child_location_field_ref": {"type": ["string", "null"]},
@@ -653,8 +662,9 @@
       "properties": {
         "id": {"$ref": "#/$defs/workspaceId"},
         "label": {"$ref": "#/$defs/workspaceText"},
-        "operation": {"type": "string", "enum": ["preview", "clear_selection", "review", "enqueue", "toggle_queue"]},
+        "operation": {"type": "string", "enum": ["preview", "select_all", "clear_selection", "open_view", "review", "enqueue", "toggle_queue"]},
         "target": {"type": "string", "enum": ["workspace", "current_record", "active_location", "marked_records", "marked_records_to_peer"]},
+        "view_ref": {"type": "string", "pattern": "^(view|section):[a-z][a-z0-9_-]{0,63}$", "description": "Only for open_view. Reference an existing modal editor, a collection inside a settings section, or the settings section itself."},
         "description": {"anyOf": [{"$ref": "#/$defs/workspaceOperationDescription"}, {"type": "null"}]}
       }
     },

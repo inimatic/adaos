@@ -1,5 +1,6 @@
 """Qualify the browsing shape through the same provider and compiler contracts."""
 
+import copy
 import json
 from pathlib import Path
 
@@ -102,6 +103,67 @@ def test_navigation_only_workspace_matches_provider_and_compiler(candidate, brie
     widgets = {widget["id"] for widget in flatten_widgets(page["widgets"])}
     assert {"left_files", "right_files"} <= widgets
     assert not any(widget.startswith("workspace-browser-controls-") for widget in widgets)
+
+
+def test_compact_navigation_and_selection_are_available_to_the_model(candidate, brief):
+    browsing = candidate["layout"]["workspace"]["browsing"]
+    browsing["pane_chrome"] = {"show_titles": False, "navigation": "inline"}
+    browsing["operations"].append({"id": "mark_all", "label": {"en": "Select all"},
+                                  "operation": "select_all", "target": "active_location", "description": None})
+    menu = browsing["command_bars"][0]
+    menu["menus"][0]["operation_refs"].append("mark_all")
+    wire = workspace_exploration_provider_contract(brief=brief, locales=("en",), review_details=True)
+    Draft202012Validator(wire).validate(candidate)
+
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = result["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = {widget["id"]: widget for widget in flatten_widgets(page["widgets"])}
+    assert "title" not in widgets["left_files"]
+    assert "title" not in widgets["right_files"]
+    navigation = widgets["workspace-browser-left-navigation"]
+    picker, breadcrumbs = navigation["children"]
+    assert [button["id"] for button in picker["inputs"]["buttons"]] == ["location"]
+    assert breadcrumbs["dataSource"]["value"].endswith(".source_relative_crumbs")
+    locations = page["initialState"]["workspace_browser_locations"]
+    assert all(location["source_relative_crumbs"] == location["crumbs"][1:] for location in locations.values())
+    assert any(location["entry_ids"] for location in locations.values())
+    command_bar = widgets["workspace-browser-controls-" + menu["id"]]
+    action = next(action for action in command_bar["actions"] if action["on"].endswith(":mark_all"))
+    assert action["type"] == "updateState"
+    assert command_bar["id"] in result["source_map"]["operation:mark_all"][0]
+
+
+def test_browser_can_open_a_settings_collection_directly(candidate, brief):
+    settings_resource = copy.deepcopy(candidate["resources"][0])
+    settings_resource["id"] = "activity_records"
+    candidate["resources"].append(settings_resource)
+    settings_view = copy.deepcopy(candidate["views"][0])
+    settings_view.update(id="activity_list", title={"en": "Activity"}, resource_ref="activity_records",
+                         region_role="toolbar", section={"id": "settings", "kind": "settings", "title": {"en": "Settings"}})
+    candidate["views"].append(settings_view)
+    browser = candidate["layout"]["workspace"]["browsing"]
+    browser["operations"].append({"id": "activity", "label": {"en": "Activity"}, "operation": "open_view",
+                                  "target": "workspace", "view_ref": "view:activity_list", "description": None})
+    browser["operations"].append({"id": "settings", "label": {"en": "Settings"}, "operation": "open_view",
+                                  "target": "workspace", "view_ref": "section:settings", "description": None})
+    menu = browser["command_bars"][0]
+    menu["visibility"] = "all"
+    menu["menus"][0]["operation_refs"].append("activity")
+    menu["buttons"].append({"operation_ref": "settings", "shortcut": None})
+    wire = workspace_exploration_provider_contract(brief=brief, locales=("en",), review_details=True)
+    Draft202012Validator(wire).validate(candidate)
+
+    app = compile_semantic_prototype_candidate(candidate, brief=brief)["webui"]["ui"]["application"]
+    widgets = {widget["id"]: widget for widget in flatten_widgets(app["desktop"]["pageSchema"]["widgets"])}
+    toolbar = widgets["workspace-browser-controls-" + menu["id"]]
+    actions = {action["on"]: action["params"] for action in toolbar["actions"]}
+    assert actions["select:file:activity"]["modalId"] == "workspace-browser-view-activity_list"
+    assert actions["click:settings"]["modalId"] == "settings-settings"
+    assert "prototype-settings" not in widgets
+    original = app["modals"]["settings-settings"]["schema"]["widgets"]
+    focused = app["modals"]["workspace-browser-view-activity_list"]["schema"]["widgets"]
+    assert [widget["id"] for widget in focused] == ["activity_list"]
+    assert focused[0]["dataSource"] == original[0]["dataSource"]
 
 
 def test_operation_review_body_has_a_separate_budget_from_its_label(candidate, brief):

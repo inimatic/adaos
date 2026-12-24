@@ -84,6 +84,19 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
             workspace_schema["required"].append("browsing")
         else:
             workspace_schema["properties"].pop("browsing", None)
+        definitions = contract["$defs"]
+        browser = definitions["workspaceBrowsing"]
+        with_chrome = copy.deepcopy(browser)
+        with_chrome["required"].append("pane_chrome")
+        browser["properties"].pop("pane_chrome")
+        definitions["workspaceBrowsing"] = {"anyOf": [browser, with_chrome]}
+        operation = definitions["workspaceOperation"]
+        opener = copy.deepcopy(operation)
+        opener["required"].append("view_ref")
+        opener["properties"]["operation"]["enum"] = ["open_view"]
+        operation["properties"].pop("view_ref")
+        operation["properties"]["operation"]["enum"].remove("open_view")
+        definitions["workspaceOperation"] = {"anyOf": [operation, opener]}
     # Local schema can use if/then. Strict providers keep the historic
     # labeled syntax unless this exact admitted/local source uses absence.
     group = workspace_group_definition(contract["$defs"], untitled=False)
