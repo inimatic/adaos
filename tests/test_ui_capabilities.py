@@ -465,6 +465,34 @@ def test_capability_validation_rejects_unreachable_layout_variant_state() -> Non
     } & {item["code"] for item in fixed["findings"]}
 
 
+def test_visibility_counts_nested_followup_writes_with_finite_conditional_values() -> None:
+    from adaos.services.ui_capabilities import validate_webui_capabilities as validate_generic_capabilities
+
+    webui = _board_webui()
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    page["widgets"][0]["visibleIf"] = "$state.previewPanel === 'right'"
+    page["widgets"].append({
+        "id": "preview-controls", "type": "ui.actions", "inputs": {"buttons": []},
+        "actions": [
+            {"on": "click:close", "type": "updateState", "params": {"previewPanel": ""}},
+            {"on": "click:preview", "type": "callSkill", "params": {"target": "example.preview"},
+             "followups": [{"type": "updateState", "params": {"previewPanel": {
+                 "kind": "expression", "op": "if", "args": ["$state.hasSelection", {
+                     "kind": "expression", "op": "if", "args": ["$state.leftActive", "right", "left"],
+                 }, ""],
+             }}}]},
+        ],
+    })
+
+    def reports():
+        return [finding for finding in validate_generic_capabilities(webui)["findings"]
+                if finding["code"] == "ui.component.visible_state_unreachable"]
+
+    assert reports() == []
+    page["widgets"][0]["visibleIf"] = "$state.previewPanel === 'center'"
+    assert reports()[0]["reachable_values"] == ["", "left", "right"]
+
+
 def test_nested_action_menu_reachability_requires_its_matching_select_write() -> None:
     from adaos.services.ui_capabilities import validate_webui_capabilities as validate_generic_capabilities
     for expression in ("$event.id", "$event.value"):

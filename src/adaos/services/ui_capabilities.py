@@ -1393,6 +1393,15 @@ def _literal_state_values(value: Any) -> set[str] | None:
     return positive | negative if positive is not None and negative is not None else None
 
 
+def _action_tree(actions: Sequence[Any], *, followup: bool = False) -> Iterable[tuple[Mapping[str, Any], bool]]:
+    for action in actions:
+        if not isinstance(action, Mapping):
+            continue
+        yield action, followup
+        if isinstance(children := action.get("followups"), list):
+            yield from _action_tree(children, followup=True)
+
+
 def _read_path(value: Any, path: str) -> Any:
     current = value
     for token in str(path or "").split("."):
@@ -1554,17 +1563,16 @@ def validate_webui_capabilities(webui: Mapping[str, Any]) -> dict[str, Any]:
                 and isinstance(candidate_data_source.get("value"), list)
                 else []
             )
-            for action in candidate_actions:
+            for action, followup in _action_tree(candidate_actions):
                 if (
-                    not isinstance(action, Mapping)
-                    or str(action.get("type") or "") != "updateState"
+                    str(action.get("type") or "") != "updateState"
                     or not isinstance(action.get("params"), Mapping)
                 ):
                     continue
                 for state_key, value in action["params"].items():
                     event_field = (
                         str(value)[7:]
-                        if isinstance(value, str) and str(value).startswith("$event.")
+                        if not followup and isinstance(value, str) and value.startswith("$event.")
                         else ""
                     )
                     if event_field and candidate_rows:
