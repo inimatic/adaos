@@ -27,6 +27,11 @@ _MAX_CONTEXT_PACKETS = 1024
 _MAX_CONTEXT_PACKET_BYTES = 4 * 1024 * 1024
 
 
+def _working_semantic_digest(webui: Mapping[str, Any]) -> str | None:
+    page = webui.get('ui', {}).get('application', {}).get('desktop', {}).get('pageSchema', {})
+    return page.get('meta', {}).get('builder', {}).get('semantic_digest')
+
+
 class PrototypeHistoryService:
     def __init__(self, workflow):
         self.workflow = workflow
@@ -136,6 +141,44 @@ class PrototypeHistoryService:
                     'created_at': value.get('created_at'),
                     'updated_at': value.get('created_at'), 'availability': 'retained'}
         return self._store(store, metadata, webui)
+
+    def restore_legacy_semantic_source(self, object_type: str, object_id: str, revision: str, previous_revision: str) -> None:
+        """Keep the working semantic source paired with a restored legacy WebUI revision."""
+        if revision == previous_revision or not (_REVISION.fullmatch(revision) and _REVISION.fullmatch(previous_revision)):
+            return
+        scenario_id, root, store = self._scope(object_type, object_id)
+        if not (store / f'{revision}.json').is_file():
+            return
+        revisions = root / 'ui_revisions'
+        target = revisions / f'{revision}.json'
+        previous = revisions / f'{previous_revision}.json'
+        pointer = revisions / 'current.txt'
+        working = root / 'webui.json'
+        semantic = root / 'semantic.webui.json'
+        if not all(path.is_file() for path in (target, previous, pointer, working, semantic)):
+            return
+        if any(path.resolve() != path.absolute() for path in (target, previous, pointer, working, semantic)):
+            raise ValueError('Prototype restoration must not traverse symlinks')
+        if pointer.read_text(encoding='utf-8-sig').strip() != revision:
+            return
+
+        from adaos.services.builder_context import digest
+
+        selected = json.loads(target.read_bytes())
+        old = json.loads(previous.read_bytes())
+        current_webui = json.loads(working.read_bytes())
+        expected = _working_semantic_digest(current_webui)
+        existing = digest(json.loads(semantic.read_bytes()))
+        if not expected or expected == existing:
+            return
+        restored = (selected.get('llm') or {}).get('semantic_document')
+        if (selected.get('scenario_id') != scenario_id or selected.get('revision') != revision
+                or not isinstance(restored, Mapping) or digest(restored) != expected
+                or old.get('scenario_id') != scenario_id or old.get('revision') != previous_revision
+                or _working_semantic_digest(old.get('after_webui') or {}) != existing
+                or _working_semantic_digest(selected.get('after_webui') or {}) != expected):
+            raise ValueError('Restored Prototype does not match the retained semantic source')
+        atomic_write_json(semantic, restored)
 
     @staticmethod
     def _store(store, metadata, webui):

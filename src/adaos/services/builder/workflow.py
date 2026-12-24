@@ -6946,7 +6946,12 @@ class BuilderWorkflowService:
 
                 revision = str(details.get("revision") or "")
                 if revision.isdigit() and 3 <= len(revision) <= 6:
-                    PrototypeHistoryService(self).retain(kind, project_id, revision)
+                    prototype_history = PrototypeHistoryService(self)
+                    prototype_history.retain(kind, project_id, revision)
+                    if actor == "builder.prototype":
+                        prototype_history.restore_legacy_semantic_source(
+                            kind, project_id, revision, str(details.get("previous_revision") or ""),
+                        )
             self._write_state(kind, project_id, state)
 
         projection = {

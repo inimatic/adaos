@@ -119,6 +119,36 @@ def test_retention_rejects_redefinition_and_ignores_mutable_vcs_receipts(tmp_pat
         service.retain('scenario', 'example', '008')
 
 
+def test_restore_legacy_revision_pairs_webui_with_its_own_semantic_source(tmp_path):
+    from adaos.services.builder_context import digest
+
+    service, source = history_service(tmp_path)
+    semantic_path = source / 'semantic.webui.json'
+    working = source / 'webui.json'
+    before = {'schema': 'adaos.webui.semantic.v2', 'document_id': 'current'}
+    restored = {'schema': 'adaos.webui.semantic.v2', 'document_id': 'restored'}
+    for label, document in [('008', before), ('007', restored)]:
+        path = source / 'ui_revisions' / f'{label}.json'
+        record = json.loads(path.read_bytes())
+        record['llm'] = {'semantic_document': document}
+        record['after_webui']['ui']['application'] = {'desktop': {'pageSchema': {
+            'meta': {'builder': {'semantic_digest': digest(document)}},
+        }}}
+        path.write_text(json.dumps(record), encoding='utf-8')
+        service.retain('scenario', 'example', label)
+    working.write_text(json.dumps(record['after_webui']), encoding='utf-8')
+    (source / 'ui_revisions' / 'current.txt').write_text('007\n', encoding='utf-8')
+    semantic_path.write_text(json.dumps(before), encoding='utf-8')
+
+    service.restore_legacy_semantic_source('scenario', 'example', '007', '008')
+
+    assert json.loads(semantic_path.read_bytes()) == restored
+    assert json.loads(working.read_bytes()) == record['after_webui']
+    semantic_path.write_text(json.dumps({'document_id': 'independently changed'}), encoding='utf-8')
+    with pytest.raises(ValueError, match='retained semantic source'):
+        service.restore_legacy_semantic_source('scenario', 'example', '007', '008')
+
+
 @pytest.mark.parametrize('revision', ['../../008', '008.json', '0.1.29', '-1'])
 def test_revision_identity_is_bounded(tmp_path, revision):
     service, _ = history_service(tmp_path)
