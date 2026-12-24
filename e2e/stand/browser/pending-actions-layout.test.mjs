@@ -13,6 +13,28 @@ const card = (long = false) => `<article class="pending-action-item"><div class=
   <div class="pending-action-item__meta"><span>Статус: pending</span><span>Сегодня</span><span>Инициатор: ${'scoped-actor-'.repeat(long ? 20 : 1)}</span></div>
   </div><div class="pending-action-item__actions"><button>Подтвердить</button><button>Отклонить</button><button>Позже</button></div></article>`
 
+test('the notification feed heading stays visible below a long active list', async () => {
+  const browser = await chromium.launch()
+  try {
+    for (const width of [390, 1280]) {
+      const page = await browser.newPage({ viewport: { width, height: 720 } })
+      await page.setContent(`<style>${css}</style><main><section class="pending-actions-panel is-inline">
+        <header class="pending-actions-panel__header">Pending actions</header>
+        <nav class="pending-actions-panel__tabs"><button>Active (30)</button><button>History</button></nav>
+        <div class="pending-actions-list">${card(true).repeat(30)}</div>
+        </section><h2>Notification feed</h2></main>`)
+      const visible = await page.evaluate(() => {
+        const list = document.querySelector('.pending-actions-list')
+        list.scrollTop = list.scrollHeight
+        const heading = document.querySelector('h2').getBoundingClientRect()
+        return list.scrollTop > 0 && heading.top >= list.getBoundingClientRect().bottom && heading.bottom < innerHeight
+      })
+      assert.ok(visible, `The feed must remain reachable at ${width}px`)
+      await page.close()
+    }
+  } finally { await browser.close() }
+})
+
 test('Pending Actions keep intrinsic card/button height and scroll only the bounded list', async () => {
   const browser = await chromium.launch({ headless: true })
   try {

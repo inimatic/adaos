@@ -39,6 +39,8 @@ _PROFILE_FIELDS = frozenset(
 _PREFERENCE_FIELDS = frozenset(
     (
         "theme",
+        "density",
+        "text_size",
         "ui_density",
         "memory_privacy",
         "accessibility_contrast",
@@ -627,6 +629,8 @@ def _preferences_patch(body: Mapping[str, Any]) -> dict[str, Any]:
     for key in _PREFERENCE_FIELDS:
         if key in data:
             patch[key] = data.get(key)
+    if "ui_density" in patch:
+        patch.setdefault("density", patch["ui_density"])
     return patch
 
 

@@ -175,6 +175,7 @@ def test_phase4_current_user_profile_preferences_and_denied_role_edit() -> None:
     )
     assert preferences.status_code == 200
     assert preferences.json()["preferences"]["theme"] == "dark"
+    assert preferences.json()["preferences"]["density"] == "compact"
 
     settings = client.patch(
         "/api/personalization/current-user/settings",
@@ -182,7 +183,8 @@ def test_phase4_current_user_profile_preferences_and_denied_role_edit() -> None:
             "profile": {"display_name": "Maria", "language": "en"},
             "preferences": {
                 "theme": "light",
-                "ui_density": "comfortable",
+                "density": "comfortable",
+                "text_size": "large",
                 "media_audio_input_device_id": "mic-1",
                 "media_audio_input_label": "Desk mic",
                 "media_audio_output_device_id": "speaker-1",
@@ -203,6 +205,8 @@ def test_phase4_current_user_profile_preferences_and_denied_role_edit() -> None:
     payload = header.json()["settings"]
     assert payload["display_name"] == "Maria"
     assert payload["theme"] == "light"
+    assert payload["density"] == "comfortable"
+    assert payload["text_size"] == "large"
     assert payload["media_audio_input_device_id"] == "mic-1"
     assert payload["media_audio_output_device_id"] == "speaker-1"
     assert payload["media_audio_output_volume"] == 0
