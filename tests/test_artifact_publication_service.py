@@ -2426,6 +2426,8 @@ def test_promotion_reconciles_unknown_channel_outcome_without_second_write(
     assert "channel_moved" not in paused["receipts"]
     assert remote.get_channel("recipes").release_digest == prepared.candidate.release_digest
 
+    # Root's normal Finalize entry point rechecks publication before it resumes.
+    service.preflight_candidate_publication(prepared.candidate.candidate_id)
     promoted = _promote(service,
         prepared.candidate.candidate_id,
         health_check=lambda _lock: True,

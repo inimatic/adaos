@@ -1052,16 +1052,22 @@ class ArtifactPublicationService:
             promotion = self.load_promotion(candidate_id) or {}
             receipts = promotion.get("receipts") or {}
             pointer = (receipts.get("channel_moved") or {}).get("pointer") or {}
-            # A completed publication can still be waiting for its Application
-            # channel. Its own Stable pointer is evidence of that publication.
+            recorded_pointer = (pointer.get("project_id") == candidate.project_id
+                                and pointer.get("release_digest") == candidate.release_digest
+                                and pointer.get("channel") == "stable")
+            attempted = (isinstance(receipts.get("admitted"), Mapping)
+                         and (promotion.get("stable_cutover_started") is True or recorded_pointer))
+            completed = (recorded_pointer and promotion.get("status") == promotion.get("phase") == "completed"
+                         and (receipts.get("workspace_activated") or {}).get("lock_digest")
+                         and (receipts.get("subscription_saved") or {}).get("subscription"))
+            # A lost acknowledgement can leave the remote Stable pointer at
+            # this release before the Workspace adoption receipt exists.
+            # The retained promotion still owns that exact continuation.
             if (candidate.status == "accepted" and stable is not None
                     and stable.release.release_digest == candidate.release_digest
-                    and promotion.get("status") == promotion.get("phase") == "completed"
-                    and promotion.get("project_id") == pointer.get("project_id") == candidate.project_id
-                    and promotion.get("release_digest") == pointer.get("release_digest") == candidate.release_digest
-                    and pointer.get("channel") == "stable"
-                    and (receipts.get("workspace_activated") or {}).get("lock_digest")
-                    and (receipts.get("subscription_saved") or {}).get("subscription")):
+                    and promotion.get("project_id") == candidate.project_id
+                    and promotion.get("release_digest") == candidate.release_digest
+                    and (attempted or completed)):
                 return
             candidate, _receipt = self._admit_candidate_base(candidate, plan, stable)
             for package in plan.packages:
