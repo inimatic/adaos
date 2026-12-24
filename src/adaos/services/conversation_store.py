@@ -5118,14 +5118,15 @@ def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner
 
 def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_id: str,
                              webspace_id: str, channel_id: str, owner: str, actor_id: str,
-                             user_ref: str, focus_ref: str) -> list[dict[str, Any]]:
+                             user_ref: str, focus_ref: str, include_dispatch_identity: bool = False) -> list[dict[str, Any]]:
     """Observe three earlier, admitted choices for the participant in this exact topic."""
     if not ensure_schema():
         return []
     with _sql().connect() as con:  # type: ignore[union-attr]
         con.row_factory = sqlite3.Row
         rows = con.execute(
-            """SELECT d.status, json_extract(r.payload_json, '$.consumed_command.value') AS operation,
+            """SELECT d.status, d.response_id, d.updated_at AS dispatch_updated_at,
+                      json_extract(r.payload_json, '$.consumed_command.value') AS operation,
                       CASE WHEN json_extract(r.payload_json, '$.consumed_command.command')='plan_prototype_change'
                                 AND json_type(d.payload_json, '$.outcome.prototype_dispatch')='object'
                            THEN 'builder.prototype.edit' END AS execution_operation,
@@ -5165,7 +5166,8 @@ def read_topic_action_outcomes(message_id: str, *, conversation_id: str, thread_
             (actor_id, message_id, conversation_id, thread_id, webspace_id, channel_id, owner, user_ref, focus_ref),
         ).fetchall()
     return [{key: value for key, value in dict(row).items()
-             if isinstance(value, str) and 0 < len(value) <= (1000 if key == "requested_input" else 240)}
+             if (include_dispatch_identity or key not in {"response_id", "dispatch_updated_at"})
+             and isinstance(value, str) and 0 < len(value) <= (1000 if key == "requested_input" else 240)}
             for row in rows if isinstance(row["operation"], str)]
 
 

@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -7,10 +9,36 @@ from adaos.domain.personalization_access import SubjectRef
 from adaos.sdk.builder.conversation import current_turn
 from adaos.services import conversation_links as links, conversation_store as store, dialog_runtime
 from adaos.services.builder import dialogue_ingress
+from adaos.services.builder.prototype_launch_observation import observe_preflight_rejections
 from adaos.services.policy.caller import current_caller, verified_caller
 from adaos.services.policy.invocation import dialog_source_message_id, verified_invocation
 from test_notification_delivery import configure
 from test_notification_runtime import notification_runtime
+
+
+def test_legacy_prototype_preflight_observes_only_the_exact_failed_launch(tmp_path):
+    runtime_log = tmp_path / "runtime.log"
+    response_id = "response." + "1" * 32
+    handler = str(tmp_path / "handlers" / "main.py")
+    from adaos.sdk.builder import prototype
+
+    frames = [{"function": name, "filename": handler} for name in (
+        "prototype_chatgpt_edit", "_submit_llm_webui_transform_job", "_builder_llm_webui_transform_request",
+        "_current_semantic_context",
+    )] + [{"function": "verify_semantic_source", "filename": str(Path(prototype.__file__).resolve())}]
+    entry = {"logger": "adaos.builder.conversation", "time": "2026-12-24T08:30:35.900000+00:00",
+             "msg": f"Builder decision needs reconciliation response_id={response_id} error_type=BuilderWorkflowError",
+             "exception": {"type": "BuilderWorkflowError", "frames": frames}}
+    unknown = {"status": "outcome_unknown", "operation": "builder.prototype.edit", "response_id": response_id,
+               "dispatch_updated_at": "2026-12-24T08:30:35+00:00", "reason_code": "inspect_builder_owner_receipt"}
+    runtime_log.write_text(json.dumps(entry), encoding="utf-8")
+    assert observe_preflight_rejections([unknown], runtime_log, tmp_path) == {response_id}
+    assert observe_preflight_rejections([{**unknown, "attempt_id": "ai-present"}], runtime_log, tmp_path) == set()
+    assert observe_preflight_rejections([{**unknown, "dispatch_updated_at": "2026-12-24T08:45:35+00:00"}],
+                                        runtime_log, tmp_path) == set()
+    entry["exception"]["frames"][2]["function"] = "_parse_llm_webui_transform_output"
+    runtime_log.write_text(json.dumps(entry), encoding="utf-8")
+    assert observe_preflight_rejections([unknown], runtime_log, tmp_path) == set()
 
 
 def test_current_turn_binds_persisted_message_and_primary_project(monkeypatch):

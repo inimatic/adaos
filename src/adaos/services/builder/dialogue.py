@@ -53,6 +53,10 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+If an action is rejected with reason_code prototype_baseline_rejected_before_provider, Core has
+observed a preflight failure in the exact personal Prototype launch. This settles non-submission for
+that action even when dispatch_status retains the historical outcome_unknown. When the current
+revision and Change still match, a requested retry can be offered as a new explicit confirmation.
 For the same frozen Trial, process.trial_operation is that owner's current observed state.
 Prefer it over a historical outcome_unknown start-Trial receipt. When permission is pending, name
 the exact permission request and explain what the user can do in Pending Actions; do not suggest
