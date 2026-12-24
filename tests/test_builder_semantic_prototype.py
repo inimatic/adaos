@@ -4399,6 +4399,32 @@ def test_compiled_regions_use_client_placement_roles() -> None:
     assert all(item["role"] in {"collection", "main", "detail", "commands"} for item in regions)
 
 
+def test_settings_section_flows_independently_of_its_workspace_band() -> None:
+    brief, semantic = _multi_resource_fixture()
+    semantic["layout"].update(pattern="workbench", regions=[
+        {"id": "primary", "role": "main", "priority": 100, "scroll": "region",
+         "wide": "pane", "compact": "stack", "placement": {"band": "body", "order": 0},
+         "min_px": None, "preferred_px": None, "max_px": None, "grow": 1},
+        {"id": "supporting", "role": "utility", "priority": 40, "scroll": "region",
+         "wide": "pane", "compact": "stack", "placement": {"band": "bottom", "order": 20},
+         "min_px": None, "preferred_px": None, "max_px": None, "grow": 0},
+    ])
+    people = next(view for view in semantic["views"] if view["id"] == "people-list")
+    people["section"] = {"id": "people", "kind": "settings", "title": _text("people.section", "People", "People")}
+
+    compiled = compile_semantic_prototype(semantic, brief=brief)
+
+    application = compiled["webui"]["ui"]["application"]
+    page = application["desktop"]["pageSchema"]
+    supporting = next(region for region in page["layout"]["regions"] if region["id"] == "supporting")
+    assert supporting["placement"] == {"band": "bottom", "order": 20}
+    modal = application["modals"]["settings-people"]["schema"]
+    assert modal["layout"]["pattern"] == "settings"
+    assert modal["layout"]["regions"][0]["role"] == "main"
+    assert "placement" not in modal["layout"]["regions"][0]
+    assert any(widget["id"] == "people-list" and widget["area"] == "supporting" for widget in modal["widgets"])
+
+
 def test_row_detail_activation_is_typed_and_targets_its_own_details_view() -> None:
     brief, semantic = _multi_resource_fixture()
     collection = next(
