@@ -5518,6 +5518,8 @@ class BuilderWorkflowService:
                 **({"prototype_behavior_checks": review_basis["behavior_checks"],
                     "prototype_visual_checks": review_basis["visual_checks"]} if review_basis else {}),
                 "development_route": (change or {}).get("route"),
+                **({"can_plan_parallel_prototype": True}
+                   if _mapping(projection.get("capabilities")).get("can_plan_parallel_prototype") else {}),
                 "requirements": requirements,
                 "requirement_count": len(issues),
                 "open_requirement_count": len(unfinished),

@@ -130,7 +130,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         focus["project_matches"] = list(dict.fromkeys(project_matches))
     status = frame.get("status", {})
     state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
-                             "development_route", "requirement_count", "open_requirement_count", "omitted_requirement_count",
+                             "development_route", "can_plan_parallel_prototype", "requirement_count", "open_requirement_count", "omitted_requirement_count",
                              "change_brief", "review_feedback", "publication_status",
                              "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:

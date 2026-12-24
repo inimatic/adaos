@@ -3962,6 +3962,8 @@ def test_current_source_review_preserves_failed_parallel_change_and_pins_exact_b
 
 def test_reviewed_prototype_preserves_the_change_waiting_for_core(workflow_project, monkeypatch):
     from adaos.services.builder import automation
+    from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.dialogue import DialogueTools
     from adaos.services.builder.prototype_history import PrototypeHistoryService
     from adaos.services.builder.workflow import prepare_sdk_invocation
 
@@ -3993,9 +3995,15 @@ def test_reviewed_prototype_preserves_the_change_waiting_for_core(workflow_proje
     assert offered(design) == []
     owner_session.update(status="waiting_for_core", current_task_id="task.other")
     assert offered(design) == []
+    assert not turn_view(service.interaction_frame(*target))["process"].get("can_plan_parallel_prototype")
     owner_session["current_task_id"] = "task.earlier"
     assert offered(implementation) == []
     assert offered(design) == ["plan_prototype_change"]
+    read = DialogueTools(turn_view(service.interaction_frame(*target)), {"available": False, "messages": []}).execute(
+        "read_builder_context", {"sections": ["process", "actions"]},
+    )
+    assert read["process"]["can_plan_parallel_prototype"] is True
+    assert any(action["command"] == "builder.change.plan" for action in read["actions"])
     governed = service.describe(*target)["governed"]
     invocation = prepare_sdk_invocation(
         workflow_type=governed["workflow_type"],

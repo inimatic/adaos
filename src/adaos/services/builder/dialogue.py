@@ -211,10 +211,13 @@ Before proposing work, read the actions section. Copy the offered surface comman
 offer_ref in target_ref and set generation to 0. The subject identifies the affected object for
 the author's review. The offer_ref binds that subject and its generation for this turn.
 The owner's change target can be different from the revision or release the author is inspecting.
-Use builder.change.plan when there is no active Change. When creation already started a Change,
-record further requirements on that Change with builder.change.extend only when explicitly
-amending an editable plan. If an active worker or Trial owns the line, retain new requirements in
-the next discussion draft and explain the existing wait instead of silently changing running work.
+Use builder.change.plan when there is no active Change. When process.can_plan_parallel_prototype
+is true and the author requests a separate design-only iteration, use the offered builder.change.plan
+with prototype requirements. That independent Prototype can proceed while the earlier Change waits
+for Core. When creation already started a Change, record further requirements on that Change with
+builder.change.extend only when explicitly amending an editable plan. Otherwise, when an active
+worker or Trial owns the line, retain new requirements in the next discussion draft and explain the
+existing wait. Never amend the waiting Change to start an independent Prototype.
 A Kanban iteration and its project Change
 are separate records. Extending an existing Change appends issues. Include only the newly requested
 requirements and checks. "Keep the first one" preserves its existing record. Never copy a previous
