@@ -131,6 +131,7 @@
 	"python.pylanceLspNotebooksEnabled": false,
 	"jupyter.pylanceHandlesNotebooks": false,
 	"scm.experimental.showHistoryGraph": false,
+	"npm.autoDetect": "off",
 	"git.scanRepositories": ["docs-development"],
 	"git.ignoredRepositories": ["internals"],
 	"git.repositoryScanIgnoredFolders": [
