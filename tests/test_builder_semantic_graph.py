@@ -5,6 +5,7 @@ import copy
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -229,6 +230,15 @@ def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path,
     monkeypatch.setattr(graph, "_scenario_root", scenario_root)
     verified = prototype.verify_semantic_source(document, webui, project_ref=project)
     assert verified["semantic_digest"] == graph.digest(document)
+
+    from adaos.services.builder.semantic_request_scope import request_target
+
+    workflow = SimpleNamespace(project_root=lambda kind, identity: root,
+                               _owner_project_manifest=lambda kind, identity: {"id": "semantic_labels"})
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: workflow)
+    with request_target("scenario:semantic_labels"):
+        recovered = prototype.verify_semantic_source(document, webui, project_ref="")
+    assert recovered == verified
 
     details["inputs"]["emptyText"] = "An uncompiled application-specific message."
     with pytest.raises(BuilderWorkflowError, match="baseline drift"):

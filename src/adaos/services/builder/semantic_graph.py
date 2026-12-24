@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass
@@ -507,16 +508,17 @@ def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page
     return dict(binding)
 
 
-def _retained_baseline_brief(document: Mapping[str, Any], project_ref: str,
-                            runtime_root: Path | None) -> dict[str, Any] | None:
+def _retained_baseline_brief(document: Mapping[str, Any], source_ref: str, runtime_root: Path | None,
+                            compilation_refs: Sequence[str]) -> dict[str, Any] | None:
     """Recover the exact authority behind typed deferrals in a legacy revision."""
     if all(str(item.get("requirement_ref", "")).startswith(("job:", "residual:"))
            for item in document.get("automation_requirements") or []):
         return None
-    root = _scenario_root(project_ref, runtime_root)
+    root = _scenario_root(source_ref, runtime_root)
     from .generation_origin import verify_origin
     from .task_spec import verify_identity
     if root is not None:
+        owning_refs = {f"scenario:{root.name}", f"project:{root.name}", *filter(None, compilation_refs)}
         journal = root / "llm_jobs"
         for path in journal.glob("generation-plan-*.json") if not journal.is_symlink() else ():
             if path.is_symlink() or not re.fullmatch(r"generation-plan-[0-9a-f]{24}\.json", path.name):
@@ -527,7 +529,7 @@ def _retained_baseline_brief(document: Mapping[str, Any], project_ref: str,
                 if (record.get("schema") != "adaos.builder.generation_admission.v1"
                         or brief.get("brief_id") != document["brief_ref"]
                         or brief.get("digest") != document["brief_digest"]
-                        or task["scope"]["project_ref"] not in {f"scenario:{root.name}", f"project:{root.name}"}
+                        or task["scope"]["project_ref"] not in owning_refs
                         or task.get("interpretation_status") != "admitted"
                         or task.get("brief_digest") != brief["digest"]
                         or plan.get("brief_ref") != brief["brief_id"] or plan.get("brief_digest") != brief["digest"]
@@ -553,21 +555,43 @@ def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, pr
                     runtime_root: Path | None = None) -> dict[str, Any]:
     """Compare the effective UI with recompilation under its admitted profile."""
     from adaos.services.ui_component_contracts import component_contract_for_webui
+    from .semantic_request_scope import current_target
+
+    source_ref = project_ref
+    compilation_refs = (project_ref,)
+    if not project_ref and (selected := current_target()):
+        from .authoring_scope import resolve_authoring_scope
+
+        workflow = BuilderWorkflowService.from_context()
+        scope = resolve_authoring_scope(workflow, selected)
+        if scope["object_type"] != "scenario":
+            raise BuilderWorkflowError("Prototype baseline requires a selected scenario")
+        scenario_id = scope["object_id"]
+        source_ref = f"scenario:{scenario_id}"
+        runtime_root = workflow.project_root("scenario", scenario_id)
+        owner = workflow._owner_project_manifest("scenario", scenario_id)
+        # Older addressed Builder sessions rehydrate from scenario artifacts and
+        # omit the logical Project ref. Reproduce the retained source in its
+        # possible namespaces without accepting another project's presentation.
+        compilation_refs = (source_ref, "")
+        if owner is not None:
+            compilation_refs = (f"project:{owner['id']}", *compilation_refs)
     with component_contract_for_webui(webui) as projection:
-        result = _verify_baseline_profile(document, webui, project_ref=project_ref, runtime_root=runtime_root)
+        result = _verify_baseline_profile(document, webui, source_ref=source_ref, runtime_root=runtime_root,
+                                          compilation_refs=compilation_refs)
         return {**result, "component_contract": projection["provenance"]}
 
 
-def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
-                             runtime_root: Path | None = None) -> dict[str, Any]:
+def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, Any], *, source_ref: str,
+                             runtime_root: Path | None, compilation_refs: Sequence[str]) -> dict[str, Any]:
     if document.get("schema") != "adaos.webui.semantic.v2":
         raise BuilderWorkflowError("semantic baseline requires v2 source")
     from .semantic_admission import compiler_digest
     source_digest = digest(document)
     implementation_digest = compiler_digest()
     actual = _runtime_projection(webui)
-    brief = _retained_baseline_brief(document, project_ref, runtime_root)
-    for locale in ("en", "ru"):
+    brief = _retained_baseline_brief(document, source_ref, runtime_root, compilation_refs)
+    for project_ref, locale in itertools.product(compilation_refs, ("en", "ru")):
         key = (project_ref, source_digest, implementation_digest, locale, brief.get("digest") if brief else None)
         with _LOCK:
             compiled = _BASELINE_COMPILE_CACHE.get(key)
@@ -585,9 +609,9 @@ def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, An
         projected = copy.deepcopy(compiled["webui"])
         page = projected["ui"]["application"]["desktop"]["pageSchema"]
         actual_title = webui['ui']['application']['desktop']['pageSchema'].get('title_i18n')
-        title_binding = (_scenario_title_projection(project_ref, runtime_root, page)
+        title_binding = (_scenario_title_projection(source_ref, runtime_root, page)
             if isinstance(actual_title, Mapping)
-            and actual_title.get('key') == f"scenario.{project_ref.partition(':')[2]}.title" else None)
+            and actual_title.get('key') == f"scenario.{source_ref.partition(':')[2]}.title" else None)
         if title_binding:
             page["title_i18n"] = title_binding
             if _runtime_projection(projected) == actual:
