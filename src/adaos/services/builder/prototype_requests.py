@@ -80,7 +80,7 @@ def submit_request(
     language = str(locale or "").strip().lower() or "en"
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
     meta.pop("reviewed_native_edit", None)
-    meta.pop("builder_reviewed_working_source_digest", None)
+    meta.pop("builder_reviewed_working_source_ref", None)
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
     source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
@@ -221,7 +221,7 @@ def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revisio
         if history is None:
             raise ValueError("The existing application context exceeds the Prototype reference allowance")
         meta.update(builder_reference_receipts=[*references, history], builder_llm_output_mode="semantic_v2",
-                    builder_task_pipeline="1", builder_reviewed_working_source_digest=working_source_digest)
+                    builder_task_pipeline="1", builder_reviewed_working_source_ref=history["ref"])
 
 
 def candidate_status(

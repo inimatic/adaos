@@ -73,9 +73,10 @@ def test_reviewed_first_prototype_carries_only_its_active_checks_to_the_selected
     from adaos.services.builder_context import digest
     request, metadata, proposal = _reviewed_first_draft()
     if working_source:
-        from adaos.services.resources.prototype import prototype_webui_digest
         request["current_payload"]["ui"]["application"]["desktop"]["pageSchema"]["widgets"] = [{"id": "existing-files"}]
-        metadata["builder_reviewed_working_source_digest"] = prototype_webui_digest(request["current_payload"])
+        ref = "artifact://context/sha256/" + "a" * 64
+        request["dynamic_request"]["reference_artifacts"] = [{"receipt": {"ref": ref}}]
+        metadata["builder_reviewed_working_source_ref"] = ref
     if advanced:
         metadata["builder_task_pipeline"] = "1"
     provider = Provider(proposal)

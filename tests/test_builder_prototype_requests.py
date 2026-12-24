@@ -231,7 +231,7 @@ def test_reviewed_working_presentation_becomes_the_first_semantic_design_basis(t
     _apply_design_basis(meta, "study", "001")
     assert meta["builder_reference_receipts"] == [history]
     assert meta["builder_llm_output_mode"] == "semantic_v2"
-    assert meta["builder_reviewed_working_source_digest"] == prototype_webui_digest(webui)
+    assert meta["builder_reviewed_working_source_ref"] == history["ref"]
     source.write_text('{"ui":{}}', encoding="utf-8")
     with pytest.raises(ValueError, match="reviewed working presentation changed"):
         _apply_design_basis({"builder_change_ref": "change:CH-new"}, "study", "001")

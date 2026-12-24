@@ -338,12 +338,14 @@ def _with_first_prototype_plan(request, metadata):
         return request
     current = request.get("current_payload") or {}
     if not is_initial_canvas(current):
-        source_digest = metadata.get("builder_reviewed_working_source_digest")
-        if not source_digest:
+        source_ref = metadata.get("builder_reviewed_working_source_ref")
+        if not source_ref:
             return request
-        from adaos.services.resources.prototype import prototype_webui_digest
-        if prototype_webui_digest(current) != source_digest:
-            raise ValueError("The reviewed working presentation changed before Prototype generation")
+        # Source bytes are checked when the reference is retained. The worker's
+        # current payload can normalize titles and legacy widget locations.
+        references = (request.get("dynamic_request") or {}).get("reference_artifacts") or []
+        if not any((artifact.get("receipt") or {}).get("ref") == source_ref for artifact in references):
+            raise ValueError("The reviewed working presentation is missing from Prototype generation")
     packet = metadata.get("builder_context_packet") or {}
     if not packet and not metadata.get("builder_context_packet_digest"):
         return request
