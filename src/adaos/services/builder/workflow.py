@@ -3919,6 +3919,25 @@ class BuilderWorkflowService:
                 selected = normalize_portfolio(workflow.get('change_portfolio'), workflow).get(change_id) or {}
             return {'change_id': change_id, 'delivery': copy.deepcopy(selected.get('delivery') or {})}
 
+    def _waiting_for_core_task(self, kind: str, project_id: str, workflow: Mapping[str, Any]) -> str | None:
+        task_id = _mapping(workflow.get("automation")).get("head_task_id")
+        if (kind != "scenario" or workflow.get("active_phase") != "automation"
+                or not task_id or workflow.get("pending_transition")):
+            return None
+        change_id = _mapping(workflow.get("change")).get("change_id")
+        mutation = next((row.get("mutation_status") for row in _mapping(workflow.get("project")).get("changes", [])
+                         if row.get("change_id") == change_id), None)
+        if mutation not in {"active", "idle"}:
+            return None
+        from .automation import observe_saved_automation_status
+
+        observation = observe_saved_automation_status(self.state_dir, kind, project_id)
+        session = _mapping((observation.payload or {}).get("session"))
+        if (observation.state == "current" and session.get("current_task_id") == task_id
+                and session.get("status") == "waiting_for_core"):
+            return str(task_id)
+        return None
+
     def describe(self, object_type: str, object_id: str, *, include_inspection: bool = True) -> dict[str, Any]:
         kind = _kind(object_type)
         project_id = _project_id(object_id)
@@ -3949,6 +3968,10 @@ class BuilderWorkflowService:
         projection['capabilities']['can_checkpoint'] = not projection['archived'] and any(
             item.get('command') == 'accept_verification'
             for item in projection['workflow_description'].get('allowed_commands', []))
+        projection["capabilities"]["can_plan_parallel_prototype"] = (
+            not projection["archived"] and not projection["capabilities"]["can_plan_change_set"]
+            and bool(self._waiting_for_core_task(kind, project_id, workflow))
+        )
         if include_inspection:
             projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
             projection["process"] = self._process_projection(projection, normalized=True)
@@ -5632,7 +5655,10 @@ class BuilderWorkflowService:
                 project_plan = (
                     surface_command == "builder.change.plan"
                     and not workflow_command
-                    and can_plan_successor
+                    and (can_plan_successor or (
+                        desired == "plan_prototype_change"
+                        and projection["capabilities"]["can_plan_parallel_prototype"]
+                    ))
                 )
                 if desired not in allowed_workflow_commands and not project_plan:
                     continue
@@ -6304,6 +6330,9 @@ class BuilderWorkflowService:
                 "id"
             ),
         }
+        if command == "plan_prototype_change" and current["capabilities"]["can_plan_parallel_prototype"]:
+            details["parallel"] = True
+            details["parallel_from_task"] = current["automation"]["head_task_id"]
         result = self.transition(
             object_type,
             object_id,
@@ -6451,6 +6480,9 @@ class BuilderWorkflowService:
             parallel_plan = (
                 bool(details.get("parallel")) and action_token == "plan_change_set"
             )
+            if task_id := details.get("parallel_from_task"):
+                if not parallel_plan or self._waiting_for_core_task(kind, project_id, workflow) != task_id:
+                    raise BuilderWorkflowError("The Automation task is no longer waiting for Core")
             current_change = _normalize_change(
                 workflow.get("change") or workflow.get("change_set")
             )
@@ -6471,6 +6503,12 @@ class BuilderWorkflowService:
                 and str(current_change.get("status") or "")
                 not in _CHANGE_SET_TERMINAL_STATES
             ):
+                if details.get("parallel_from_task"):
+                    # The exact worker turn ended at a Core dependency. The
+                    # Change remains open and releases its active source write.
+                    workflow["project"] = finish_mutation(
+                        _mapping(workflow.get("project")), current_change["change_id"], now=changed_at
+                    )
                 portfolio = normalize_portfolio(
                     workflow.get("change_portfolio"), workflow
                 )

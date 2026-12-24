@@ -3960,6 +3960,74 @@ def test_current_source_review_preserves_failed_parallel_change_and_pins_exact_b
     assert (root / "ui_revisions" / "001.json").exists()
 
 
+def test_reviewed_prototype_preserves_the_change_waiting_for_core(workflow_project, monkeypatch):
+    from adaos.services.builder import automation
+    from adaos.services.builder.prototype_history import PrototypeHistoryService
+    from adaos.services.builder.workflow import prepare_sdk_invocation
+
+    service, root = workflow_project
+    target = ("scenario", "recipes")
+    implementation = [{"title": "Earlier implementation", "lane": "automation",
+                       "acceptance_criteria": ["Complete earlier work."]}]
+    design = [{"title": "Explore another interface", "lane": "prototype",
+               "acceptance_criteria": ["The interface is ready for review."]}]
+    service.transition(*target, "plan_change_set", metadata={
+        "change_set_id": "CH-earlier", "request": "Earlier implementation", "issues": implementation,
+    })
+    service.transition(*target, "automation_started", metadata=_confirmed({"task_id": "task.earlier"}))
+    owner_session = {"current_task_id": "task.earlier", "status": "running"}
+
+    def observe(*_args):
+        return automation.SavedAutomationObservation("current", {"session": dict(owner_session)})
+
+    monkeypatch.setattr(automation, "observe_saved_automation_status", observe)
+
+    def offered(requirements):
+        interaction = service.conversation_interaction(
+            *target, conversation_id="conversation.test", principal_id="skill:builder_skill",
+            command_context_id="thread.test", persist=False,
+            reviewed_requirements={"builder.change.plan": requirements},
+        )
+        return [action["command"] for action in interaction["actions"] if action["value"] == "builder.change.plan"]
+
+    assert offered(design) == []
+    owner_session.update(status="waiting_for_core", current_task_id="task.other")
+    assert offered(design) == []
+    owner_session["current_task_id"] = "task.earlier"
+    assert offered(implementation) == []
+    assert offered(design) == ["plan_prototype_change"]
+    governed = service.describe(*target)["governed"]
+    invocation = prepare_sdk_invocation(
+        workflow_type=governed["workflow_type"],
+        instance_ref={"schema": "adaos.workflow.ref.v1", "kind": "workflow", "id": governed["instance_id"],
+                      "version": governed["definition_version"], "generation": governed["generation"],
+                      "digest": governed["definition_digest"]},
+        actor_id="user:owner", command_id="plan_prototype_change", expected_generation=governed["generation"],
+        idempotency_key="test-separate-design", risk="local_reversible", confirmation_required=False,
+        input_value={"change_set_id": "CH-design", "request": "Explore another interface", "issues": design,
+                     "prototype_acceptance_required": True},
+        target_ref={"schema": "adaos.workflow.ref.v1", "kind": "project", "id": "recipes"},
+        context_ref={"schema": "adaos.workflow.ref.v1", "kind": "command_context", "id": "test:design"},
+    )
+    (root / "ui_revisions" / "current.txt").unlink()
+    result = service._invoke_prepared_command(*target, invocation, actor="user:owner")["workflow"]
+    earlier = result["change_portfolio"]["CH-earlier"]
+    assert earlier["automation"]["head_task_id"] == "task.earlier"
+    assert earlier["change"]["status"] == "in_progress"
+    assert next(item for item in result["project"]["changes"]
+                if item["change_id"] == "CH-earlier")["mutation_status"] == "idle"
+    assert result["change"]["change_id"] == "CH-design"
+    assert result["active_phase"] == "prototype"
+    source = (root / "webui.json").read_bytes()
+    revision = PrototypeHistoryService(service).initialize_canvas("recipes", change_id="CH-design", actor="user:owner")
+    assert revision == "002"
+    stored = json.loads((root / "ui_revisions" / f"{revision}.json").read_bytes())
+    assert stored["after_webui"] == json.loads(source)
+    assert stored["patch"]["operation"] == "capture_current_source_for_review"
+    assert (root / "webui.json").read_bytes() == source
+    assert owner_session == {"current_task_id": "task.earlier", "status": "waiting_for_core"}
+
+
 def test_return_to_prototype_marks_checkpoint_delivery_stale(
     workflow_project: tuple[BuilderWorkflowService, Path],
 ) -> None:

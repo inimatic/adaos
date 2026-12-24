@@ -54,7 +54,7 @@ class PrototypeHistoryService:
         return scenario_id, source, store
 
     def initialize_canvas(self, scenario_id: str, *, change_id: str, actor: str) -> str | None:
-        """Retain the exact empty DEV template for an admitted first authoring decision."""
+        """Retain an exact DEV baseline for an admitted first authoring decision."""
         from adaos.services.development_source_admission import source_write_admission
         from .prototype_stage import is_initial_canvas
         from .workflow import _LOCK
@@ -77,9 +77,22 @@ class PrototypeHistoryService:
                 return None
             if not manifest.is_file() or manifest.stat().st_size > 32 * 1024 * 1024:
                 return None
-            webui = json.loads(manifest.read_text(encoding='utf-8-sig'))
-            if not isinstance(webui, dict) or not is_initial_canvas(webui):
+            source = manifest.read_bytes()
+            webui = json.loads(source)
+            if not isinstance(webui, dict):
                 return None
+            if not is_initial_canvas(webui):
+                source_ref = 'sha256:' + hashlib.sha256(source).hexdigest()
+                retained = self.workflow.snapshot_current_prototype(
+                    'scenario', scenario_id, source_review_ref=source_ref,
+                    expected_webui_digest=prototype_webui_digest(webui),
+                )
+                revision = retained['revision']
+                self.workflow.transition('scenario', scenario_id, 'prototype_revision_recorded', actor=actor,
+                    reason='Retained current source for Prototype authoring', expected_generation=state['generation'],
+                    metadata={'revision': revision, 'change_id': change_id, 'prototype_acceptance_required': True,
+                              'evidence_refs': [source_ref], 'output_refs': [f'ui_revision:{revision}']})
+                return revision
             if (any(path != snapshot for path in history.glob('*.json'))
                     or (current.is_file() and (not snapshot.is_file() or current.read_text(encoding='utf-8').strip() != revision))):
                 return None
