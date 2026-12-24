@@ -2392,6 +2392,7 @@ def test_remote_stable_subscription_updates_from_packages_after_success_only(tmp
 
 def test_promotion_reconciles_unknown_channel_outcome_without_second_write(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dev = _scenario(tmp_path / "dev")
     remote = _Remote(tmp_path / "remote")
@@ -2424,10 +2425,18 @@ def test_promotion_reconciles_unknown_channel_outcome_without_second_write(
     assert paused["status"] == "paused"
     assert "admitted" in paused["receipts"]
     assert "channel_moved" not in paused["receipts"]
-    assert remote.get_channel("recipes").release_digest == prepared.candidate.release_digest
+    observed_pointer = remote.get_channel("recipes")
+    assert observed_pointer.release_digest == prepared.candidate.release_digest
 
     # Root's normal Finalize entry point rechecks publication before it resumes.
     service.preflight_candidate_publication(prepared.candidate.candidate_id)
+    conflicting_pointer = {**observed_pointer.to_dict(), "release_digest": "sha256:" + "0" * 64}
+    paused["receipts"]["channel_moved"] = {"pointer": conflicting_pointer}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service, "load_promotion", lambda _: paused)
+        with pytest.raises(CandidateError, match="base_release_moved"):
+            service.preflight_candidate_publication(prepared.candidate.candidate_id)
+
     promoted = _promote(service,
         prepared.candidate.candidate_id,
         health_check=lambda _lock: True,

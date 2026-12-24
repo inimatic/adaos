@@ -1052,14 +1052,24 @@ class ArtifactPublicationService:
             promotion = self.load_promotion(candidate_id) or {}
             receipts = promotion.get("receipts") or {}
             pointer = (receipts.get("channel_moved") or {}).get("pointer") or {}
-            recorded_pointer = (pointer.get("project_id") == candidate.project_id
-                                and pointer.get("release_digest") == candidate.release_digest
-                                and pointer.get("channel") == "stable")
-            attempted = (isinstance(receipts.get("admitted"), Mapping)
-                         and (promotion.get("stable_cutover_started") is True or recorded_pointer))
-            completed = (recorded_pointer and promotion.get("status") == promotion.get("phase") == "completed"
-                         and (receipts.get("workspace_activated") or {}).get("lock_digest")
-                         and (receipts.get("subscription_saved") or {}).get("subscription"))
+            recorded_pointer = (
+                pointer.get("project_id") == candidate.project_id
+                and pointer.get("release_digest") == candidate.release_digest
+                and pointer.get("channel") == "stable"
+            )
+            pending_pointer = "channel_moved" not in receipts and promotion.get("stable_cutover_started") is True
+            resumable = (
+                promotion.get("status") in {"running", "paused"}
+                and promotion.get("phase") != "completed"
+                and isinstance(receipts.get("admitted"), Mapping)
+                and (recorded_pointer or pending_pointer)
+            )
+            completed = (
+                recorded_pointer
+                and promotion.get("status") == promotion.get("phase") == "completed"
+                and (receipts.get("workspace_activated") or {}).get("lock_digest")
+                and (receipts.get("subscription_saved") or {}).get("subscription")
+            )
             # A lost acknowledgement can leave the remote Stable pointer at
             # this release before the Workspace adoption receipt exists.
             # The retained promotion still owns that exact continuation.
@@ -1067,7 +1077,7 @@ class ArtifactPublicationService:
                     and stable.release.release_digest == candidate.release_digest
                     and promotion.get("project_id") == candidate.project_id
                     and promotion.get("release_digest") == candidate.release_digest
-                    and (attempted or completed)):
+                    and (resumable or completed)):
                 return
             candidate, _receipt = self._admit_candidate_base(candidate, plan, stable)
             for package in plan.packages:
