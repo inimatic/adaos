@@ -116,8 +116,9 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
         contract["$defs"][name] = localized
 
 
-def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit", related_record_preconditions=False, review_details=False):
-    """Offer ordinary layouts and meaningful workspaces in one strict request."""
+def workspace_exploration_provider_contract(*, brief, locales, requirement_mode="explicit", related_record_preconditions=False,
+                                            review_details=False, retained_workspace: Mapping[str, Any] | None = None):
+    """Offer workspace composition and preserve its kind during an ordinary edit."""
     from .semantic_prototype import semantic_prototype_candidate_contract, semantic_prototype_provider_contract
 
     options = dict(version="v2", brief=brief, locales=locales, requirement_mode=requirement_mode,
@@ -136,9 +137,10 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
     workspace_layout["properties"]["pattern"] = {"type": "string", "enum": ["workbench", "split"]}
     definitions["layout"] = ordinary["$defs"]["layout"]
     definitions["exploredWorkspaceLayout"] = workspace_layout
-    contract["properties"]["layout"] = {"anyOf": [
-        *layout_options, {"$ref": "#/$defs/exploredWorkspaceLayout"},
-    ]}
+    explored_layout = {"$ref": "#/$defs/exploredWorkspaceLayout"}
+    contract["properties"]["layout"] = explored_layout if retained_workspace else {
+        "anyOf": [*layout_options, explored_layout],
+    }
     canonical = semantic_prototype_candidate_contract(version="v2")["$defs"]
     definitions["workspaceId"].update(canonical["workspaceId"])
     member_ref = definitions["workspaceMember"]["properties"]["ref"]
@@ -172,16 +174,19 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
         ("compact_peers", {"$ref": "#/$defs/workspaceCompactPeers"}),
     )
     variants = []
-    for member, schema in members:
-        alternative = copy.deepcopy(composition)
-        alternative["properties"][member] = schema
-        variants.append(alternative)
-    browsing = copy.deepcopy(composition)
-    browsing["required"].append("browsing")
-    browsing["properties"].update(browsing={"$ref": "#/$defs/workspaceBrowsing"},
-                                  compact_peers={"$ref": "#/$defs/workspaceCompactPeers"})
-    variants.append(browsing)
-    definitions["workspaceComposition"] = {"anyOf": variants}
+    retains_browser = bool((retained_workspace or {}).get("browsing"))
+    if not retains_browser:
+        for member, schema in members:
+            alternative = copy.deepcopy(composition)
+            alternative["properties"][member] = schema
+            variants.append(alternative)
+    if not retained_workspace or retains_browser:
+        browsing = copy.deepcopy(composition)
+        browsing["required"].append("browsing")
+        browsing["properties"].update(browsing={"$ref": "#/$defs/workspaceBrowsing"},
+                                      compact_peers={"$ref": "#/$defs/workspaceCompactPeers"})
+        variants.append(browsing)
+    definitions["workspaceComposition"] = variants[0] if retains_browser else {"anyOf": variants}
     return contract
 
 

@@ -195,6 +195,52 @@ def test_semantic_input_preparation_pins_owner_local_output_before_generation(tm
     assert len(provider.submissions) == 1  # Interpretation only; no candidate call or repair.
 
 
+def test_ordinary_edit_keeps_the_retained_browsing_shape_in_the_provider_contract(tmp_path):
+    from pathlib import Path
+
+    from jsonschema import Draft202012Validator
+
+    from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
+    from adaos.services.builder_intent import compile_prototype_brief
+
+    fixture = Path(__file__).parent / 'fixtures' / 'composable_workspaces' / 'drive.browsing.candidate.json'
+    candidate = json.loads(fixture.read_bytes())
+    candidate['requirement_bindings'] = [{
+        'requirement_ref': 'residual:01', 'semantic_refs': [{'kind': 'view', 'id': 'left_files'}],
+    }]
+    baseline = compile_semantic_prototype_candidate(
+        candidate, brief=compile_prototype_brief('Place the primary pane on the left.'),
+    )['semantic_document']
+    intent, _, proposal = prepared()
+    request = {'output_mode': 'semantic_v2', 'base_request': {},
+               'dynamic_request': {'instruction': intent['statement'], 'current_semantic': baseline}}
+    result = prepare_generation_request(
+        request, metadata={'builder_task_pipeline': '1', 'prototype_intent': intent},
+        model='selected', reasoning={}, provider=Provider(proposal), journal_dir=tmp_path,
+    )
+
+    schema = result['provider_output_schema']
+    editable_layout = {'$schema': schema['$schema'], '$defs': schema['$defs'], **schema['properties']['layout']}
+    layout_validator = Draft202012Validator(editable_layout)
+
+    def localized(value):
+        if isinstance(value, dict):
+            if set(value) == {'en'}:
+                return {locale: value['en'] for locale in result['output_locales']}
+            return {key: localized(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [localized(item) for item in value]
+        return value
+
+    incomplete = localized(candidate['layout'])
+    layout_validator.validate(incomplete)
+    incomplete['workspace'].pop('browsing')
+    assert not layout_validator.is_valid(incomplete)
+    incomplete.pop('workspace')
+    assert not layout_validator.is_valid(incomplete)
+    assert result['base_request']['prototype_brief']['workspace_browsing']['continuation']
+
+
 def test_preservation_preparation_composition_and_personal_normalization_share_the_same_pinned_grammar(tmp_path):
     from adaos.sdk.builder import prototype
     from adaos.sdk.llm.llm_client import _llm_root_payload

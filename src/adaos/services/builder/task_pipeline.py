@@ -625,15 +625,24 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             "input still belongs in guard. Use a null precondition where the task has no related dependency."
         )
     from .semantic_details import REVIEW_PRESENTATION_GUIDANCE, uses_detail_choices
-    # A fresh task gets the same composition choices with or without a design
-    # reference. Existing editions keep their pinned layout unless redesign is admitted.
+    # Existing workspaces keep their composition grammar during ordinary edits.
     explore_workspaces = not baseline_document or bool(revision_design and revision_design["mode"] == "redesign")
+    baseline_layout = (baseline_document or {}).get("layout")
+    retained_workspace = baseline_layout.get("workspace") if not explore_workspaces and isinstance(baseline_layout, Mapping) else None
+    retained_browser = bool((retained_workspace or {}).get("browsing"))
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
         dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
-    if explore_workspaces and not (brief.get("interface_context") or {}).get("layout"):
+    if (explore_workspaces or retained_browser) and not (brief.get("interface_context") or {}).get("layout"):
         from .workspace_browsing import browsing_authoring_context
-        dynamic["prototype_brief"]["workspace_browsing"] = browsing_authoring_context()
+        browsing_context = browsing_authoring_context()
+        if retained_browser:
+            browsing_context["continuation"] = (
+                "Use the existing browsing declaration as the starting point. Keep its file resource, location hierarchy, "
+                "pane interactions and operations except for changes authorized by the current request. Make changes to "
+                "menus and shortcuts through the command bars."
+            )
+        dynamic["prototype_brief"]["workspace_browsing"] = browsing_context
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,
@@ -658,11 +667,12 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     from .semantic_prototype import semantic_prototype_provider_contract
     from .task_preservation import fixture_provider_contract
     requirement_mode = 'total' if profile is not None else 'explicit'
-    if explore_workspaces:
+    if explore_workspaces or retained_workspace:
         from .semantic_workspace import workspace_exploration_provider_contract
         output_schema = workspace_exploration_provider_contract(
             brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode,
-            related_record_preconditions=related_record_preconditions, review_details=review_details)
+            related_record_preconditions=related_record_preconditions, review_details=review_details,
+            retained_workspace=retained_workspace)
     else:
         output_schema = semantic_prototype_provider_contract(
             version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode,
