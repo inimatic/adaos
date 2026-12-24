@@ -36,7 +36,7 @@ WORKSPACE_LAYOUT_OPERATIONS = frozenset({
     "workspace.group.members.reorder", "workspace.mode.regions.set", "workspace.initial_mode.set",
     *REVIEWED_ACTIVITY_OPERATIONS,
 })
-_BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+_BASELINE_COMPILE_CACHE: dict[tuple[str, str, str, str, str | None], dict[str, Any]] = {}
 
 
 def supports_field_order(document: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
@@ -427,6 +427,12 @@ def _runtime_projection(webui: Mapping[str, Any]) -> dict[str, Any]:
             return [externalize(item) for item in value]
         if not isinstance(value, Mapping):
             return value
+        if value.get("type") == "item.details" and isinstance(value.get("inputs"), Mapping):
+            inputs = value["inputs"]
+            if (isinstance(inputs.get("fields"), list) and inputs["fields"]
+                    and inputs.get("emptyText") == "No details available." and "emptyText_i18n" not in inputs):
+                # Legacy Builder persisted this default after semantic compilation.
+                value = {**value, "inputs": {key: item for key, item in inputs.items() if key != "emptyText"}}
         return {key: item["key"] if (
             key.endswith("_i18n") and isinstance(item, Mapping)
             and set(item) == {"key", "fallback"}
@@ -456,9 +462,8 @@ def _runtime_projection(webui: Mapping[str, Any]) -> dict[str, Any]:
     return value
 
 
-def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page: Mapping[str, Any]):
-    """Bind host title metadata only to the canonical selected scenario manifest."""
-    if not re.fullmatch(r"project:[A-Za-z0-9_.-]{1,160}", project_ref):
+def _scenario_root(project_ref: str, runtime_root: Path | None) -> Path | None:
+    if not re.fullmatch(r"(?:project|scenario):[A-Za-z0-9_.-]{1,160}", project_ref):
         return None
     object_id = project_ref.partition(":")[2]
     if runtime_root is None:
@@ -470,9 +475,22 @@ def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page
         if not all(callable(getattr(ctx.paths, name, None)) for name in (
             'dev_skills_dir', 'dev_scenarios_dir', 'workspace_dir', 'dev_projects_dir')):
             return None
-        runtime_root = BuilderWorkflowService.from_context().project_root('scenario', object_id)
-    path = Path(runtime_root) / 'scenario.yaml'
-    if Path(runtime_root).name != object_id or not path.is_file() or path.is_symlink():
+        try:
+            runtime_root = BuilderWorkflowService.from_context().project_root('scenario', object_id)
+        except FileNotFoundError:
+            return None
+    root = Path(runtime_root)
+    return root if root.name == object_id else None
+
+
+def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page: Mapping[str, Any]):
+    """Bind host title metadata only to the canonical selected scenario manifest."""
+    root = _scenario_root(project_ref, runtime_root)
+    if root is None:
+        return None
+    object_id = root.name
+    path = root / 'scenario.yaml'
+    if not path.is_file() or path.is_symlink():
         return None
     if path.stat().st_size > 2 * 1024 * 1024:
         raise BuilderWorkflowError('scenario manifest exceeds the bounded slice')
@@ -487,6 +505,48 @@ def _scenario_title_projection(project_ref: str, runtime_root: Path | None, page
         or not isinstance(binding.get('fallback'), str) or not binding['fallback']):
         return None
     return dict(binding)
+
+
+def _retained_baseline_brief(document: Mapping[str, Any], project_ref: str,
+                            runtime_root: Path | None) -> dict[str, Any] | None:
+    """Recover the exact authority behind typed deferrals in a legacy revision."""
+    if all(str(item.get("requirement_ref", "")).startswith(("job:", "residual:"))
+           for item in document.get("automation_requirements") or []):
+        return None
+    root = _scenario_root(project_ref, runtime_root)
+    from .generation_origin import verify_origin
+    from .task_spec import verify_identity
+    if root is not None:
+        journal = root / "llm_jobs"
+        for path in journal.glob("generation-plan-*.json") if not journal.is_symlink() else ():
+            if path.is_symlink() or not re.fullmatch(r"generation-plan-[0-9a-f]{24}\.json", path.name):
+                continue
+            try:
+                record = _read(path)
+                brief, task, plan = (record[key] for key in ("brief", "task_spec", "generation_plan"))
+                if (record.get("schema") != "adaos.builder.generation_admission.v1"
+                        or brief.get("brief_id") != document["brief_ref"]
+                        or brief.get("digest") != document["brief_digest"]
+                        or task["scope"]["project_ref"] not in {f"scenario:{root.name}", f"project:{root.name}"}
+                        or task.get("interpretation_status") != "admitted"
+                        or task.get("brief_digest") != brief["digest"]
+                        or plan.get("brief_ref") != brief["brief_id"] or plan.get("brief_digest") != brief["digest"]
+                        or plan.get("task_spec_ref") != task["task_spec_id"] or plan.get("task_spec_digest") != task["digest"]
+                        or plan.get("generation_plan_id") != "generation-plan:" + path.stem.removeprefix("generation-plan-")):
+                    continue
+                verify_identity(brief, id_key="brief_id", prefix="brief:")
+                origin = record.get("execution_origin")
+                if origin is not None:
+                    verify_origin(origin, plan, task=task)
+                else:
+                    if plan.get("execution_origin_required"):
+                        continue
+                    verify_identity(task, id_key="task_spec_id", prefix="task:")
+                    verify_identity(plan, id_key="generation_plan_id", prefix="generation-plan:")
+                return brief
+            except (OSError, KeyError, TypeError, AttributeError, ValueError, BuilderWorkflowError):
+                continue
+    raise BuilderWorkflowError("the retained Prototype Brief is required to verify typed automation requirements")
 
 
 def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
@@ -506,12 +566,13 @@ def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, An
     source_digest = digest(document)
     implementation_digest = compiler_digest()
     actual = _runtime_projection(webui)
+    brief = _retained_baseline_brief(document, project_ref, runtime_root)
     for locale in ("en", "ru"):
-        key = (project_ref, source_digest, implementation_digest, locale)
+        key = (project_ref, source_digest, implementation_digest, locale, brief.get("digest") if brief else None)
         with _LOCK:
             compiled = _BASELINE_COMPILE_CACHE.get(key)
             if compiled is None:
-                compiled = compile_semantic_prototype(document, project_ref=project_ref, primary_locale=locale)
+                compiled = compile_semantic_prototype(document, brief=brief, project_ref=project_ref, primary_locale=locale)
                 if len(_BASELINE_COMPILE_CACHE) >= 32:
                     _BASELINE_COMPILE_CACHE.pop(next(iter(_BASELINE_COMPILE_CACHE)))
                 _BASELINE_COMPILE_CACHE[key] = copy.deepcopy(compiled)

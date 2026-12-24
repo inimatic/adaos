@@ -10,8 +10,9 @@ import pytest
 from adaos.sdk.builder import semantic_ui as sdk
 from adaos.services.builder import semantic_graph as graph
 from adaos.services.builder.semantic_prototype import compile_semantic_prototype, compile_semantic_prototype_candidate
+from adaos.services.builder.task_spec import seal
 from adaos.services.builder.workflow import BuilderWorkflowError, BuilderWorkflowService
-from test_builder_semantic_prototype import _multi_resource_fixture, _multi_resource_candidate
+from test_builder_semantic_prototype import _automation_requirement, _multi_resource_fixture, _multi_resource_candidate
 
 
 def make_graph_project(tmp_path):
@@ -166,6 +167,51 @@ def test_reducer_rejects_invalid_or_out_of_scope_operations(graph_project, chang
     request = operation(service, document)
     with pytest.raises(BuilderWorkflowError):
         sdk.replay(document, [{**request["ops"][0], **change}], write_refs=request["write_refs"])
+
+
+def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path):
+    root = tmp_path / "semantic_labels"
+    journal = root / "llm_jobs"
+    journal.mkdir(parents=True)
+    project = "project:semantic_labels"
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    job = brief["principal_jobs"][0]
+    typed_ref = "req:" + "a" * 24
+    binding = next(item for item in candidate["requirement_bindings"] if item["requirement_ref"] == job["id"])
+    binding.update(requirement_ref=typed_ref, semantic_refs=[{"kind": "view", "id": candidate["views"][0]["id"]}])
+    job["id"] = typed_ref
+    brief = seal(brief, id_key="brief_id", prefix="brief:")
+    candidate["automation_requirements"] = [_automation_requirement(typed_ref)]
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref=project)
+    document = compiled["semantic_document"]
+    webui = compiled["webui"]
+    details = next(widget for widget in webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+                   if widget["type"] == "item.details")
+    details["inputs"]["emptyText"] = "No details available."
+
+    with pytest.raises(BuilderWorkflowError, match="retained Prototype Brief"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+
+    task = seal({"scope": {"project_ref": "scenario:semantic_labels"}, "brief_digest": brief["digest"],
+                 "interpretation_status": "admitted"})
+    plan = seal({"brief_ref": brief["brief_id"], "brief_digest": brief["digest"],
+                 "task_spec_ref": task["task_spec_id"], "task_spec_digest": task["digest"]},
+                id_key="generation_plan_id", prefix="generation-plan:")
+    path = journal / (plan["generation_plan_id"].replace(":", "-") + ".json")
+    record = {"schema": "adaos.builder.generation_admission.v1", "brief": brief, "task_spec": task,
+              "generation_plan": plan}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    verified = graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+    assert verified["semantic_digest"] == graph.digest(document)
+
+    details["inputs"]["emptyText"] = "An uncompiled application-specific message."
+    with pytest.raises(BuilderWorkflowError, match="baseline drift"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+    record["brief"]["principal_jobs"][0]["statement"] = "A different requirement"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(BuilderWorkflowError, match="retained Prototype Brief"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
 
 
 def test_digest_marker_does_not_mask_actual_runtime_drift(graph_project):
