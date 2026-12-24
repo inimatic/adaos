@@ -13118,6 +13118,8 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "resolve its tool against the owned companion skill manifest before searching" in prompt
     assert "Carry forward the accepted tool inputs, outputs, effects and access policy" in prompt
     assert "Use a tool admission or validation result as evidence when an existing binding is blocked" in prompt
+    assert "executable access-matrix checks in `test_application_contract.py`" in prompt
+    assert "passing report for this test in the same sealed Automation result" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
     assert "Preserve any existing inline" in prompt
