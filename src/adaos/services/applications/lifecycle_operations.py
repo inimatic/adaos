@@ -744,6 +744,7 @@ class ApplicationLifecycleOperations:
 
     def _preflight_finalization(self, operation):
         """Verify the exact Beta and test the published package before Stable cutover."""
+        from .local_release_transition import bind_local_data_lifecycle
         from .publication_readiness import verify_candidate_publication_tests
         from .trial_runtime import reviewed_beta_runtime
 
@@ -772,10 +773,14 @@ class ApplicationLifecycleOperations:
             )
         except ApplicationAccessError as exc:
             raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
-        self._verify_reviewed_beta(candidate, activation)
+        runtime = self._verify_reviewed_beta(candidate, activation)
         self._verify_publication_placement(operation.application_id, candidate, activation, operation.plan["webspace_id"])
         self._verify_workspace_admission(candidate)
         with reviewed_beta_runtime(self.owner, candidate.candidate_id, candidate.release_digest):
+            trial = trial_workspace_root(self.workspace, candidate.candidate_id)
+            if (trial / ".adaos/data-transition.json").is_file():
+                bind_local_data_lifecycle(self.owner, runtime, release, application_id=operation.application_id,
+                                          persist_binding=False).verify_stable_database_baselines()
             verify_candidate_publication_tests(self.owner, candidate)
         require_current_review()
 
@@ -933,6 +938,7 @@ class ApplicationLifecycleOperations:
                     runtime.verified_source(package)
                 except FileNotFoundError as exc:
                     raise PublicationPreconditionFailed("TrialPackageUnavailable") from exc
+            return runtime
 
     def _restore_source(self, operation: ApplicationOperation) -> dict:
         from .local_release_transition import bind_local_data_lifecycle

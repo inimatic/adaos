@@ -108,6 +108,7 @@ def bind_local_data_lifecycle(
     application_id=None,
     beta_data_source: str | None = None,
     beta_runtime_root: Path | None = None,
+    persist_binding: bool = True,
 ):
     """Caller must admit the local publisher before preparing this exact Candidate.
 
@@ -511,11 +512,11 @@ def bind_local_data_lifecycle(
                     or snapshot.get("ok") is not True
                     or snapshot.get("contract_digest") != lifecycle._contract()):
                 raise ValueError("Completed Beta migration differs from the retained data binding")
-        if not binding_path.exists():
+        if persist_binding and not binding_path.exists():
             atomic_write_json(binding_path, binding)
         # Adopt legacy selections without changing their channel or revision.
         channel = ApplicationRuntimeChannel(state, application_id)
-        if channel.read_snapshot() is None:
+        if persist_binding and channel.read_snapshot() is None:
             legacy = store.read_application_runtime_channel(application_id).placements
             with channel._connection() as connection:
                 channel._initialize(connection, legacy)

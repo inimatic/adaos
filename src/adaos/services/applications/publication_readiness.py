@@ -19,6 +19,7 @@ class PublicationPreconditionFailed(ValueError):
         "ReviewedApplicationChannelChanged": "The reviewed selected edition or its placement cut changed. Review the current Application before publishing.",
         "TrialWorkspaceLockUnavailable": "The Trial has no immutable WorkspaceLock evidence.",
         "TrialPackageUnavailable": "An exact package required by this Beta is missing from the local archive. Restore the package before renewing or accepting the Beta.",
+        "StableDatabaseSnapshotMissing": "The reviewed Stable database snapshot is missing. Reconcile the Stable and Beta data before accepting Stable.",
         "CandidateReleasePlanUnavailable": "The exact Candidate release plan is missing locally. Restore it and review Stable acceptance again.",
         "CandidateSourceUnavailable": "The reviewed source snapshot is unavailable.",
         "CandidateTestsUnverified": "Builder needs to qualify the complete Project test plan for this Beta.",

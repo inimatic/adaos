@@ -1364,9 +1364,30 @@ class LocalApplicationDataLifecycle:
             store.deactivate_beta(candidate_id=self.candidate_id, expected_revision=state["revision"])
 
     @recovery_access
+    def verify_stable_database_baselines(self) -> None:
+        """Require the retained SQLite base for every currently existing Stable store."""
+        from .publication_readiness import PublicationPreconditionFailed
+
+        for component in self.components:
+            if component.stable_root is None:
+                continue
+            for name in self._databases(component):
+                if not (component.stable_root / name).exists():
+                    continue
+                baseline = self._root(component, "stable") / name
+                receipt = baseline.with_suffix(baseline.suffix + ".receipt.json")
+                if not baseline.is_file() or not receipt.is_file():
+                    raise PublicationPreconditionFailed("StableDatabaseSnapshotMissing",
+                        evidence={"component_ref": component.component_ref, "database": name})
+
+    @recovery_access
     def accept_beta(self, *, webspace_id: str | None, publish: Callable[[str], Mapping[str, Any]],
                     prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None):
+        if ApplicationRuntimeTransition(self.channel).get(self.stable_operation_id) is None:
+            self.verify_stable_database_baselines()
+
         def transfer(key):
+            self.verify_stable_database_baselines()
             if prepare_core_state is not None and prepare_core_state(key).get('ok') is not True:
                 raise RuntimeChannelConflict('Core-owned state retirement is not verified')
             # Validate every component's removals before writing any database.

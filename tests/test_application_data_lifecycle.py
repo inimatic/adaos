@@ -134,6 +134,27 @@ def coordinator(tmp_path, number, stable_manifest=None, target_root=None):
                                        stable_manifest or {}, manifest(number)),))
 
 
+def test_missing_stable_database_baseline_does_not_fence_selected_beta(tmp_path):
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+
+    _, stable, channel = seed(tmp_path)
+    lifecycle = coordinator(tmp_path, 1)
+    lifecycle.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    component, = lifecycle.components
+    baseline = lifecycle._root(component, "stable") / "records.sqlite"
+    baseline.with_suffix(".sqlite.receipt.json").unlink()
+    selected = channel.read_snapshot()
+
+    with pytest.raises(PublicationPreconditionFailed) as rejected:
+        lifecycle.accept_beta(webspace_id="desktop", publish=lambda _: pytest.fail("Publication was entered"))
+
+    assert rejected.value.code == "StableDatabaseSnapshotMissing"
+    assert rejected.value.evidence == {"component_ref": "skill:worker", "database": "records.sqlite"}
+    assert channel.pending_transitions() == ()
+    assert channel.read_snapshot() == selected
+    assert sql(stable / "records.sqlite", "SELECT value FROM records") == [("original",)]
+
+
 def test_fenced_data_restores_from_relocated_recovery_with_the_same_coordinator(tmp_path):
     from adaos.services.node_maintenance import NodeMaintenanceService
 
