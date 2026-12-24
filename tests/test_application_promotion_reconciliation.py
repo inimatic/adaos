@@ -14,16 +14,17 @@ from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.domain.application import ApplicationOperation
 
 
-def installed_promotion(ops, candidate):
+def installed_promotion(ops, candidate, *, select_stable=True):
     release = ops.store.get_release('example', candidate.release_digest).project_release
     lock = WorkspaceLock(lock_revision=1, updated_at='2026-11-06T00:00:00+00:00',
         slots=(WorkspaceSlot(slot_id='example', project_id='example', release='example@0.1.0', release_digest=candidate.release_digest),),
         components=release.components)
     atomic_write_json(ops.workspace / '.adaos/workspace.lock.json', lock.to_dict())
     installed = ops.service.reconcile_workspace_installation('example', candidate.release_digest, lock)
-    selected = ops.store.get_runtime_selection('desktop', 'example')
-    ops.store.save_runtime_selection(replace(selected, source='stable_installation', runtime_root_ref='workspace',
-        revision=selected.revision+1), expected_revision=selected.revision)
+    if select_stable:
+        selected = ops.store.get_runtime_selection('desktop', 'example')
+        ops.store.save_runtime_selection(replace(selected, source='stable_installation', runtime_root_ref='workspace',
+            revision=selected.revision+1), expected_revision=selected.revision)
     record = {'schema': PROMOTION_OPERATION_SCHEMA, 'candidate_id': candidate.candidate_id,
         'project_id': 'example', 'release_digest': candidate.release_digest, 'status': 'completed', 'phase': 'completed',
         'attestation_binding': {'status': 'completed', 'attestation_set': {

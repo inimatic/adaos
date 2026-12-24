@@ -360,12 +360,11 @@ def test_finalize_recovery_delegates_stateful_no_effect_proof_to_data_lifecycle(
             status='active', installed_release_digest=stable_digest),
         get_channels=lambda *_: {'channels': {'stable': stable_digest}},
     )
-    monkeypatch.setattr(lifecycle_recovery, 'get_application_service',
-        lambda *_: SimpleNamespace(store=store))
     monkeypatch.setattr(lifecycle_recovery, 'ApplicationLifecycleOperations',
-        lambda *_: SimpleNamespace(_authorize=lambda *_args: None))
+        lambda owner: SimpleNamespace(_authorize=lambda *_args: None, owner=owner, service=SimpleNamespace(store=store),
+                                      state=owner.paths.state_dir(), workspace=owner.paths.workspace_dir()))
     monkeypatch.setattr(NativeTrialRuntime, '_resolve_immutable',
-        lambda *_args, **_kwargs: SimpleNamespace(project_id='example'))
+        lambda *_args, **_kwargs: SimpleNamespace(project_id='example', candidate_id='candidate'))
     monkeypatch.setattr(trial_activation, 'load_workspace_lock', lambda *_:
         SimpleNamespace(slots=(SimpleNamespace(
             project_id='example', release_digest=stable_digest),)))
@@ -374,7 +373,8 @@ def test_finalize_recovery_delegates_stateful_no_effect_proof_to_data_lifecycle(
 
     calls = []
     def abort(*, verify_source, source_guard):
-        calls.append(verify_source('proof'))
+        with source_guard():
+            calls.append(verify_source('proof'))
         return {'operation_id': 'application-stable:example:candidate'}
     lifecycle = SimpleNamespace(
         # Stateful ownership must use the journal's receipt/artifact proof,

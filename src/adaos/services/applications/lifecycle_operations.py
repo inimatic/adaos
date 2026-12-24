@@ -780,7 +780,7 @@ class ApplicationLifecycleOperations:
             trial = trial_workspace_root(self.workspace, candidate.candidate_id)
             if (trial / ".adaos/data-transition.json").is_file():
                 bind_local_data_lifecycle(self.owner, runtime, release, application_id=operation.application_id,
-                                          persist_binding=False).verify_stable_database_baselines()
+                                          persist_binding=False).verify_stable_adoption_preflight()
             verify_candidate_publication_tests(self.owner, candidate)
         require_current_review()
 
@@ -841,20 +841,29 @@ class ApplicationLifecycleOperations:
                 db.rollback()
             return {"ok": True, "status": "beta_renewed", "expires_at": plan["renewed_expires_at"]}
         if action == "promote_stable":
-            from .candidate_acceptance import accept_selected_candidate
+            from .candidate_acceptance import accept_selected_candidate, finish_committed_candidate
+            from .finalization_recovery import committed_finalization_publication, reviewed_finalization_transition
             from .trial_runtime import reviewed_beta_runtime
-            with reviewed_beta_runtime(self.owner, candidate_id, candidate.release_digest), reviewed_publication(
-                    {**operation.to_dict(), "action": action, "plan": plan}):
-                if candidate.status == 'stale':
-                    from adaos.services.root.service import RootDeveloperService
-                    root = RootDeveloperService()
-                    publication = root._artifact_publication_service(root._load_config(), migrate_legacy_layouts=False)
-                    publication.prepare_candidate_public_source(candidate_id)
-                    candidate = publication.candidate_store.load(candidate_id)
-                self._verify_reviewed_beta(candidate, activation)
-                result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
-                    candidate_id=candidate_id, candidate_digest=candidate.package_digest,
-                    actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
+            cutover = reviewed_finalization_transition(self, operation)
+            publication = committed_finalization_publication(self, operation, candidate, cutover)
+            if publication is not None:
+                result = finish_committed_candidate(self, operation, candidate, publication)
+            else:
+                if (cutover and cutover.get("completed")
+                        and (cutover["intent"].get("publication_review") or {}).get("review_id") == operation.operation_id):
+                    raise PublicationPreconditionFailed("CommittedStablePublicationUnverified")
+                with reviewed_beta_runtime(self.owner, candidate_id, candidate.release_digest), reviewed_publication(
+                        {**operation.to_dict(), "action": action, "plan": plan}):
+                    if candidate.status == 'stale':
+                        from adaos.services.root.service import RootDeveloperService
+                        root = RootDeveloperService()
+                        publication = root._artifact_publication_service(root._load_config(), migrate_legacy_layouts=False)
+                        publication.prepare_candidate_public_source(candidate_id)
+                        candidate = publication.candidate_store.load(candidate_id)
+                    self._verify_reviewed_beta(candidate, activation)
+                    result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
+                        candidate_id=candidate_id, candidate_digest=candidate.package_digest,
+                        actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
             selected = self.store.read_application_runtime_channel(application_id).selected_edition
             if (not result.get("ok", True) or selected is None or selected.source != "stable_installation"
                     or selected.runtime_root_ref != "workspace" or selected.release_digest != candidate.release_digest):

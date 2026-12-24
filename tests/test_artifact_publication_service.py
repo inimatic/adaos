@@ -1217,14 +1217,25 @@ def test_configured_promotion_publishes_exact_attestations_before_channel(
         validation_evidence={"status": "passed"},
     )
     service.decide_candidate(prepared.candidate.candidate_id, accepted=True)
+    service.prepare_candidate_promotion(prepared.candidate.candidate_id)
+    staged = service.load_promotion(prepared.candidate.candidate_id)
+    assert staged["stable_cutover_started"] is False
+    assert staged["status"] == "prepared"
+    assert "attestations_bound" in staged["receipts"]
+    assert "channel_moved" not in staged["receipts"]
+    assert not (workspace / ".adaos/workspace.lock.json").exists()
+    with pytest.raises(FileNotFoundError):
+        remote.get_channel("recipes")
 
     promoted = _promote(service, prepared.candidate.candidate_id)
     operation = service.load_promotion(prepared.candidate.candidate_id)
 
     assert operation is not None
+    assert operation["stable_cutover_started"] is True
     phases = [event["phase"] for event in operation["events"]]
     assert phases.index("attestations_published") < phases.index("channel_moved")
     assert phases.index("attestations_bound") < phases.index("channel_moved")
+    assert operation["receipts"]["attestations_bound"] == staged["receipts"]["attestations_bound"]
     publication = operation["receipts"]["attestations_published"]["publication"]
     assert publication["status"] == "completed"
     assert [item["subject_kind"] for item in publication["attestations"]] == [

@@ -951,18 +951,28 @@ def test_installed_builder_beta_switches_and_root_publication_adopts_data(setup,
     activations.update("candidate-sample", status="completed")
     calls = []
 
+    def prepare():
+        assert not binding.channel.pending_transitions()
+        with binding.channel.execution("trial:candidate-sample", new.release_digest):
+            with closing(sqlite3.connect(binding.components[0].beta_root / "entries.sqlite")) as connection:
+                connection.execute("INSERT INTO entries VALUES(3, 'written during preparation')")
+                connection.commit()
+        calls.append("prepare")
+
     def publish():
-        calls.append(1)
+        assert binding.channel.pending_transitions()
+        calls.append("publish")
         atomic_write_json(owner.paths.workspace_dir() / ".adaos/workspace.lock.json", lock(new).to_dict())
         return {"ok": True, "status": "published", "release_digest": new.release_digest}
 
-    assert promote_with_local_data(owner, "candidate-sample", publish)["data_transition"]["completed"]
-    assert rows(binding.components[0].target_root / "entries.sqlite") == [(1, "private stable"), (2, "private beta")]
+    assert promote_with_local_data(owner, "candidate-sample", publish, prepare=prepare)["data_transition"]["completed"]
+    assert rows(binding.components[0].target_root / "entries.sqlite") == [
+        (1, "private stable"), (2, "private beta"), (3, "written during preparation")]
     assert service.store.get_runtime_selection("desktop", "sample").runtime_root_ref == "workspace"
     assert not service.list_models()[0]["use_prerelease"]
     assert bind_local_data_lifecycle(owner, runtime, new).stable_digest == old.release_digest
-    assert promote_with_local_data(owner, "candidate-sample", publish)["ok"]
-    assert len(calls) == 1 and refreshes == []
+    assert promote_with_local_data(owner, "candidate-sample", publish, prepare=prepare)["ok"]
+    assert calls == ["prepare", "publish"] and refreshes == []
     assert home_projections == [
         ("sample", {"webspace_id": "desktop"}),
         ("sample", {"webspace_id": "desktop"}),

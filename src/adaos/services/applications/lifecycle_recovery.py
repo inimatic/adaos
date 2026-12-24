@@ -1,7 +1,9 @@
 """Core recovery of exact local transitions, including non-executable expired data."""
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 from adaos.domain.application import utc_now
+from adaos.domain.artifact_release import canonical_payload_digest
 from .runtime import get_application_service
 from .lifecycle_operations import ApplicationLifecycleOperations
 from .materialization import request_materialization
@@ -24,36 +26,71 @@ def cancel_local_finalize_before_effects(owner, candidate_id: str, *, release_di
     The selected Beta, its admission and its data are retained. This neither
     accepts the release nor rolls back an adopted data migration.
     """
-    from .local_release_transition import bind_local_data_lifecycle
     from .trial_runtime import NativeTrialRuntime
-    from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
-    from adaos.services.artifact_pipeline.storage import mutation_lock
     owner = getattr(owner, "authority_context", None) or owner
-    service = get_application_service(Path(owner.paths.state_dir()))
     operations = ApplicationLifecycleOperations(owner)
+    service = operations.service
     operations._authorize(actor_ref, subnet_ref, capability, "applications.recover")
     runtime = NativeTrialRuntime._resolve_immutable(owner, candidate_id, release_digest, for_data_recovery=True)
     application = _application_for_project(owner, service, runtime.project_id)
     if application.publisher_ref.lower() != subnet_ref.lower():
         raise PermissionError("Only the local publisher may cancel its Finalize")
+    result = _cancel_finalize_before_effects(operations, application, runtime, release_digest)
+    return {"ok": True, "status": "finalize_cancelled", "operation_id": result["operation_id"],
+            "selected_beta_retained": True, "runtime_refresh": request_materialization(owner, application.application_id)}
+
+
+def cancel_prepared_finalization(operations, operation, record):
+    """Retire the data-preparation fence of the same confirmed Core operation."""
+    from .trial_runtime import NativeTrialRuntime
+
+    plan = operation.plan
+    operations._authorize(operation.actor_ref, operation.subnet_ref, "applications.publish", "applications.publish")
+    application = operations.store.get_application(operation.application_id)
+    candidate, activation = operations._trial(operation.application_id, plan["candidate_id"])
+    if (application.publisher_ref != operation.subnet_ref or candidate.digest != plan.get("candidate_digest")
+            or candidate.package_digest != plan.get("package_digest") or candidate.release_digest != plan.get("release_digest")
+            or canonical_payload_digest(activation.get("runtime_binding") or {}) != plan.get("trial_binding_digest")):
+        raise ValueError("Confirmed publication identity changed before recovery")
+    runtime = NativeTrialRuntime._resolve_immutable(operations.owner, candidate.candidate_id, candidate.release_digest,
+                                                    for_data_recovery=True)
+    return _cancel_finalize_before_effects(operations, application, runtime, candidate.release_digest,
+                                           confirmed=operation, staged_transition=record["operation_id"])
+
+
+def _cancel_finalize_before_effects(operations, application, runtime, release_digest, *,
+                                    confirmed=None, staged_transition=None):
+    from adaos.services.artifact_pipeline.candidates import CandidateStore
+    from adaos.services.artifact_pipeline.publication import promotion_is_only_preparation, read_candidate_promotion
+    from adaos.services.artifact_pipeline.storage import mutation_lock
+    from adaos.services.artifact_pipeline.trial_activation import load_workspace_lock
+    from .data_lifecycle import stable_preparation_only
+    from .local_release_transition import bind_local_data_lifecycle
+    from .runtime_transition import ApplicationRuntimeTransition
+
+    service, owner = operations.service, operations.owner
     release = service.store.get_release(application.application_id, release_digest).project_release
     lifecycle = bind_local_data_lifecycle(owner, runtime, release, application_id=application.application_id)
+    if confirmed is not None and (lifecycle.stable_operation_id != staged_transition
+            or lifecycle.stable_digest != confirmed.plan.get("stable_release_digest")):
+        raise ValueError("The prepared cutover differs from the confirmed recovery scope")
+    pipeline = operations.state / "artifact_pipeline"
+    candidate_path = CandidateStore(pipeline / "candidates").path(runtime.candidate_id)
+    promotion = pipeline / "promotions" / candidate_path.name
+    workspace_metadata = operations.workspace / ".adaos"
 
     def verify(_key):
-        installation = service.store.get_installation(application.application_id)
+        try:
+            installation = service.store.get_installation(application.application_id)
+        except FileNotFoundError:
+            installation = None
+        installed_digest = installation.installed_release_digest if installation and installation.status == "active" else None
         channels = service.store.get_channels(application.application_id).get("channels") or {}
-        if (not lifecycle.stable_digest or installation.status != "active"
-                or installation.installed_release_digest != lifecycle.stable_digest
-                or channels.get("stable") != lifecycle.stable_digest):
+        if installed_digest != lifecycle.stable_digest or channels.get("stable") != lifecycle.stable_digest:
             raise ValueError("Stable changed; exact publication reconciliation is required")
-        lock = load_workspace_lock(
-            Path(owner.paths.workspace_dir()) / ".adaos/workspace.lock.json"
-        )
-        slots = [
-            slot for slot in (lock.slots if lock else ())
-            if slot.project_id == runtime.project_id
-        ]
-        if len(slots) != 1 or slots[0].release_digest != lifecycle.stable_digest:
+        lock = load_workspace_lock(workspace_metadata / "workspace.lock.json")
+        slots = [slot.release_digest for slot in (lock.slots if lock else ()) if slot.project_id == runtime.project_id]
+        if slots != ([lifecycle.stable_digest] if lifecycle.stable_digest else []):
             raise ValueError(
                 "Stable package registration changed; exact publication reconciliation is required"
             )
@@ -65,10 +102,22 @@ def cancel_local_finalize_before_effects(owner, candidate_id: str, *, release_di
         return {"ok": True, "release_digest": lifecycle.stable_digest,
                 "source_verified": True, "workspace_registration_verified": True}
 
-    result = lifecycle.abort_stable_adoption_before_effects(verify_source=verify,
-        source_guard=lambda: mutation_lock(Path(owner.paths.workspace_dir()) / ".adaos/.workspace-writer.lock", timeout_s=30))
-    return {"ok": True, "status": "finalize_cancelled", "operation_id": result["operation_id"],
-            "selected_beta_retained": True, "runtime_refresh": request_materialization(owner, application.application_id)}
+    @contextmanager
+    def guard():
+        timeout = .25 if confirmed is not None else 30
+        with (mutation_lock(promotion.with_suffix(".lock"), timeout_s=timeout),
+              mutation_lock(workspace_metadata / ".workspace-writer.lock", timeout_s=timeout)):
+            prepared = read_candidate_promotion(promotion, runtime.candidate_id)
+            if prepared is not None and not promotion_is_only_preparation(prepared, release_digest):
+                raise ValueError("Stable publication has retained effects; reconcile the exact publication")
+            if confirmed is not None:
+                current = ApplicationRuntimeTransition(lifecycle.channel).get(staged_transition) or {}
+                review_id = (current.get("intent", {}).get("publication_review") or {}).get("review_id")
+                if review_id != confirmed.operation_id or not stable_preparation_only(current):
+                    raise ValueError("Stable cutover advanced beyond its data preparation")
+            yield
+
+    return lifecycle.abort_stable_adoption_before_effects(verify_source=verify, source_guard=guard)
 
 
 def abort_local_trial_preparation(owner, candidate_id: str, *, release_digest: str, actor_ref: str,

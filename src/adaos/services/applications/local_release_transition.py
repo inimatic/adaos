@@ -2,6 +2,7 @@
 
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
@@ -20,6 +21,9 @@ from .data_lifecycle import LocalApplicationDataLifecycle, OwnedDataComponent
 from .recovery_storage import ApplicationRecoveryStorage
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def _retained_retired_components(release) -> set[str]:
@@ -683,7 +687,7 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
     }
 
 
-def promote_with_local_data(owner, candidate_id, promote):
+def promote_with_local_data(owner, candidate_id, promote, *, prepare=None):
     """Run native publication inside an admitted local Beta data transaction.
 
     Called by the Root service so Builder Web, chat, SDK and CLI share the same
@@ -784,6 +788,10 @@ def promote_with_local_data(owner, candidate_id, promote):
     reviewed = current_publication_channel_review(lifecycle.application_id, candidate_id)
     if reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload()):
         raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
+    if prior_transition is None:
+        lifecycle.verify_stable_adoption_preflight()
+        if prepare is not None:
+            prepare()
 
     def publish(_key):
         from .native_data_adoption import adopted_native_data
@@ -799,25 +807,27 @@ def promote_with_local_data(owner, candidate_id, promote):
         atomic_write_json(result_path, result)
         return {"ok": True, "release_digest": runtime.release_digest, "installation_revision": installation.revision}
 
-    drained = _invoke_trial_lifecycle(
-        runtime,
-        lifecycle,
-        "drain",
-        reason="application_stable_cutover",
-    )
+    drain_started = False
+    drained = None
+
+    def drain():
+        nonlocal drain_started, drained
+        drain_started = True
+        drained = _invoke_trial_lifecycle(runtime, lifecycle, "drain", reason="application_stable_cutover")
+
     try:
         transition = lifecycle.accept_beta(
             webspace_id=webspace_id,
             publish=publish,
             prepare_core_state=lambda key: _prepare_core_owned_state(owner, lifecycle, key),
+            drain=drain,
         )
     except BaseException:
-        _invoke_trial_lifecycle(
-            runtime,
-            lifecycle,
-            "rehydrate",
-            reason="application_stable_cutover_failed",
-        )
+        if drain_started:
+            try:
+                _invoke_trial_lifecycle(runtime, lifecycle, "rehydrate", reason="application_stable_cutover_failed")
+            except Exception:
+                _LOG.warning("Trial rehydration after failed cutover did not complete candidate=%s", candidate_id, exc_info=True)
         raise
     result = json.loads(result_path.read_text(encoding="utf-8"))
     return {**result, "data_transition": transition, "drain": drained}

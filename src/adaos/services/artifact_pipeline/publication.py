@@ -184,6 +184,18 @@ def read_candidate_promotion(path: Path, candidate_id: str) -> dict[str, Any] | 
     return payload
 
 
+def promotion_is_only_preparation(operation: Mapping[str, Any], release_digest: str) -> bool:
+    """The owner has recorded no Stable pointer or Workspace cutover attempt."""
+    receipts = operation.get("receipts")
+    return (operation.get("release_digest") == release_digest
+            and operation.get("stable_cutover_started") is False
+            and operation.get("status") in {"running", "paused", "prepared"}
+            and isinstance(receipts, Mapping) and set(receipts) <= {
+                "admitted", "reviewed_genesis_base_admission", "workflow_admitted",
+                "attestations_published", "attestations_bound", "development_sources_prepared",
+            })
+
+
 class TrialPermissionReviewRequired(PublicationError):
     """A deterministic Trial rejection before remote release publication."""
 
@@ -3055,6 +3067,14 @@ class ArtifactPublicationService:
             permission_decision=permission_decision,
         )
 
+    def prepare_candidate_promotion(self, candidate_id: str) -> None:
+        """Stage immutable release facts and development sources ahead of data cutover."""
+        try:
+            with mutation_lock(self.promotion_lock_path(candidate_id)):
+                self._promote_under_lease(candidate_id, prepare_only=True)
+        except MutationLockTimeout as exc:
+            raise PublicationError("candidate promotion is already running") from exc
+
     def promote(
         self,
         candidate_id: str,
@@ -3069,7 +3089,7 @@ class ArtifactPublicationService:
     ) -> PromotionResult:
         try:
             with mutation_lock(self.promotion_lock_path(candidate_id)):
-                return self._promote_under_lease(
+                result = self._promote_under_lease(
                     candidate_id,
                     health_check=health_check,
                     reload_runtime=reload_runtime,
@@ -3079,6 +3099,8 @@ class ArtifactPublicationService:
                     migration_executor=migration_executor,
                     migration_rollback=migration_rollback,
                 )
+                assert result is not None  # Only the preparation path stops before cutover.
+                return result
         except MutationLockTimeout as exc:
             raise PublicationError("candidate promotion is already running") from exc
 
@@ -3093,12 +3115,15 @@ class ArtifactPublicationService:
         permission_decision=None,
         migration_executor=None,
         migration_rollback=None,
-    ) -> PromotionResult:
+        prepare_only: bool = False,
+    ) -> PromotionResult | None:
         candidate = self.candidate_store.load(candidate_id)
         plan = self.release_cache.get_release(candidate.project_id, candidate.release_digest)
         operation = self.load_promotion(candidate_id)
         if operation is not None and operation.get("release_digest") != candidate.release_digest:
             raise PublicationError("promotion operation is bound to another release digest")
+        if prepare_only and operation is not None and not promotion_is_only_preparation(operation, candidate.release_digest):
+            return None  # An existing cutover resumes under its original effect boundary.
         terminal_receipts = {
             "channel_moved",
             "development_sources_projected",
@@ -3233,6 +3258,7 @@ class ArtifactPublicationService:
                 "expected_base_digest": expected_base_digest,
                 "status": "running",
                 "phase": "admitted",
+                "stable_cutover_started": False,
                 "created_at": _now(),
                 "updated_at": _now(),
                 "events": [],
@@ -3284,19 +3310,19 @@ class ArtifactPublicationService:
                         recovered = receipts.get('activation_recovered') or {}
                         recovered_operation = activation_manager._read_operation(str(recovered.get('operation_id') or '')) if recovered.get('operation_id') else None
                         proof = (recovered_operation or {}).get('recovery_receipt') or {}
-                        if (not recovered_operation or recovered_operation.get('status') != 'recovered'
-                                or proof.get('mode') != 'already_rolled_back_unrelated_lock_advance'
-                                or proof.get('observed_lock_digest') != activation_manager._lock_digest(activation_manager.load_lock())):
+                        verified_rollback = (recovered_operation and recovered_operation.get('status') == 'recovered'
+                            and proof.get('mode') == 'already_rolled_back_unrelated_lock_advance'
+                            and proof.get('observed_lock_digest') == activation_manager._lock_digest(activation_manager.load_lock()))
+                        if not (verified_rollback or promotion_is_only_preparation(operation, candidate.release_digest)):
                             raise
-                        # Only an exact, verified rollback can refresh stale
-                        # whole-Workspace admission after unrelated releases.
-                        # Re-run normal admission; never reuse its old digest
-                        # or roll another project's current lock backwards.
+                        # Recheck the whole Workspace after unrelated changes.
+                        # A started cutover can do this only after a verified rollback.
                         fresh = activation_manager.admit_release_candidate(plan, slot_id=slot_id,
                             fetch_package=self.remote.fetch_package)
-                        self._promotion_receipt(operation, 'workflow_admission_reconciled', {
-                            'previous_admission': dict(raw_admission), 'admission': fresh,
-                            'activation_recovery_operation_id': recovered['operation_id']})
+                        if verified_rollback:
+                            self._promotion_receipt(operation, 'workflow_admission_reconciled', {
+                                'previous_admission': dict(raw_admission), 'admission': fresh,
+                                'activation_recovery_operation_id': recovered['operation_id']})
                         self._promotion_receipt(operation, 'workflow_admitted', {'admission': fresh})
                         raw_admission = fresh
                     workflow_admission = raw_admission
@@ -3425,6 +3451,17 @@ class ArtifactPublicationService:
                     "development_sources_prepared",
                     source_preparation,
                 )
+
+            if prepare_only:
+                operation["status"] = "prepared"
+                operation["phase"] = "cutover_prepared"
+                self._write_promotion(operation)
+                return None
+            if operation.get("stable_cutover_started") is False:
+                # A crash while changing the remote pointer needs reconciliation,
+                # even if its acknowledgement never reached this journal.
+                operation["stable_cutover_started"] = True
+                self._write_promotion(operation)
 
             channel_receipt = receipts.get("channel_moved")
             if isinstance(channel_receipt, Mapping):

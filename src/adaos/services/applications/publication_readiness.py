@@ -20,6 +20,9 @@ class PublicationPreconditionFailed(ValueError):
         "TrialWorkspaceLockUnavailable": "The Trial has no immutable WorkspaceLock evidence.",
         "TrialPackageUnavailable": "An exact package required by this Beta is missing from the local archive. Restore the package before renewing or accepting the Beta.",
         "StableDatabaseSnapshotMissing": "The reviewed Stable database snapshot is missing. Reconcile the Stable and Beta data before accepting Stable.",
+        "StableDatabaseSnapshotUnverified": "The retained Stable database snapshot could not be verified. Restore the exact snapshot and its receipt.",
+        "StableAdoptionInputsRejected": "Undeclared runtime data or incompatible storage prevents Stable acceptance. Review the affected component's data.",
+        "CommittedStablePublicationUnverified": "The Stable runtime switched, but Core could not verify the retained publication result. Recover this exact operation.",
         "CandidateReleasePlanUnavailable": "The exact Candidate release plan is missing locally. Restore it and review Stable acceptance again.",
         "CandidateSourceUnavailable": "The reviewed source snapshot is unavailable.",
         "CandidateTestsUnverified": "Builder needs to qualify the complete Project test plan for this Beta.",
@@ -43,6 +46,10 @@ class PublicationPreconditionFailed(ValueError):
 TEST_QUALIFICATION_BLOCKERS = frozenset({
     "CandidateTestsUnverified", "CandidateTestSourceUnavailable", "CandidateTestSourceListChanged",
     "CandidateTestPlanMissing", "CandidateTestsFailed", "CandidateTestExecutionUnavailable",
+})
+
+STABLE_DATA_PREFLIGHT_FAILURES = frozenset({
+    "StableDatabaseSnapshotMissing", "StableDatabaseSnapshotUnverified", "StableAdoptionInputsRejected",
 })
 
 

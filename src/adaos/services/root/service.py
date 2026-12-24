@@ -3253,7 +3253,8 @@ class RootDeveloperService:
         require_candidate_test_acceptance(self.ctx, publication.candidate_store.load(candidate_id))
         publication.prepare_candidate_public_source(candidate_id)
         return promote_with_local_data(self.ctx, candidate_id, lambda: self._promote_artifact_candidate_source(
-            candidate_id, permission_decision=permission_decision))
+            candidate_id, permission_decision=permission_decision),
+            prepare=lambda: publication.prepare_candidate_promotion(candidate_id))
 
     def _promote_artifact_candidate_source(
         self,

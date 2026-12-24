@@ -166,6 +166,7 @@ class StableAdoptionAttempts:
         return self._read(self.root / "current.json")
 
     def _retired_preflight(self, binding):
+        from .publication_readiness import STABLE_DATA_PREFLIGHT_FAILURES
         from .store import ApplicationStore
 
         review_id = binding.get("review_id")
@@ -177,6 +178,7 @@ class StableAdoptionAttempts:
             return False
         plan = operation.plan
         execution = operation.result.get("execution") or {}
+        failure = execution.get("failure") or {}
         return (operation.application_id == binding["application_id"]
                 and operation.status == "failed"
                 and operation.recovery_reason == "PublicationPreflightRejected"
@@ -188,7 +190,9 @@ class StableAdoptionAttempts:
                 and operation.result.get("confirmation") == {"confirmed": True, "plan_digest": operation.plan_digest,
                     "actor_ref": operation.actor_ref, "subnet_ref": operation.subnet_ref}
                 and execution.get("effects_started") is False
-                and execution.get("failure") == {"code": "SelectedTrialChanged", "stage": "preflight"})
+                and failure.get("stage") == "preflight"
+                and (execution.get("observed_no_cutover") is True
+                     or failure.get("code") in STABLE_DATA_PREFLIGHT_FAILURES | {"SelectedTrialChanged"}))
 
     def select(self):
         review = _REVIEW.get()
@@ -230,9 +234,8 @@ class StableAdoptionAttempts:
                         return current
                     if previous or not self._retired_preflight(current):
                         raise RuntimeChannelConflict("Another reviewed publication owns the current Stable attempt")
-                    if current.get("area"):
-                        area = hashlib.sha256(review["operation_id"].encode()).hexdigest()
-                        binding.update(area=area, operation_id=self.base + ":attempt:" + area)
+                    area = hashlib.sha256(review["operation_id"].encode()).hexdigest()
+                    binding.update(area=area, operation_id=self.base + ":attempt:" + area)
             else:
                 binding = {**self._identity(), "operation_id": self.base, "area": None}
             if previous is None:

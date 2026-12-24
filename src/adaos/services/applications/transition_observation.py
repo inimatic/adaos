@@ -4,14 +4,14 @@ from __future__ import annotations
 import os
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_operation_projection import operation_task_status
 from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
-from .publication_readiness import PublicationPreconditionFailed, TEST_QUALIFICATION_BLOCKERS
+from .publication_readiness import PublicationPreconditionFailed, STABLE_DATA_PREFLIGHT_FAILURES, TEST_QUALIFICATION_BLOCKERS
 
 _ACTIVE: Counter[tuple[str, str]] = Counter()
 _LOCK = Lock()
@@ -38,6 +38,8 @@ def transition_worker(operation_id: str, worker_id: str, delta: int) -> None:
 
 
 def observe_transition(record: Mapping[str, Any]) -> dict[str, Any]:
+    from .data_lifecycle import stable_preparation_only
+
     progress = record.get("progress") or {}
     intent = record.get("intent") or {}
     steps = list(intent.get("steps") or [])
@@ -66,6 +68,7 @@ def observe_transition(record: Mapping[str, Any]) -> dict[str, Any]:
         "updated_at": progress.get("updated_at"),
         "failure": progress.get("failure"),
         "runtime_fenced": state not in {"succeeded", "cancelled"},
+        "preparation_only": stable_preparation_only(record),
         "retry_allowed": False,
         "next_action": "wait" if state == "applying" else (
             "review_exact_recovery" if state == "recovery_required" else "none"),
@@ -95,7 +98,11 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         return task
     failure = operation.get("execution_failure") or receipt.get("failure") or {}
     if status == "cancelled" and execution == "cancelled":
-        task["message"] = "Stable acceptance was cancelled after verified recovery. The retained Beta can be reviewed again."
+        task["message"] = "Stable acceptance stopped before adoption. The retained Beta can be reviewed again."
+        if failure.get("code") in PublicationPreconditionFailed.MESSAGES:
+            task["error"] = PublicationPreconditionFailed.MESSAGES[failure["code"]]
+        elif failure:
+            task["error"] = "Stable data preparation stopped. The installed data and settings are intact."
     elif failure.get("code") == "RecoveryRelocationInProgress":
         task["message" if execution == "retrying" else "error"] = (
             "Application recovery relocation is in progress. "
@@ -142,6 +149,8 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         task["error"] = ("Stable data changed after Beta started, and those changes are absent from its original snapshot. "
             "Acceptance stopped to protect the newer Stable data. Both data branches are retained; "
             "choose how to align them before accepting Stable.")
+    elif failure.get("code") == "CommittedStablePublicationUnverified":
+        task["error"] = PublicationPreconditionFailed.MESSAGES[failure["code"]]
     elif failure.get("code") == "SourceCheckpointUnavailable":
         task["message" if execution == "retrying" else "error"] = (
             "The release service could not save the source checkpoint. Retrying automatically; completed steps will not be repeated."
@@ -152,6 +161,8 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             "Connection to the release service was interrupted. Retrying automatically; completed steps will not be repeated."
             if execution == "retrying" else
             "The release service is unavailable. Automatic retries have stopped; completed data and settings changes are retained.")
+    elif execution == "blocked" and transition and transition.get("preparation_only"):
+        task["error"] = "Stable data preparation stopped. Core is verifying the retained Beta selection."
     elif execution == "blocked":
         task["error"] = ("The release service rejected the Stable verification request. The transition has stopped; completed steps are retained."
             if failure.get("code") == "ReleaseServiceRejected" else
@@ -164,13 +175,38 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         task["error"] = error.get("message") or "The operation could not be completed."
     elif install_access_review_reason(operation):
         task["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
+    if failure.get("code") in STABLE_DATA_PREFLIGHT_FAILURES and failure.get("component_ref"):
+        field = "error" if task.get("error") else "message"
+        explanation = task.get(field) or PublicationPreconditionFailed.MESSAGES[failure["code"]]
+        component = str(failure["component_ref"])[:160]
+        database = str(failure.get("database") or "")[:160]
+        target = f"{component} / {database}" if database else component
+        task[field] = f"{explanation} Affected data belongs to {target}."
+    finalize = (operation.get("action") or (operation.get("plan") or {}).get("action")) == "promote_stable"
+    if finalize and not transition and task_status in {"queued", "running"}:
+        if receipt.get("effects_started") is False or operation.get("execution_effects_started") is False or execution == "queued":
+            task["stage_id"] = "check_stable_inputs"
+            task.setdefault("message", "Checking packages and data while the selected Beta can run.")
+    if execution == "retrying" and (retry_at := operation.get("retry_at") or receipt.get("retry_at")):
+        try:
+            retry_time = datetime.fromisoformat(retry_at).astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            pass
+        else:
+            message = task.get("message", "Core will retry the same confirmed operation.")
+            task["message"] = f"{message} Next attempt at {retry_time:%Y-%m-%d %H:%M UTC}."
     if transition:
         completed = list(transition.get("completed_steps") or [])
         total = int(transition.get("total_steps") or 0)
         if total:
             task["progress"] = {"completed": len(completed), "total": total}
         task["stage_id"] = transition.get("phase") or ""
-        labels = {"protect_and_adopt_data": "Preserve and adopt data", "adopt_configuration": "Apply configuration",
+        if task_status in {"queued", "running"} and task["stage_id"] == "confirm_stable_channel":
+            task.setdefault("message", "Stable is selected. Core is confirming the Application channel and refreshing its view.")
+        elif task_status == "running" and transition.get("preparation_only"):
+            task.setdefault("message", "Verifying data and staging consistent copies for the cutover.")
+        labels = {"prepare_stable_data": "Verify and stage Stable data", "protect_and_adopt_data": "Adopt staged data",
+                  "adopt_configuration": "Apply configuration",
                   "publish_verify": "Publish and verify Stable", "confirm_stable_channel": "Confirm Stable channel"}
         steps = list(transition.get("steps") or completed)
         task["stages"] = [{"id": step, "label": labels.get(step, step.replace("_", " ")),
@@ -258,6 +294,8 @@ def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:
 
     execution = operation.result.get('execution') or {}
     projection = {'operation_id': operation.operation_id, 'status': operation.status,
+        'action': 'promote_stable', 'retry_at': execution.get('retry_at'),
+        'execution_effects_started': execution.get('effects_started'),
         'revision': operation.revision, 'started_at': execution.get('started_at') or operation.created_at,
         'updated_at': operation.updated_at, 'execution_status': execution.get('status'),
         'execution_failure': execution.get('failure'), 'recovery_reason': operation.recovery_reason}

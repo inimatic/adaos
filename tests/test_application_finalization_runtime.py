@@ -513,6 +513,9 @@ def test_confirmation_is_durable_before_ack_and_needs_no_open_browser(verified_o
     admitted = confirm(ops, subnet, candidate)
     assert admitted['status'] == 'applying' and effects == []
     assert admitted['result']['confirmation']['plan_digest'] == admitted['plan_digest']
+    opening = ops.observer.snapshot('example')
+    assert opening['actions']['open']['eligible']
+    assert opening['operation']['task']['stage_id'] == 'check_stable_inputs'
     # A lost HTTP acknowledgement repeats the same confirmed intent, even after
     # the lifecycle revision changes; it neither creates another plan nor effect.
     assert confirm(ops, subnet, candidate, expected_revision=revision) == admitted
@@ -757,6 +760,112 @@ def test_restart_continues_journal_without_repeating_data_adoption(verified_oper
     assert channel.read()[0].source == 'stable_installation'
     assert channel.read()[0].runtime_root_ref == 'workspace'
     assert ops.store.get_operation(admitted['operation_id']).status == 'succeeded'
+
+
+@pytest.mark.parametrize('published_pointer_attempt', [False, True])
+def test_watchdog_releases_only_the_confirmed_preparation_fence(verified_operations, monkeypatch, published_pointer_attempt):
+    from adaos.services.applications.data_lifecycle import LocalApplicationDataLifecycle
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+    from adaos.services.artifact_pipeline.publication import PROMOTION_OPERATION_SCHEMA
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+
+    ops, subnet, _, candidate = verified_operations
+    admitted = confirm(ops, subnet, candidate)
+    lifecycle = LocalApplicationDataLifecycle(state_root=ops.state, private_root=ops.workspace.parent,
+        application_id='example', candidate_id=candidate.candidate_id, release_digest=candidate.release_digest,
+        stable_digest=None, components=())
+    selected = lifecycle.channel.read_snapshot()
+    calls = []
+
+    def fail_with_fence():
+        if lifecycle.channel.pending_transitions():
+            raise PublicationPreconditionFailed('StableDatabaseSnapshotMissing')
+
+    def accept(*_args, **_kwargs):
+        calls.append('accept')
+        lifecycle.select_stable_attempt()
+        return lifecycle.accept_beta(webspace_id='desktop', publish=lambda _: pytest.fail('Preparation failed'))
+
+    monkeypatch.setattr(lifecycle, 'verify_stable_adoption_preflight', fail_with_fence)
+    monkeypatch.setattr('adaos.services.applications.candidate_acceptance.accept_selected_candidate', accept)
+    monkeypatch.setattr('adaos.services.applications.local_release_transition.bind_local_data_lifecycle',
+                        lambda *_args, **_kwargs: lifecycle)
+    first = reconcile_finalizations(ops.owner)
+    assert first[0]['status'] == 'pending'
+    assert len(lifecycle.channel.pending_transitions()) == 1
+    blocked = ops.store.get_operation(admitted['operation_id'])
+    assert blocked.result['execution']['failure']['code'] == 'StableDatabaseSnapshotMissing'
+    assert 'retry_at' not in blocked.result['execution']
+
+    atomic_write_json(ops.state / 'artifact_pipeline/promotions/candidate-example.json', {
+        'schema': PROMOTION_OPERATION_SCHEMA, 'candidate_id': candidate.candidate_id,
+        'release_digest': candidate.release_digest, 'status': 'paused', 'receipts': {},
+        'stable_cutover_started': published_pointer_attempt})
+    restarted = ApplicationLifecycleOperations(ops.owner)
+    if published_pointer_attempt:
+        assert reconcile_finalizations(restarted.owner) == []
+        assert lifecycle.channel.pending_transitions()
+        assert restarted.store.get_operation(admitted['operation_id']).status == 'unknown'
+        assert calls == ['accept']
+        return
+    assert reconcile_finalizations(restarted.owner) == [{'operation_id': admitted['operation_id'], 'status': 'cancelled'}]
+    assert lifecycle.channel.read_snapshot() == selected
+    assert not lifecycle.channel.pending_transitions()
+    with lifecycle.channel.execution('trial:candidate-example', candidate.release_digest):
+        pass
+    recovered = restarted.store.get_operation(admitted['operation_id'])
+    assert recovered.result['execution']['effects_started'] is False
+    assert recovered.result['execution']['failure'] == blocked.result['execution']['failure']
+    assert calls == ['accept']
+
+
+def test_restart_finishes_application_projection_of_committed_cutover(verified_operations, monkeypatch):
+    from test_application_promotion_reconciliation import installed_promotion
+    from adaos.services.applications.data_lifecycle import LocalApplicationDataLifecycle
+    from adaos.services.applications.materialization import request_materialization
+
+    ops, subnet, _, candidate = verified_operations
+    admitted = confirm(ops, subnet, candidate)
+    lifecycle = LocalApplicationDataLifecycle(state_root=ops.state, private_root=ops.workspace.parent,
+        application_id='example', candidate_id=candidate.candidate_id, release_digest=candidate.release_digest,
+        stable_digest=None, components=())
+    calls = []
+
+    def accept(*_args, **_kwargs):
+        calls.append('accept')
+        lifecycle.select_stable_attempt()
+
+        def publish(_key):
+            installed_promotion(ops, candidate, select_stable=False)
+            return {'ok': True, 'release_digest': candidate.release_digest}
+
+        assert lifecycle.accept_beta(webspace_id='desktop', publish=publish)['completed']
+        raise SystemExit('cutover committed before the operation result was written')
+
+    monkeypatch.setattr('adaos.services.applications.candidate_acceptance.accept_selected_candidate', accept)
+    with pytest.raises(SystemExit):
+        reconcile_finalizations(ops.owner)
+    cut = lifecycle.channel.read_snapshot()
+    assert cut.selected_edition.source == 'stable_installation'
+    assert not lifecycle.channel.pending_transitions()
+    assert not ops.store.get_channels('example')['channels'].get('stable')
+
+    def adopt(owner, application_id, **kwargs):
+        assert kwargs['release_digest'] == candidate.release_digest
+        calls.append('project')
+        return {'ok': True, 'runtime_refresh': request_materialization(owner, application_id)}
+
+    monkeypatch.setattr('adaos.services.applications.workspace_adoption.adopt_published_workspace', adopt)
+    restarted = ApplicationLifecycleOperations(ops.owner)
+    assert reconcile_finalizations(restarted.owner) == [{'operation_id': admitted['operation_id'], 'status': 'succeeded'}]
+    assert reconcile_finalizations(restarted.owner) == []
+    assert calls == ['accept', 'project']
+    assert lifecycle.channel.read_snapshot() == cut
+    result = restarted.store.get_operation(admitted['operation_id']).result
+    assert result['publication']['status'] == 'observed_completed_publication'
+    assert result['stable_promotion']['status'] == 'reconciled'
+    assert ops.store.get_channels('example')['channels']['stable'] == candidate.release_digest
+    assert result['runtime_refresh']['pending']
 
 
 @pytest.mark.parametrize('changes', [

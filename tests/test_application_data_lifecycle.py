@@ -257,7 +257,57 @@ def test_missing_beta_state_file_is_detected_before_any_database_adoption(tmp_pa
     assert sql(stable / 'records.sqlite', 'SELECT id,value FROM records') == [(1, 'original')]
     assert not lifecycle._root(lifecycle.components[0], 'accepted').exists()
     record = ApplicationRuntimeTransition(channel).get('application-stable:sample:candidate1')
-    assert record['progress']['state'] == 'recovery_required'
+    assert record is None
+    with channel.execution("trial:candidate1", lifecycle.release_digest):
+        pass
+
+
+def test_stable_recovery_reuses_staged_data_after_an_install_ack_is_lost(tmp_path, monkeypatch):
+    from adaos.services.applications.runtime_transition import ApplicationRuntimeTransition
+
+    state, stable, channel = seed(tmp_path)
+    declaration = manifest(1)
+    declaration['data_lifecycle']['state_files'] = [
+        {'path': 'state/settings.json', 'format': 'json', 'max_bytes': 1024}]
+    settings = stable / 'state/settings.json'
+    settings.parent.mkdir()
+    settings.write_text('{"value":"stable"}', encoding='utf-8')
+    beta = tmp_path / 'beta/data'
+    component = OwnedDataComponent('skill:worker', stable, beta, stable, declaration, declaration)
+
+    def lifecycle():
+        return LocalApplicationDataLifecycle(state_root=state, private_root=tmp_path, application_id='sample',
+            candidate_id='candidate', release_digest='sha256:' + '1' * 64, stable_digest=DIGEST, components=(component,))
+
+    first = lifecycle()
+    first.prepare_beta(webspace_id='desktop', activate=lambda _: {'ok': True})
+    sql(beta / 'records.sqlite', "INSERT INTO records(id,value) VALUES (2,'accepted')")
+    (beta / 'state/settings.json').write_text('{"value":"accepted"}', encoding='utf-8')
+    install = first._install_staged_stable_item
+
+    def interrupt_after_write(component, kind, name, digest):
+        install(component, kind, name, digest)
+        if kind == 'state':
+            raise SystemExit('state installed before its receipt')
+
+    monkeypatch.setattr(first, '_install_staged_stable_item', interrupt_after_write)
+    with pytest.raises(SystemExit):
+        first.accept_beta(webspace_id='desktop', publish=lambda _: pytest.fail('Installation was interrupted'))
+    runner = ApplicationRuntimeTransition(channel)
+    record = runner.get(first.stable_operation_id)
+    assert record['running_step'] == 'protect_and_adopt_data'
+    assert list(record['receipts']) == ['prepare_stable_data']
+    assert settings.read_text(encoding='utf-8') == '{"value":"accepted"}'
+    with pytest.raises(RuntimeChannelConflict, match='no state effects'):
+        first.abort_stable_adoption_before_effects(verify_source=lambda _: pytest.fail('Data already changed'))
+
+    resumed = lifecycle()
+    monkeypatch.setattr(resumed.data, 'snapshot', lambda *_args, **_kwargs: pytest.fail('Snapshot already staged'))
+    monkeypatch.setattr(resumed.data, 'install', lambda *_args, **_kwargs: pytest.fail('Database already installed'))
+    assert resumed.accept_beta(webspace_id='desktop', publish=lambda _: {'ok': True})['completed']
+    assert not channel.pending_transitions()
+    assert settings.read_text(encoding='utf-8') == '{"value":"accepted"}'
+    assert sql(stable / 'records.sqlite', 'SELECT value FROM records ORDER BY id') == [('original',), ('accepted',)]
 
 
 def test_stable_data_adoption_retains_zero_placement_selected_edition(tmp_path):
@@ -1532,13 +1582,19 @@ def test_stateless_finalize_with_publication_result_is_not_cancelled(tmp_path):
     assert lifecycle.channel.pending_transitions()
 
 
-def test_read_only_stable_preflight_failure_can_be_retired_before_new_candidate(tmp_path):
+def test_read_only_stable_preflight_failure_can_be_retired_before_new_candidate(tmp_path, monkeypatch):
     _state, stable, channel = seed(tmp_path)
     lifecycle = coordinator(tmp_path, 1)
     lifecycle.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
     beta = tmp_path / "beta1/data"
-    (beta / "undeclared.json").write_text("{}", encoding="utf-8")
+    verify = lifecycle.verify_stable_adoption_preflight
 
+    def late_data():
+        if channel.pending_transitions():
+            (beta / "undeclared.json").write_text("{}", encoding="utf-8")
+        verify()
+
+    monkeypatch.setattr(lifecycle, 'verify_stable_adoption_preflight', late_data)
     with pytest.raises(ValueError, match="Undeclared runtime data"):
         lifecycle.accept_beta(webspace_id="desktop", publish=lambda _: pytest.fail("No publish"))
 

@@ -10,7 +10,7 @@ authorize their migration.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping
 import hashlib
@@ -19,6 +19,7 @@ import re
 import sqlite3
 
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.relational_storage import RelationalMigration
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from .configuration import ApplicationConfigurationStore, ConfigurationConflict, _digest
@@ -38,6 +39,18 @@ class StableDataDiverged(RuntimeChannelConflict):
         self.database = database
         super().__init__("Stable data changed after Beta started. Both data branches are retained; "
                          "acceptance stopped to protect newer Stable changes.")
+
+
+STABLE_DATA_PREPARATION_STEP = "prepare_stable_data"
+
+
+def stable_preparation_only(record: Mapping[str, Any]) -> bool:
+    """The retained cutover has not entered an Application-writing step."""
+    steps = (record.get("intent") or {}).get("steps") or []
+    return bool(steps and steps[0] == STABLE_DATA_PREPARATION_STEP
+                and not record.get("completed") and not record.get("aborted")
+                and record.get("running_step") in {None, STABLE_DATA_PREPARATION_STEP}
+                and set(record.get("receipts") or {}) <= {STABLE_DATA_PREPARATION_STEP})
 
 
 @dataclass(frozen=True)
@@ -152,6 +165,8 @@ class _SkillMemoryTransition:
         payload, digest = _bounded_json_bytes(staged)
         if staged == target or digest != staged_digest:
             raise ValueError("Staged skill-memory identity mismatch")
+        if target.is_file() and _bounded_json_bytes(target)[1] == digest:
+            return {"ok": True, "staged_digest": digest}
         atomic_write_bytes(target, payload)
         _installed, installed_digest = _bounded_json_bytes(target)
         if installed_digest != digest:
@@ -244,6 +259,8 @@ class _StateFileTransition:
         payload, digest = _bounded_state_file_bytes(staged, contract)
         if staged == target or digest != staged_digest:
             raise ValueError("Staged state-file identity mismatch")
+        if target.is_file() and _bounded_state_file_bytes(target, contract)[1] == digest:
+            return {"ok": True, "staged_digest": digest}
         atomic_write_bytes(target, payload)
         _installed, installed_digest = _bounded_state_file_bytes(target, contract)
         if installed_digest != digest:
@@ -1005,7 +1022,7 @@ class LocalApplicationDataLifecycle:
         area = self.stable_recovery if name in {
             "accepted", "accepted_blobs", "accepted_skill_memory", "accepted_state_files",
             "stable_install", "stable_blob_install", "stable_skill_memory_install", "stable_state_file_install",
-            "stable_before_accept", "probe",
+            "stable_before_accept", "stable_installed", "probe",
         } else self.recovery
         return area / key / name
 
@@ -1111,7 +1128,7 @@ class LocalApplicationDataLifecycle:
                     estimate += tree_bytes(root / "files") + 65536
         return estimate
 
-    def _run(self, mode: str, webspace_id: str | None, steps, *, allow_beta_data_reset=False):
+    def _run(self, mode: str, webspace_id: str | None, steps, *, allow_beta_data_reset=False, before_cutover=None):
         path = (self.stable_recovery if mode == "stable" else self.recovery) / f"{mode}.intent.json"
         operation_id = self.stable_operation_id if mode == "stable" else f"application-{mode}:{self.application_id}:{self.candidate_id}"
         from .publication_attempts import current_publication_channel_review
@@ -1186,9 +1203,14 @@ class LocalApplicationDataLifecycle:
             register_point(self.recovery, application_id=self.application_id, candidate_id=self.candidate_id,
                 release_digest=self.release_digest, operation_id=operation_id, status="pending")
             review = None
-            if mode == "stable" and (self._stable_attempt or {}).get("area"):
-                review = {key: self._stable_attempt[key] for key in
-                    ("review_id", "previous_operation_id", "recovery_digest")}
+            if mode == "stable" and self._stable_attempt:
+                if prior is not None:
+                    review = prior["intent"].get("publication_review")
+                else:
+                    review = {key: self._stable_attempt[key] for key in
+                        ("review_id", "previous_operation_id", "recovery_digest") if key in self._stable_attempt}
+            if before_cutover is not None and not (prior and prior.get("completed")):
+                before_cutover()
             result = ApplicationRuntimeTransition(self.channel).run(operation_id, contract_digest=contract,
                 expected=expected, expected_channel=expected_channel,
                 target=decode_runtime_target(saved["target"]), steps=steps, publication_review=review)
@@ -1376,41 +1398,102 @@ class LocalApplicationDataLifecycle:
                     continue
                 baseline = self._root(component, "stable") / name
                 receipt = baseline.with_suffix(baseline.suffix + ".receipt.json")
+                evidence = {"component_ref": component.component_ref, "database": name}
                 if not baseline.is_file() or not receipt.is_file():
-                    raise PublicationPreconditionFailed("StableDatabaseSnapshotMissing",
-                        evidence={"component_ref": component.component_ref, "database": name})
+                    raise PublicationPreconditionFailed("StableDatabaseSnapshotMissing", evidence=evidence)
+                try:
+                    proof = json.loads(receipt.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    raise PublicationPreconditionFailed("StableDatabaseSnapshotUnverified", evidence=evidence) from exc
+                if (not isinstance(proof, dict) or proof.get("ok", True) is not True
+                        or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(proof.get("digest") or ""))
+                        or "bytes" in proof and proof["bytes"] != baseline.stat().st_size):
+                    raise PublicationPreconditionFailed("StableDatabaseSnapshotUnverified", evidence=evidence)
+
+    def _verify_stable_inventory(self, component: OwnedDataComponent) -> None:
+        ref = component.component_ref
+        databases = self._databases(component)
+        state_files = self.state_file_contracts[ref]
+        for root in dict.fromkeys((component.beta_root, component.stable_root, component.target_root)):
+            inventory(root, databases, state_files=state_files,
+                blobs=self.blobs if self.blob_contracts[ref] else None,
+                skill_memory=self.skill_memory_contracts[ref], coordination_files=self.coordination_contracts[ref],
+                operational_evidence_files=self.operational_evidence_contracts[ref],
+                reconstructible_directories=self.reconstructible_contracts[ref])
+        if component.stable_root is not None:
+            for name in state_files:
+                if (component.stable_root / name).is_file() and not (component.beta_root / name).is_file():
+                    raise RuntimeChannelConflict("Beta removed a declared state file without an explicit migration contract")
+
+    @recovery_access
+    def verify_stable_adoption_preflight(self) -> None:
+        """Reject inadmissible inputs while the selected Beta can still execute."""
+        from .publication_readiness import PublicationPreconditionFailed
+
+        self.verify_stable_database_baselines()
+        for component in self.components:
+            try:
+                self._verify_stable_inventory(component)
+            except ValueError as exc:
+                raise PublicationPreconditionFailed("StableAdoptionInputsRejected",
+                    evidence={"component_ref": component.component_ref}) from exc
+
+    def _install_staged_stable_item(self, component, kind, name, digest) -> None:
+        target = component.target_root / name
+        folder = {"database": "accepted", "state": "accepted_state_files",
+                  "memory": "accepted_skill_memory", "blobs": "accepted_blobs"}[kind]
+        staged = self._root(component, folder) / ("skill_env.json" if kind == "memory" else name)
+        in_place = component.target_root == component.stable_root
+        if kind == "database":
+            if in_place:
+                self.data.install(staged, target, staged_digest=digest)
+            else:
+                self._install_new(component, "stable", name, staged, digest, target)
+        elif kind == "state":
+            contract = self.state_file_contracts[component.component_ref][name]
+            if in_place:
+                self.state_files.install(staged, target, contract=contract, staged_digest=digest)
+            else:
+                self._install_state_file_new(component, "stable", name, staged, digest, target, contract)
+        elif kind == "memory":
+            if in_place:
+                self.skill_memory.install(staged, target, staged_digest=digest)
+            else:
+                self._install_skill_memory_new(component, "stable", staged, digest, target)
+        elif in_place:
+            self.blobs.install(staged, target, staged_digest=digest)
+        else:
+            self._install_blobs_new(component, "stable", staged, digest, target)
 
     @recovery_access
     def accept_beta(self, *, webspace_id: str | None, publish: Callable[[str], Mapping[str, Any]],
-                    prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None):
-        if ApplicationRuntimeTransition(self.channel).get(self.stable_operation_id) is None:
-            self.verify_stable_database_baselines()
+                    prepare_core_state: Callable[[str], Mapping[str, Any]] | None = None,
+                    drain: Callable[[], Any] | None = None):
+        runner = ApplicationRuntimeTransition(self.channel)
+        prior = runner.get(self.stable_operation_id)
+        if prior is None:
+            self.verify_stable_adoption_preflight()
 
-        def transfer(key):
-            self.verify_stable_database_baselines()
+        def prepare_owner_state(key):
             if prepare_core_state is not None and prepare_core_state(key).get('ok') is not True:
                 raise RuntimeChannelConflict('Core-owned state retirement is not verified')
-            # Validate every component's removals before writing any database.
-            # A late state-file check used to leave already adopted data behind
-            # while the UI still advertised a reviewable Beta.
-            for component in self.components:
-                for name in self.state_file_contracts[component.component_ref]:
-                    if (component.stable_root is not None
-                            and (component.stable_root / name).is_file()
-                            and not (component.beta_root / name).is_file()):
-                        raise RuntimeChannelConflict(
-                            "Beta removed a declared state file without an explicit migration contract")
+
+        def transfer(key, entries=None):
+            self.verify_stable_adoption_preflight()
+            if entries is None:
+                prepare_owner_state(key)
+
+            def install(component, kind, name, digest):
+                if entries is None:
+                    self._install_staged_stable_item(component, kind, name, digest)
+                else:
+                    entries.append({"component_ref": component.component_ref, "kind": kind, "name": name, "digest": digest})
+
             for component in self.components:
                 databases = self._databases(component)
                 state_files = self.state_file_contracts[component.component_ref]
-                coordination_files = self.coordination_contracts[component.component_ref]
-                operational_evidence = self.operational_evidence_contracts[component.component_ref]
-                reconstructible = self.reconstructible_contracts[component.component_ref]
                 blob_adapter = self.blobs if self.blob_contracts[component.component_ref] else None
                 memory_adapter = self.skill_memory_contracts[component.component_ref]
-                inventory(component.beta_root, databases, state_files=state_files, blobs=blob_adapter, skill_memory=memory_adapter, coordination_files=coordination_files, operational_evidence_files=operational_evidence, reconstructible_directories=reconstructible)
-                inventory(component.stable_root, databases, state_files=state_files, blobs=blob_adapter, skill_memory=memory_adapter, coordination_files=coordination_files, operational_evidence_files=operational_evidence, reconstructible_directories=reconstructible)
-                inventory(component.target_root, databases, state_files=state_files, blobs=blob_adapter, skill_memory=memory_adapter, coordination_files=coordination_files, operational_evidence_files=operational_evidence, reconstructible_directories=reconstructible)
                 for name in databases:
                     base = self._root(component, "stable") / name
                     if component.stable_root and (component.stable_root / name).exists():
@@ -1425,11 +1508,7 @@ class LocalApplicationDataLifecycle:
                             raise
                     accepted = self._root(component, "accepted") / name
                     snapshot = self.data.snapshot(component.beta_root / name, accepted, operation_key=key + ":accepted:" + name)
-                    target = component.target_root / name
-                    if component.target_root == component.stable_root:
-                        self.data.install(accepted, target, staged_digest=snapshot["digest"])
-                    else:
-                        self._install_new(component, "stable", name, accepted, snapshot["digest"], target)
+                    install(component, "database", name, snapshot["digest"])
                 for name, contract in state_files.items():
                     source = component.beta_root / name
                     stable_source = (
@@ -1461,24 +1540,7 @@ class LocalApplicationDataLifecycle:
                             contract=contract,
                             operation_key=key + ":accepted-state-file:" + name,
                         )
-                        target = component.target_root / name
-                        if component.target_root == component.stable_root:
-                            self.state_files.install(
-                                accepted,
-                                target,
-                                contract=contract,
-                                staged_digest=snapshot["digest"],
-                            )
-                        else:
-                            self._install_state_file_new(
-                                component,
-                                "stable",
-                                name,
-                                accepted,
-                                snapshot["digest"],
-                                target,
-                                contract,
-                            )
+                        install(component, "state", name, snapshot["digest"])
                     elif stable_source is not None and stable_source.is_file():
                         raise RuntimeChannelConflict(
                             "Beta removed a declared state file without an explicit migration contract"
@@ -1503,11 +1565,7 @@ class LocalApplicationDataLifecycle:
                     accepted = self._root(component, "accepted_blobs") / "files"
                     snapshot = self.blobs.snapshot(component.beta_root / "files", accepted,
                                                    operation_key=key + ":accepted:files")
-                    target = component.target_root / "files"
-                    if component.target_root == component.stable_root:
-                        self.blobs.install(accepted, target, staged_digest=snapshot["digest"])
-                    else:
-                        self._install_blobs_new(component, "stable", accepted, snapshot["digest"], target)
+                    install(component, "blobs", "files", snapshot["digest"])
                 if memory_adapter:
                     source = component.beta_root / _SKILL_MEMORY_PATH
                     stable_source = (
@@ -1531,18 +1589,43 @@ class LocalApplicationDataLifecycle:
                         snapshot = self.skill_memory.snapshot(
                             source, accepted, operation_key=key + ":accepted:skill_memory"
                         )
-                        target = component.target_root / _SKILL_MEMORY_PATH
-                        if component.target_root == component.stable_root:
-                            self.skill_memory.install(accepted, target, staged_digest=snapshot["digest"])
-                        else:
-                            self._install_skill_memory_new(
-                                component, "stable", accepted, snapshot["digest"], target
-                            )
+                        install(component, "memory", _SKILL_MEMORY_PATH, snapshot["digest"])
                     elif stable_source is not None and stable_source.is_file():
                         raise RuntimeChannelConflict(
                             "Beta removed Core skill memory without an explicit state migration contract"
                         )
             return {"ok": True, "keep_data": True}
+
+        prepared_path = self.stable_recovery / "prepared-data.json"
+
+        def stage(key):
+            entries = []
+            transfer(key, entries)
+            prepared = {"operation_id": self.stable_operation_id, "entries": entries}
+            digest = canonical_payload_digest(prepared)
+            atomic_write_json(prepared_path, prepared)
+            return {"ok": True, "prepared_data_digest": digest}
+
+        def adopt(key):
+            prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
+            receipts = runner.get(self.stable_operation_id)["receipts"]
+            if (prepared.get("operation_id") != self.stable_operation_id
+                    or canonical_payload_digest(prepared) != receipts[STABLE_DATA_PREPARATION_STEP]["prepared_data_digest"]):
+                raise RuntimeChannelConflict("Staged Stable data differs from the verified journal receipt")
+            prepare_owner_state(key)
+            components = {component.component_ref: component for component in self.components}
+            for entry in prepared["entries"]:
+                component = components[entry["component_ref"]]
+                kind, name, digest = entry["kind"], entry["name"], entry["digest"]
+                receipt = self._root(component, "stable_installed") / kind / (name + ".json")
+                if receipt.is_file():
+                    if json.loads(receipt.read_text(encoding="utf-8")) != entry:
+                        raise RuntimeChannelConflict("Installed Stable data receipt changed")
+                    if (component.target_root / name).exists():
+                        continue
+                self._install_staged_stable_item(component, kind, name, digest)
+                atomic_write_json(receipt, entry)
+            return {"ok": True, "keep_data": True, **({"core_state_prepared": True} if prepare_core_state else {})}
 
         def configure(_key):
             for component in self.components:
@@ -1551,8 +1634,13 @@ class LocalApplicationDataLifecycle:
                     store.adopt_beta(candidate_id=self.candidate_id, expected_revision=store.read()["revision"])
             return {"ok": True}
 
-        return self._run("stable", webspace_id, [TransitionStep("protect_and_adopt_data", transfer),
-            TransitionStep("adopt_configuration", configure), TransitionStep("publish_verify", publish)])
+        steps = [TransitionStep("adopt_configuration", configure), TransitionStep("publish_verify", publish)]
+        # A retained cutover keeps its original step keys across an upgrade.
+        if prior is not None and STABLE_DATA_PREPARATION_STEP not in prior["intent"]["steps"]:
+            steps.insert(0, TransitionStep("protect_and_adopt_data", transfer))
+        else:
+            steps[:0] = [TransitionStep(STABLE_DATA_PREPARATION_STEP, stage), TransitionStep("protect_and_adopt_data", adopt)]
+        return self._run("stable", webspace_id, steps, before_cutover=drain)
 
     @recovery_access
     def verify_or_restore_missing_stable_data(self):
@@ -1645,37 +1733,37 @@ class LocalApplicationDataLifecycle:
 
         runner = ApplicationRuntimeTransition(self.channel)
         operation = self.stable_operation_id
-        record = runner.get(operation)
-        initial_preflight = bool(record and not record.get("receipts")
-                                 and record.get("running_step") == "protect_and_adopt_data")
-        empty_state_preflight = bool(record and not self.components
-            and record.get("running_step") == "publish_verify"
-            and record.get("receipts") == {"protect_and_adopt_data": {"ok": True, "keep_data": True},
-                                           "adopt_configuration": {"ok": True}})
-        if not record or record.get("completed") or not (initial_preflight or empty_state_preflight):
-            raise RuntimeChannelConflict(
-                "Only a Stable adoption proven to have no state effects can be aborted"
-            )
-        forbidden_names = {
-            "accepted",
-            "accepted_blobs",
-            "accepted_skill_memory",
-            "accepted_state_files",
-            "stable_install",
-            "stable_blob_install",
-            "stable_skill_memory_install",
-            "stable_state_file_install",
-        }
-        for component in self.components:
-            component_root = self._root(component, "probe").parent
-            if any((component_root / name).exists() for name in forbidden_names):
-                raise RuntimeChannelConflict(
-                    "Stable adoption has retained effect evidence; recover the exact publication"
-                )
-        if (self.stable_recovery / "publication-result.json").exists():
-            raise RuntimeChannelConflict(
-                "Stable publication result exists; recover the exact publication"
-            )
+
+        @contextmanager
+        def verify_before_recovery():
+            # The runner takes its writer lease before entering this guard.
+            # The cutover cannot advance between the proof and cancellation.
+            with source_guard():
+                record = runner.get(operation) or {}
+                if record.get("aborted"):
+                    yield
+                    return
+                receipts = dict(record.get("receipts") or {})
+                prepares_data = STABLE_DATA_PREPARATION_STEP in (record.get("intent") or {}).get("steps", ())
+                preparation = stable_preparation_only(record)
+                legacy_preflight = not prepares_data and not receipts and record.get("running_step") == "protect_and_adopt_data"
+                receipts.pop(STABLE_DATA_PREPARATION_STEP, None)
+                empty_state_preflight = (not self.components and record.get("running_step") == "publish_verify"
+                    and receipts == {"protect_and_adopt_data": {"ok": True, "keep_data": True},
+                                     "adopt_configuration": {"ok": True}})
+                if not record or record.get("completed") or not (preparation or legacy_preflight or empty_state_preflight):
+                    raise RuntimeChannelConflict("Only a Stable adoption proven to have no state effects can be aborted")
+                forbidden_names = {"stable_install", "stable_blob_install", "stable_skill_memory_install",
+                                   "stable_state_file_install", "stable_installed"}
+                if not preparation:
+                    forbidden_names.update({"accepted", "accepted_blobs", "accepted_skill_memory", "accepted_state_files"})
+                for component in self.components:
+                    component_root = self._root(component, "probe").parent
+                    if any((component_root / name).exists() for name in forbidden_names):
+                        raise RuntimeChannelConflict("Stable adoption has retained effect evidence; recover the exact publication")
+                if (self.stable_recovery / "publication-result.json").exists():
+                    raise RuntimeChannelConflict("Stable publication result exists; recover the exact publication")
+                yield
 
         def prove_no_effects(_key: str) -> dict[str, Any]:
             return {
@@ -1691,7 +1779,7 @@ class LocalApplicationDataLifecycle:
                 TransitionStep("prove_no_stable_effects", prove_no_effects),
                 TransitionStep("verify_source", verify_source),
             ],
-            source_guard=source_guard,
+            source_guard=verify_before_recovery,
         )
 
     @recovery_access
