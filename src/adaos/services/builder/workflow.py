@@ -6722,13 +6722,30 @@ class BuilderWorkflowService:
                 or workflow.get("change_set")
             ):
                 definition = self._governed_definition()
+                idempotency_key = str(details.get("idempotency_key") or "").strip()
+                delivery = _mapping(workflow.get("delivery"))
+                governed = _mapping(workflow.get("governed"))
+                trial_run_id = f"candidate:{project_id}:activate"
+                if (
+                    action_token == "candidate_preparation_started"
+                    and details.get("run_id") == trial_run_id
+                    and delivery.get("package_digest")
+                    and idempotency_key == f"{trial_run_id}:{delivery['package_digest']}"
+                ):
+                    if delivery.get("status") == "activating":
+                        raise BuilderWorkflowError("Trial activation is already in progress")
+                    if governed.get("state") == "trial_ready" and delivery.get("status") == "checkpoint":
+                        # The installed Builder uses a package-scoped key. A newly
+                        # admitted attempt needs its own transition receipt while
+                        # Forge still reconciles the original source operation.
+                        idempotency_key = f"{idempotency_key}:admission:{governed['generation']}"
                 governed_decision = admit_legacy_transition(
                     workflow,
                     action_token,
                     details,
                     project_ref=f"{kind}:{project_id}",
                     actor=str(actor or "builder"),
-                    idempotency_key=str(details.get("idempotency_key") or "").strip()
+                    idempotency_key=idempotency_key
                     or f"legacy:{kind}:{project_id}:{int(workflow.get('generation') or 0)}:{action_token}",
                     now=changed_at,
                     definition=definition,

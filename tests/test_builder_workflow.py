@@ -3582,10 +3582,19 @@ def test_invalid_cross_phase_transition_is_rejected(
         )
 
 
+@pytest.mark.parametrize("legacy_controller", [False, True])
 def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliation(
     workflow_project: tuple[BuilderWorkflowService, Path],
+    legacy_controller: bool,
 ) -> None:
     service, root = workflow_project
+    package_digest = "sha256:" + "a" * 64
+    trial_key = (
+        {"run_id": "candidate:recipes:activate",
+         "idempotency_key": f"candidate:recipes:activate:{package_digest}"}
+        if legacy_controller
+        else {"idempotency_key": "trial:stable-release-digest"}
+    )
     service.transition(
         "scenario",
         "recipes",
@@ -3623,7 +3632,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "change_id": "checkpoint-trial-recovery",
-                "package_digest": "sha256:" + "a" * 64,
+                "package_digest": package_digest,
                 "source_revision": "a" * 40,
             }
         ),
@@ -3635,7 +3644,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "activity_attempt_id": "trial-attempt:unknown",
-                "idempotency_key": "trial:stable-release-digest",
+                **trial_key,
             }
         ),
     )
@@ -3667,7 +3676,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "change_id": "checkpoint-trial-recovery",
-                "package_digest": "sha256:" + "a" * 64,
+                "package_digest": package_digest,
                 "source_revision": "a" * 40,
             }
         ),
@@ -3679,23 +3688,31 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
 
     before_generation = readmitted["generation"]
     before_project_generation = readmitted["project"]["generation"]
-    duplicate = service.transition(
+    retried = service.transition(
         "scenario",
         "recipes",
         "candidate_preparation_started",
         metadata=_confirmed(
             {
                 "activity_attempt_id": "trial-attempt:retried-after-reconciliation",
-                "idempotency_key": "trial:stable-release-digest",
+                **trial_key,
             }
         ),
     )
 
-    assert duplicate["duplicate"] is True
-    assert duplicate["workflow"]["generation"] == before_generation
-    assert duplicate["workflow"]["project"]["generation"] == before_project_generation
-    assert duplicate["workflow"]["delivery"]["status"] == "checkpoint"
-    assert duplicate["workflow"]["governed"]["state"] == "trial_ready"
+    if legacy_controller:
+        assert retried["workflow"]["delivery"]["status"] == "activating"
+        assert retried["workflow"]["governed"]["state"] == "trial_waiting"
+        with pytest.raises(BuilderWorkflowError, match="already in progress"):
+            service.transition("scenario", "recipes", "candidate_preparation_started",
+                               metadata=_confirmed(trial_key))
+        return
+
+    assert retried["duplicate"] is True
+    assert retried["workflow"]["generation"] == before_generation
+    assert retried["workflow"]["project"]["generation"] == before_project_generation
+    assert retried["workflow"]["delivery"]["status"] == "checkpoint"
+    assert retried["workflow"]["governed"]["state"] == "trial_ready"
 
     # A pre-fix process could persist only the compatibility half of that
     # duplicate transition. Re-admitting an already observed external result
