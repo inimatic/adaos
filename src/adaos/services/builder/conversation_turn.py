@@ -233,9 +233,12 @@ class TurnTools:
                               projects=view["projects"], reviews=view["reviews"],
                               run=view["process"], route=view["project"].get("route"), reply_to=view["project"],
                               project_matches=view["project"].get("project_matches"))
-        raw = json.dumps(self.view, ensure_ascii=False, sort_keys=True).encode()
-        if len(raw) > 48 * 1024:
+        # The validated discussion has its own budget and is read on demand by the dialogue tool.
+        process = {key: value for key, value in self.view["process"].items() if key != "discussion"}
+        operational_view = {**self.view, "process": process}
+        if len(json.dumps(operational_view, ensure_ascii=False).encode()) > 48 * 1024:
             raise ValueError("Narrow the Builder turn before interpretation")
+        raw = json.dumps(self.view, ensure_ascii=False, sort_keys=True).encode()
         self.digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         # Heartbeats and read-only plans on either track can change independently
         # of the project, workflow or review decision that was offered.

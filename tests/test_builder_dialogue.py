@@ -188,6 +188,26 @@ def test_prototype_edit_keeps_the_complete_reviewed_plan():
             assert proposals == []
 
 
+def test_discussion_budget_does_not_block_an_ordinary_prototype_dialogue():
+    discussion = {"revision": 1, "items": [], "source_message_ids": [], "max_tokens": 512000, "source_id": "m.author",
+                  "sources": {"complete": False, "messages": [
+                      {"id": f"m.context.{index}", "text": "a" * 3800} for index in range(7)
+                  ]}}
+    frame = {**FRAME, "status": {"requirements": [
+        {"issue_id": str(index), "title": "é" * 240, "acceptance": "é" * 900} for index in range(8)
+    ]}}
+    view = turn_view(frame, run={"discussion": discussion, "recent_actions": [
+        {"operation": "builder.prototype.edit", "requested_input": "é" * 1000} for _ in range(3)
+    ]})
+    assert len(json.dumps(view, ensure_ascii=False).encode()) > 48 * 1024
+
+    tools = dialogue.DialogueTools(view, HISTORY)
+    overview = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})
+    assert "discussion" not in overview and overview["actions"]
+    full = tools.execute(dialogue.READ["name"], {"sections": ["discussion"]})
+    assert full["discussion"] == discussion
+
+
 def test_owner_recovery_evidence_survives_bounded_dialogue_projection_and_offer_binding():
     from adaos.services.builder.dialogue_observation import _recorded_run
 
