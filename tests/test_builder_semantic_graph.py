@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import json
 import subprocess
@@ -169,7 +170,7 @@ def test_reducer_rejects_invalid_or_out_of_scope_operations(graph_project, chang
         sdk.replay(document, [{**request["ops"][0], **change}], write_refs=request["write_refs"])
 
 
-def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path):
+def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path, monkeypatch):
     root = tmp_path / "semantic_labels"
     journal = root / "llm_jobs"
     journal.mkdir(parents=True)
@@ -202,7 +203,31 @@ def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path)
     record = {"schema": "adaos.builder.generation_admission.v1", "brief": brief, "task_spec": task,
               "generation_plan": plan}
     path.write_text(json.dumps(record), encoding="utf-8")
-    verified = graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+    from adaos.sdk.builder import prototype
+
+    authoring = False
+
+    @contextmanager
+    def authoring_context(feature, *, effect):
+        nonlocal authoring
+        assert effect == "observe"
+        authoring = True
+        try:
+            yield
+        finally:
+            authoring = False
+
+    resolve_root = graph._scenario_root
+
+    def scenario_root(project_ref, runtime_root):
+        if runtime_root is None:
+            assert authoring
+            runtime_root = root
+        return resolve_root(project_ref, runtime_root)
+
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", authoring_context)
+    monkeypatch.setattr(graph, "_scenario_root", scenario_root)
+    verified = prototype.verify_semantic_source(document, webui, project_ref=project)
     assert verified["semantic_digest"] == graph.digest(document)
 
     details["inputs"]["emptyText"] = "An uncompiled application-specific message."

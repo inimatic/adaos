@@ -706,8 +706,11 @@ def compile_semantic_candidate(
 
 def verify_semantic_source(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str) -> dict[str, Any]:
     """Verify effective UI before constructing a semantic follow-up context."""
+    from adaos.sdk.core.authoring import _authoring_context
     from adaos.services.builder.semantic_graph import verify_baseline
-    result = verify_baseline(document, webui, project_ref=project_ref)
+
+    with _authoring_context("builder.prototype.verify_semantic_source", effect="observe"):
+        result = verify_baseline(document, webui, project_ref=project_ref)
     return {"semantic_digest": result["semantic_digest"], "primary_locale": result["primary_locale"]}
 
 
