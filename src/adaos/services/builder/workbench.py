@@ -1876,9 +1876,12 @@ class BuilderWorkbenchService:
         """Resolve the retained preview for inspection without selecting or advancing an edition."""
         from adaos.sdk import navigation
         from adaos.sdk.builder.preview import public_app_base
+        from .errors import PreviewOperationSuperseded
 
         source = safe_source_webspace_id(source_webspace_id)
         current = self.reconciler.describe(source)
+        if operation_id and current.get("operation_id") and current["operation_id"] != operation_id:
+            raise PreviewOperationSuperseded("The Preview selection changed. Read the current selection in Builder")
         evidence = current.get("review_evidence") or {}
         preview = str(evidence.get("preview_webspace_id") or "")
         try:

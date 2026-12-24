@@ -826,6 +826,7 @@ def get_review_preview(
     """Read the exact selected Preview; scoped credentials confer no new grant."""
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.builder.errors import PreviewOperationSuperseded
 
     principal = getattr(request.state, "adaos_desktop_principal", None)
     policy = DesktopAccessService() if principal is not None else None
@@ -839,6 +840,8 @@ def get_review_preview(
         return {"ok": True, **result}
     except CallerAccessDenied as exc:
         raise HTTPException(status_code=403, detail="review_preview_access_denied") from exc
+    except PreviewOperationSuperseded as exc:
+        raise HTTPException(status_code=409, detail={"code": "review_preview_superseded", "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
 

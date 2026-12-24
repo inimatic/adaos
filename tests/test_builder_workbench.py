@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import builder as builder_api
@@ -85,6 +85,21 @@ def test_existing_preview_target_does_not_create_or_repair_topology(tmp_path):
     assert service.existing_preview_target("preview") == value["preview_target"]
     assert service.existing_preview_target("missing") is None
     assert path.stat().st_mtime_ns == before
+
+
+def test_preview_owner_marks_old_operation_as_superseded():
+    service = SimpleNamespace(reconciler=SimpleNamespace(describe=lambda _: {
+        "status": "running", "operation_id": "preview-new",
+    }))
+    service.review_preview_destination = lambda *args: BuilderWorkbenchService.review_preview_destination(service, *args)
+    request = SimpleNamespace(state=SimpleNamespace())
+
+    with pytest.raises(HTTPException) as result:
+        builder_api.get_review_preview(request, "desktop", "preview-old", service)
+
+    assert result.value.status_code == 409
+    assert result.value.detail["code"] == "review_preview_superseded"
+    assert "preview-new" not in str(result.value.detail)
 
 
 def test_existing_preview_target_resolves_follow_active_automation_revision(tmp_path):
