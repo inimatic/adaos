@@ -319,6 +319,10 @@ def test_public_prototype_sdk_uses_named_execution_port(monkeypatch) -> None:
      {"status": "input_required", "reason_code": "prototype_target_mismatch"}),
     ({"ok": False, "ui_revision": {"revision": "019"}},
      {"status": "input_required", "reason_code": "prototype_owner_unavailable"}),
+    ({"ok": False, "error": "prototype_task_interpretation_rejected", "next_action": "answer_material_questions",
+      "questions": ["Which panel owns the selection?", "What should the menu open?"]},
+     {"status": "input_required", "reason_code": "prototype_clarification_required",
+      "message": "1. Which panel owns the selection?\n2. What should the menu open?"}),
 ))
 def test_chat_edit_receipt_requires_evidence_from_the_addressed_owner(monkeypatch, evidence, outcome):
     port = FakePrototypeExecution()

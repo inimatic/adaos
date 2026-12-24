@@ -33,6 +33,13 @@ def _edit_outcome(
 ) -> dict[str, str]:
     """Translate the addressed execution owner's evidence for a signed chat decision."""
     if execution.get("ok") is not True:
+        questions = execution.get("questions")
+        if (execution.get("error") == "prototype_task_interpretation_rejected"
+                and execution.get("next_action") == "answer_material_questions"
+                and isinstance(questions, list) and 1 <= len(questions) <= 3
+                and all(isinstance(question, str) and question.strip() for question in questions)):
+            return {"status": "input_required", "reason_code": "prototype_clarification_required",
+                    "message": "\n".join(f"{index}. {question.strip()}" for index, question in enumerate(questions, 1))}
         return {"status": "input_required", "reason_code": "prototype_owner_unavailable"}
     if execution.get("scenario_id") != scenario_id:
         return {"status": "input_required", "reason_code": "prototype_target_mismatch"}

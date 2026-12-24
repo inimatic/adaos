@@ -82,8 +82,9 @@ def _role_coverage_findings(proposal, role_map):
 
 
 class TaskInterpretationRejected(ValueError):
-    def __init__(self, findings):
+    def __init__(self, findings, *, questions=()):
         self.findings = findings
+        self.questions = tuple(questions)
         super().__init__("; ".join(item["detail"] for item in findings))
 
 
@@ -609,7 +610,10 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
     if proposal["questions"]:
         add("task.clarification_required", "Material questions require answers before candidate generation")
     if findings:
-        raise TaskInterpretationRejected(findings)
+        questions = (row["question"] for row in proposal["questions"]) if all(
+            finding["code"] == "task.clarification_required" for finding in findings
+        ) else ()
+        raise TaskInterpretationRejected(findings, questions=questions)
 
     normalized_constraints = copy.deepcopy(proposal["constraints"])
     from .semantic_ui_constraints import derived_constraints as display_constraints

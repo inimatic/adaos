@@ -309,7 +309,10 @@ def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal
         proposal = decode_proposal(record)
         task, brief = admit_interpretation(task, proposal, intent, previous_brief=prior_brief)
     except TaskInterpretationRejected as exc:
-        record.update(admission={'status': 'rejected', 'findings': exc.findings}, status='interpretation_rejected')
+        admission = {'status': 'rejected', 'findings': exc.findings}
+        if exc.questions:
+            admission['questions'] = list(exc.questions)
+        record.update(admission=admission, status='interpretation_rejected')
         _save(path, record)
         if run_observer is not None and record.get('execution_run_binding'):
             run_observer.observe(record['execution_run_binding'],record,'failed')

@@ -559,6 +559,7 @@ def task_admission_failure(error: Exception, *, locale: str = 'en') -> dict[str,
     return {'ok': False, 'status': 'blocked', 'error': 'prototype_task_interpretation_rejected',
             'detail': summary, 'findings': error.findings,
             'next_action': action,
+            **({'questions': list(error.questions)} if error.questions else {}),
             'candidate_created': False, 'paid_candidate_generation': False}
 
 

@@ -93,6 +93,8 @@ def test_bad_interpretation_blocks_before_candidate_generation(fault, code):
     with pytest.raises(TaskInterpretationRejected) as raised:
         admit_interpretation(task, proposal, intent)
     assert any(code in row['code'] for row in raised.value.findings)
+    questions = tuple(row['question'] for row in proposal['questions']) if fault == 'question' else ()
+    assert raised.value.questions == questions
 
 
 def test_interpreted_history_cannot_be_silently_unioned_with_raw_extraction():
