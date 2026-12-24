@@ -2538,10 +2538,16 @@ class RouterService:
             # Decorate the live stream after building that cache and re-read on resubscription.
             from adaos.services import conversation_inference
             visible = cached_messages
-            if any(row.get("dialog_channel_id") == "builder" for row in cached_messages):
-                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(cached_messages))
+            launch_states = []
+            if any(row.get("dialog_channel_id") == BUILDER_DIALOG_CHANNEL_ID for row in cached_messages):
+                from adaos.services.builder.prototype_chat_feedback import project as project_prototype_launches
+
+                visible, launch_states = project_prototype_launches(cached_messages)
+                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(visible))
             parameter_signature = json.dumps(stream_params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             projection_signature = f"{signature}:agent:{resolved_active_agent_id}:params:{parameter_signature}"
+            if launch_states:
+                projection_signature += ":prototype-launch:" + hashlib.sha256(json.dumps(launch_states).encode()).hexdigest()
             if visible != cached_messages:
                 projection_signature += ":" + hashlib.sha256(json.dumps(
                     [(r["id"], r["inference_revision"]) for r in visible if r.get("transient")],
@@ -4823,6 +4829,37 @@ class RouterService:
             tool = str(policy.get("tool") or "handle_text").strip() or "handle_text"
             return _call_runtime_skill_tool(skill, tool, {"text": text}, meta)
 
+        def _publish_updated_voice_chat_message(updated: Mapping[str, Any]) -> None:
+            message_id = str(updated.get("id") or "").strip()
+            webspace_id = str(updated.get("webspace_id") or "").strip()
+            if not message_id:
+                return
+            for cache_key, cached in list(_voice_chat_stream_cache.items()):
+                if webspace_id and cache_key[0] != webspace_id:
+                    continue
+                raw_messages = cached.get("messages") if isinstance(cached, dict) else None
+                if not isinstance(raw_messages, list) or not any(
+                    str(item.get("id") or "") == message_id for item in raw_messages if isinstance(item, Mapping)
+                ):
+                    continue
+                next_messages = [
+                    dict(updated) if str(item.get("id") or "") == message_id else dict(item)
+                    for item in raw_messages
+                    if isinstance(item, Mapping)
+                ]
+                cursor = str(cached.get("before_cursor") or "")
+                has_more = bool(cached.get("has_more_before"))
+                total = int(cached.get("total_message_count") or len(next_messages))
+                refreshed_at = time.time()
+                _publish_voice_chat_stream(
+                    cache_key[0], cache_key[1] or None, next_messages, refreshed_at,
+                    before_cursor=cursor, has_more_before=has_more, total_message_count=total,
+                )
+                _schedule_voice_chat_persist(
+                    cache_key[0], cache_key[1] or None, next_messages, refreshed_at,
+                    before_cursor=cursor, has_more_before=has_more, total_message_count=total,
+                )
+
         async def _consume_voice_chat_interaction_controls(
             interaction: Mapping[str, Any],
             response: Mapping[str, Any],
@@ -4861,41 +4898,9 @@ class RouterService:
                 text=updated_text,
                 payload={"actions": [], "interaction_consumed": consumed_state},
             )
-            updated_webspace_id = str(updated.get("webspace_id") or response_meta.get("webspace_id") or "").strip()
-            for cache_key, cached in list(_voice_chat_stream_cache.items()):
-                if updated_webspace_id and cache_key[0] != updated_webspace_id:
-                    continue
-                raw_messages = cached.get("messages") if isinstance(cached, dict) else None
-                if not isinstance(raw_messages, list) or not any(
-                    str(item.get("id") or "") == source_message_id
-                    for item in raw_messages
-                    if isinstance(item, Mapping)
-                ):
-                    continue
-                next_messages = [
-                    dict(updated) if str(item.get("id") or "") == source_message_id else dict(item)
-                    for item in raw_messages
-                    if isinstance(item, Mapping)
-                ]
-                last_refresh_ts = time.time()
-                _publish_voice_chat_stream(
-                    cache_key[0],
-                    cache_key[1] or None,
-                    next_messages,
-                    last_refresh_ts,
-                    before_cursor=str(cached.get("before_cursor") or ""),
-                    has_more_before=bool(cached.get("has_more_before")),
-                    total_message_count=int(cached.get("total_message_count") or len(next_messages)),
-                )
-                _schedule_voice_chat_persist(
-                    cache_key[0],
-                    cache_key[1] or None,
-                    next_messages,
-                    last_refresh_ts,
-                    before_cursor=str(cached.get("before_cursor") or ""),
-                    has_more_before=bool(cached.get("has_more_before")),
-                    total_message_count=int(cached.get("total_message_count") or len(next_messages)),
-                )
+            _publish_updated_voice_chat_message({
+                **updated, "webspace_id": updated.get("webspace_id") or response_meta.get("webspace_id"),
+            })
 
         async def _on_conversation_interaction_responded(ev: Event) -> None:
             raw_payload = ev.payload if isinstance(ev.payload, Mapping) else {}
@@ -4989,6 +4994,9 @@ class RouterService:
                 "interaction_id": str(interaction.get("interaction_id") or "").strip(),
                 "interaction_response_id": str(response.get("response_id") or "").strip(),
             }
+            from adaos.services.builder.prototype_chat_feedback import is_web_prototype_launch
+
+            prototype_launch = is_web_prototype_launch(interaction, response)
             try:
                 from adaos.services.policy.invocation import verified_invocation
 
@@ -5007,6 +5015,24 @@ class RouterService:
                     execution_webspace_id,
                     exc_info=True,
                 )
+            finally:
+                if prototype_launch and response_meta.get("source_message_id"):
+                    try:
+                        from datetime import datetime, timezone
+
+                        await asyncio.to_thread(
+                            conversation_store.reject_interaction_dispatch_if_pending,
+                            response["response_id"], reason_code="prototype_dispatch_unacknowledged",
+                            now_iso=datetime.now(timezone.utc).isoformat(),
+                        )
+                        updated = await asyncio.to_thread(conversation_store.get_message, response_meta["source_message_id"])
+                        if updated is not None:
+                            _publish_updated_voice_chat_message(updated)
+                    except Exception:
+                        logging.getLogger("adaos.router.voice_chat").warning(
+                            "Builder Prototype launch feedback refresh failed response_id=%s",
+                            response.get("response_id"), exc_info=True,
+                        )
 
         def _chat_append_matches_dialog_action(
             payload: Mapping[str, Any],

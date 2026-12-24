@@ -4527,6 +4527,59 @@ def test_voice_chat_stream_tail_is_utf8_byte_bounded_and_keeps_progress_sequence
     assert [item["progress_seq"] for item in bounded] == sorted(item["progress_seq"] for item in bounded)
 
 
+def test_builder_chat_stream_keeps_the_complete_review_within_a_bounded_tail() -> None:
+    prompt = ("Описание проверяемого изменения. " * 182) + "Последнее условие."
+    message = {"id": "review", "dialog_channel_id": "builder", "text": prompt}
+    compact = router_service_module._compact_voice_chat_stream_messages(
+        [{**message, "id": "previous"}, message],
+    )
+    visible, omitted = router_service_module._bound_voice_chat_stream_messages(compact, max_bytes=4096)
+
+    assert omitted == 1
+    assert [row["id"] for row in visible] == ["review"]
+    assert visible[0]["text"] == prompt
+    assert len(json.dumps(visible, ensure_ascii=False).encode("utf-8")) < 65536
+
+
+@pytest.mark.parametrize(
+    "dispatch, suffix",
+    [
+        ({"status": "pending"}, "Confirmation received. Preparing to start."),
+        ({"status": "dispatched", "outcome": {"attempt_id": "job-1"}}, "The generation job was accepted."),
+        ({"status": "outcome_unknown"}, "The launch could not be confirmed."),
+    ],
+)
+def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(monkeypatch, dispatch, suffix):
+    from adaos.services.builder.prototype_chat_feedback import project
+
+    message = {
+        "id": "review", "dialog_channel_id": "builder", "conversation_id": "conversation",
+        "thread_id": "prompt-project:scenario:example", "text": "Full plan\n\n✓ Selected: Correct prototype",
+        "interaction_consumed": {"interaction_id": "interaction", "response_id": "answer"},
+    }
+    interaction = {
+        "owner": "skill:builder_skill", "conversation_id": "conversation",
+        "thread_id": message["thread_id"], "locale_context": {"locale": "en"},
+        "metadata": {"proposal_digest": "reviewed"},
+    }
+    response = {
+        "response_id": "answer", "status": "answered", "metadata": {"io_type": "web", "source_message_id": "review"},
+        "consumed_command": {"command": "builder.prototype.edit"},
+    }
+    monkeypatch.setattr(
+        router_service_module.conversation_store, "read_interaction_projection_inputs",
+        lambda ids: {identity: {"interaction": interaction, "response": response, "dispatch": dispatch} for identity in ids},
+    )
+    view, states = project(router_service_module._compact_voice_chat_stream_messages([
+        message, {**message, "id": "different-message"},
+    ]))
+
+    assert states == [("review", dispatch["status"])]
+    assert view[0]["text"] == message["text"] + "\n\nPrototype · " + suffix
+    assert view[1]["text"] == message["text"]
+    assert all("interaction_consumed" not in row and not row.get("actions") for row in view)
+
+
 def test_voice_chat_stream_compaction_keeps_bounded_message_provenance() -> None:
     compact = router_service_module._compact_voice_chat_stream_message(
         {

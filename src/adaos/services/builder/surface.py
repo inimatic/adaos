@@ -87,6 +87,38 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "prototype_launch_preparing": {
+        "en": "Prototype · Confirmation received. Preparing to start.",
+        "ru": "Прототип · Подтверждение получено. Готовлю запуск.",
+    },
+    "prototype_launch_dispatched": {
+        "en": "Prototype · The generation job was accepted.",
+        "ru": "Прототип · Задача на сборку принята.",
+    },
+    "prototype_launch_completed": {
+        "en": "Prototype · A new revision is ready for review.",
+        "ru": "Прототип · Новая редакция готова к проверке.",
+    },
+    "prototype_launch_input_required": {
+        "en": "Prototype · More information is needed before starting.",
+        "ru": "Прототип · Для запуска нужно уточнение.",
+    },
+    "prototype_launch_rejected": {
+        "en": "Prototype · The launch was rejected.",
+        "ru": "Прототип · Запуск отклонён.",
+    },
+    "prototype_launch_failed": {
+        "en": "Prototype · Work stopped with an error.",
+        "ru": "Прототип · Работа остановилась из-за ошибки.",
+    },
+    "prototype_launch_cancelled": {
+        "en": "Prototype · The launch was cancelled.",
+        "ru": "Прототип · Запуск отменён.",
+    },
+    "prototype_launch_unconfirmed": {
+        "en": "Prototype · The launch could not be confirmed.",
+        "ru": "Прототип · Запуск не подтверждён.",
+    },
     "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
     "dialogue_root_upgrade": {
         "en": "The Root server needs an update to accept private API requests. Once its operator updates the service, send your question here again.",

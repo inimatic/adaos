@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from typing import Any
 import math
 
+from adaos.services.conversation_links import BUILDER_CHANNEL_ID
+from adaos.services.builder.prototype_chat_feedback import stash_response_ref
+
 
 def _voice_chat_projection_is_stale(current: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> bool:
     """Compare one clock at a time; ledger sequence numbers are not timestamps."""
@@ -79,11 +82,15 @@ VOICE_CHAT_HISTORY_LIMIT = 200
 VOICE_CHAT_STREAM_TEXT_MAX_CHARS = 1200
 VOICE_CHAT_STREAM_ACTION_JSON_MAX_CHARS = 4096
 VOICE_CHAT_STREAM_ACTIONS_MAX = 6
+VOICE_CHAT_STREAM_SNAPSHOT_HARD_MAX_BYTES = 65536
 
 try:
     VOICE_CHAT_STREAM_SNAPSHOT_MAX_BYTES = max(
         4096,
-        min(int(str(os.getenv("ADAOS_VOICE_CHAT_STREAM_SNAPSHOT_MAX_BYTES") or "16384").strip()), 65536),
+        min(
+            int(str(os.getenv("ADAOS_VOICE_CHAT_STREAM_SNAPSHOT_MAX_BYTES") or "16384").strip()),
+            VOICE_CHAT_STREAM_SNAPSHOT_HARD_MAX_BYTES,
+        ),
     )
 except Exception:
     VOICE_CHAT_STREAM_SNAPSHOT_MAX_BYTES = 16384
@@ -171,7 +178,13 @@ def _compact_voice_chat_stream_message(item: Mapping[str, Any]) -> dict[str, Any
         value = item.get(key)
         if value is not None and value != "":
             compact[key] = value
-    compact["text"] = _truncate_voice_chat_stream_text(item.get("text"))
+    text = str(item.get("text") or "")
+    if compact.get("dialog_channel_id") == BUILDER_CHANNEL_ID:
+        compact["text"] = text
+        if response_ref := stash_response_ref(item):
+            compact["interaction_consumed"] = response_ref
+    else:
+        compact["text"] = _truncate_voice_chat_stream_text(text)
     voice_output_owner = _compact_voice_output_owner(item.get("voice_output_owner"))
     if voice_output_owner is not None:
         compact["voice_output_owner"] = voice_output_owner
@@ -268,6 +281,10 @@ def _bound_voice_chat_stream_messages(
     for source in reversed(messages):
         candidate = dict(source)
         candidate_bytes = _voice_chat_stream_json_bytes(candidate)
+        if candidate.get("dialog_channel_id") == BUILDER_CHANNEL_ID:
+            # The author must be able to review the same text that Builder
+            # signs. Make room for one complete message and page older rows.
+            budget = max(budget, min(candidate_bytes + 2, VOICE_CHAT_STREAM_SNAPSHOT_HARD_MAX_BYTES))
         while candidate_bytes > budget - 2 and isinstance(candidate.get("actions"), list) and candidate["actions"]:
             candidate["actions"] = candidate["actions"][:-1]
             if not candidate["actions"]:
