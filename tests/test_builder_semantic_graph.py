@@ -258,6 +258,17 @@ def test_digest_marker_does_not_mask_actual_runtime_drift(graph_project):
     assert service.workflow.current_prototype_revision("scenario", "semantic_labels") == "001"
 
 
+def test_restored_webui_self_pointer_does_not_change_the_semantic_baseline(graph_project):
+    _, _, root, document = graph_project
+    webui = json.loads((root / "webui.json").read_bytes())
+    webui["ui"]["manifest"] = "webui.json"
+    assert graph.verify_baseline(document, webui, project_ref="project:semantic_labels", runtime_root=root)
+
+    webui["ui"]["manifest"] = "other-webui.json"
+    with pytest.raises(BuilderWorkflowError, match="baseline drift"):
+        graph.verify_baseline(document, webui, project_ref="project:semantic_labels", runtime_root=root)
+
+
 def test_transaction_compiles_and_survives_exact_retry_and_undo(graph_project, monkeypatch):
     service, workflow, root, document = graph_project
     monkeypatch.setattr(graph.SemanticGraphService, "from_context", classmethod(lambda cls: service))

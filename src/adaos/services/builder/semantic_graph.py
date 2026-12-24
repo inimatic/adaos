@@ -445,6 +445,9 @@ def _runtime_projection(webui: Mapping[str, Any]) -> dict[str, Any]:
     value = externalize(value)
     ui = value["ui"]
     ui.pop("version", None)
+    if ui.get("manifest") == "webui.json":
+        # Legacy revision restore adds a pointer to the very document being compared.
+        ui.pop("manifest")
     app = ui["application"]
     page = app["desktop"]["pageSchema"]
     metadata = page["meta"]["builder"]

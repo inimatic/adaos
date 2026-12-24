@@ -171,6 +171,30 @@ def _write_json_yaml(path: Path, value: dict[str, object]) -> None:
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def test_confirmed_prototype_edit_keeps_its_change_when_legacy_intake_requests_a_new_plan(workflow_project):
+    from adaos.services.builder.semantic_request_scope import confirmed_decision, matches_reviewed_edit_intake
+
+    service, _ = workflow_project
+    issue = {"issue_id": "browse", "title": "Browse files", "lane": "prototype", "acceptance_criteria": ["Open a folder"]}
+    service.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CH-browse", "request": "Build the prototype", "issues": [issue],
+    })
+    before = service.describe("scenario", "recipes")
+    text = "Keep the folder tree and add a shortcut."
+    with confirmed_decision({"operation": "builder.prototype.edit", "project_ref": "scenario:recipes",
+                             "change_ref": "change:CH-browse", "input_text": text,
+                             "source_message_id": "m.author", "response_id": "response.signed"}):
+        result = service.transition("scenario", "recipes", "plan_change_set", actor="builder.prototype_intake", metadata={
+            "change_set_id": "legacy-derived", "supersedes_change_set_id": "CH-browse", "request": text,
+            "issues": [issue], "source_message_ids": ["response.signed", "m.author"],
+        })
+        assert not matches_reviewed_edit_intake("scenario:recipes", "change:CH-browse", ["response.signed", "m.other"], text)
+
+    assert result["duplicate"]
+    assert result["workflow"]["generation"] == before["generation"]
+    assert result["workflow"]["change"] == before["change"]
+
+
 def test_component_acceptance_resolves_owning_project_domain_packs(
     workflow_project: tuple[BuilderWorkflowService, Path],
 ) -> None:

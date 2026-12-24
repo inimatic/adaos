@@ -6490,8 +6490,13 @@ class BuilderWorkflowService:
             )
             if action_token in {"change_issues_added", "plan_change_set"} and details.get("source_message_ids"):
                 from .discussion import is_reviewed_prototype_intake_replay
+                from .semantic_request_scope import matches_reviewed_edit_intake
 
-                if is_reviewed_prototype_intake_replay(workflow, details):
+                reviewed_edit = current_change and actor == "builder.prototype_intake" and matches_reviewed_edit_intake(
+                    f"{kind}:{project_id}", f"change:{current_change['change_id']}",
+                    details["source_message_ids"], details.get("request"),
+                )
+                if reviewed_edit or is_reviewed_prototype_intake_replay(workflow, details):
                     # A compatibility prototype executor can register intake
                     # while carrying out a signed plan. It must not split,
                     # duplicate or supersede requirements already admitted by
