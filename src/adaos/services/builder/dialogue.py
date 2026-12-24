@@ -423,7 +423,8 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
 def _current_prototype_dispatch(focus, recent_actions):
     latest = next((row for row in recent_actions
                    if (row.get("execution_operation") or row.get("operation")) == "builder.prototype.edit"
-                   and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
+                   and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")
+                   and row.get("reason_code") != "prototype_baseline_rejected_before_provider"), None)
     if (not latest or latest.get("status") != "dispatched" or not latest.get("attempt_id")
             or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")):
         return None

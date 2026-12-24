@@ -144,6 +144,11 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
     result.write_text(json.dumps(owner_result), encoding="utf-8")
     attempt = dialogue.observe_prototype_edit_failure(focus, [action], thread)
     assert attempt["status"] == "failed" and attempt["detail"] == "PrototypeResourceConflict"
+    preflight_rejection = {**action, "status": "rejected", "attempt_id": None,
+                           "reason_code": "prototype_baseline_rejected_before_provider"}
+    assert dialogue.observe_prototype_edit_failure(focus, [preflight_rejection, action], thread) == attempt
+    unresolved = {**preflight_rejection, "status": "outcome_unknown", "reason_code": "inspect_builder_owner_receipt"}
+    assert dialogue.observe_prototype_edit_failure(focus, [unresolved, action], thread) is None
     launch = {**action, "operation": "builder.change.plan_and_start", "execution_operation": "builder.prototype.edit"}
     assert dialogue.observe_prototype_edit_failure(focus, [launch], thread) == attempt
     assert dialogue.prototype_submission(focus, {"recent_actions": [action], "prototype_attempt": attempt}) is None
