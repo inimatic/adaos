@@ -226,7 +226,8 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
             'For view_title use the exact source-owned collection/details/editor view identity; existing targets resolve to view:<id>. '
             'For field_order use an exact collection identity/title or a resource identity with one owned collection; '
             'search_fields names its exact collection. Empty is valid only when one relevant collection is unambiguous. '
-            'Do not use a grammatical noun such as records/table. view_title renames an actual collection, section_title names a navigation tab/group, '
+            'Do not use a grammatical noun such as records/table. view_title renames an actual collection. '
+            'section_title names a navigation group, including an established command menu when the source leaves its surface open. A requested tab remains a tab. '
             'field_label renames a field, visible_text is explanatory text on a view. field_order lists the exact source fields in relative display order.')
         constraint['properties']['values']['description'] = ('Retain exact source literals. A viewport may use a canonical integer from its pixel token. '
             'For search_fields, the bounded EN constructor <ASCII_identifier>-only search grounds that identifier '

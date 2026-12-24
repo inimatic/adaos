@@ -13,6 +13,7 @@ from .source_obligations import display_evidence_locale, display_literal_matches
 
 
 _DISPLAY_MATCH = {'section_title': True, 'visible_text': False}
+_SECTION_KIND = re.compile(r'\b(?:tabs?|sections?|вкладк\w*|раздел\w*)\b', re.IGNORECASE)
 
 
 def display_assertion_contract():
@@ -20,8 +21,9 @@ def display_assertion_contract():
     return {'scope':'Meaning of admitted display constraints, not additional task facts.',
         'rules': {
             'section_title': {'whole_normalized_text': _DISPLAY_MATCH['section_title'],
-                'surface':'Localized section.title (canonical section.label) on the actual views.',
-                'meaning':'Every required section name must match as a whole after whitespace/case normalization. '
+                'surface':'Localized view section.label or browsing command menu.label. '
+                    'An explicitly requested tab or section requires view section.label.',
+                'meaning':'Every required navigation name must match as a whole after whitespace/case normalization. '
                     'Keep the same section id/title consistent on all its views. Appending explanatory text changes '
                     'a required section name; put that text in a separate view.title instead.'},
             'visible_text': {'whole_normalized_text': _DISPLAY_MATCH['visible_text'],
@@ -99,6 +101,23 @@ def localized_display_names(contract):
             elif isinstance(value,str):values.append(value)
         return values
     return shown
+
+
+def _browsing_menu_names(document, contract, constraint, shown):
+    from .source_relations import _unquoted
+    from .task_spec import source_clauses
+
+    source = contract['source']
+    if constraint.get('source_digest', source['digest']) != source['digest']:
+        return []
+    clauses = [row['text'] for row in source_clauses(source['statement'])
+               if row['id'] in constraint.get('clause_ids', [])]
+    if not clauses or any(_SECTION_KIND.search(''.join(char if outside_quotes else ' '
+            for char, outside_quotes in zip(clause, _unquoted(clause)))) for clause in clauses):
+        return []
+    browsing = ((document.get('layout') or {}).get('workspace') or {}).get('browsing') or {}
+    return [name for bar in browsing.get('command_bars', []) for menu in bar['menus']
+            if menu['operation_refs'] for name in shown(menu)]
 
 
 def resolved_field_locator(resolved_fields):
@@ -297,13 +316,14 @@ def task_candidate_findings(document, brief, *, previous=None):
             add("task.external_dependency_forbidden", "This source forbids external surfaces and dependencies", constraint)
         elif kind == "section_title":
             names = [text for view in views.values() for text in shown(view.get("section") or {})]
+            names.extend(_browsing_menu_names(document, contract, constraint, shown))
             ids = {view['section']['id'] for view in views.values() if view.get('section') and any(
                 _literal_text(value, shown(view['section']), whole=_DISPLAY_MATCH[kind]) for value in expected)}
             inconsistent = any((view.get('section') or {}).get('id') in ids and not any(
                 _literal_text(value, shown(view['section']), whole=_DISPLAY_MATCH[kind]) for value in expected)
                 for view in views.values())
             if inconsistent or any(not _literal_text(value, names, whole=_DISPLAY_MATCH[kind]) for value in expected):
-                add("task.section_title_mismatch", f"Required section titles are {expected!r}", constraint)
+                add("task.section_title_mismatch", f"Required navigation labels are {expected!r}", constraint)
         elif kind == 'visible_text':
             eligible = [view for view in views.values() if not constraint['subject'] or _matches(constraint['subject'],
                 scope_names(view) + scope_names(view.get('section') or {}))]
