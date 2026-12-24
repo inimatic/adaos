@@ -130,11 +130,15 @@ async def test_revision_only_delivery_cannot_replace_selected_revision(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_revision_only_delivery_compiles_retained_alpha_not_current_source(monkeypatch, tmp_path):
+@pytest.mark.parametrize("stage", [None, "prototype"])
+async def test_delivery_matches_the_retained_alpha_when_the_room_reopens(monkeypatch, tmp_path, stage):
     binding = {"dev_webspace_id": "preview", "runtime_scenario_id": "primary",
-               "preview_target": {"stage": "prototype", "scenario_id": "primary", "revision": "071"}}
+               "preview_target": {"stage": "prototype", "scenario_id": "primary", "revision": "071",
+                                  "label": "Reviewed Prototype"}}
     monkeypatch.setattr(BuilderWorkbenchService, "from_context", staticmethod(
-        lambda: SimpleNamespace(get_workspace_binding=lambda _source: binding)))
+        lambda: SimpleNamespace(get_workspace_binding=lambda _source: binding,
+                                existing_preview_target=lambda _target: binding["preview_target"])))
+    monkeypatch.setattr("adaos.services.builder.dev_dependencies.selected_data_binding", lambda *a, **k: {})
     revisions = tmp_path / "ui_revisions"
     revisions.mkdir()
     retained = {"ui": {"application": {"desktop": {"pageSchema": {
@@ -167,12 +171,18 @@ async def test_revision_only_delivery_compiles_retained_alpha_not_current_source
         workspace_index=SimpleNamespace(get_workspace=lambda _: row, set_workspace_manifest=lambda *args, **kwargs: row),
         elapsed_ms=lambda _: 0, logger=logging.getLogger(__name__), payload_command_trace=lambda _: {},
         rebuild_webspace_from_sources=rebuild)
-    result = await WebspaceBuilderPublicationService().apply_revision_materialization(
-        "preview", scenario_id="primary", revision="071", source_fingerprint="generic-stale-fingerprint",
+    service = WebspaceBuilderPublicationService()
+    result = await service.apply_revision_materialization(
+        "preview", scenario_id="primary", revision="071", preview_stage=stage,
+        source_fingerprint="generic-stale-fingerprint" if stage is None else None,
         event_payload={"source_webspace_id": "host"}, operations=operations)
-    assert result["accepted"] and result["preview_identity_recovered"]
+    assert result["accepted"] and result["preview_identity_recovered"] == (stage is None)
     page = captured["scenario_content_override"]["ui"]["application"]["desktop"]["pageSchema"]
     assert page["widgets"] == retained["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+    assert page["title"] == "Reviewed Prototype"
     assert page["_adaos"]["releaseStage"] == "ALPHA"
     assert page["_adaos"]["materialization"] == {"stage": "prototype", "revision": "071", "sourceSpace": "dev"}
-    assert captured["materialization_identity"]["source_fingerprint"].startswith("prototype:sha256:")
+    reopened = service.selected_preview_inputs("preview", scenario_id="primary", operations=operations)
+    assert reopened["scenario_content_override"] == captured["scenario_content_override"]
+    assert (reopened["materialization_identity"]["source_fingerprint"]
+            == captured["materialization_identity"]["source_fingerprint"])

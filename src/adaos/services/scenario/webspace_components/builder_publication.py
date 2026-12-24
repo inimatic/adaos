@@ -634,37 +634,32 @@ class WebspaceBuilderPublicationService:
             )
         )
         recovered_preview_identity = False
-        if state.is_dev and not preview_stage_token:
-            # Revision notifications from older SDK/skill workers omit stage.
-            # They must not race an exact selected Preview with a generic DEV
-            # reload that loses the retained revision and its ALPHA identity.
-            # Inherit only the owner's current, explicitly paired target; no
-            # stage is inferred from an arbitrary revision number or request.
+        if state.is_dev and str(binding.get("dev_webspace_id") or "").strip() == webspace_id:
             target = binding.get("preview_target")
             target = target if isinstance(target, Mapping) else {}
             target_scenario = str(target.get("scenario_id") or target.get("object_id") or "").strip()
             target_stage = str(target.get("stage") or "").strip().lower()
             target_revision = str(target.get("revision") or "").strip()
-            if (
-                str(binding.get("dev_webspace_id") or "").strip() == webspace_id
-                and target_scenario == requested_scenario
-                and target_stage in {"prototype", "automation"}
-                and target_revision
-            ):
-                if str(revision or "").strip() != target_revision:
-                    return {
-                        "ok": True, "accepted": False,
-                        "skipped": "superseded_builder_revision",
-                        "action": "builder_revision_apply", "webspace_id": webspace_id,
-                        "scenario_id": requested_scenario, "revision": str(revision or "").strip() or None,
-                        "desired_revision": target_revision,
-                    }
-                preview_stage = preview_stage_token = target_stage
-                preview_label = str(target.get("label") or "").strip() or None
-                # An unqualified worker fingerprint describes generic source,
-                # not the retained, stage-enriched document being applied.
-                source_fingerprint = None
-                recovered_preview_identity = True
+            requested_revision = str(revision or "").strip()
+            if target_scenario == requested_scenario and target_stage in {"prototype", "automation"} and target_revision:
+                if not preview_stage_token:
+                    # Older revision notifications inherit only the paired,
+                    # selected target and its retained WebUI identity.
+                    if requested_revision != target_revision:
+                        return {
+                            "ok": True, "accepted": False,
+                            "skipped": "superseded_builder_revision",
+                            "action": "builder_revision_apply", "webspace_id": webspace_id,
+                            "scenario_id": requested_scenario, "revision": requested_revision or None,
+                            "desired_revision": target_revision,
+                        }
+                    preview_stage = preview_stage_token = target_stage
+                    source_fingerprint = None
+                    recovered_preview_identity = True
+                if preview_stage_token == target_stage and requested_revision == target_revision:
+                    if recovered_preview_identity or not preview_label:
+                        # Reopening the room uses the label stored with the pin.
+                        preview_label = str(target.get("label") or "").strip() or None
         if preview_stage_token == "trial" and resolved_scenario_id:
             trial_activation, trial_workspace = self.trial_workspace_for_preview(
                 resolved_scenario_id,
