@@ -164,6 +164,25 @@ def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target
         assert not dialogue.inspect_reply(encoded, dialogue.DialogueTools(turn_view(different), HISTORY))["proposals"]
 
 
+def test_prototype_edit_keeps_the_complete_reviewed_plan():
+    plan = "Keep the existing navigation and test the requested behavior.\n" * 45
+    assert 2000 < len(plan) <= dialogue.DIALOGUE_TEXT_LIMIT
+    for command in ("builder.prototype.edit", "custom.ship"):
+        frame = {**FRAME, "actions": [{**FRAME["actions"][0], "command": command}]}
+        tools = dialogue.DialogueTools(turn_view(frame), HISTORY)
+        offered, = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})["actions"]
+        response = json.dumps({"reply": "Review these changes", "proposals": [{
+            "operation": command, "target_ref": offered["offer_ref"], "generation": 0,
+            "review_id": None, "input_text": plan,
+        }]})
+        proposals = dialogue.inspect_reply(response, tools)["proposals"]
+        if command == "builder.prototype.edit":
+            row, = proposals
+            assert row["input_text"] == plan
+        else:
+            assert proposals == []
+
+
 def test_owner_recovery_evidence_survives_bounded_dialogue_projection_and_offer_binding():
     from adaos.services.builder.dialogue_observation import _recorded_run
 

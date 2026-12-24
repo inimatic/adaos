@@ -13,6 +13,7 @@ from .surface import builder_turn_decision
 
 
 TOOLSET = "builder.conversation.dialogue"
+DIALOGUE_TEXT_LIMIT = 6500
 INSTRUCTIONS = """You are the conversational interface to AdaOS Builder. Respond naturally in the user's
 language. You can reason, compare alternatives, ask a focused question and develop a plan in prose.
 Start every turn, including exploratory design conversations, with read_builder_context. Request
@@ -269,7 +270,7 @@ REQUIREMENTS = {
     }),
 }
 RESPONSE = _object({
-    "reply": {"type": "string", "minLength": 1, "maxLength": 6500},
+    "reply": {"type": "string", "minLength": 1, "maxLength": DIALOGUE_TEXT_LIMIT},
     "observation_ref": {"type": ["string", "null"], "description": "Use the supplied answer_with value for a status-only question fully answered by the current observation. Otherwise null."},
     "scope_delta": DISCUSSION_DELTA,
     "research_query": {"type": ["string", "null"], "maxLength": 500},
@@ -278,7 +279,10 @@ RESPONSE = _object({
         "target_ref": {"type": ["string", "null"], "description": "Copy offer_ref from an offered action. For show_review copy project_ref."},
         "generation": {"type": "integer", "minimum": 0},
         "review_id": _optional,
-        "input_text": {"type": ["string", "null"], "description": "Reviewed input for planning, feedback or other input-taking actions only. Use null for implementation start, retry, and other actions on an already recorded plan. The owner validates it."},
+        "input_text": {"type": ["string", "null"], "maxLength": DIALOGUE_TEXT_LIMIT,
+                       "description": "Reviewed input for planning, feedback or other input-taking actions only. Use up to "
+                       f"{DIALOGUE_TEXT_LIMIT} characters for a Prototype edit and up to 2000 for other actions. Use null "
+                       "for implementation start, retry, and other actions on an already recorded plan."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
         "requirements": REQUIREMENTS,
         "launch": {"type": "boolean", "description": "True only for an explicitly requested plan-and-start on builder.change.plan; false for all other actions."},
@@ -733,8 +737,9 @@ def inspect_reply(output, tools, *, locale=None):
         matches = [row for row in tools.view["actions"] if row.get("command") == proposal["operation"]
                    and (row.get("target_ref") or focus.get("project_ref")) == target
                    and row.get("expected_generation") == generation]
+        input_limit = DIALOGUE_TEXT_LIMIT if proposal["operation"] == "builder.prototype.edit" else 2000
         if (len(matches) != 1 or generation != focus.get("generation") or proposal["review_id"] is not None
-                or len(proposal["input_text"] or "") > 2000):
+                or len(proposal["input_text"] or "") > input_limit):
             return _unavailable(tools, locale, "unavailable")
         action = matches[0]
         policy = builder_action_risk_policy(action.get("risk"))
