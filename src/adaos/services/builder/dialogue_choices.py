@@ -98,6 +98,7 @@ def unavailable(locale, reason="unavailable"):
 
 def _selected_actions(menu, proposals, actor):
     from .conversation_turn import chat_action_available
+    from .dialogue import action_input_limit
     actions, inputs = [], {}
     metadata = menu["metadata"]
     for proposal in proposals:
@@ -122,7 +123,7 @@ def _selected_actions(menu, proposals, actor):
         value = proposal.get("input_text")
         if value is not None:
             if (action["value"] not in INPUT_COMMANDS or not isinstance(value, str) or not value.strip()
-                    or len(value) > 2000):
+                    or len(value) > action_input_limit(action["value"])):
                 return [], {}
             inputs[action["action_id"]] = value
         actions.append({**action, "principal_scope": [actor]})
@@ -149,7 +150,7 @@ def present(turn, result, *, transport, review_snapshot=None):
             return unavailable(locale, "changed_review")
         return {"ok": True, "message": f"{matches[0]['prompt']}\n{url}", "effects": []}
     from jsonschema import Draft202012Validator
-    from .dialogue import REQUIREMENTS
+    from .dialogue import ACTION_INPUT_LIMIT, REQUIREMENTS
 
     requirements = {}
     proposals = [dict(p) for p in proposals]
@@ -159,7 +160,7 @@ def present(turn, result, *, transport, review_snapshot=None):
             history = turn["conversation_context"].get("messages") or []
             prior_author = any(m.get("role") == "user" and m.get("id") != turn["source_message_id"] for m in history)
             original = turn.get("text") or ""
-            if not prior_author and 0 < len(original.strip()) <= 2000:
+            if not prior_author and 0 < len(original.strip()) <= ACTION_INPUT_LIMIT:
                 # The title and the author's first brief are independent inputs to project creation.
                 proposal["input_text"] = original.strip()
         if command == "builder.prototype.edit" and len(proposals) == 1 and proposal.get("input_text") is None:

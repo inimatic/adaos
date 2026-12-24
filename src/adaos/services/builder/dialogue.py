@@ -14,6 +14,13 @@ from .surface import builder_turn_decision
 
 TOOLSET = "builder.conversation.dialogue"
 DIALOGUE_TEXT_LIMIT = 6500
+ACTION_INPUT_LIMIT = 2000
+
+
+def action_input_limit(operation):
+    return DIALOGUE_TEXT_LIMIT if operation == "builder.prototype.edit" else ACTION_INPUT_LIMIT
+
+
 INSTRUCTIONS = """You are the conversational interface to AdaOS Builder. Respond naturally in the user's
 language. You can reason, compare alternatives, ask a focused question and develop a plan in prose.
 Start every turn, including exploratory design conversations, with read_builder_context. Request
@@ -281,7 +288,7 @@ RESPONSE = _object({
         "review_id": _optional,
         "input_text": {"type": ["string", "null"], "maxLength": DIALOGUE_TEXT_LIMIT,
                        "description": "Reviewed input for planning, feedback or other input-taking actions only. Use up to "
-                       f"{DIALOGUE_TEXT_LIMIT} characters for a Prototype edit and up to 2000 for other actions. Use null "
+                       f"{DIALOGUE_TEXT_LIMIT} characters for a Prototype edit and up to {ACTION_INPUT_LIMIT} for other actions. Use null "
                        "for implementation start, retry, and other actions on an already recorded plan."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
         "requirements": REQUIREMENTS,
@@ -738,7 +745,7 @@ def inspect_reply(output, tools, *, locale=None):
         matches = [row for row in tools.view["actions"] if row.get("command") == proposal["operation"]
                    and (row.get("target_ref") or focus.get("project_ref")) == target
                    and row.get("expected_generation") == generation]
-        input_limit = DIALOGUE_TEXT_LIMIT if proposal["operation"] == "builder.prototype.edit" else 2000
+        input_limit = action_input_limit(proposal["operation"])
         if (len(matches) != 1 or generation != focus.get("generation") or proposal["review_id"] is not None
                 or len(proposal["input_text"] or "") > input_limit):
             return _unavailable(tools, locale, "unavailable")
