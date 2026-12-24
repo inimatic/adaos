@@ -125,7 +125,7 @@ def _prepare_local_trial(
             safety_evidence=dict(activation.get("safety_evidence") or {}) | {"data_transition": proof})
         return {"ok": True, **proof}
 
-    from adaos.services.drive_download_adoption import adopt_desktop_downloads
+    from adaos.services.drive_download_adoption import adopt_application_downloads
 
     transition = data.prepare_beta(
         webspace_id=webspace_id,
@@ -135,7 +135,8 @@ def _prepare_local_trial(
             and bool(acknowledge_beta_data_reset)
         ),
         prepare_runtime_state=preserve_runtime_state if data.beta_source_runtime_root else None,
-        prepare_core_state=(lambda _key: adopt_desktop_downloads(owner, data)) if application_id == "web_desktop" else None)
+        prepare_core_state=(lambda _key: adopt_application_downloads(owner, data))
+        if application_id in {"web_desktop", "adaos_drive"} else None)
     cut = service.store.read_application_runtime_channel(application_id)
     selection = cut.placement(webspace_id)
     edition = cut.selected_edition

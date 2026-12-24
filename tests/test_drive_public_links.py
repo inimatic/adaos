@@ -68,7 +68,8 @@ def test_download_journal_uses_node_drive_when_another_skill_calls_it(monkeypatc
     assert journal["events"] == [event]
     assert journal["summary"]["completed_total"] == 1
     assert journal["summary"]["bytes_completed"] == 12
-    assert (drive_runtime / "v0.1" / "data" / "files" / "public_downloads" / "events.jsonl").is_file()
+    assert (node_base / "state" / "drive_public_links" / "public_downloads" / "events.jsonl").is_file()
+    assert not (drive_runtime / "v0.1" / "data" / "files" / "public_downloads").exists()
     assert not (caller_data / "files" / "public_downloads").exists()
 
 
@@ -152,7 +153,7 @@ def test_root_drive_public_link_registers_and_streams_without_auth(monkeypatch, 
     assert journal["events"][0]["status"] == "completed"
     assert journal["events"][0]["action"] == "download"
     assert journal["events"][0]["guest_device_id"] == "guest-1"
-    download_root = tmp_path / "runtime" / "workspace" / "skills" / ".runtime" / "adaos_drive" / "v0.0" / "data" / "files" / "public_downloads"
+    download_root = tmp_path / "runtime" / "state" / "drive_public_links" / "public_downloads"
     assert (download_root / "events.jsonl").exists()
     assert (download_root / "summaries.json").exists()
     assert not (tmp_path / "runtime" / "state" / "drive_public_links" / "hub_downloads.json").exists()

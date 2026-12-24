@@ -835,4 +835,9 @@ def promote_with_local_data(owner, candidate_id, promote, *, prepare=None):
 
 def _prepare_core_owned_state(owner, lifecycle, operation_key):
     from adaos.services.ai.legacy_state_retirement import retire_adopted_legacy_state
+    from adaos.services.drive_download_adoption import adopt_application_downloads
+
+    adopted = adopt_application_downloads(owner, lifecycle)
+    if adopted.get("ok") is not True:
+        return adopted
     return retire_adopted_legacy_state(owner, lifecycle, operation_key=operation_key)

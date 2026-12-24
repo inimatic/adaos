@@ -245,12 +245,20 @@ def _download_legacy_store_path(ctx: AgentContext | None = None) -> Path:
     return _download_state_dir(ctx) / _DOWNLOAD_LEGACY_FILENAME
 
 
-def _download_skill_root(ctx: AgentContext | None = None) -> Path:
+def _download_root_override() -> Path | None:
     override = str(os.getenv("ADAOS_DRIVE_PUBLIC_DOWNLOAD_DIR") or "").strip()
-    if override:
-        root = Path(override).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        return root
+    return Path(override).expanduser().resolve() if override else None
+
+
+def _node_download_root(ctx: AgentContext | None = None) -> Path:
+    return _download_state_dir(ctx) / "public_downloads"
+
+
+def _node_download_owner_record(ctx: AgentContext | None = None) -> Path:
+    return _download_state_dir(ctx) / "download-owner.json"
+
+
+def _legacy_download_skill_root(ctx: AgentContext | None = None) -> Path:
     owner = _download_owner(ctx)
     for path_name in ("skills_dir", "dev_skills_dir", "skills_workspace_dir"):
         skills_root = _ctx_path_value(owner, path_name)
@@ -259,12 +267,20 @@ def _download_skill_root(ctx: AgentContext | None = None) -> Path:
         try:
             from adaos.services.skill.runtime_env import SkillRuntimeEnvironment
 
-            root = SkillRuntimeEnvironment(skills_root=skills_root, skill_name=DRIVE_PUBLIC_LINK_SKILL).files_dir() / "public_downloads"
-            root.mkdir(parents=True, exist_ok=True)
-            return root
+            return SkillRuntimeEnvironment(skills_root=skills_root, skill_name=DRIVE_PUBLIC_LINK_SKILL).files_dir() / "public_downloads"
         except Exception:
             continue
-    root = _base_dir(owner) / "workspace" / "skills" / ".runtime" / DRIVE_PUBLIC_LINK_SKILL / "v0.0" / "data" / "files" / "public_downloads"
+    return _base_dir(owner) / "workspace" / "skills" / ".runtime" / DRIVE_PUBLIC_LINK_SKILL / "v0.0" / "data" / "files" / "public_downloads"
+
+
+def _download_skill_root(ctx: AgentContext | None = None) -> Path:
+    root = _download_root_override()
+    if root is None:
+        root = _node_download_root(ctx)
+        if not _node_download_owner_record(ctx).is_file():
+            legacy = _legacy_download_skill_root(ctx)
+            if any((legacy / name).is_file() for name in (_DOWNLOAD_EVENTS_FILENAME, _DOWNLOAD_SUMMARIES_FILENAME)):
+                root = legacy
     root.mkdir(parents=True, exist_ok=True)
     return root
 
