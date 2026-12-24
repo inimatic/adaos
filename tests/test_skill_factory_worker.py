@@ -13123,6 +13123,7 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
     assert "Preserve any existing inline" in prompt
+    assert "the manifest-bound WebUI and compare the inline mirror when present" in prompt
     assert "qualify `skill.yaml:data_lifecycle` before packaging" in prompt
     assert "manifest_contracts.owned_skill_data_lifecycle" in prompt
     assert "`storage.relational` in the skill capabilities and the project's permission profile" in prompt

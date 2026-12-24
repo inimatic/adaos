@@ -12914,7 +12914,8 @@ canonical accepted WebUI digest before this model turn. Trust that receipt and
 do not try to recreate its canonicalization with raw JSON serialization. The
 manifest-bound `webui.json` is the UI source of truth. Preserve any existing inline
 `scenario.json.ui.application` projection and apply the same necessary binding
-edits to both sources within the task's manifest scope. Forge owns release
+edits to both sources within the task's manifest scope. Package tests resolve
+the manifest-bound WebUI and compare the inline mirror when present. Forge owns release
 bookkeeping and may update manifest versions after candidate checks. Never pin raw manifest
 bytes, raw SHA-256 values, `version`, or `updated_at` in package tests; validate
 the accepted UI semantics or a canonical projection that excludes release
