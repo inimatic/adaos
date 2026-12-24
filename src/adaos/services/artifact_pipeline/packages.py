@@ -10,7 +10,7 @@ import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 import yaml
@@ -33,6 +33,7 @@ from adaos.services.authoring_source_policy import (
 from adaos.services.artifact_pipeline.cbs_authoring import (
     CBS_PROVIDER_COMPILER_ID,
     CBSProviderAuthoringError,
+    CBSProviderCompilation,
     binding_deliveries_for_package,
     compile_cbs_provider_files,
 )
@@ -450,6 +451,7 @@ def artifact_source_snapshot(
     *,
     limits: PackageLimits | None = None,
     accept_compiler_outputs: bool = False,
+    check_cbs_provider: Callable[[CBSProviderCompilation], None] | None = None,
 ) -> dict[str, Any]:
     """Return the canonical source identity used by the package builder.
 
@@ -476,6 +478,8 @@ def artifact_source_snapshot(
         except CBSProviderAuthoringError as exc:
             raise PackageBuildError(f"invalid compact CBS authoring: {exc}") from exc
         if compilation is not None:
+            if check_cbs_provider is not None:
+                check_cbs_provider(compilation)
             generated_paths = set(compilation.generated_files)
             files = [item for item in files if item[0] not in generated_paths]
             files = sorted(

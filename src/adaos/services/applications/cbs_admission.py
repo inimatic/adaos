@@ -598,6 +598,21 @@ class NativeApplicationCBSAdmissionService:
             )
         return matches[0] if matches else None
 
+    def preflight_portable_skill_source(self, skill_root: Path) -> None:
+        """Check the compiled source of an authored provider before DEV activation."""
+        from adaos.services.artifact_pipeline.cbs_authoring import CBS_PROVIDER_AUTHORING_PATH, CBSProviderCompilation
+        from adaos.services.artifact_pipeline.packages import artifact_source_snapshot
+
+        if not (skill_root / CBS_PROVIDER_AUTHORING_PATH).is_file():
+            return
+
+        def check(compilation: CBSProviderCompilation) -> None:
+            self.portable_catalog.validate_many((
+                compilation.capability, compilation.binding, *compilation.state_contracts,
+            ))
+
+        artifact_source_snapshot(skill_root, check_cbs_provider=check)
+
     def preflight_portable_contracts(
         self, release_plan: ReleasePlan, package_store: ContentAddressedPackageStore
     ) -> None:

@@ -284,6 +284,34 @@ def test_trial_preflight_checks_immutable_provider_without_importing_it(tmp_path
     assert owner.portable_catalog.index_path.read_bytes() == index
 
 
+def test_dev_source_preflight_detects_contract_drift_from_an_optional_tool_input(tmp_path):
+    import yaml
+
+    from adaos.services.artifact_pipeline import verify_artifact_package
+    from adaos.services.capability_binding_state.catalog import PortableContractConflict
+
+    package = _provider(tmp_path)
+    contracts = verify_artifact_package(package.archive_bytes).cbs_provider_contracts
+    owner = NativeApplicationCBSAdmissionService(tmp_path / "state")
+    owner.portable_catalog.put_many(contracts)
+    source = tmp_path / "mail_provider"
+    owner.preflight_portable_skill_source(source)
+    index = owner.portable_catalog.index_path.read_bytes()
+
+    manifest_path = source / "skill.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["tools"][0]["input_schema"]["properties"] = {"query": {"type": "string"}}
+    manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+    with pytest.raises(PortableContractConflict) as error:
+        owner.preflight_portable_skill_source(source)
+
+    assert error.value.details["existing_digest"] == contracts[0].digest
+    assert error.value.details["existing_operations"] == error.value.details["incoming_operations"]
+    assert error.value.details["different_fields"] == ["operations"]
+    assert owner.portable_catalog.index_path.read_bytes() == index
+
+
 def test_native_cbs_reuses_verified_package_provider_contracts(tmp_path, monkeypatch):
     from adaos.services.applications import cbs_admission
     from adaos.services.artifact_pipeline.cbs_authoring import BINDING_OUTPUT_PATH, CAPABILITY_OUTPUT_PATH

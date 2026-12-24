@@ -16100,6 +16100,13 @@ class BuilderAutomationService:
                 "message": readiness["error"],
                 "updated_at": readiness["completed_at"],
             }
+            from adaos.services.capability_binding_state.catalog import PortableContractConflict
+
+            if isinstance(exc, PortableContractConflict):
+                current["last_failure"].update(
+                    failure_class="portable_contract_conflict",
+                    details=exc.to_dict(),
+                )
             if failed_gate == "forge_checkpoint":
                 current["last_failure"]["details"] = {
                     "preserved_task_id": current.get("current_task_id"),
@@ -16712,6 +16719,7 @@ class BuilderAutomationService:
         """Run package-external DEV lifecycle steps owned by the orchestrator."""
         from adaos.adapters.db import SqliteSkillRegistry
         from adaos.services.agent_context import get_ctx
+        from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
         from adaos.services.applications.dev_data_lifecycle import (
             LocalDevSkillDataLifecycle,
         )
@@ -16728,9 +16736,9 @@ class BuilderAutomationService:
             caps=ctx.caps,
             settings=ctx.settings,
         )
-        target_manifest = manager._load_manifest(
-            Path(ctx.paths.dev_skills_dir()) / skill_id
-        )
+        skill_root = Path(ctx.paths.dev_skills_dir()) / skill_id
+        NativeApplicationCBSAdmissionService(self.state_dir).preflight_portable_skill_source(skill_root)
+        target_manifest = manager._load_manifest(skill_root)
         target_version = str(
             expected_version or target_manifest.get("version") or ""
         ).strip()
