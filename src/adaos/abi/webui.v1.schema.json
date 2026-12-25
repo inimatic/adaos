@@ -209,6 +209,22 @@
     "tableDisplayInputs": {
       "type": "object", "additionalProperties": true,
       "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"},
+        "matrix": {
+          "type": "object", "additionalProperties": false,
+          "description": "Rows supply label, columns [{id,label}] and cells [{id,label,span,items}]. Items expose click:item and optionally click:item-secondary. The compact view expands rows as sections.",
+          "properties": {
+            "rowHeading": {"type": "string"},
+            "itemActionLabel": {"type": "string"},
+            "secondaryActionLabel": {"type": "string"},
+            "activeRowStateKey": {"$ref": "#/$defs/fieldPath"},
+            "refreshIdentityStateKey": {"$ref": "#/$defs/fieldPath"},
+            "refreshSource": {
+              "allOf": [{"$ref": "#/$defs/dataSource"}, {"properties": {"kind": {"const": "y"}}}],
+              "description": "Optional stream of {id,revision} records. Refresh the table only when the selected identity's revision changes."
+            }
+          },
+          "dependentRequired": {"refreshSource": ["refreshIdentityStateKey"], "refreshIdentityStateKey": ["refreshSource"]}
+        },
         "rowDensity": {"enum": ["comfortable", "compact"], "description": "Dense tabular rows retain a larger target on coarse pointers."},
         "selectionBehavior": {"const": "modifiers"},
         "selectionDisabledKey": {"$ref": "#/$defs/fieldPath"},
@@ -1980,7 +1996,7 @@
         "resultPath": {
           "type": "string",
           "minLength": 1,
-          "description": "Dot path projected from the Root MCP HTTP envelope; defaults to response.result."
+          "description": "Dot path projected from a skill response, a YDoc value, or a Root MCP HTTP envelope. MCP defaults to response.result."
         },
         "prototypeFixture": { "$ref": "#/$defs/prototypeMcpFixture" },
         "cacheTtlMs": {
