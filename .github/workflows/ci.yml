@@ -580,6 +580,8 @@ jobs:
         --junitxml=reports/trial-messenger-reviews.xml
     - name: Verify retained recovery, conversation routing and cancelled paid output
       run: "uv run python -m pytest -q \\\n  tests/test_builder_automation.py \\\n  -k 'preserved_candidate_preflight or worker_phase_notices or meaningful_progress or backfills_conversation or backfills_missing_conversation or validated_result_recovery_retries_snapshot or retry_replays_its_queued_task or automation_worker_executes_its_submitted_task or environment_interruption_preserves or retry_environment_interruption'\nuv run python -m pytest -q \\\n  tests/test_skill_factory_worker.py::test_local_worker_does_not_apply_result_after_task_cancellation \\\n  tests/test_skill_factory_worker.py::test_local_worker_repairs_preserved_precommit_result_once \\\n  tests/test_skill_factory_worker.py::test_automation_preserves_accepted_semantic_webui_surface \\\n  tests/test_codex_profiles.py\n"
+    - name: Verify the registry rule and Automation form admission
+      run: uv run python -m pytest -q --strict-markers -o importmode=importlib tests/test_builder_prompt_rules.py tests/test_builder_automation_form_contract.py
     - name: Install locked browser-test dependencies
       working-directory: e2e/stand/browser
       run: 'npm ci
@@ -588,7 +590,7 @@ jobs:
 
         '
     - name: Check public usability acceptance helpers
-      run: node --test e2e/stand/browser/prototype-usability.test.mjs e2e/stand/browser/component-contract-write-proof.test.mjs e2e/stand/browser/prototype-validation-guard.test.mjs e2e/stand/browser/prototype-procurement-fields.test.mjs e2e/stand/browser/prototype-procurement-basic.test.mjs e2e/stand/browser/prototype-selection-effect.test.mjs
+      run: node --test e2e/stand/browser/prototype-usability.test.mjs e2e/stand/browser/component-contract-write-proof.test.mjs e2e/stand/browser/prototype-validation-guard.test.mjs e2e/stand/browser/prototype-procurement-fields.test.mjs e2e/stand/browser/prototype-procurement-basic.test.mjs e2e/stand/browser/prototype-selection-effect.test.mjs e2e/stand/browser/form-contract-probe.test.mjs
     - name: Qualify real RTC and YWS convergence under channel faults
       run: |
         uv run python e2e/stand/qualify-channel-reliability.py --output e2e/artifacts/channel-reliability-ci
