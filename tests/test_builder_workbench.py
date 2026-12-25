@@ -1317,10 +1317,16 @@ def test_builder_api_exposes_workbench_endpoints(tmp_path: Path, monkeypatch) ->
     preview_id = response.json()["binding"]["preview_webspace_id"]
     assert preview_id == "desktop-dev"
 
+    current_operation = service.reconciler.describe("desktop")["operation_id"]
     unavailable = client.get("/api/builder/workbench/review-preview",
-                             params={"source_webspace_id": "desktop", "operation_id": "unfinished"})
+                             params={"source_webspace_id": "desktop", "operation_id": current_operation})
     assert unavailable.status_code == 409
     assert unavailable.json()["detail"]["code"] == "review_preview_unavailable"
+
+    superseded = client.get("/api/builder/workbench/review-preview",
+                            params={"source_webspace_id": "desktop", "operation_id": "previous-operation"})
+    assert superseded.status_code == 409
+    assert superseded.json()["detail"]["code"] == "review_preview_superseded"
 
     response = client.get("/api/builder/workbench/binding", params={"webspace_id": "desktop"})
     assert response.status_code == 200
