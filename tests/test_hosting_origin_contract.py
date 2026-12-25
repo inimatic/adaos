@@ -10,3 +10,6 @@ def test_client_delivery_destinations_match_root_origin_registration():
     assert root['schema'] == client['schema'] == 'adaos.client.hosting_sources.v1'
     assert root['project'] == client['project']
     assert root['sources'] == client['sources']
+    assert root['managementOrigins'] == client['managementOrigins'] == {
+        'main': 'https://inimatic.com', 'dev2027': 'https://dev2027.inimatic.com',
+    }

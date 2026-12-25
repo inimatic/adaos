@@ -23,6 +23,7 @@ def client(tmp_path):
     subprocess.run(["git", "init", "--initial-branch=dev2027", str(source)], check=True, capture_output=True)
     policy = {
         "schema": "adaos.client.hosting_sources.v1", "project": "test-project",
+        "managementOrigins": {"main": "https://inimatic.com", "dev2027": "https://dev2027.inimatic.com"},
         "sources": {
             "main": {"management": "management-main", "site-runtime": "runtime-main"},
             "dev2027": {"management": "management-dev", "site-runtime": "runtime-dev"},
@@ -65,11 +66,20 @@ def test_development_build_keeps_local_credentials_out_of_public_configuration(c
     monkeypatch.delenv("PUBLIC_ADAOS_TOKEN", raising=False)
     monkeypatch.delenv("PUBLIC_ADAOS_BASE", raising=False)
     env = hosting.build_environment(hosting.inspect_source(client, "dev2027"), tmp_path)
-    assert env["PUBLIC_APP_BASE"] == "https://management-dev.web.app"
+    assert env["PUBLIC_APP_BASE"] == "https://dev2027.inimatic.com"
     assert env["ADAOS_SITE_CLIENT_ORIGIN"] == "https://runtime-dev.web.app"
     assert env["PUBLIC_ADAOS_TOKEN"] == env["PUBLIC_ADAOS_BASE"] == ""
     assert "ADAOS_TOKEN" not in env and "ADAOS_BASE" not in env
     assert Path(env["ADAOS_HOSTING_STATE_DIR"]).is_relative_to(tmp_path)
+
+
+def test_older_client_without_custom_origins_uses_its_development_site(client, tmp_path):
+    policy_path = client / "hosting-sources.json"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))
+    del policy["managementOrigins"]
+    policy_path.write_text(json.dumps(policy), encoding="utf-8")
+    source = hosting.inspect_source(client, "dev2027")
+    assert hosting.build_environment(source, tmp_path)["PUBLIC_APP_BASE"] == "https://management-dev.web.app"
 
 
 def test_overlapping_source_destinations_are_rejected_before_any_publication(client):
