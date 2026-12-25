@@ -433,6 +433,8 @@ class ApplicationLifecycleService:
                 "review": _operation_review(operation, baseline),
                 "automatic": bool((operation.result.get("confirmation") or {}).get("confirmed")),
                 "execution_status": (operation.result.get("execution") or {}).get("status"),
+                "execution_effects_started": (operation.result.get("execution") or {}).get("effects_started"),
+                "preflight_check": (operation.result.get("execution") or {}).get("preflight_check"),
                 "execution_failure": (operation.result.get("execution") or {}).get("failure"),
                 "retry_at": (operation.result.get("execution") or {}).get("retry_at"),
                 "status": operation.status, "revision": operation.revision,

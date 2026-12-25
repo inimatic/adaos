@@ -12,9 +12,10 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import traceback
 from typing import Any
 
-from adaos.domain.application import ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
+from adaos.domain.application import ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
@@ -651,7 +652,16 @@ class ApplicationLifecycleOperations:
                 result["execution"] = {"attempts": int(previous.get("attempts", 0)) + 1,
                     "status": "running", "effects_started": effects_started,
                     "started_at": datetime.now(timezone.utc).isoformat()}
+                if not effects_started:
+                    result["execution"]["preflight_check"] = "recovery_storage"
             applying = self.service._transition_operation(operation, "reconciling" if recover else "applying", result=result)
+
+            def observe_check(check: str) -> None:
+                nonlocal applying
+                applying = self.service._transition_operation(applying, applying.status, result={
+                    **applying.result, "execution": {**applying.result["execution"], "preflight_check": check},
+                })
+
             try:
                 from .recovery_storage import ApplicationRecoveryStorage
                 admission = (ApplicationRecoveryStorage(self.workspace.parent).access()
@@ -661,7 +671,7 @@ class ApplicationLifecycleOperations:
                 with admission:
                     if (applying.plan.get("action") == "promote_stable"
                             and not applying.result["execution"]["effects_started"]):
-                        self._preflight_finalization(applying)
+                        self._preflight_finalization(applying, observe_check)
                         # Persist the boundary before calling any effect adapter. A
                         # crash after this write requires exact reconciliation.
                         applying = self.service._transition_operation(applying, applying.status,
@@ -707,7 +717,15 @@ class ApplicationLifecycleOperations:
                         "status": "retrying" if retryable else "blocked",
                         "failure": failure}
                     if not result["execution"]["effects_started"]:
-                        result["execution"]["failure"]["stage"] = "preflight"
+                        failure["stage"] = "preflight"
+                        check = result["execution"]["preflight_check"]
+                        if failure["code"] == "FinalizationBlocked":
+                            # Log the code location without exception text, which can contain user paths or upstream bodies.
+                            frame = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
+                            _LOG.error(
+                                "Stable preflight failed operation=%s check=%s exception=%s location=%s:%s",
+                                operation_id, check, type(exc).__name__, Path(frame.filename).name, frame.lineno,
+                            )
                     if retryable:
                         result["execution"]["retry_at"] = (
                             datetime.now(timezone.utc) + timedelta(seconds=min(15 * 2 ** attempts, 120))).isoformat()
@@ -732,7 +750,7 @@ class ApplicationLifecycleOperations:
         if candidate_publication_blocker(candidate, self.state):
             raise PublicationPreconditionFailed("CandidateSourceUnavailable")
 
-    def _publication_release(self, application_id, candidate):
+    def _publication_release(self, application_id, candidate) -> ApplicationRelease:
         try:
             release = self.store.get_release(application_id, candidate.release_digest)
         except (OSError, ValueError, ApplicationStoreError) as exc:
@@ -742,7 +760,7 @@ class ApplicationLifecycleOperations:
             raise PublicationPreconditionFailed("TrialIdentityMismatch")
         return release
 
-    def _preflight_finalization(self, operation):
+    def _preflight_finalization(self, operation, observe_check=lambda _check: None):
         """Verify the exact Beta and test the published package before Stable cutover."""
         from .local_release_transition import bind_local_data_lifecycle
         from .publication_readiness import verify_candidate_publication_tests
@@ -754,12 +772,14 @@ class ApplicationLifecycleOperations:
             actual = self.store.read_application_runtime_channel(operation.application_id)
             if not actual.matches_review(expected, review):
                 raise PublicationPreconditionFailed("SelectedTrialChanged")
+        observe_check("reviewed_beta")
         require_current_review()
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
                 or candidate.release_digest != operation.plan["release_digest"]
                 or canonical_payload_digest(activation.get("runtime_binding") or {}) != operation.plan["trial_binding_digest"]):
             raise RuntimeChannelConflict("ExactCandidateOrBindingChanged")
+        observe_check("release_access")
         release = self._publication_release(operation.application_id, candidate)
         if not self.service._access_declarations_match_review(release, operation.plan.get("publication_access") or {}):
             raise PublicationPreconditionFailed("PublicationVerificationRequired",
@@ -773,15 +793,21 @@ class ApplicationLifecycleOperations:
             )
         except ApplicationAccessError as exc:
             raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
+        observe_check("workspace_admission")
         runtime = self._verify_reviewed_beta(candidate, activation)
         self._verify_publication_placement(operation.application_id, candidate, activation, operation.plan["webspace_id"])
         self._verify_workspace_admission(candidate)
+        observe_check("data_inventory")
         with reviewed_beta_runtime(self.owner, candidate.candidate_id, candidate.release_digest):
             trial = trial_workspace_root(self.workspace, candidate.candidate_id)
             if (trial / ".adaos/data-transition.json").is_file():
-                bind_local_data_lifecycle(self.owner, runtime, release, application_id=operation.application_id,
-                                          persist_binding=False).verify_stable_adoption_preflight()
+                bind_local_data_lifecycle(
+                    self.owner, runtime, release.project_release,
+                    application_id=operation.application_id, persist_binding=False,
+                ).verify_stable_adoption_preflight()
+            observe_check("candidate_tests")
             verify_candidate_publication_tests(self.owner, candidate)
+        observe_check("review_recheck")
         require_current_review()
 
     def _verify_workspace_admission(self, candidate):

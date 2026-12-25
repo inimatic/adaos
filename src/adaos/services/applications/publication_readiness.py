@@ -9,6 +9,17 @@ from adaos.domain.artifact_release import ArtifactPackageRef
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 
 
+STABLE_PREFLIGHT_CHECKS = {
+    "recovery_storage": "Admit recovery storage",
+    "reviewed_beta": "Verify the reviewed Beta",
+    "release_access": "Verify the release and its permissions",
+    "workspace_admission": "Check Workspace dependencies",
+    "data_inventory": "Check Stable and Beta data",
+    "candidate_tests": "Qualify the exact Beta",
+    "review_recheck": "Recheck the reviewed selection",
+}
+
+
 class PublicationPreconditionFailed(ValueError):
     """A bounded, read-only rejection; never an observation of external effects."""
 

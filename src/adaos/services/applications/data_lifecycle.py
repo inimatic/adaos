@@ -41,6 +41,12 @@ class StableDataDiverged(RuntimeChannelConflict):
                          "acceptance stopped to protect newer Stable changes.")
 
 
+class RuntimeDataInventoryError(ValueError):
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
 STABLE_DATA_PREPARATION_STEP = "prepare_stable_data"
 
 
@@ -759,7 +765,6 @@ def _allows_legacy_adoption(
 ) -> bool:
     """Allow explicit bounded forward adapters from pre-lifecycle packages.
 
-    This is intentionally narrower than general backward compatibility: the
     The target must declare native lifecycle tools and no owned databases.
     Empty/reconstructible projections, Core memory, or exact bounded JSON
     declarations can be adopted; unknown files still require another adapter.
@@ -815,7 +820,7 @@ def inventory(
     if root is None or not root.exists():
         return
     if root.absolute() != root.resolve():
-        raise ValueError("Linked runtime data requires an explicit storage adapter")
+        raise RuntimeDataInventoryError("LinkedRuntimeData", "Linked runtime data requires an explicit storage adapter")
     # Written by Core, outside the skill's state authority. These exact files
     # remain in the operational metadata plane and are neither copied nor
     # interpreted as Application data during cutover. The adoption receipt is
@@ -837,16 +842,20 @@ def inventory(
         permitted.update(name + suffix for suffix in ("-wal", "-shm", "-journal"))
     for path in root.rglob("*"):
         if path.is_symlink() or getattr(path, "is_junction", lambda: False)() or not path.resolve().is_relative_to(root):
-            raise ValueError("Linked runtime data requires an explicit storage adapter")
+            raise RuntimeDataInventoryError("LinkedRuntimeData", "Linked runtime data requires an explicit storage adapter")
         relative = path.relative_to(root).as_posix()
         reconstructible = any(
             relative.startswith(directory + "/")
             for directory in reconstructible_directories
         )
         if path.is_file() and relative not in permitted and not reconstructible and not (blobs is not None and relative.startswith("files/")):
-            raise ValueError(
+            from adaos.services.skill.artifacts import LEGACY_UPLOAD_DATA_PREFIX
+
+            reason = "LegacyUploadPath" if relative.startswith(LEGACY_UPLOAD_DATA_PREFIX) else "UndeclaredRuntimeData"
+            raise RuntimeDataInventoryError(
+                reason,
                 "Undeclared runtime data requires a data/configuration/credential "
-                f"adapter: {relative}"
+                f"adapter: {relative}",
             )
         if path.is_file() and relative == _SKILL_MEMORY_PATH:
             _bounded_json_bytes(path)
@@ -1411,15 +1420,29 @@ class LocalApplicationDataLifecycle:
                     raise PublicationPreconditionFailed("StableDatabaseSnapshotUnverified", evidence=evidence)
 
     def _verify_stable_inventory(self, component: OwnedDataComponent) -> None:
+        from .publication_readiness import PublicationPreconditionFailed
+
         ref = component.component_ref
         databases = self._databases(component)
         state_files = self.state_file_contracts[ref]
-        for root in dict.fromkeys((component.beta_root, component.stable_root, component.target_root)):
-            inventory(root, databases, state_files=state_files,
-                blobs=self.blobs if self.blob_contracts[ref] else None,
-                skill_memory=self.skill_memory_contracts[ref], coordination_files=self.coordination_contracts[ref],
-                operational_evidence_files=self.operational_evidence_contracts[ref],
-                reconstructible_directories=self.reconstructible_contracts[ref])
+        roots = (("beta", component.beta_root), ("previous_stable", component.stable_root),
+                 ("target_stable", component.target_root))
+        checked = set()
+        for side, root in roots:
+            if root is None or root in checked:
+                continue
+            checked.add(root)
+            try:
+                inventory(root, databases, state_files=state_files,
+                    blobs=self.blobs if self.blob_contracts[ref] else None,
+                    skill_memory=self.skill_memory_contracts[ref], coordination_files=self.coordination_contracts[ref],
+                    operational_evidence_files=self.operational_evidence_contracts[ref],
+                    reconstructible_directories=self.reconstructible_contracts[ref])
+            except ValueError as exc:
+                raise PublicationPreconditionFailed("StableAdoptionInputsRejected", evidence={
+                    "component_ref": ref, "runtime_side": side,
+                    "reason_code": exc.reason if isinstance(exc, RuntimeDataInventoryError) else "UnverifiedDataStore",
+                }) from exc
         if component.stable_root is not None:
             for name in state_files:
                 if (component.stable_root / name).is_file() and not (component.beta_root / name).is_file():
@@ -1428,15 +1451,9 @@ class LocalApplicationDataLifecycle:
     @recovery_access
     def verify_stable_adoption_preflight(self) -> None:
         """Reject inadmissible inputs while the selected Beta can still execute."""
-        from .publication_readiness import PublicationPreconditionFailed
-
         self.verify_stable_database_baselines()
         for component in self.components:
-            try:
-                self._verify_stable_inventory(component)
-            except ValueError as exc:
-                raise PublicationPreconditionFailed("StableAdoptionInputsRejected",
-                    evidence={"component_ref": component.component_ref}) from exc
+            self._verify_stable_inventory(component)
 
     def _install_staged_stable_item(self, component, kind, name, digest) -> None:
         target = component.target_root / name

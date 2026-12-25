@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
+from .publication_readiness import PublicationPreconditionFailed, STABLE_PREFLIGHT_CHECKS
 
 
 _REASON_CODE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,80}$")
@@ -39,7 +40,8 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         task = operation.get("task") or {}
         lifecycle_operation = (model.get("lifecycle") or {}).get("operation") or {}
         code = operation.get("reason_code")
-        if code is None and operation.get("operation_id") and operation.get("operation_id") == lifecycle_operation.get("operation_id"):
+        matches_review = operation.get("operation_id") and operation["operation_id"] == lifecycle_operation.get("operation_id")
+        if code is None and matches_review:
             code = (lifecycle_operation.get("execution_failure") or {}).get("code")
         progress = {
             **fields(operation, "action", "status", "phase", "target_version"),
@@ -51,6 +53,11 @@ def browser_application_dashboard(model: Mapping[str, Any], *, administrative_co
         }
         if code == INSTALL_ACCESS_REVIEW_REASON:
             progress["task"]["message"] = INSTALL_ACCESS_REVIEW_MESSAGE
+        if (matches_review and operation.get("action") == "finalize" and operation.get("status") == "failed"
+                and lifecycle_operation.get("execution_effects_started") is False):
+            check = STABLE_PREFLIGHT_CHECKS.get(task.get("stage_id"))
+            summary = PublicationPreconditionFailed.MESSAGES.get(code, "Stable acceptance stopped before cutover.")
+            progress["task"]["error"] = (f"{check}. " if check else "") + summary
     dashboard_status = fields(dashboard, "busy", "freshness", "diagnostic")
     if operation_observation:
         dashboard_status["operation_observation"] = fields(operation_observation, "status", "reason")

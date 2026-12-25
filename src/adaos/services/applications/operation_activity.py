@@ -87,7 +87,8 @@ def activity_snapshot(state: Path, application_id: str, webspace_id: str, *, req
             elif failure_code == "CandidateTestExecutionUnavailable":
                 task["error_key"] = "StableChecksInterrupted"
             elif (operation.recovery_reason == "PublicationPreflightRejected" and operation.status == "failed"
-                  and failure_code == "FinalizationBlocked"):
+                  and failure_code == "FinalizationBlocked"
+                  and not (operation.result.get("execution") or {}).get("preflight_check")):
                 task["error_key"] = "StablePreflightRecovered"
         elif operation.kind in {"install", "update"}:
             label = ("automatic_update" if operation.actor_ref == "service:application-auto-update"

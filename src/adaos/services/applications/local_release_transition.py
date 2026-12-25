@@ -9,6 +9,7 @@ from zipfile import ZipFile
 
 import yaml
 
+from adaos.domain.artifact_release import ProjectRelease
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.trial_activation import (
@@ -106,7 +107,7 @@ _BETA_DATA_SOURCES = {"continue_beta", "stable_snapshot", "empty"}
 def bind_local_data_lifecycle(
     owner,
     runtime,
-    release,
+    release: ProjectRelease,
     *,
     preserve_selected_beta=False,
     application_id=None,
@@ -249,7 +250,6 @@ def bind_local_data_lifecycle(
         source_release = None
         completed_beta = None
         if beta_source:
-            from adaos.domain.artifact_release import ProjectRelease
             from .runtime_transition import ApplicationRuntimeTransition
             from .trial_runtime import NativeTrialRuntime
 

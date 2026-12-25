@@ -134,6 +134,29 @@ def coordinator(tmp_path, number, stable_manifest=None, target_root=None):
                                        stable_manifest or {}, manifest(number)),))
 
 
+def test_stable_preflight_identifies_legacy_uploads_without_exposing_file_names(tmp_path):
+    from adaos.services.applications.finalization_runtime import finalization_failure
+    from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
+
+    _, stable, channel = seed(tmp_path)
+    lifecycle = coordinator(tmp_path, 1)
+    lifecycle.prepare_beta(webspace_id="desktop", activate=lambda _: {"ok": True})
+    selected = channel.read()
+    legacy_upload = stable / "files/uploads/manual/private.xlsx"
+    legacy_upload.parent.mkdir(parents=True)
+    legacy_upload.write_bytes(b"retained upload")
+
+    with pytest.raises(PublicationPreconditionFailed) as failure:
+        lifecycle.verify_stable_adoption_preflight()
+
+    assert finalization_failure(failure.value) == {
+        "code": "StableAdoptionInputsRejected", "component_ref": "skill:worker",
+        "runtime_side": "previous_stable", "reason_code": "LegacyUploadPath",
+    }
+    assert selected == channel.read()
+    assert legacy_upload.read_bytes() == b"retained upload"
+
+
 def test_missing_stable_database_baseline_does_not_fence_selected_beta(tmp_path):
     from adaos.services.applications.publication_readiness import PublicationPreconditionFailed
 

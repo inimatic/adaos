@@ -66,6 +66,9 @@ def _attention_status(
         return "degraded", str(ready.get("reason")), str(ready.get("message"))
     if ready.get("status") == "False":
         return "action_required", str(ready.get("reason")), str(ready.get("message"))
+    acceptance = by_type.get("StableAcceptance", {})
+    if acceptance.get("status") == "False":
+        return "action_required", str(acceptance["reason"]), str(acceptance["message"])
     if by_type.get("AwaitingApproval", {}).get("status") == "True":
         return "action_required", "OperationAwaitingApproval", "A reviewed plan is waiting for confirmation or cancellation."
     if progressing.get("status") == "True":
@@ -137,6 +140,13 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
     managed_placement = bool(placement.get("managed"))
     revision = int(installation.get("revision") or 0) or None
     installation_updated_at = str(installation.get("updated_at") or "").strip() or None
+    execution = (operation.get("result") or {}).get("execution") or {}
+    rejected_preflight = (
+        operation_status == "failed" and operation.get("recovery_reason") == "PublicationPreflightRejected"
+        and (operation.get("action") or (operation.get("plan") or {}).get("action")) == "promote_stable"
+        and operation.get("execution_effects_started", execution.get("effects_started")) is False
+    )
+    operation_failed = operation_status == "failed" and not rejected_preflight
 
     conditions: list[dict[str, Any]] = [
         _condition(
@@ -178,6 +188,13 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
     # Keep Current for existing consumers; ReleaseCurrent makes its plane
     # explicit alongside independent contract/evidence/work conditions.
     conditions.append({**conditions[-1], "type": "ReleaseCurrent"})
+    if rejected_preflight:
+        conditions.append(_condition(
+            "StableAcceptance", "False", "StableAcceptancePreflightRejected",
+            "Stable acceptance stopped before cutover. Open the operation for the failed check and recovery steps.",
+            observed_generation=int(operation.get("revision") or 0) or None,
+            last_transition_time=operation.get("updated_at"),
+        ))
     evolution = model.get("contract_evolution")
     if isinstance(evolution, Mapping):
         posture = evolution.get("posture", "unknown")
@@ -261,20 +278,15 @@ def application_condition_projection(model: Mapping[str, Any]) -> dict[str, Any]
             observed_generation=int(operation.get("revision") or 0) or revision,
             last_transition_time=operation.get("updated_at"),
         )
-    elif operation_status == "failed" or installation_status in {"failed", "degraded"}:
+    elif operation_failed or installation_status in {"failed", "degraded"}:
+        message = "The Application installation is degraded."
+        if operation_failed:
+            message = str(operation.get("message") or operation.get("recovery_reason") or "The latest lifecycle operation failed.")
         ready = _condition(
             "Ready",
             "False",
-            "OperationFailed" if operation_status == "failed" else "InstallationDegraded",
-            str(
-                operation.get("message")
-                or operation.get("recovery_reason")
-                or (
-                    "The Application installation is degraded."
-                    if installation_status == "degraded"
-                    else "The latest lifecycle operation failed."
-                )
-            ),
+            "OperationFailed" if operation_failed else "InstallationDegraded",
+            message,
             observed_generation=int(operation.get("revision") or 0) or revision,
             last_transition_time=str(
                 operation.get("updated_at") or installation_updated_at or ""

@@ -436,6 +436,55 @@ def confirm(ops, subnet, candidate, **changes):
     return ops.finalize('example', **args)
 
 
+@pytest.mark.parametrize("fail_inventory", [False, True])
+def test_stable_preflight_passes_the_sealed_project_release_to_the_data_binder(
+    verified_operations, monkeypatch, fail_inventory,
+):
+    from types import SimpleNamespace
+
+    from adaos.domain.artifact_release import ProjectRelease
+    from adaos.services.applications import lifecycle_operations, local_release_transition
+    from adaos.services.applications.transition_observation import observed_finalization_task
+    from adaos.services.artifact_pipeline.trial_activation import trial_workspace_root
+
+    ops, subnet, _, candidate = verified_operations
+    trial = trial_workspace_root(ops.workspace, candidate.candidate_id)
+    (trial / ".adaos/data-transition.json").write_text("{}", encoding="utf-8")
+    envelope = ops.store.get_release("example", candidate.release_digest)
+    admitted = confirm(ops, subnet, candidate)
+
+    def bind(owner, runtime, release, *, application_id, persist_binding):
+        assert isinstance(release, ProjectRelease) and release == envelope.project_release
+        assert application_id == "example" and persist_binding is False
+        running = ops.store.get_operation(admitted["operation_id"])
+        assert running.result["execution"]["effects_started"] is False
+        task = observed_finalization_task(running, ops.state)
+        assert task["stage_id"] == "data_inventory"
+        assert task["progress"]["completed"] > 0
+        if fail_inventory:
+            raise AttributeError("private.xlsx")
+        return SimpleNamespace(verify_stable_adoption_preflight=lambda: None)
+
+    def effect(_ops, operation):
+        assert not fail_inventory
+        assert operation.result["execution"]["effects_started"] is True
+        return {"ok": True}
+
+    monkeypatch.setattr(local_release_transition, "bind_local_data_lifecycle", bind)
+    monkeypatch.setattr(ops.__class__, "_effect", effect)
+    diagnostics = []
+    monkeypatch.setattr(lifecycle_operations._LOG, "error", lambda message, *args: diagnostics.append(message % args))
+    expected = "failed" if fail_inventory else "succeeded"
+    assert reconcile_finalizations(ops.owner)[0]["status"] == expected
+    saved = ops.store.get_operation(admitted["operation_id"])
+    if fail_inventory:
+        task = observed_finalization_task(saved, ops.state)
+        assert any(stage["id"] == "data_inventory" and stage["status"] == "failed" for stage in task["stages"])
+        diagnostic, = diagnostics
+        assert saved.operation_id in diagnostic and "exception=AttributeError" in diagnostic
+        assert "private.xlsx" not in diagnostic and "private.xlsx" not in str(task)
+
+
 def test_finalize_from_an_unplaced_webspace_uses_the_reviewed_beta_placement(verified_operations, monkeypatch):
     from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
 

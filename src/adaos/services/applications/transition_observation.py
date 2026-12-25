@@ -11,7 +11,9 @@ from typing import Any, Mapping
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.application_operation_projection import operation_task_status
 from .lifecycle_contract import INSTALL_ACCESS_REVIEW_MESSAGE, INSTALL_ACCESS_REVIEW_REASON
-from .publication_readiness import PublicationPreconditionFailed, STABLE_DATA_PREFLIGHT_FAILURES, TEST_QUALIFICATION_BLOCKERS
+from .publication_readiness import (
+    PublicationPreconditionFailed, STABLE_DATA_PREFLIGHT_FAILURES, STABLE_PREFLIGHT_CHECKS, TEST_QUALIFICATION_BLOCKERS,
+)
 
 _ACTIVE: Counter[tuple[str, str]] = Counter()
 _LOCK = Lock()
@@ -81,6 +83,8 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
     receipt = result.get("execution") or {}
     status = operation.get("status")
     execution = operation.get("execution_status") or receipt.get("status")
+    check = operation.get("preflight_check") or receipt.get("preflight_check")
+    preflight = receipt.get("effects_started") is False or operation.get("execution_effects_started") is False
     task_status = operation_task_status(operation)
     task = {"id": operation["operation_id"], "revision": operation.get("revision", 0),
             "status": task_status, "can_cancel": status == "planned" and task_status == "input_required"}
@@ -120,8 +124,12 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
                 "Completed steps are retained."))
     elif (operation.get("recovery_reason") == "PublicationPreflightRejected"
           and failure.get("code") == "FinalizationBlocked" and status == "failed"):
-        task["error"] = ("The previous Stable acceptance stopped before data adoption or Stable publication. "
-                         "The retained Beta can be reviewed again.")
+        if check in STABLE_PREFLIGHT_CHECKS:
+            task["error"] = ("Core could not complete the Stable preflight. Open this operation for its failed check "
+                             "and use the operation ID to locate the Core log. Review the retained Beta after repair.")
+        else:
+            task["error"] = ("The previous Stable acceptance stopped before data adoption or Stable publication. "
+                             "The retained Beta can be reviewed again.")
     elif (failure.get("stage") == "preflight" and failure.get("code") != "SharedSkillConflict"
             or failure.get("code") in TEST_QUALIFICATION_BLOCKERS):
         field = "message" if execution == "retrying" else "error"
@@ -129,6 +137,9 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             PublicationPreconditionFailed.MESSAGES.get(failure.get("code"),
                 "Publication prerequisites could not be verified. No application data was changed.")
             + (" Retrying automatically." if execution == "retrying" else ""))
+        if failure.get("reason_code") == "LegacyUploadPath":
+            task[field] = ("Files remain in the legacy upload directory. Verify their origin and retain verified "
+                           "uploads in the Core upload inbox before reviewing Stable again.")
         if _test_ticket_action(operation):
             task[field] += " Open Dev tickets for this application to follow the Builder task."
         if status == "unknown" and failure.get("stage") != "preflight":
@@ -181,11 +192,26 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
         component = str(failure["component_ref"])[:160]
         database = str(failure.get("database") or "")[:160]
         target = f"{component} / {database}" if database else component
-        task[field] = f"{explanation} Affected data belongs to {target}."
+        side = {"beta": "Beta", "previous_stable": "the previous Stable", "target_stable": "the Stable destination"}
+        location = side.get(failure.get("runtime_side"))
+        task[field] = f"{explanation} Affected data belongs to {target}" + (f" in {location}." if location else ".")
+    if preflight and task_status == "failed" and check in STABLE_PREFLIGHT_CHECKS and task.get("error"):
+        task["error"] += " This attempt stopped before changing application data or channels."
     finalize = (operation.get("action") or (operation.get("plan") or {}).get("action")) == "promote_stable"
-    if finalize and not transition and task_status in {"queued", "running"}:
-        if receipt.get("effects_started") is False or operation.get("execution_effects_started") is False or execution == "queued":
+    if finalize and not transition and (preflight or execution == "queued"):
+        if check in STABLE_PREFLIGHT_CHECKS:
+            index = list(STABLE_PREFLIGHT_CHECKS).index(check)
+            task["stage_id"] = check
+            task["progress"] = {"completed": index, "total": len(STABLE_PREFLIGHT_CHECKS)}
+            task["stages"] = [
+                {"id": step, "label": label,
+                 "status": "completed" if i < index else task_status if i == index and task_status in {"running", "failed"}
+                 else "pending"}
+                for i, (step, label) in enumerate(STABLE_PREFLIGHT_CHECKS.items())
+            ]
+        elif task_status in {"queued", "running"}:
             task["stage_id"] = "check_stable_inputs"
+        if task_status in {"queued", "running"}:
             task.setdefault("message", "Checking packages and data while the selected Beta can run.")
     if execution == "retrying" and (retry_at := operation.get("retry_at") or receipt.get("retry_at")):
         try:
@@ -296,6 +322,7 @@ def observed_finalization_task(operation: Any, state: Any) -> dict[str, Any]:
     projection = {'operation_id': operation.operation_id, 'status': operation.status,
         'action': 'promote_stable', 'retry_at': execution.get('retry_at'),
         'execution_effects_started': execution.get('effects_started'),
+        'preflight_check': execution.get('preflight_check'),
         'revision': operation.revision, 'started_at': execution.get('started_at') or operation.created_at,
         'updated_at': operation.updated_at, 'execution_status': execution.get('status'),
         'execution_failure': execution.get('failure'), 'recovery_reason': operation.recovery_reason}

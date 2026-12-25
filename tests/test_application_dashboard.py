@@ -100,6 +100,25 @@ def test_paired_dashboard_publishes_review_failure_code_without_internal_details
     assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
 
 
+def test_paired_dashboard_shows_stable_preflight_failure_without_runtime_file_details():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["lifecycle"]["operation"] = {
+        "operation_id": "appop.finalize", "action": "promote_stable", "status": "failed",
+        "execution_status": "blocked", "execution_effects_started": False, "preflight_check": "data_inventory",
+        "execution_failure": {"stage": "preflight", "code": "StableAdoptionInputsRejected",
+                              "component_ref": "skill:private_component", "runtime_side": "previous_stable"},
+        "target_version": "0.1.48", "release_digest": "local-beta",
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["reason_code"] == "StableAdoptionInputsRejected"
+    assert progress["task"]["error"].startswith("Check Stable and Beta data.")
+    assert "private_component" not in str(progress) and "appop.finalize" not in str(progress)
+
+
 def test_paired_dashboard_reports_install_access_review_for_a_completed_update():
     from adaos.services.applications.dashboard_browser import browser_application_dashboard
     from adaos.services.applications.transition_observation import operation_task
