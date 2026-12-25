@@ -45,6 +45,14 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def browser_feedback_unavailable_reason(env_type: str) -> str | None:
+    if env_type != "dev":
+        return "browser_feedback_is_dev_only"
+    if str(os.getenv("ADAOS_BUILDER_BROWSER_FEEDBACK") or "1").strip().lower() in {"0", "false", "no", "off"}:
+        return "browser_feedback_disabled"
+    return None
+
+
 def _digest_bytes(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
 
@@ -67,7 +75,8 @@ def _verifier_snapshot(script_path: Path, *, loaded_owner: bool = False) -> dict
             'constraint_analyzer': _file_digest(Path(__file__).with_name('failure_analysis.py')),
             'browser_runner': _file_digest(script_path),
             **{name: _file_digest(script_path.parent / name)
-               for name in ('controlled-faults.mjs', 'diagnostic-redaction.mjs', 'browser-performance.mjs', 'browser-data-readiness.mjs')}}
+               for name in ('controlled-faults.mjs', 'diagnostic-redaction.mjs', 'browser-performance.mjs',
+                            'browser-data-readiness.mjs', 'form-contract-probe.mjs')}}
 
 
 def _implementation_snapshot(paths: Sequence[Path]) -> dict[str, Any]:
@@ -306,27 +315,21 @@ class BuilderBrowserFeedbackService:
         implementation_paths: Sequence[Path] = (),
         change: Mapping[str, Any] | None = None,
         source_message_ids: Sequence[str] = (),
+        form_contract: Mapping[str, Any] | None = None,
+        form_checks: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         env_type = current_env_type()
-        if env_type != "dev":
+        planned = {form["ref"] for form in form_contract["forms"] if form["browser"]} if form_contract else set()
+        if len(form_checks) != len(planned) or {check["ref"] for check in form_checks} != planned:
+            raise ValueError("Browser checks do not cover the admitted Automation form journeys")
+        if planned and (not require_materialization_identity or capture_only):
+            raise ValueError("Required form journeys need exact candidate materialization")
+        if reason := browser_feedback_unavailable_reason(env_type):
             return {
                 "schema": BROWSER_FEEDBACK_SCHEMA,
-                "ok": True,
-                "status": "skipped",
-                "reason": "browser_feedback_is_dev_only",
-                "env_type": env_type,
-            }
-        if str(os.getenv("ADAOS_BUILDER_BROWSER_FEEDBACK") or "1").strip().lower() in {
-            "0",
-            "false",
-            "no",
-            "off",
-        }:
-            return {
-                "schema": BROWSER_FEEDBACK_SCHEMA,
-                "ok": True,
-                "status": "skipped",
-                "reason": "browser_feedback_disabled",
+                "ok": not planned,
+                "status": "failed" if planned else "skipped",
+                "reason": reason,
                 "env_type": env_type,
             }
 
@@ -374,6 +377,10 @@ class BuilderBrowserFeedbackService:
                 ('browser.data_authority', 'Every observed runtime data source settles authoritatively'),
                 ('browser.runner_checks', 'No runner failure; browser process exits successfully'),
                 ('browser.wide_compact', ['wide', 'compact']))]
+        if form_checks:
+            verification_specs.append({'constraint_id': 'browser.accepted_dialog_forms', 'kind': 'browser_postcondition',
+                'expected': {'contract_id': form_contract['contract_id'], 'refs': sorted(planned),
+                             'layouts': ['wide', 'compact'], 'boundary': 'controlled_skill_response'}})
         atomic_write_json(output / 'verification-spec.json', {'specifications': verification_specs,
             'scope': 'Generic browser gate; complete application journey requires its own specifications'})
 
@@ -404,6 +411,8 @@ class BuilderBrowserFeedbackService:
             "ADAOS_E2E_COMMAND_SEQUENCE": ",".join(record_editor_commands),
             "ADAOS_E2E_RECORD_EDITOR_COMMANDS": ",".join(record_editor_commands),
             "ADAOS_E2E_LOCAL_STACK_NAVIGATION": json.dumps(local_stack_navigation),
+            "ADAOS_E2E_FORM_CONTRACT": json.dumps({"contract_id": form_contract["contract_id"], "checks": list(form_checks)}
+                                                   if form_contract else None),
             "ADAOS_E2E_RECORD_EDITOR_WORKFLOWS": json.dumps(
                 record_editor_workflows,
                 ensure_ascii=False,
@@ -520,6 +529,21 @@ class BuilderBrowserFeedbackService:
         samples = [
             item for item in report.get("samples") or [] if isinstance(item, Mapping)
         ]
+        form_journeys_passed = None
+        if form_checks:
+            expected_forms = {check["ref"] for check in form_checks}
+            observed_layouts = set()
+            for sample in samples:
+                observed = sample.get("form_contract_checks") or []
+                passed_forms = {item.get("ref") for item in observed if isinstance(item, Mapping)
+                                and item.get("status") == "passed" and item.get("boundary") == "controlled_skill_response"}
+                if (sample.get("form_contract_id") == form_contract["contract_id"]
+                        and len(observed) == len(expected_forms) and passed_forms == expected_forms):
+                    observed_layouts.add(sample.get("layout"))
+            form_journeys_passed = observed_layouts == {"wide", "compact"}
+            if not form_journeys_passed:
+                report["passed"] = False
+                report.setdefault("failure", "required_form_journey_unverified")
         authoritative_data_settled = bool(samples) and all(
             item.get("authoritative_data_settled") is True for item in samples
         )
@@ -592,6 +616,14 @@ class BuilderBrowserFeedbackService:
             receipt["evidence"].append({"name": "application-journey-receipt.json",
                 "path": application_journey.get("receipt_path"), "sha256": application_journey.get("receipt_digest"),
                 "visibility": "local_qualification", "media_type": "application/json"})
+        if form_contract:
+            receipt["form_contract"] = {
+                "id": form_contract["contract_id"],
+                "digest": form_contract["digest"],
+                "required_browser_refs": sorted(planned),
+                "static_only_refs": sorted(form["ref"] for form in form_contract["forms"] if not form["browser"]),
+                "boundary": "controlled_skill_response",
+            }
         from .traceability import project_change, make_behavioral_receipt, attach_behavioral_execution
         state_pinned = bool(samples) and all(sample.get('state_snapshots') and
             all(checkpoint.get('snapshot') is not None for checkpoint in sample['state_snapshots']) for sample in samples)
@@ -620,6 +652,8 @@ class BuilderBrowserFeedbackService:
                 'browser.data_authority': authoritative_data_settled,
                 'browser.runner_checks': bool(report.get('passed')) and exit_code == 0,
                 'browser.wide_compact': {sample.get('layout') for sample in samples} == {'wide','compact'}}
+            if form_journeys_passed is not None:
+                verdicts['browser.accepted_dialog_forms'] = form_journeys_passed
             observed = make_behavioral_receipt(graph, verification_refs=list(verdicts),
                 execution_ref='browser:' + str(task_id) + ':' + str(attempt), observations={
                     ref: {'passed': bool(value), 'evidence_ref': 'artifact:browser/' + receipt['report_digest']} for ref, value in verdicts.items()})
@@ -672,4 +706,5 @@ __all__ = [
     "BROWSER_FEEDBACK_SCHEMA",
     "BuilderBrowserFeedbackService",
     "browser_feedback_failures",
+    "browser_feedback_unavailable_reason",
 ]

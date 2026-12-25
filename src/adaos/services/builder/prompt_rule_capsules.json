@@ -1,7 +1,7 @@
 {
   "schema": "adaos.builder.prompt_rule_registry.v1",
-  "version": "0.7.7",
-  "published_at": "2026-12-22T00:00:00+00:00",
+  "version": "0.7.8",
+  "published_at": "2026-12-25T00:00:00+00:00",
   "authority_ref": "core:adaos.prompt-rule-registry",
   "items": [
     {
@@ -81,6 +81,7 @@
       "id": "adaos.ui.interaction_resources.v1",
       "title": "UI interaction and delivery states",
       "source": "docs/guides/llm-skill-development.md#declarative-ui-authoring-guidelines",
+      "verification_profile": "ui.dialog_form.v1",
       "applicability": {
         "target_types": ["skill", "scenario"],
         "concepts": ["ui", "kanban_board", "drag_drop", "resource_query", "resource_crud"],

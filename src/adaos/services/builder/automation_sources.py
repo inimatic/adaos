@@ -10,6 +10,24 @@ from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.skill_factory_sources import _copy_source_tree, capture_source_snapshot, source_tree_digest
 
 
+def accepted_automation_form_contract(workflow, object_type, object_id, acceptance, source_root):
+    from .automation_form_contract import compile_form_contract
+    from .prototype_history import PrototypeHistoryService
+
+    if (object_type != "scenario" or not isinstance(acceptance, dict)
+            or acceptance.get("schema") != "adaos.builder.prototype_acceptance.v1"
+            or acceptance.get("decision") != "accepted"):
+        return None
+    try:
+        webui = json.loads((Path(source_root) / "webui.json").read_bytes())
+    except FileNotFoundError:
+        webui = None
+    if webui is None or prototype_webui_digest(webui) != acceptance.get("webui_digest"):
+        snapshot = PrototypeHistoryService(workflow).read(object_type, object_id, acceptance["revision"])
+        webui = snapshot["after_webui"]
+    return compile_form_contract(webui, scenario_id=object_id, acceptance=acceptance)
+
+
 def accepted_legacy_revision_snapshot(source_root, acceptance):
     """Retain exact legacy design evidence that normal source capture excludes."""
     if not isinstance(acceptance, dict) or acceptance.get("decision") != "accepted":

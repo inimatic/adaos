@@ -4204,6 +4204,7 @@ def _selected_prompt_rule_capsules(
     repair_hints: Mapping[str, Any],
     context_packet: Mapping[str, Any],
     context_service: ContextControlService | None = None,
+    required_rule_ids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Compile small task-relevant rules instead of injecting whole guides."""
 
@@ -4267,6 +4268,7 @@ def _selected_prompt_rule_capsules(
     selected = select_prompt_rules(
         target_type=target_type,
         evidence=evidence,
+        required_rule_ids=required_rule_ids,
         domain_packs=[
             *_string_list(repair_hints.get("domain_packs")),
             *_string_list(prompt_facts.get("domain_packs")),
@@ -4307,6 +4309,8 @@ def _selected_prompt_rule_capsules(
                 "search_hooks",
             )
         }
+        if rule.get("verification_profile"):
+            item["verification_profile"] = rule["verification_profile"]
         if context_service is not None:
             capsule = context_service.register_capsule(context_capsule_request(rule))
             item["context_ref"] = capsule["capsule_id"]
@@ -11985,6 +11989,14 @@ class LocalSkillFactoryWorker:
         companion = companions[0] if companions else ""
         source = dict(request.get("source") or {})
         artifacts = dict(request.get("artifacts") or {})
+        from adaos.services.builder.automation_form_contract import (
+            ARTIFACT_KEY as form_contract_artifact,
+            assigned_form_contract,
+            form_rule_digest,
+            required_form_prompt,
+        )
+
+        form_contract = assigned_form_contract(request, scenario_id=target_id)
         strategy = context_strategy(
             artifacts.get("context_strategy") or os.getenv("ADAOS_BUILDER_CONTEXT_STRATEGY")
         )
@@ -12133,11 +12145,20 @@ class LocalSkillFactoryWorker:
             repair_hints=capsule_repair_hints,
             context_packet=context_packet,
             context_service=ContextControlService(state_dir=self.state_dir),
+            required_rule_ids=(form_contract["rule_id"],) if form_contract else (),
         )
+        form_contract_section = ""
+        if form_contract:
+            capsule = next((rule for rule in prompt_rule_capsules
+                            if rule["id"] == form_contract["rule_id"]), None)
+            if not capsule or form_rule_digest(capsule) != form_contract["rule_digest"]:
+                raise ValueError("Start a new Automation task because the admitted form rule is missing or changed")
+            form_contract_section = required_form_prompt(form_contract, capsule)
         packet = {
             "schema": PACKET_SCHEMA,
             "task_id": assignment.get("task_id"),
             "target": target,
+            **({form_contract_artifact: form_contract} if form_contract else {}),
             "companion_skill_ids": companions,
             "allowed_paths": allowed,
             "acceptance": dict(assignment.get("acceptance") or {}),
@@ -13026,7 +13047,8 @@ Root outage. Never inspect bearer-token environment values.
                 "Discovery evidence grants no additional target or write authority.\n"
             )
         prompt_rule_capsules_section = _prompt_rule_capsules_markdown(
-            prompt_rule_capsules, compact_accents=strategy in {"accents", "adaptive"}
+            [rule for rule in prompt_rule_capsules if not form_contract or rule["id"] != form_contract["rule_id"]],
+            compact_accents=strategy in {"accents", "adaptive"},
         )
         if bounded_repair:
             bounded_prompt_title = (
@@ -13098,6 +13120,8 @@ change, edit directly and do not rediscover the same structures.
 {transition_requirements}
 
 {prompt_rule_capsules_section}
+
+{form_contract_section}
 
 {development_feedback_contract}
 
@@ -13173,6 +13197,8 @@ Immutable inputs and limits from the source snapshot. Read only the listed paths
 {transition_requirements}
 
 {prompt_rule_capsules_section}
+
+{form_contract_section}
 
 {development_feedback_contract}
 
@@ -14540,6 +14566,19 @@ Summarize behavior and checks. The worker records results, provenance and commit
         self._validate_skill_data_routes(workspace, checks, errors)
         self._validate_skill_dependency_isolation(workspace, checks, errors)
         self._validate_application_permissions(assignment, workspace, checks, errors)
+        from adaos.services.builder.automation_form_contract import assigned_form_contract, form_browser_checks
+
+        target_id = _safe_token((assignment.get("target") or {}).get("id"), fallback="")
+        try:
+            form_contract = assigned_form_contract(assignment.get("realize_request"), scenario_id=target_id)
+            if form_contract:
+                candidate = _read_json(workspace / "scenarios" / target_id / "webui.json")
+                form_browser_checks(form_contract, candidate)
+                checks.append({"kind": "webui.automation_form_contract", "ok": True,
+                               "contract_id": form_contract["contract_id"]})
+        except (OSError, ValueError) as exc:
+            checks.append({"kind": "webui.automation_form_contract", "ok": False})
+            errors.append(str(exc))
         self._validate_brief_contract_requirements(
             assignment, workspace, checks, errors
         )

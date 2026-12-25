@@ -104,6 +104,46 @@ def test_browser_receipt_cannot_accept_changed_source_or_wrong_loaded_revision(t
         assert receipt["report"]["failure"] in {"candidate_changed_during_browser_observation", "browser_materialization_identity_mismatch"}
 
 
+@pytest.mark.parametrize("missing_layout", ["", "wide", "compact"])
+def test_green_generic_browser_checks_cannot_replace_required_form_evidence(tmp_path, monkeypatch, missing_layout):
+    source = tmp_path / "scenario"
+    source.mkdir()
+    (source / "webui.json").write_text('{"schema":"adaos.webui.v1","ui":{}}', encoding="utf-8")
+    monkeypatch.setattr("adaos.services.builder.browser_feedback.current_env_type", lambda: "dev")
+    monkeypatch.setattr("adaos.services.builder.browser_feedback.resolve_control_token", lambda **kw: "fixture")
+    contract = {"contract_id": "form-contract:fixture", "digest": "sha256:fixture", "forms": [
+        {"ref": "modal:folder/widget:name", "browser": {"command_id": "create"}},
+        {"ref": "modal:rename/widget:name", "browser": None},
+    ]}
+    checks = [{"ref": "modal:folder/widget:name"}]
+    materialization = {"revision": "exact-task", "source_fingerprint": "trusted"}
+
+    def runner(*args, **kwargs):
+        env = kwargs["env"]
+        assert json.loads(env["ADAOS_E2E_FORM_CONTRACT"]) == {"contract_id": contract["contract_id"], "checks": checks}
+        samples = []
+        for layout in ("wide", "compact"):
+            sample = {"layout": layout, "authoritative_data_settled": True, "observed_materialization": materialization}
+            if layout != missing_layout:
+                sample.update(form_contract_id=contract["contract_id"], form_contract_checks=[{
+                    **checks[0], "status": "passed", "boundary": "controlled_skill_response",
+                }])
+            samples.append(sample)
+        (Path(env["ADAOS_E2E_OUTPUT"]) / "report.json").write_text(
+            json.dumps({"passed": True, "samples": samples}), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    service = BuilderBrowserFeedbackService(state_dir=tmp_path / "state", repo_root=Path(__file__).resolve().parents[1],
+                                            command_runner=runner)
+    receipt = service.evaluate(scenario_id="fixture", webspace_id="preview", subnet_id="demo", task_id="exact-task",
+                               source_path=source, require_materialization_identity=True,
+                               expected_materialization_identity=materialization, form_contract=contract, form_checks=checks)
+    assert receipt["ok"] is (not missing_layout)
+    assert receipt["form_contract"]["static_only_refs"] == ["modal:rename/widget:name"]
+    if missing_layout:
+        assert receipt["report"]["failure"] == "required_form_journey_unverified"
+
+
 @pytest.mark.parametrize('timed_out', [False, True])
 def test_missing_browser_report_does_not_claim_observed_materialization_mismatch(tmp_path, monkeypatch, timed_out):
     import subprocess
@@ -192,7 +232,7 @@ def test_verifier_change_cannot_accept_or_request_application_rewrite(tmp_path,m
     (source/'webui.json').write_text('{"schema":"adaos.webui.v1","ui":{}}',encoding='utf-8')
     script=tmp_path/'observer'/'builder-candidate-feedback.mjs';script.parent.mkdir()
     script.write_text('// original observer',encoding='utf-8')
-    for name in ('controlled-faults.mjs','diagnostic-redaction.mjs','browser-performance.mjs','browser-data-readiness.mjs'):
+    for name in ('controlled-faults.mjs','diagnostic-redaction.mjs','browser-performance.mjs','browser-data-readiness.mjs','form-contract-probe.mjs'):
         (script.parent/name).write_text('// original contract',encoding='utf-8')
     monkeypatch.setattr(BuilderBrowserFeedbackService,'script_path',property(lambda self:script))
     monkeypatch.setattr('adaos.services.builder.browser_feedback.current_env_type',lambda:'dev')
@@ -674,6 +714,18 @@ def test_browser_feedback_is_skipped_outside_dev(tmp_path: Path, monkeypatch) ->
         "reason": "browser_feedback_is_dev_only",
         "env_type": "prod",
     }
+
+
+def test_required_form_journeys_cannot_be_skipped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.setenv("ADAOS_BUILDER_BROWSER_FEEDBACK", "0")
+    service = BuilderBrowserFeedbackService(state_dir=tmp_path / "state", repo_root=Path(__file__).resolve().parents[1])
+    receipt = service.evaluate(scenario_id="app", webspace_id="desktop-dev", subnet_id="sn_test",
+        task_id="task.1", source_path=tmp_path / "missing", require_materialization_identity=True,
+        form_contract={"forms": [{"ref": "modal:edit/widget:name", "browser": {"command_id": "edit"}}]},
+        form_checks=[{"ref": "modal:edit/widget:name"}])
+    assert receipt["ok"] is False
+    assert receipt["reason"] == "browser_feedback_disabled"
 
 
 def test_failed_browser_feedback_queues_one_bounded_repair(

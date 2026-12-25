@@ -6,6 +6,7 @@ import { redactDiagnosticValue } from './diagnostic-redaction.mjs'
 import { isOptionalLocalDiscoveryRequest } from './controlled-faults.mjs'
 import { isObservedRead, readIdentity, readPerformance, performanceBudgetsForProfile, reportPerformanceFindings } from './browser-performance.mjs'
 import { missingRequiredData, presentRuntimeDataStates } from './browser-data-readiness.mjs'
+import { observeFormContract } from './form-contract-probe.mjs'
 
 if (process.env.ENV_TYPE !== 'dev') {
   throw new Error('Builder candidate browser feedback requires ENV_TYPE=dev')
@@ -21,6 +22,7 @@ const client = String(process.env.ADAOS_E2E_CLIENT_URL || 'http://127.0.0.1:8100
 const sourceDigest = String(process.env.ADAOS_E2E_SOURCE_DIGEST || '').trim()
 const expectedMaterialization = JSON.parse(process.env.ADAOS_E2E_EXPECTED_MATERIALIZATION || '{}')
 const captureOnly = process.env.ADAOS_E2E_CAPTURE_ONLY === '1'
+const formContract = JSON.parse(process.env.ADAOS_E2E_FORM_CONTRACT || 'null')
 const requiredInitialDataWidgets = JSON.parse(process.env.ADAOS_E2E_REQUIRED_INITIAL_DATA_WIDGETS || '[]')
 const localStackNavigation = JSON.parse(process.env.ADAOS_E2E_LOCAL_STACK_NAVIGATION || '[]')
 const spaceKind = String(process.env.ADAOS_E2E_SPACE_KIND || 'development').trim()
@@ -480,7 +482,7 @@ try {
   }
   for (const [layout, viewport] of Object.entries(layouts)) {
     console.error(`[builder-browser-feedback] ${layout}:context:start`)
-    const context = await browser.newContext({ viewport })
+    const context = await browser.newContext({ viewport, ...(formContract?.checks.length ? { serviceWorkers: 'block' } : {}) })
     if (captureOnly) {
       await context.route('**/api/tools/call', route => {
         const request = route.request()
@@ -722,6 +724,21 @@ try {
         sample.authoritative_data_settled = authoritativeDataSettled
         sample.observed_materialization = await readMaterialization()
         continue
+      }
+
+      if (formContract?.checks.length) {
+        sample.form_contract_id = formContract.contract_id
+        sample.form_contract_checks = []
+        for (const check of formContract.checks) {
+          const result = await observeFormContract(page, check, {
+            runtimeOrigin: authoritativeRuntimeOrigin, clientOrigin: new URL(client).origin, timeout: interactionTimeoutMs,
+          })
+          sample.form_contract_checks.push(result)
+          if (result.status !== 'passed') {
+            sample.authoritative_data_settled = authoritativeDataSettled
+            throw new Error(`Required form journey ${check.ref}: ${result.message}`)
+          }
+        }
       }
 
       const disposableRecords = []

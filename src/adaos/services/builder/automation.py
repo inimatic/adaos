@@ -13052,7 +13052,13 @@ class BuilderAutomationService:
                 target_ref=f"{kind}:{project_id}",
             )
             attachments.extend(development_attachments)
-        from .automation_sources import accepted_legacy_revision_snapshot, capture_automation_sources, materialized_automation_matches_acceptance
+        from .automation_form_contract import ARTIFACT_KEY as form_contract_artifact
+        from .automation_sources import (
+            accepted_automation_form_contract,
+            accepted_legacy_revision_snapshot,
+            capture_automation_sources,
+            materialized_automation_matches_acceptance,
+        )
 
         retained_prototype_identity = self._retained_accepted_prototype_identity(session)
         preserve_materialized_source = bool(retained_prototype_identity) and materialized_automation_matches_acceptance(
@@ -13063,6 +13069,16 @@ class BuilderAutomationService:
         observation_profile = session.get("workspace_observation_profile")
         observation_scope = (ObservationOwnerScope(**session["workspace_observation_scope"])
                              if observation_profile is not None else None)
+        form_contract = None if session.get("pending_workflow_transition") == "return_to_prototype" else accepted_automation_form_contract(
+            self._workflow(), kind, project_id, session.get("prototype_acceptance"),
+            self.dev_scenarios_root / project_id,
+        )
+        if form_contract and any(form["browser"] for form in form_contract["forms"]):
+            from adaos.services.core_update_policy import current_env_type
+            from .browser_feedback import browser_feedback_unavailable_reason
+
+            if reason := browser_feedback_unavailable_reason(current_env_type()):
+                raise ValueError(f"Automation needs the DEV form verifier before implementation: {reason}")
         source_snapshot = capture_automation_sources(
             workflow=self._workflow(), object_type=kind, object_id=project_id,
             acceptance=session.get("prototype_acceptance"),
@@ -13513,6 +13529,7 @@ class BuilderAutomationService:
                     cbs_model_view.get("registry_ref") if cbs_model_view else None
                 ),
                 "accepted_prototype_identity": retained_prototype_identity,
+                **({form_contract_artifact: form_contract} if form_contract else {}),
                 "accepted_prototype_revision_snapshot": (
                     accepted_legacy_revision_snapshot(
                         self.dev_scenarios_root / project_id,
@@ -15426,14 +15443,20 @@ class BuilderAutomationService:
 
             if pending_transition != "return_to_prototype":
                 from adaos.services.core_update_policy import current_env_type
+                from .automation_form_contract import assigned_form_contract, form_browser_checks
+                from .browser_feedback import browser_feedback_unavailable_reason
 
-                browser_feedback_enabled = bool(
-                    current_env_type() == "dev"
-                    and str(os.getenv("ADAOS_BUILDER_BROWSER_FEEDBACK") or "1")
-                    .strip()
-                    .lower()
-                    not in {"0", "false", "no", "off"}
-                )
+                browser_feedback_enabled = browser_feedback_unavailable_reason(current_env_type()) is None
+                form_checks = []
+                form_contract = None
+                if object_type == "scenario" and object_id and current.get("prototype_acceptance") and readiness["task_id"]:
+                    task = self.factory.read_task(readiness["task_id"])
+                    form_contract = assigned_form_contract(task.get("realize_request"), scenario_id=object_id)
+                    if form_contract:
+                        candidate_webui = self.dev_scenarios_root / object_id / "webui.json"
+                        form_checks = form_browser_checks(form_contract, json.loads(candidate_webui.read_bytes()))
+                if form_checks and not browser_feedback_enabled:
+                    raise RuntimeError("Required Automation form browser checks are unavailable in this environment")
                 if object_type == "scenario" and object_id and browser_feedback_enabled:
                     with self._finalization_stage(
                         current,
@@ -15479,6 +15502,8 @@ class BuilderAutomationService:
                                         current.get("context_packet_digest") or ""
                                     )
                                     or None,
+                                    **({"form_contract": form_contract, "form_checks": form_checks}
+                                       if form_contract else {}),
                                 )
                             )
                     finally:
@@ -15512,7 +15537,7 @@ class BuilderAutomationService:
                     if not bool(feedback.get("ok")):
                         if interruption := browser_environment_interruption(feedback):
                             raise BrowserEnvironmentInterruption(interruption)
-                        deferred_gate = self._defer_browser_feedback_until_trial(
+                        deferred_gate = None if form_checks else self._defer_browser_feedback_until_trial(
                             current, feedback
                         )
                         if deferred_gate is not None:
