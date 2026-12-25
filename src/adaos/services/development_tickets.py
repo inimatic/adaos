@@ -2647,6 +2647,46 @@ class DevelopmentTicketService:
         web_component: Mapping[str, Any] | None = None,
         relation_refs: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            result = self._capture_signal(
+                state,
+                kind=kind, summary=summary, owner_scope=owner_scope, origin_scope=origin_scope,
+                target_scope=target_scope, severity=severity, blocking=blocking, source=source,
+                dedup_key=dedup_key, artifact_refs=artifact_refs, evidence_refs=evidence_refs,
+                conversation_ref=conversation_ref, nlu_teacher_ref=nlu_teacher_ref, policy=policy,
+                metadata=metadata, classification_confidence=classification_confidence,
+                owner_area=owner_area, component_ref=component_ref, web_component=web_component,
+                relation_refs=relation_refs,
+            )
+            self._write(state)
+            return {**result, "signal": _clone(result["signal"])}
+
+    def _capture_signal(
+        self,
+        state: dict[str, Any],
+        *,
+        kind: str,
+        summary: str,
+        owner_scope: Mapping[str, Any] | None = None,
+        origin_scope: Mapping[str, Any] | None = None,
+        target_scope: Mapping[str, Any] | None = None,
+        severity: str = "medium",
+        blocking: bool = False,
+        source: str = "runtime",
+        dedup_key: str | None = None,
+        artifact_refs: Sequence[Mapping[str, Any]] = (),
+        evidence_refs: Sequence[Mapping[str, Any]] = (),
+        conversation_ref: Mapping[str, Any] | None = None,
+        nlu_teacher_ref: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        classification_confidence: float | None = None,
+        owner_area: str | None = None,
+        component_ref: str | None = None,
+        web_component: Mapping[str, Any] | None = None,
+        relation_refs: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
         signal_kind = _text(kind)
         text = _text(summary)
         if not signal_kind or not text:
@@ -2660,124 +2700,160 @@ class DevelopmentTicketService:
         web_element = _web_component_from_scopes(web_component, target, origin, meta)
         component = component or _text(web_element.get("ref"))
         key = _text(dedup_key) or _fingerprint("dsig", signal_kind, text.lower(), _target_identity(target), metadata or {})
-        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
-            state = self._read()
-            for signal in state["signals"].values():
-                if signal.get("dedup_key") == key and signal.get("status") in ACTIVE_SIGNAL_STATES:
-                    signal["occurrence_count"] = int(signal.get("occurrence_count") or 1) + 1
-                    signal["artifact_refs"] = _merge_refs(signal.get("artifact_refs") or [], artifact_refs)
-                    signal["evidence_refs"] = _merge_refs(signal.get("evidence_refs") or [], evidence_refs)
-                    signal["relation_refs"] = _normalize_relation_refs(
-                        _sequence_of_mappings(signal.get("relation_refs") or []),
-                        relation_refs,
-                    )
-                    signal["owner_area"] = _text(signal.get("owner_area")) or area
-                    signal["component_ref"] = _text(signal.get("component_ref")) or component
-                    if web_element and not _mapping(signal.get("web_component")):
-                        signal["web_component"] = web_element
-                    signal["updated_at"] = _now()
-                    self._append_history(
-                        signal,
-                        {
-                            "kind": "duplicate_occurrence",
-                            "source": _text(source) or "runtime",
-                            "recorded_at": signal["updated_at"],
-                        },
-                    )
-                    self._validate_signal(signal)
-                    self._write(state)
-                    return {"ok": True, "duplicate": True, "signal": _clone(signal)}
-            now = _now()
-            signal_id = f"dsig.{new_id()}"
-            signal = {
-                "schema": DEVELOPMENT_SIGNAL_SCHEMA,
-                "signal_id": signal_id,
-                "kind": signal_kind,
-                "status": "captured",
-                "summary": text,
-                "severity": _text(severity) or "medium",
-                "blocking": bool(blocking),
-                "owner_area": area,
-                "component_ref": component,
-                **({"web_component": web_element} if web_element else {}),
-                "classification_confidence": float(classification_confidence if classification_confidence is not None else 1.0),
-                "owner_scope": owner,
-                "origin_scope": origin,
-                "target_scope": target,
-                "dedup_key": key,
-                "occurrence_count": 1,
-                "source": _text(source) or "runtime",
-                "artifact_refs": _merge_refs([], artifact_refs),
-                "evidence_refs": _merge_refs([], evidence_refs),
-                "conversation_ref": _mapping(conversation_ref),
-                "nlu_teacher_ref": _mapping(nlu_teacher_ref),
-                "builder_ref": {},
-                "issue_ref": {},
-                "relation_refs": _normalize_relation_refs(relation_refs),
-                "policy": _mapping(policy),
-                "metadata": meta,
-                "history": [{"kind": "captured", "recorded_at": now}],
-                "created_at": now,
-                "updated_at": now,
-            }
-            self._validate_signal(signal)
-            state["signals"][signal_id] = signal
-            self._write(state)
-            return {"ok": True, "duplicate": False, "signal": _clone(signal)}
+        for signal in state["signals"].values():
+            if signal.get("dedup_key") == key and signal.get("status") in ACTIVE_SIGNAL_STATES:
+                signal["occurrence_count"] = int(signal.get("occurrence_count") or 1) + 1
+                signal["artifact_refs"] = _merge_refs(signal.get("artifact_refs") or [], artifact_refs)
+                signal["evidence_refs"] = _merge_refs(signal.get("evidence_refs") or [], evidence_refs)
+                signal["relation_refs"] = _normalize_relation_refs(
+                    _sequence_of_mappings(signal.get("relation_refs") or []),
+                    relation_refs,
+                )
+                signal["owner_area"] = _text(signal.get("owner_area")) or area
+                signal["component_ref"] = _text(signal.get("component_ref")) or component
+                if web_element and not _mapping(signal.get("web_component")):
+                    signal["web_component"] = web_element
+                signal["updated_at"] = _now()
+                self._append_history(
+                    signal,
+                    {
+                        "kind": "duplicate_occurrence",
+                        "source": _text(source) or "runtime",
+                        "recorded_at": signal["updated_at"],
+                    },
+                )
+                self._validate_signal(signal)
+                return {"ok": True, "duplicate": True, "signal": signal}
+        now = _now()
+        signal_id = f"dsig.{new_id()}"
+        signal = {
+            "schema": DEVELOPMENT_SIGNAL_SCHEMA,
+            "signal_id": signal_id,
+            "kind": signal_kind,
+            "status": "captured",
+            "summary": text,
+            "severity": _text(severity) or "medium",
+            "blocking": bool(blocking),
+            "owner_area": area,
+            "component_ref": component,
+            **({"web_component": web_element} if web_element else {}),
+            "classification_confidence": float(classification_confidence if classification_confidence is not None else 1.0),
+            "owner_scope": owner,
+            "origin_scope": origin,
+            "target_scope": target,
+            "dedup_key": key,
+            "occurrence_count": 1,
+            "source": _text(source) or "runtime",
+            "artifact_refs": _merge_refs([], artifact_refs),
+            "evidence_refs": _merge_refs([], evidence_refs),
+            "conversation_ref": _mapping(conversation_ref),
+            "nlu_teacher_ref": _mapping(nlu_teacher_ref),
+            "builder_ref": {},
+            "issue_ref": {},
+            "relation_refs": _normalize_relation_refs(relation_refs),
+            "policy": _mapping(policy),
+            "metadata": meta,
+            "history": [{"kind": "captured", "recorded_at": now}],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._validate_signal(signal)
+        state["signals"][signal_id] = signal
+        return {"ok": True, "duplicate": False, "signal": signal}
 
     def replay_create_ticket_request(self, request_id: str | None) -> dict[str, Any] | None:
         """Return the durable result of an already-applied create command."""
-        command_id = _text(request_id)
-        if not command_id:
+        if not _text(request_id):
             return None
-        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
-            state = self._read()
-            receipt = _mapping(state.get("command_receipts", {}).get(command_id))
-            signal = state["signals"].get(_text(receipt.get("signal_id")))
-            ticket = state["tickets"].get(_text(receipt.get("ticket_id")))
-            if not isinstance(signal, Mapping) or not isinstance(ticket, Mapping):
-                return None
-            return {
-                "signal": _clone(signal),
-                "ticket": _normalized_ticket(ticket),
-            }
+        return self._create_receipt(self._read_snapshot(), request_id)
 
-    def record_create_ticket_request(
-        self,
-        request_id: str | None,
-        *,
-        signal_id: str,
-        ticket_id: str,
-    ) -> None:
-        """Persist an idempotency receipt after the ticket transaction succeeds."""
-        command_id = _text(request_id)
-        signal_ref = _text(signal_id)
-        ticket_ref = _text(ticket_id)
+    @staticmethod
+    def _create_receipt(state: Mapping[str, Any], request_id: str | None) -> dict[str, Any] | None:
+        receipt = state["command_receipts"].get(_text(request_id))
+        if not receipt:
+            return None
+        signal = state["signals"].get(receipt.get("signal_id"))
+        ticket = state["tickets"].get(receipt.get("ticket_id"))
+        if not signal or not ticket:
+            return None
+        return {"signal": _clone(signal), "ticket": _normalized_ticket(ticket)}
+
+    @staticmethod
+    def _store_create_receipt(state: dict[str, Any], command_id: str, signal_id: str, ticket_id: str) -> None:
+        receipts = state["command_receipts"]
+        receipts[command_id] = {
+            "kind": "development_ticket.create",
+            "signal_id": signal_id,
+            "ticket_id": ticket_id,
+            "recorded_at": _now(),
+        }
+        if len(receipts) > 2048:
+            ordered = sorted(receipts.items(), key=lambda item: _text(item[1].get("recorded_at")), reverse=True)
+            state["command_receipts"] = dict(ordered[:2048])
+
+    def record_create_ticket_request(self, request_id: str | None, *, signal_id: str, ticket_id: str) -> None:
+        """Record a receipt for a signal and ticket already committed by a caller."""
+        command_id, signal_ref, ticket_ref = _text(request_id), _text(signal_id), _text(ticket_id)
         if not command_id or not signal_ref or not ticket_ref:
             return
         with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
             state = self._read()
-            receipts = dict(state.get("command_receipts") or {})
-            receipts[command_id] = {
-                "kind": "development_ticket.create",
-                "signal_id": signal_ref,
-                "ticket_id": ticket_ref,
-                "recorded_at": _now(),
-            }
-            # Receipts only bridge transport retries. Keep the newest bounded
-            # set so an abandoned browser cannot grow the canonical state.
-            if len(receipts) > 2048:
-                ordered = sorted(
-                    receipts.items(),
-                    key=lambda item: _text(_mapping(item[1]).get("recorded_at")),
-                    reverse=True,
-                )
-                receipts = dict(ordered[:2048])
-            state["command_receipts"] = receipts
+            self._store_create_receipt(state, command_id, signal_ref, ticket_ref)
             self._write(state)
+
+    def capture_ticket(
+        self, request_id: str | None, *, signal_fields: Mapping[str, Any], ticket_fields: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Commit the signal, ticket and command receipt in one state replacement."""
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            replay = self._create_receipt(state, request_id)
+            if replay:
+                return {**replay, "signal_duplicate": True, "ticket_duplicate": True, "request_replayed": True}
+            captured = self._capture_signal(state, **signal_fields)
+            signal = captured["signal"]
+            ensured = self._ensure_ticket_for_signal(state, signal, **ticket_fields)
+            ticket = ensured["ticket"]
+            if command_id := _text(request_id):
+                self._store_create_receipt(state, command_id, signal["signal_id"], ticket["ticket_id"])
+            self._write(state)
+            return {
+                "signal": _clone(signal), "ticket": _normalized_ticket(ticket),
+                "signal_duplicate": captured["duplicate"], "ticket_duplicate": ensured["duplicate"],
+                "request_replayed": False,
+            }
 
     def ensure_ticket_for_signal(
         self,
+        signal: Mapping[str, Any],
+        *,
+        kind: str,
+        summary: str | None = None,
+        status: str = "captured",
+        priority: str | None = None,
+        source: str | None = None,
+        dedup_key: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        policy: Mapping[str, Any] | None = None,
+        owner_area: str | None = None,
+        component_ref: str | None = None,
+        web_component: Mapping[str, Any] | None = None,
+        relation_refs: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
+            state = self._read()
+            result = self._ensure_ticket_for_signal(
+                state, signal,
+                kind=kind, summary=summary, status=status, priority=priority, source=source,
+                dedup_key=dedup_key, metadata=metadata, policy=policy, owner_area=owner_area,
+                component_ref=component_ref, web_component=web_component, relation_refs=relation_refs,
+            )
+            self._write(state)
+            return {**result, "ticket": _normalized_ticket(result["ticket"])}
+
+    def _ensure_ticket_for_signal(
+        self,
+        state: dict[str, Any],
         signal: Mapping[str, Any],
         *,
         kind: str,
@@ -2825,90 +2901,86 @@ class DevelopmentTicketService:
         if not priority_token:
             severity_token = _text(signal.get("severity")).lower()
             priority_token = "must" if bool(signal.get("blocking")) or severity_token in {"high", "critical"} else "should"
-        with _LOCK, mutation_lock(self.lock_path, timeout_s=30.0):
-            state = self._read()
-            if signal_id not in state["signals"]:
-                state["signals"][signal_id] = _clone(signal)
-            for ticket in state["tickets"].values():
-                if ticket.get("dedup_key") == key and ticket.get("status") in ACTIVE_TICKET_STATES:
-                    ticket["occurrence_count"] = int(ticket.get("occurrence_count") or 1) + 1
-                    ticket["signal_ids"] = _merge_ids(ticket.get("signal_ids") or [], [signal_id])
-                    ticket["evidence_refs"] = _merge_refs(
-                        ticket.get("evidence_refs") or [],
-                        _sequence_of_mappings(signal.get("evidence_refs") or []),
-                    )
-                    ticket["artifact_refs"] = _merge_refs(
-                        ticket.get("artifact_refs") or [],
-                        _sequence_of_mappings(signal.get("artifact_refs") or []),
-                    )
-                    ticket["relation_refs"] = _normalize_relation_refs(
-                        _sequence_of_mappings(ticket.get("relation_refs") or []),
-                        _sequence_of_mappings(signal.get("relation_refs") or []),
-                        relation_refs,
-                    )
-                    ticket["owner_area"] = _text(ticket.get("owner_area")) or area
-                    ticket["component_ref"] = _text(ticket.get("component_ref")) or component
-                    if _text(ticket.get("priority")).lower() not in TICKET_PRIORITIES:
-                        ticket["priority"] = priority_token
-                    if web_element and not _mapping(ticket.get("web_component")):
-                        ticket["web_component"] = web_element
-                    ticket["metadata"] = {
-                        **_mapping(ticket.get("metadata")),
-                        **meta,
-                    }
-                    ticket["updated_at"] = _now()
-                    self._append_history(
-                        ticket,
-                        {
-                            "kind": "duplicate_signal",
-                            "signal_id": signal_id,
-                            "recorded_at": ticket["updated_at"],
-                        },
-                    )
-                    self._validate_ticket(ticket)
-                    self._write(state)
-                    return {"ok": True, "duplicate": True, "ticket": _normalized_ticket(ticket)}
-            now = _now()
-            ticket_id = f"dticket.{new_id()}"
-            ticket = {
-                "schema": DEV_TICKET_SCHEMA,
-                "ticket_id": ticket_id,
-                "revision": 1,
-                "kind": ticket_kind,
-                "status": _text(status) or "captured",
-                "priority": priority_token,
-                "summary": text,
-                "severity": _text(signal.get("severity")) or "medium",
-                "blocking": bool(signal.get("blocking")),
-                "owner_area": area,
-                "component_ref": component,
-                **({"web_component": web_element} if web_element else {}),
-                "owner_scope": _mapping(signal.get("owner_scope")),
-                "origin_scope": _mapping(signal.get("origin_scope")),
-                "target_scope": target,
-                "signal_ids": [signal_id],
-                "dedup_key": key,
-                "occurrence_count": 1,
-                "source": _text(source or signal.get("source")) or "runtime",
-                "evidence_refs": _merge_refs([], _sequence_of_mappings(signal.get("evidence_refs") or [])),
-                "artifact_refs": _merge_refs([], _sequence_of_mappings(signal.get("artifact_refs") or [])),
-                "pending_action_refs": [],
-                "builder_refs": [],
-                "external_refs": [],
-                "relation_refs": _normalize_relation_refs(
+        if signal_id not in state["signals"]:
+            state["signals"][signal_id] = _clone(signal)
+        for ticket in state["tickets"].values():
+            if ticket.get("dedup_key") == key and ticket.get("status") in ACTIVE_TICKET_STATES:
+                ticket["occurrence_count"] = int(ticket.get("occurrence_count") or 1) + 1
+                ticket["signal_ids"] = _merge_ids(ticket.get("signal_ids") or [], [signal_id])
+                ticket["evidence_refs"] = _merge_refs(
+                    ticket.get("evidence_refs") or [],
+                    _sequence_of_mappings(signal.get("evidence_refs") or []),
+                )
+                ticket["artifact_refs"] = _merge_refs(
+                    ticket.get("artifact_refs") or [],
+                    _sequence_of_mappings(signal.get("artifact_refs") or []),
+                )
+                ticket["relation_refs"] = _normalize_relation_refs(
+                    _sequence_of_mappings(ticket.get("relation_refs") or []),
                     _sequence_of_mappings(signal.get("relation_refs") or []),
                     relation_refs,
-                ),
-                "policy": _mapping(policy) or _mapping(signal.get("policy")),
-                "metadata": meta,
-                "history": [{"kind": "created", "signal_id": signal_id, "recorded_at": now}],
-                "created_at": now,
-                "updated_at": now,
-            }
-            self._validate_ticket(ticket)
-            state["tickets"][ticket_id] = ticket
-            self._write(state)
-            return {"ok": True, "duplicate": False, "ticket": _normalized_ticket(ticket)}
+                )
+                ticket["owner_area"] = _text(ticket.get("owner_area")) or area
+                ticket["component_ref"] = _text(ticket.get("component_ref")) or component
+                if _text(ticket.get("priority")).lower() not in TICKET_PRIORITIES:
+                    ticket["priority"] = priority_token
+                if web_element and not _mapping(ticket.get("web_component")):
+                    ticket["web_component"] = web_element
+                ticket["metadata"] = {
+                    **_mapping(ticket.get("metadata")),
+                    **meta,
+                }
+                ticket["updated_at"] = _now()
+                self._append_history(
+                    ticket,
+                    {
+                        "kind": "duplicate_signal",
+                        "signal_id": signal_id,
+                        "recorded_at": ticket["updated_at"],
+                    },
+                )
+                self._validate_ticket(ticket)
+                return {"ok": True, "duplicate": True, "ticket": ticket}
+        now = _now()
+        ticket_id = f"dticket.{new_id()}"
+        ticket = {
+            "schema": DEV_TICKET_SCHEMA,
+            "ticket_id": ticket_id,
+            "revision": 1,
+            "kind": ticket_kind,
+            "status": _text(status) or "captured",
+            "priority": priority_token,
+            "summary": text,
+            "severity": _text(signal.get("severity")) or "medium",
+            "blocking": bool(signal.get("blocking")),
+            "owner_area": area,
+            "component_ref": component,
+            **({"web_component": web_element} if web_element else {}),
+            "owner_scope": _mapping(signal.get("owner_scope")),
+            "origin_scope": _mapping(signal.get("origin_scope")),
+            "target_scope": target,
+            "signal_ids": [signal_id],
+            "dedup_key": key,
+            "occurrence_count": 1,
+            "source": _text(source or signal.get("source")) or "runtime",
+            "evidence_refs": _merge_refs([], _sequence_of_mappings(signal.get("evidence_refs") or [])),
+            "artifact_refs": _merge_refs([], _sequence_of_mappings(signal.get("artifact_refs") or [])),
+            "pending_action_refs": [],
+            "builder_refs": [],
+            "external_refs": [],
+            "relation_refs": _normalize_relation_refs(
+                _sequence_of_mappings(signal.get("relation_refs") or []),
+                relation_refs,
+            ),
+            "policy": _mapping(policy) or _mapping(signal.get("policy")),
+            "metadata": meta,
+            "history": [{"kind": "created", "signal_id": signal_id, "recorded_at": now}],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._validate_ticket(ticket)
+        state["tickets"][ticket_id] = ticket
+        return {"ok": True, "duplicate": False, "ticket": ticket}
 
     def report_compatibility_finding(
         self,
@@ -7279,6 +7351,16 @@ class DevelopmentTicketService:
         expected_revision: int | None = None,
         assistant_requested: bool = False,
     ) -> dict[str, Any]:
+        ticket, _, _ = self.record_ticket_comment(
+            ticket_id, body=body, actor=actor, evidence_refs=evidence_refs,
+            expected_revision=expected_revision, assistant_requested=assistant_requested,
+        )
+        return ticket
+
+    def record_ticket_comment(
+        self, ticket_id: str, *, body: str, actor: str, evidence_refs: Sequence[Mapping[str, Any]] = (),
+        expected_revision: int | None = None, assistant_requested: bool = False, request_id: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], bool]:
         text = _text(body)
         if not text:
             raise ValueError("ticket comment is required")
@@ -7289,12 +7371,17 @@ class DevelopmentTicketService:
             ticket = state["tickets"].get(_text(ticket_id))
             if not ticket:
                 raise KeyError(ticket_id)
+            if request_id:
+                for existing in ticket.get("comments") or []:
+                    if isinstance(existing, Mapping) and existing.get("request_id") == request_id:
+                        return _normalized_ticket(ticket), _clone(existing), False
             self._assert_expected_revision(ticket, expected_revision)
             if _text(ticket.get("status")) in TERMINAL_TICKET_STATES:
                 raise ValueError("terminal Dev Ticket cannot be commented")
             now = _now()
             comment = {
                 "id": f"dcomment.{new_id()}",
+                **({"request_id": request_id} if request_id else {}),
                 "body": text,
                 "actor": actor_token,
                 "evidence_refs": refs,
@@ -7318,7 +7405,7 @@ class DevelopmentTicketService:
             )
             self._validate_ticket(ticket)
             self._write(state)
-            return _normalized_ticket(ticket)
+            return _normalized_ticket(ticket), _clone(comment), True
 
     def link_development_report(
         self,

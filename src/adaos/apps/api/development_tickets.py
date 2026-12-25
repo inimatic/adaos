@@ -5,14 +5,17 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
@@ -27,8 +30,43 @@ from adaos.services.development_tickets import (
 from adaos.services.id_gen import new_id
 
 
-router = APIRouter(tags=["development-tickets"], dependencies=[Depends(require_token)])
 _LOG = logging.getLogger("adaos.development_tickets")
+
+
+class _TicketRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+        if not self.methods.intersection({"POST", "PATCH"}):
+            return handle
+
+        async def observed(request: Request):
+            trace = request.headers.get("x-adaos-trace-id", "")
+            trace = trace if re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", trace) else "-"
+            started = time.monotonic()
+            _LOG.info("Dev Ticket intake received operation=%s trace_id=%s", self.name, trace)
+            code = 500
+            try:
+                response = await handle(request)
+                code = response.status_code
+                return response
+            except HTTPException as exc:
+                code = exc.status_code
+                raise
+            except RequestValidationError:
+                code = 422
+                raise
+            finally:
+                _LOG.log(
+                    logging.WARNING if code >= 400 else logging.INFO,
+                    "Dev Ticket intake result operation=%s trace_id=%s status=%s committed_ticket_id=%s duration_ms=%.0f",
+                    self.name, trace, code, getattr(request.state, "committed_ticket_id", "-"),
+                    (time.monotonic() - started) * 1000,
+                )
+
+        return observed
+
+
+router = APIRouter(tags=["development-tickets"], dependencies=[Depends(require_token)], route_class=_TicketRoute)
 _REPORT_SYNC_LOCK = threading.Lock()
 _REPORT_SYNC_SCHEDULE_LOCK = threading.Lock()
 _REPORT_SYNC_THREAD: threading.Thread | None = None
@@ -541,6 +579,7 @@ class DevTicketClaimRequest(BaseModel):
 
 class DevTicketCommentRequest(BaseModel):
     body: str = Field(..., min_length=1)
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
     actor: str = "ui"
     evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     expected_revision: int | None = Field(default=None, ge=1)
@@ -788,6 +827,25 @@ def _ticket_detail(service: DevelopmentTicketService, ticket: dict[str, Any]) ->
         "builder_work_items": work_stream["builder_work_items"],
         "development_work_items": work_stream["development_work_items"],
     }
+
+
+def _ticket_evidence_detail(service: DevelopmentTicketService, ticket: dict[str, Any]) -> dict[str, Any]:
+    # Feedback acknowledgements and previews do not require Builder or source qualification.
+    signals = [signal for ref in ticket.get("signal_ids") or [] if (signal := service.get_signal(str(ref)))]
+    return {"projection": "evidence", "ticket": ticket, "signals": signals, "evidence": _evidence_view(ticket, signals)}
+
+
+def _create_ticket_response(service: DevelopmentTicketService, result: dict[str, Any], projection: str) -> dict[str, Any]:
+    ticket = result["ticket"]
+    if projection == "evidence":
+        return {
+            "ok": True,
+            **_ticket_evidence_detail(service, ticket),
+            "request_replayed": result["request_replayed"],
+            "signal_duplicate": result["signal_duplicate"],
+            "ticket_duplicate": result["ticket_duplicate"],
+        }
+    return {"ok": True, **result, "detail": _ticket_detail(service, ticket)}
 
 
 def _ticket_list_item(ticket: Mapping[str, Any]) -> dict[str, Any]:
@@ -1601,21 +1659,17 @@ def list_tickets(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_ticket(
     body: DevTicketCreateRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     try:
         replay = service.replay_create_ticket_request(body.request_id)
         if replay:
-            ticket = replay["ticket"]
-            return {
-                "ok": True,
-                "signal": replay["signal"],
-                "ticket": ticket,
-                "detail": _ticket_detail(service, ticket),
-                "signal_duplicate": True,
-                "ticket_duplicate": True,
-                "request_replayed": True,
-            }
+            request.state.committed_ticket_id = replay["ticket"]["ticket_id"]
+            return _create_ticket_response(
+                service, {**replay, "request_replayed": True, "signal_duplicate": True, "ticket_duplicate": True}, projection,
+            )
         ticket_kind = _ticket_kind_for_create(body.kind, body.ticket_kind)
         signal_kind = _signal_kind_for_create(body.kind, body.signal_kind, ticket_kind)
         evidence = list(body.evidence_refs)
@@ -1655,7 +1709,7 @@ def create_ticket(
                                           ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")}
             if dedup_key:
                 dedup_key = canonical_payload_digest([dedup_key, metadata["reviewed_alpha"]])
-        signal_result = service.capture_signal(
+        signal_fields = dict(
             kind=signal_kind,
             summary=body.summary,
             owner_scope=body.owner_scope or {"type": "workspace", "id": "local"},
@@ -1674,8 +1728,7 @@ def create_ticket(
             web_component=body.web_component,
             relation_refs=body.relation_refs,
         )
-        ticket_result = service.ensure_ticket_for_signal(
-            signal_result["signal"],
+        ticket_fields = dict(
             kind=ticket_kind,
             status=body.status,
             priority=body.priority,
@@ -1688,28 +1741,26 @@ def create_ticket(
             web_component=body.web_component,
             relation_refs=body.relation_refs,
         )
-        ticket = ticket_result["ticket"]
-        service.record_create_ticket_request(
-            body.request_id,
-            signal_id=str(signal_result["signal"].get("signal_id") or ""),
-            ticket_id=str(ticket.get("ticket_id") or ""),
-        )
-        if not ticket_result.get("duplicate"):
+        result = service.capture_ticket(body.request_id, signal_fields=signal_fields, ticket_fields=ticket_fields)
+        ticket = result["ticket"]
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        if not result["ticket_duplicate"]:
             _schedule_ticket_development_report_sync(
                 service,
                 ticket_id=str(ticket.get("ticket_id") or ""),
             )
-        return {
-            "ok": True,
-            "signal": signal_result["signal"],
-            "ticket": ticket,
-            "detail": _ticket_detail(service, ticket),
-            "signal_duplicate": bool(signal_result.get("duplicate")),
-            "ticket_duplicate": bool(ticket_result.get("duplicate")),
-            "request_replayed": False,
-        }
+        return _create_ticket_response(service, result, projection)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/requests/{request_id}")
+def get_create_receipt(request_id: str, response: Response, service: DevelopmentTicketService = Depends(_get_service)) -> dict[str, Any]:
+    replay = service.replay_create_ticket_request(request_id)
+    if not replay:
+        raise HTTPException(status_code=404, detail="create_receipt_not_found", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, **_ticket_evidence_detail(service, replay["ticket"])}
 
 
 @router.get("/events")
@@ -2138,12 +2189,7 @@ def get_ticket(
     if not ticket:
         raise _not_found(ticket_id)
     if projection == "evidence":
-        # Preview is a read, not Builder/source qualification. In particular,
-        # do not materialize an entire project or reconcile trials here.
-        signals = [signal for ref in ticket.get("signal_ids") or []
-                   if (signal := service.get_signal(str(ref)))]
-        return {"ok": True, "projection": "evidence", "ticket": ticket,
-                "signals": signals, "evidence": _evidence_view(ticket, signals)}
+        return {"ok": True, **_ticket_evidence_detail(service, ticket)}
     return {"ok": True, **_ticket_detail(service, ticket)}
 
 
@@ -2151,7 +2197,9 @@ def get_ticket(
 def update_ticket(
     ticket_id: str,
     body: DevTicketUpdateRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     if body.summary is None and body.priority is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="summary or priority is required")
@@ -2173,7 +2221,9 @@ def update_ticket(
                 actor=body.actor,
                 expected_revision=int(ticket.get("revision") or 1) if body.summary is not None else body.expected_revision,
             )
-        return {"ok": True, **_ticket_detail(service, ticket)}
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        detail = _ticket_evidence_detail if projection == "evidence" else _ticket_detail
+        return {"ok": True, **detail(service, ticket)}
     except KeyError as exc:
         raise _not_found(ticket_id) from exc
     except ValueError as exc:
@@ -2314,33 +2364,39 @@ def start_ticket(
 def comment_ticket(
     ticket_id: str,
     body: DevTicketCommentRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     try:
-        ticket = service.comment_ticket(
+        ticket, comment, added = service.record_ticket_comment(
             ticket_id,
             body=body.body,
             actor=body.actor,
             evidence_refs=body.evidence_refs,
             expected_revision=body.expected_revision,
             assistant_requested=body.assist,
+            request_id=body.request_id,
         )
-        comments = ticket.get("comments") if isinstance(ticket, Mapping) else []
-        comment = comments[-1] if isinstance(comments, list) and comments else {}
-        comment_id = str(comment.get("id") or "") if isinstance(comment, Mapping) else ""
-        if body.assist and comment_id:
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        comment_id = comment["id"]
+        assistant_pending = comment.get("assistant_status") == "pending"
+        if added and assistant_pending:
             background_tasks.add_task(
                 service.assist_ticket_comment,
                 ticket_id,
                 comment_id=comment_id,
             )
+        if projection == "evidence":
+            return {"ok": True, **_ticket_evidence_detail(service, ticket),
+                    "assistant_pending": assistant_pending, "comment_id": comment_id}
         return {
             "ok": True,
             "ticket": ticket,
             "detail": _ticket_detail(service, ticket),
-            "assistant_pending": bool(body.assist and comment_id),
-            "comment_id": comment_id or None,
+            "assistant_pending": assistant_pending,
+            "comment_id": comment_id,
         }
     except KeyError as exc:
         raise _not_found(ticket_id) from exc

@@ -113,6 +113,7 @@ def _should_persist_event(event: Mapping[str, Any]) -> bool:
     if level in {"WARNING", "ERROR"}:
         return True
     if code in {
+        "dev_ticket.write",
         "control_ws.closed",
         "yjs.provider.connection_close",
         "yjs.provider.recovery_timing",

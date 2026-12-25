@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -309,6 +311,68 @@ def test_development_ticket_api_replays_create_request_without_new_occurrence(tm
     assert replayed.json()["request_replayed"] is True
     assert replayed.json()["ticket"]["ticket_id"] == created.json()["ticket"]["ticket_id"]
     assert replayed.json()["ticket"]["occurrence_count"] == 1
+
+
+def test_feedback_acknowledgement_survives_overlapping_submissions(tmp_path, monkeypatch, caplog):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tickets_api, "_ticket_detail", lambda *args: pytest.fail("intake ran Builder qualification"))
+    client = _client(service)
+    path = "/api/development-tickets"
+    headers = {**_headers(), "Origin": "https://inimatic.com", "X-AdaOS-Trace-Id": "devticket.test"}
+    body = {"summary": "Private test note", "request_id": "create-1"}
+    caplog.set_level(logging.INFO, logger="adaos.development_tickets")
+    monkeypatch.setattr(tickets_api._LOG, "handlers", [caplog.handler])
+
+    def submit(_):
+        response = client.post(path + "?projection=evidence", headers=headers, json=body)
+        assert response.status_code == 201
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, range(2)))
+    assert sorted(result["request_replayed"] for result in results) == [False, True]
+    saved = client.get(path + "/requests/create-1", headers=headers).json()
+    assert saved["ticket"]["ticket_id"] == results[0]["ticket"]["ticket_id"] == results[1]["ticket"]["ticket_id"]
+    assert saved["ticket"]["occurrence_count"] == saved["signals"][0]["occurrence_count"] == 1
+    assert client.get(path + "/requests/missing", headers=headers).status_code == 404
+    assert client.post(path, headers=headers, json={}).status_code == 422
+    assert "trace_id=devticket.test status=201" in caplog.text
+    assert "trace_id=devticket.test status=422" in caplog.text
+    assert body["summary"] not in caplog.text
+
+
+def test_ticket_validation_failure_leaves_no_signal_or_receipt(tmp_path):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    with pytest.raises(ValueError, match="priority"):
+        service.capture_ticket("failed", signal_fields={"kind": "feedback_note", "summary": "Atomic intake"},
+                               ticket_fields={"kind": "feedback", "priority": "invalid"})
+    assert not service.state_path.exists()
+
+
+def test_feedback_comment_and_priority_acknowledge_without_builder(tmp_path, monkeypatch):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tickets_api, "_ticket_detail", lambda *args: pytest.fail("intake ran Builder qualification"))
+    assisted = []
+    monkeypatch.setattr(DevelopmentTicketService, "assist_ticket_comment", lambda self, _, *, comment_id: assisted.append(comment_id))
+    client = _client(service)
+    base = "/api/development-tickets"
+    created = client.post(base + "?projection=evidence", headers=_headers(), json={"summary": "Initial note"}).json()
+    path = f"{base}/{created['ticket']['ticket_id']}"
+    updated = client.patch(path + "?projection=evidence", headers=_headers(),
+                           json={"priority": "must", "expected_revision": created["ticket"]["revision"]})
+    assert updated.json()["ticket"]["priority"] == "must"
+    comment_path = path + "/comment?projection=evidence"
+    body = {"body": "Original comment", "request_id": "comment-1"}
+    first = client.post(comment_path, headers=_headers(), json=body).json()
+    client.post(comment_path, headers=_headers(), json={"body": "Another comment", "assist": False})
+    replay = client.post(comment_path, headers=_headers(), json=body).json()
+    assert assisted == [first["comment_id"]] == [replay["comment_id"]]
+    assert replay["assistant_pending"]
+    saved = client.get(path + "?projection=evidence", headers=_headers()).json()["ticket"]
+    assert saved["priority"] == "must"
+    assert [c.get("request_id") for c in saved["comments"]] == ["comment-1", None]
 
 
 def test_alpha_review_findings_keep_their_edition_and_replay_after_supersession(tmp_path, monkeypatch):
