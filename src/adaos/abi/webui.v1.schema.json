@@ -211,7 +211,7 @@
       "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"},
         "matrix": {
           "type": "object", "additionalProperties": false,
-          "description": "The first row declares columns [{id,label}]. Plain rows supply cells [{id,label,span,items}]. Grouped rows may provide group {id,label,subtitle} and a heading item, with sparse cells addressed by column id. The compact view expands groups or plain rows. Item and heading actions include the selected view context.",
+          "description": "The first row declares columns [{id,label}]. Plain rows supply cells [{id,label,span,items}]. Grouped rows may provide group {id,label,subtitle,labelInRow?,stackItems?} and a heading item, with sparse cells addressed by column id. A single section row may set labelInRow and stackItems for independent lists in each column. The compact view expands groups or plain rows. Item and heading actions include the selected view context.",
           "properties": {
             "rowHeading": {"type": "string"},
             "itemActionLabel": {"type": "string"},
