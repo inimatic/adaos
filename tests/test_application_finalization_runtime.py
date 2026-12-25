@@ -436,6 +436,20 @@ def confirm(ops, subnet, candidate, **changes):
     return ops.finalize('example', **args)
 
 
+def test_stable_progress_keeps_a_stage_between_preflight_and_the_cutover_journal():
+    from adaos.services.applications.transition_observation import operation_task
+
+    task = operation_task({
+        "operation_id": "confirmed",
+        "action": "promote_stable",
+        "status": "reconciling",
+        "execution_status": "running",
+        "execution_effects_started": True,
+    })
+    assert task["stage_id"] == "prepare_stable_release"
+    assert "source checkpoint" in task["message"]
+
+
 @pytest.mark.parametrize("fail_inventory", [False, True])
 def test_stable_preflight_passes_the_sealed_project_release_to_the_data_binder(
     verified_operations, monkeypatch, fail_inventory,

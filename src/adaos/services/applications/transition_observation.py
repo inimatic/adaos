@@ -213,6 +213,11 @@ def operation_task(operation: Mapping[str, Any], transition: Mapping[str, Any] |
             task["stage_id"] = "check_stable_inputs"
         if task_status in {"queued", "running"}:
             task.setdefault("message", "Checking packages and data while the selected Beta can run.")
+    elif finalize and not transition and task_status in {"queued", "running"} and (
+        receipt.get("effects_started") is True or operation.get("execution_effects_started") is True
+    ):
+        task["stage_id"] = "prepare_stable_release"
+        task.setdefault("message", "Preparing the exact release and its source checkpoint for Stable cutover.")
     if execution == "retrying" and (retry_at := operation.get("retry_at") or receipt.get("retry_at")):
         try:
             retry_time = datetime.fromisoformat(retry_at).astimezone(timezone.utc)
