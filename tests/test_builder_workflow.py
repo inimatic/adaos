@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -55,6 +56,19 @@ def test_review_read_explains_a_stale_review_form(workflow_project):
     assert "digest" not in observed
     with pytest.raises(BuilderWorkflowError, match="no Prototype waiting for review"):
         review_plan(service, "scenario", "recipes")
+
+
+def test_cancelled_prototype_launch_does_not_expose_a_review_digest():
+    from adaos.services.builder.human_review import review_plan
+
+    service = SimpleNamespace(describe=lambda *_: {
+        "active_phase": "prototype", "prototype": {"head_revision": "005", "status": "working"},
+        "change": {"status": "rejected"}, "governed": {"state": "cancelled"},
+    })
+    observed = review_plan(service, "scenario", "recipes", include_blockers=True)
+    assert observed["revision"] == "005"
+    assert observed["status"] == "blocked"
+    assert "digest" not in observed
 
 
 def test_prototype_acceptance_request_is_scoped_to_user_facing_prototype_criteria() -> (

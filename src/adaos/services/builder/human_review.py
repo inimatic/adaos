@@ -15,7 +15,7 @@ from adaos.services.resources.prototype import prototype_webui_digest
 
 from .prototype_acceptance import UnresolvedPrototypeCapabilities, prototype_review_checklist
 from .viewport_policy import review_viewport_profile, workspace_review_policy
-from .workflow import BuilderWorkflowError, BuilderWorkflowService
+from .workflow import BuilderWorkflowError, BuilderWorkflowService, _CHANGE_SET_TERMINAL_STATES
 
 
 _CHECK_TITLES = {
@@ -43,7 +43,10 @@ def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: s
                 include_blockers: bool = False) -> dict[str, Any]:
     current = workflow.describe(object_type, object_id)
     prototype = current.get("prototype") or {}
-    if (current.get("active_phase") != "prototype" or not (current.get("change") or current.get("change_set"))
+    change = current.get("change") or current.get("change_set") or {}
+    if (current.get("active_phase") != "prototype" or not change or current.get("archived")
+            or change.get("status") in _CHANGE_SET_TERMINAL_STATES
+            or (current.get("governed") or {}).get("state") == "cancelled"
             or not prototype.get("head_revision") or prototype.get("stable")):
         if include_blockers:
             return {"status": "blocked", "reason": "prototype_review_not_pending",
