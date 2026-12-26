@@ -1699,12 +1699,18 @@ def _automation_session_matches_prototype(
     return accepted == expected and source == expected
 
 
-def _builder_skill_manager() -> Any:
+def _builder_skill_manager(webspace_id: str) -> Any:
     from adaos.adapters.db import SqliteSkillRegistry
     from adaos.services.agent_context import get_ctx
+    from adaos.services.applications.runtime_selection import selected_trial
     from adaos.services.skill.manager import SkillManager
 
     ctx = get_ctx()
+    # Dev Ticket intake runs on Core, even when the requesting desktop uses
+    # Builder from its selected Beta. Resolve that same native tool runtime.
+    trial = selected_trial(ctx, webspace_id, "skill", "builder_skill")
+    if trial is not None:
+        return trial.ready_manager("builder_skill")
     return SkillManager(
         repo=ctx.skills_repo,
         registry=SqliteSkillRegistry(ctx.sql),
@@ -1861,7 +1867,7 @@ def _default_builder_prototype_submitter(
     # Prototype after Automation reported a contract conflict. Align the
     # compatibility projection before the Builder writes a new revision.
     reconcile_workflow_for_revision()
-    result = _builder_skill_manager().run_tool(
+    result = _builder_skill_manager(webspace_id).run_tool(
         "builder_skill",
         "update_current_scenario",
         {
@@ -1918,7 +1924,7 @@ def _default_builder_prototype_status_reader(
         webspace_id=webspace_id,
         conversation_id=conversation_id,
     )
-    return _builder_skill_manager().run_tool(
+    return _builder_skill_manager(webspace_id).run_tool(
         "builder_skill",
         "get_session",
         {

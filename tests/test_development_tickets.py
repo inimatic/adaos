@@ -215,7 +215,7 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
     monkeypatch.setattr(
         development_tickets_module,
         "_builder_skill_manager",
-        lambda: _Manager(),
+        lambda webspace_id: _Manager(),
     )
 
     result = development_tickets_module._default_builder_prototype_submitter(
@@ -244,6 +244,24 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
     assert params["instruction"] == "Rename Board to Dashboard."
     assert params["_meta"]["builder_llm_async"] is False
     assert calls[0]["timeout"] == 900
+
+
+def test_ticket_prototype_uses_the_builder_trial_selected_in_its_webspace(monkeypatch):
+    from adaos.services import agent_context
+    from adaos.services.applications import runtime_selection
+
+    caller = object()
+    manager = object()
+    observed = []
+
+    def selected(ctx, webspace_id, kind, component):
+        observed.append((ctx, webspace_id, kind, component))
+        return SimpleNamespace(ready_manager=lambda skill: manager if skill == 'builder_skill' else None)
+
+    monkeypatch.setattr(agent_context, 'get_ctx', lambda: caller)
+    monkeypatch.setattr(runtime_selection, 'selected_trial', selected)
+    assert development_tickets_module._builder_skill_manager('desktop-dev') is manager
+    assert observed == [(caller, 'desktop-dev', 'skill', 'builder_skill')]
 
 
 def test_default_prototype_submitter_reconciles_failed_automation_before_recording_revision(
@@ -293,7 +311,7 @@ def test_default_prototype_submitter_reconciles_failed_automation_before_recordi
     monkeypatch.setattr(builder_workflow, "get_state", lambda *_args: dict(state))
     monkeypatch.setattr(builder_workflow, "transition", transition)
     monkeypatch.setattr(
-        development_tickets_module, "_builder_skill_manager", lambda: _Manager()
+        development_tickets_module, "_builder_skill_manager", lambda webspace_id: _Manager()
     )
 
     result = development_tickets_module._default_builder_prototype_submitter(
