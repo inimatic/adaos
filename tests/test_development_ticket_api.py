@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import anyio
 from fastapi import FastAPI
+from starlette.requests import Request
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import development_tickets as tickets_api
@@ -43,6 +45,39 @@ def test_builder_package_returns_the_exact_runtime_conflict(tmp_path, monkeypatc
     assert response.json()["detail"] == {
         "code": "builder_runtime_channel_conflict", "package_id": "bpackage.test", "message": reason,
     }
+
+
+def test_builder_package_prototype_passes_the_authenticated_request_to_tool_admission(monkeypatch):
+    from adaos.apps.api import tool_bridge
+
+    request = Request({"type": "http", "headers": []})
+    request.state.adaos_owner_node_credential = True
+    digest = "sha256:" + "a" * 64
+
+    def selection(webspace_id, application_id):
+        assert (webspace_id, application_id) == ("desktop", "adaos_builder")
+        return SimpleNamespace(release_digest=digest)
+
+    async def invoke(call, origin, response, ctx):
+        assert origin is request and origin.state.adaos_owner_node_credential
+        assert call.context["application_release_digest"] == digest
+        assert call.context["webspace_id"] == "desktop"
+        assert call.tool == "builder_skill:update_current_scenario"
+        assert call.intent == "mutation"
+        assert call.idempotency_key == "m.package.prototype.request"
+        return {"ok": True, "result": {"session_id": "scenario.example"}}
+
+    monkeypatch.setattr(tool_bridge, "call_tool", invoke)
+    service = SimpleNamespace(application_store=SimpleNamespace(get_runtime_selection=selection))
+    tool_runner = tickets_api._package_tool_runner(request, service)
+
+    async def execute():
+        return await anyio.to_thread.run_sync(lambda: tool_runner(
+            "builder_skill", "update_current_scenario",
+            {"webspace_id": "desktop", "_meta": {"message_id": "m.package.prototype.request"}}, timeout=120,
+        ))
+
+    assert anyio.run(execute) == {"session_id": "scenario.example"}
 
 
 def test_ticket_list_can_omit_duplicated_legacy_envelope(tmp_path, monkeypatch):

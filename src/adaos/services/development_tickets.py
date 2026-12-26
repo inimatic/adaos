@@ -1777,6 +1777,7 @@ def _default_builder_prototype_submitter(
     ticket_ids: Sequence[str],
     webspace_id: str,
     conversation_id: str,
+    tool_runner: Any | None = None,
 ) -> Mapping[str, Any]:
     meta = _builder_prototype_meta(
         object_id=object_id,
@@ -1867,7 +1868,8 @@ def _default_builder_prototype_submitter(
     # Prototype after Automation reported a contract conflict. Align the
     # compatibility projection before the Builder writes a new revision.
     reconcile_workflow_for_revision()
-    result = _builder_skill_manager(webspace_id).run_tool(
+    run_tool = tool_runner or _builder_skill_manager(webspace_id).run_tool
+    result = run_tool(
         "builder_skill",
         "update_current_scenario",
         {
@@ -1914,6 +1916,7 @@ def _default_builder_prototype_status_reader(
     ticket_ids: Sequence[str],
     webspace_id: str,
     conversation_id: str,
+    tool_runner: Any | None = None,
 ) -> Mapping[str, Any]:
     meta = _builder_prototype_meta(
         object_id=object_id,
@@ -1924,7 +1927,8 @@ def _default_builder_prototype_status_reader(
         webspace_id=webspace_id,
         conversation_id=conversation_id,
     )
-    return _builder_skill_manager(webspace_id).run_tool(
+    run_tool = tool_runner or _builder_skill_manager(webspace_id).run_tool
+    return run_tool(
         "builder_skill",
         "get_session",
         {

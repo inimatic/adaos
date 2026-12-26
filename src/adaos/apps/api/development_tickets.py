@@ -9,9 +9,11 @@ import re
 import threading
 import time
 from collections.abc import Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
+import anyio
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
@@ -25,6 +27,8 @@ from adaos.services.builder.workspace import BuilderSourceRecoveryRequired
 from adaos.services.development_tickets import (
     TERMINAL_TICKET_STATES,
     DevelopmentTicketService,
+    _default_builder_prototype_status_reader,
+    _default_builder_prototype_submitter,
     development_source_options,
     project_development_ticket_summary,
 )
@@ -32,6 +36,8 @@ from adaos.services.id_gen import new_id
 
 
 _LOG = logging.getLogger("adaos.development_tickets")
+# Keep the package waiter out of the thread capacity used by Tool Bridge execution.
+_PACKAGE_WORKERS = anyio.CapacityLimiter(4)
 
 
 class _TicketRoute(APIRoute):
@@ -1977,14 +1983,53 @@ def change_work_plan(application_id: str, track: str, body: WorkPlanCommand) -> 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _package_tool_runner(request: Request, service: DevelopmentTicketService):
+    from adaos.apps.api.tool_bridge import ToolCall, call_tool
+    from adaos.services.agent_context import get_ctx
+
+    def run_tool(skill, tool, arguments, *, timeout):
+        webspace = arguments["webspace_id"]
+        app_id = "adaos_builder"
+        try:
+            selection = service.application_store.get_runtime_selection(webspace, app_id)
+        except FileNotFoundError as exc:
+            raise RuntimeChannelConflict("Open Builder in the requested Webspace before starting a package") from exc
+        mutating = tool == "update_current_scenario"
+        call = ToolCall(
+            tool=f"{skill}:{tool}", arguments=arguments, timeout=timeout,
+            intent="mutation" if mutating else "read",
+            idempotency_key=arguments["_meta"]["message_id"] if mutating else None,
+            context={"webspace_id": webspace, "application_id": app_id, "scenario_id": "builder",
+                     "current_scenario_id": "builder", "application_release_digest": selection.release_digest},
+        )
+
+        async def execute():
+            # The package route already authenticated an owner credential.
+            # The bridge still admits this exact tool and its Application access.
+            reply = await call_tool(call, request, Response(), get_ctx())
+            if isinstance(reply, Response):
+                reply = json.loads(reply.body)
+            result = reply.get("result") if isinstance(reply, Mapping) else None
+            if not isinstance(result, Mapping):
+                raise HTTPException(status_code=502, detail="Builder tool returned no execution receipt")
+            return result
+
+        return anyio.from_thread.run(execute)
+
+    return run_tool
+
+
 @router.post("/builder-packages/{package_id}/start")
-def start_builder_package(
+async def start_builder_package(
     package_id: str,
     body: DevTicketPackageStartRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
 ) -> dict[str, Any]:
+    run_tool = _package_tool_runner(request, service)
     try:
-        return service.start_autonomous_package(
+        execute = partial(
+            service.start_autonomous_package,
             package_id,
             actor=body.actor,
             repair_service=_repair_service_for(service),
@@ -1995,7 +2040,10 @@ def start_builder_package(
             source_strategy=body.source_strategy,
             agent_profile=body.agent_profile,
             mcp=body.mcp,
+            prototype_submitter=partial(_default_builder_prototype_submitter, tool_runner=run_tool),
+            prototype_status_reader=partial(_default_builder_prototype_status_reader, tool_runner=run_tool),
         )
+        return await anyio.to_thread.run_sync(execute, limiter=_PACKAGE_WORKERS)
     except BuilderSourceRecoveryRequired as exc:
         raise _source_recovery_required(exc) from exc
     except RuntimeChannelConflict as exc:
