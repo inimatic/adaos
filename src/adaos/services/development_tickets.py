@@ -690,10 +690,11 @@ def _project_identity_from_ticket(ticket: Mapping[str, Any], *, applications: Ap
     return {}
 
 
-def _project_identity_for_package(tickets: Sequence[Mapping[str, Any]], *, applications: ApplicationStore) -> dict[str, str]:
+def _project_identity_for_package(tickets: Sequence[Mapping[str, Any]], *, applications: ApplicationStore,
+                                  require_complete: bool = True) -> dict[str, str]:
     identities = [_project_identity_from_ticket(ticket, applications=applications) for ticket in tickets]
     known = [identity for identity in identities if identity]
-    if known and len(known) != len(identities):
+    if require_complete and known and len(known) != len(identities):
         raise ValueError("Builder package project scope is incomplete")
     project_refs = {_text(identity.get("project_ref")) for identity in known}
     if len(project_refs) > 1:
@@ -4665,7 +4666,12 @@ class DevelopmentTicketService:
         if len(target_keys) != 1:
             raise ValueError("Builder package tickets must target one skill or scenario")
         target = targets[0]
-        project_identity = _project_identity_for_package(tickets, applications=self.application_store)
+        project_identity = _project_identity_for_package(
+            tickets, applications=self.application_store, require_complete=False,
+        )
+        missing_project_scope = any(
+            not _project_identity_from_ticket(ticket, applications=self.application_store) for ticket in tickets
+        )
         qualification_candidates: dict[str, dict[str, Any]] = {}
         qualifications = [_autonomous_repair_qualification(ticket) for ticket in tickets]
         for ticket, qualification in zip(tickets, qualifications, strict=True):
@@ -4717,19 +4723,28 @@ class DevelopmentTicketService:
 
         project_resolution: dict[str, Any] = {}
         source_materialization: dict[str, Any] = {}
-        if not project_identity:
+        if missing_project_scope:
             if workspace_service is None:
                 from adaos.services.builder.workspace import BuilderWorkspaceService
 
                 workspace_service = BuilderWorkspaceService.from_context()
-            project_resolution = _mapping(
-                workspace_service.ensure_owning_dev_project(
-                    kind=target["object_type"],
-                    artifact_id=target["object_id"],
-                    actor=_text(actor) or "builder.qualifier",
+            if project_identity:
+                # Existing bindings alone cannot assign an older, component-only ticket.
+                project_resolution = _mapping(workspace_service.resolve_owning_dev_project(
+                    kind=target["object_type"], artifact_id=target["object_id"],
+                ))
+                owner = _text(project_resolution.get("project_id"))
+                if owner and owner != project_identity["project_id"]:
+                    raise ValueError("Builder package tickets must belong to one project")
+            else:
+                project_resolution = _mapping(
+                    workspace_service.ensure_owning_dev_project(
+                        kind=target["object_type"],
+                        artifact_id=target["object_id"],
+                        actor=_text(actor) or "builder.qualifier",
+                    )
                 )
-            )
-            if _text(project_resolution.get("status")) not in {
+            if not project_identity and _text(project_resolution.get("status")) not in {
                 "created",
                 "source_available",
             }:
@@ -5124,6 +5139,15 @@ class DevelopmentTicketService:
             qualifications=qualifications,
             repair_hints=repair_hints,
         )
+        reconcile_acceptance = getattr(automation_service, "reconcile_stable_acceptance", None)
+        if callable(reconcile_acceptance):
+            application_id = _text(confirmed_technical_application_id or project_identity.get("project_id")
+                                   or target["object_id"])
+            try:
+                reconcile_acceptance(application_id, **target)
+            except (OSError, ValueError, RuntimeError, KeyError):
+                _log.warning("Builder Stable acceptance reconciliation deferred application=%s", application_id,
+                             exc_info=True)
         workflow_head_method = getattr(
             automation_service,
             "current_workflow_head",

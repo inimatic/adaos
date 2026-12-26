@@ -46,7 +46,7 @@ def browsing_authoring_context():
                             "buttons": [{"operation_ref": "inspect", "shortcut": "F3"}], "menus": []},
         },
         "operation_targets": {kind: sorted(targets) for kind, targets in OPERATION_TARGETS.items()},
-        "effects": "preview reads current_record and temporarily replaces the peer pane, including on compact screens. select_all marks the entries in the active location. clear_selection clears marked records. open_view uses view_ref (view:<id> or section:<id>) to open a declared create editor, a collection in settings, or the whole settings section. To expose one editor from a menu and a shortcut, reference that same operation twice. Use an actual view for an editor or list and review for a contextual mock review. enqueue confirms marked records to the peer location and records a simulated transfer. toggle_queue toggles the queue.",
+        "effects": "preview reads current_record and temporarily replaces the opposite pane on wide screens. On compact screens it opens a dialog over the listing and returns to the selected pane when dismissed. select_all marks the entries in the active location. clear_selection clears marked records. open_view uses view_ref (view:<id> or section:<id>) to open a declared create editor, a collection in settings, or the whole settings section. To expose one editor from a menu and a shortcut, reference that same operation twice. Use an actual view for an editor or list and review for a contextual mock review. enqueue confirms marked records to the peer location and records a simulated transfer. toggle_queue toggles the queue.",
     }
 
 

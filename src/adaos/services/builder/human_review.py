@@ -43,7 +43,14 @@ def review_plan(workflow: BuilderWorkflowService, object_type: str, object_id: s
                 include_blockers: bool = False) -> dict[str, Any]:
     current = workflow.describe(object_type, object_id)
     prototype = current.get("prototype") or {}
-    if current.get("active_phase") != "prototype" or not prototype.get("head_revision") or prototype.get("stable"):
+    if (current.get("active_phase") != "prototype" or not (current.get("change") or current.get("change_set"))
+            or not prototype.get("head_revision") or prototype.get("stable")):
+        if include_blockers:
+            return {"status": "blocked", "reason": "prototype_review_not_pending",
+                    "revision": prototype.get("head_revision"),
+                    "checks": [{"id": "review.not_pending",
+                                "title": "This Change has no Prototype waiting for review. Return to the current work in Builder.",
+                                "title_i18n": {"key": "builder.review.not_pending"}}]}
         raise BuilderWorkflowError("The current Change has no Prototype waiting for review")
     source = workflow._prototype_assessment_inputs(object_type, object_id, current)
     identity = {"project_ref": source["project_ref"], "change_id": source["change_id"],

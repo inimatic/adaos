@@ -1,16 +1,21 @@
 from dataclasses import replace
 from contextlib import contextmanager
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from test_application_lifecycle_operations import operations
 from test_native_trial_runtime import activation_record, native_paths
-from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot, canonical_payload_digest
+from adaos.domain.artifact_release import (
+    ProjectCompositionLock, ProjectMemberLock, WorkspaceLock, WorkspaceSlot, canonical_payload_digest,
+)
 from adaos.services.applications import promotion_reconciliation
 from adaos.services.applications.promotion_reconciliation import reconcile_completed_workspace_promotions
+from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.publication import PROMOTION_OPERATION_SCHEMA
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.builder.stable_acceptance import reconcile_stable_acceptance
 from adaos.domain.application import ApplicationOperation
 
 
@@ -24,7 +29,7 @@ def installed_promotion(ops, candidate, *, select_stable=True):
     if select_stable:
         selected = ops.store.get_runtime_selection('desktop', 'example')
         ops.store.save_runtime_selection(replace(selected, source='stable_installation', runtime_root_ref='workspace',
-            revision=selected.revision+1), expected_revision=selected.revision)
+            release_digest=candidate.release_digest, revision=selected.revision+1), expected_revision=selected.revision)
     record = {'schema': PROMOTION_OPERATION_SCHEMA, 'candidate_id': candidate.candidate_id,
         'project_id': 'example', 'release_digest': candidate.release_digest, 'status': 'completed', 'phase': 'completed',
         'attestation_binding': {'status': 'completed', 'attestation_set': {
@@ -35,6 +40,70 @@ def installed_promotion(ops, candidate, *, select_stable=True):
     path = ops.state / 'artifact_pipeline/promotions' / (candidate.candidate_id+'.json')
     atomic_write_json(path, record)
     return installed, record, path
+
+
+@pytest.mark.parametrize('fault', [None, 'wrong_delivery', 'unconfirmed', 'unknown_promotion'])
+def test_builder_joins_its_exact_completed_stable_acceptance(operations, monkeypatch, fault):
+    ops, subnet, _, candidate = operations
+    package = candidate.package_digest
+    envelope = ops.store.get_release('example', candidate.release_digest)
+    composition = ProjectCompositionLock(
+        project_definition_digest='sha256:' + 'd' * 64, profiles=(),
+        members=(ProjectMemberLock('skill:example', package, 'primary', 'application', 'bound', ('realizes',)),),
+        project_dependencies=(), entrypoints=(), compatibility={}, lifecycle={},
+    )
+    release = replace(envelope.project_release, composition_lock=composition, release_digest=None).seal()
+    candidate = replace(candidate, candidate_id='candidate-composed', release_digest=release.release_digest,
+                        validation_evidence=({'kind': 'test', 'status': 'passed'},))
+    ops.store.put_release(replace(envelope, project_release=release, accepted_candidate_id=candidate.candidate_id))
+    CandidateStore(ops.state / 'artifact_pipeline/candidates').save(candidate)
+    installed, record, path = installed_promotion(ops, candidate)
+    digest = candidate.release_digest
+    actor = 'user:owner'
+    receipt = record['receipts']['workspace_activated']
+    receipt.update(operation_id='workspace-activation', health_receipt={'status': 'passed'})
+    if fault == 'unknown_promotion':
+        record['status'] = 'unknown'
+    atomic_write_json(path, record)
+    ops.store.set_channel('example', 'stable', digest, expected_release_digest=None)
+    plan = {'action': 'promote_stable', 'release_digest': digest, 'package_digest': package,
+            'candidate_id': candidate.candidate_id}
+    plan_digest = canonical_payload_digest(plan)
+    operation = ApplicationOperation(
+        operation_id='stable-accepted', application_id='example', kind='reconcile',
+        status='succeeded', actor_ref=actor, subnet_ref=subnet,
+        plan_digest=plan_digest, idempotency_key='accept-stable', expected_revision=0, revision=1, plan=plan,
+        result={'confirmation': {'confirmed': fault != 'unconfirmed', 'plan_digest': plan_digest,
+                                 'actor_ref': actor, 'subnet_ref': subnet},
+                'execution': {'status': 'completed', 'effects_started': True}},
+    )
+    ops.store.put_operation(operation)
+    current = {'generation': 1, 'delivery': {'status': 'trial', 'candidate_id': candidate.candidate_id,
+               'release_digest': 'sha256:' + 'f' * 64 if fault == 'wrong_delivery' else digest,
+               'package_digest': package}}
+    transitions = []
+
+    def transition(kind, identity, action, *, actor, reason, expected_generation, metadata):
+        assert (kind, identity, actor, expected_generation) == ('skill', 'example', 'user:owner', current['generation'])
+        assert metadata['candidate_digest'] == package
+        assert metadata['evidence_refs'] == ['application-operation:stable-accepted']
+        transitions.append((action, metadata))
+        current['generation'] += 1
+        current['delivery']['status'] = {
+            'candidate_accepted': 'accepted', 'publication_started': 'publication_waiting', 'publish': 'published',
+        }[action]
+        return {'workflow': current}
+
+    workflow = SimpleNamespace(describe=lambda *args, **kwargs: current, transition=transition)
+    assert reconcile_stable_acceptance(workflow, ops.store, 'example') is (fault is None)
+    assert ops.store.get_installation('example').to_dict() == installed.to_dict()
+    if fault:
+        assert not transitions
+    else:
+        assert [action for action, _ in transitions] == ['candidate_accepted', 'publication_started', 'publish']
+        assert transitions[-1][1]['apply_evidence']['activation']['operation_id'] == 'workspace-activation'
+        assert not reconcile_stable_acceptance(workflow, ops.store, 'example')
+        assert len(transitions) == 3
 
 
 @pytest.mark.parametrize('prepared', [False, True])

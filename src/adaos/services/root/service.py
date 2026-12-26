@@ -3340,80 +3340,14 @@ class RootDeveloperService:
             if isinstance(permission_decision, Mapping)
             else {"approved": bool(permission_decision)}
         )
-        accepted_trial = next(
-            (
-                item
-                for item in reversed(promoted.candidate.trials)
-                if item.status == "accepted"
-            ),
-            None,
+        from adaos.services.artifact_pipeline.publication import workspace_apply_evidence
+
+        apply_evidence = workspace_apply_evidence(
+            promoted.candidate, promoted.activation.workspace_lock, promoted.activation.operation_id, activation_receipt, permission,
         )
-        trial_observations = (
-            [dict(item) for item in accepted_trial.observations]
-            if accepted_trial is not None
-            else []
-        )
-        actor_id = str(permission.get("actor") or "").strip()
-        if not actor_id:
-            actor_id = next(
-                (
-                    str(item.get("actor") or item.get("actor_id") or "").strip()
-                    for item in trial_observations
-                    if str(item.get("actor") or item.get("actor_id") or "").strip()
-                ),
-                "builder.user",
-            )
-        runtime_slot = next(
-            (
-                item.slot_id
-                for item in promoted.activation.workspace_lock.slots
-                if item.project_id == promoted.candidate.project_id
-            ),
-            f"workspace-lock:{promoted.activation.workspace_lock.lock_revision}",
-        )
-        policy_evidence = [
-            {
-                "kind": "publication_permission",
-                "approved": permission.get("approved") is True,
-                "actor": actor_id,
-            },
-            *trial_observations,
-        ]
-        apply_evidence = {
-            "draft_ref": {
-                "draft_id": f"candidate:{promoted.candidate.candidate_id}",
-                "revision": promoted.candidate.source_ref.revision,
-            },
-            "validation_evidence": [
-                dict(item) for item in promoted.candidate.validation_evidence
-            ],
-            "approval": {
-                "approval_id": str(
-                    permission.get("approval_id")
-                    or f"candidate:{promoted.candidate.candidate_id}:approval"
-                ),
-                "actor_id": actor_id,
-                "actor_type": str(permission.get("actor_type") or "user"),
-                "approved_at": promoted.candidate.updated_at,
-                "policy_evidence": policy_evidence,
-            },
-            "activation": {
-                "operation_id": promoted.activation.operation_id,
-                "runtime_slot": runtime_slot,
-                "health_receipt": dict(activation_receipt.get("health_receipt") or {}),
-                "reload_receipt": dict(activation_receipt.get("reload_receipt") or {}),
-                "workspace_lock_digest": promoted.activation.workspace_lock.to_dict()[
-                    "lock_digest"
-                ],
-            },
-            "rollback": {
-                "mode": "workspace_lock_restore",
-                "operation_ref": promoted.activation.operation_id,
-            },
-        }
         ticket_reconciliation = self._close_promoted_publication_gate_failures(
             promoted=promoted,
-            actor=actor_id,
+            actor=apply_evidence["approval"]["actor_id"],
         )
         return {
             "ok": True,

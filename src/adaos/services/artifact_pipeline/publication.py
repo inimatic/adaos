@@ -184,6 +184,40 @@ def read_candidate_promotion(path: Path, candidate_id: str) -> dict[str, Any] | 
     return payload
 
 
+def workspace_apply_evidence(candidate: CandidateRecord, lock: WorkspaceLock, operation_id: str,
+                             activation_receipt: Mapping[str, Any], permission: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the original activation and approval evidence for a Workspace release."""
+    trial = next((item for item in reversed(candidate.trials) if item.status == "accepted"), None)
+    observations = [dict(item) for item in trial.observations] if trial is not None else []
+    actor = str(permission.get("actor") or "").strip() or next(
+        (str(item.get("actor") or item.get("actor_id") or "").strip() for item in observations
+         if str(item.get("actor") or item.get("actor_id") or "").strip()),
+        "builder.user",
+    )
+    slot = next((item.slot_id for item in lock.slots if item.project_id == candidate.project_id),
+                f"workspace-lock:{lock.lock_revision}")
+    return {
+        "draft_ref": {"draft_id": f"candidate:{candidate.candidate_id}", "revision": candidate.source_ref.revision},
+        "validation_evidence": [dict(item) for item in candidate.validation_evidence],
+        "approval": {
+            "approval_id": str(permission.get("approval_id") or f"candidate:{candidate.candidate_id}:approval"),
+            "actor_id": actor,
+            "actor_type": str(permission.get("actor_type") or "user"),
+            "approved_at": candidate.updated_at,
+            "policy_evidence": [{"kind": "publication_permission", "approved": permission.get("approved") is True,
+                                 "actor": actor}, *observations],
+        },
+        "activation": {
+            "operation_id": operation_id,
+            "runtime_slot": slot,
+            "health_receipt": dict(activation_receipt.get("health_receipt") or {}),
+            "reload_receipt": dict(activation_receipt.get("reload_receipt") or {}),
+            "workspace_lock_digest": lock.to_dict()["lock_digest"],
+        },
+        "rollback": {"mode": "workspace_lock_restore", "operation_ref": operation_id},
+    }
+
+
 def promotion_is_only_preparation(operation: Mapping[str, Any], release_digest: str) -> bool:
     """The owner has recorded no Stable pointer or Workspace cutover attempt."""
     receipts = operation.get("receipts")

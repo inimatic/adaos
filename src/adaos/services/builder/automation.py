@@ -2371,6 +2371,16 @@ class BuilderAutomationService:
                             })
         return True
 
+    def reconcile_stable_acceptance(self, application_id: str, *, object_type: str, object_id: str) -> bool:
+        from adaos.services.applications.store import ApplicationStore
+        from .stable_acceptance import reconcile_stable_acceptance
+
+        workflow = self._workflow()
+        return reconcile_stable_acceptance(
+            workflow, ApplicationStore(workflow.state_dir), application_id,
+            target=self._project_ref(object_type, object_id),
+        )
+
     def current_workflow_head(
         self,
         *,

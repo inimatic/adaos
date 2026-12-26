@@ -44,6 +44,19 @@ def _confirmed(metadata: dict[str, object] | None = None) -> dict[str, object]:
     return {**dict(metadata or {}), "confirmed": True}
 
 
+def test_review_read_explains_a_stale_review_form(workflow_project):
+    from adaos.services.builder.human_review import review_plan
+
+    service, _ = workflow_project
+    observed = review_plan(service, "scenario", "recipes", include_blockers=True)
+    assert observed["status"] == "blocked"
+    assert observed["reason"] == "prototype_review_not_pending"
+    assert observed["checks"][0]["id"] == "review.not_pending"
+    assert "digest" not in observed
+    with pytest.raises(BuilderWorkflowError, match="no Prototype waiting for review"):
+        review_plan(service, "scenario", "recipes")
+
+
 def test_prototype_acceptance_request_is_scoped_to_user_facing_prototype_criteria() -> (
     None
 ):

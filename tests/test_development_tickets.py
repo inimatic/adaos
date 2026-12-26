@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -823,7 +824,7 @@ def _bounded_demo_ticket(
     summary: str,
     target_files: list[str],
     acceptance: str,
-    project_id: str = "demo_metrics",
+    project_id: str | None = "demo_metrics",
     extra_hints: dict | None = None,
 ) -> dict:
     signal = service.capture_signal(
@@ -834,8 +835,7 @@ def _bounded_demo_ticket(
             "id": "demo_metrics_skill",
             "source": "dev",
             "component_ref": "skill:demo_metrics_skill",
-            "project_ref": f"project:{project_id}",
-            "project_id": project_id,
+            **({"project_ref": f"project:{project_id}", "project_id": project_id} if project_id else {}),
         },
         source="client_feedback",
         owner_area="skill",
@@ -3509,6 +3509,32 @@ def test_builder_package_rejects_same_skill_from_different_projects(tmp_path: Pa
         )
 
     assert repair_service.list() == []
+
+
+@pytest.mark.parametrize("owner", ["demo_metrics", "another_project"])
+def test_builder_package_resolves_mixed_project_scope_against_component_owner(tmp_path: Path, owner: str) -> None:
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    repair_service = BuilderRepairService(state_dir=tmp_path)
+    ticket_ids = [
+        _bounded_demo_ticket(service, summary=summary, target_files=["skills/demo_metrics_skill/webui.json"],
+                             acceptance=summary, project_id=project_id)["ticket_id"]
+        for summary, project_id in [("Show the chart", "demo_metrics"), ("Show its legend", None)]
+    ]
+    workspace = SimpleNamespace(resolve_owning_dev_project=lambda **_: {
+        "status": "source_available", "project_id": owner, "project_ref": f"project:{owner}",
+    })
+
+    def plan():
+        return service.plan_builder_package(ticket_ids, actor="builder:qualifier", repair_service=repair_service,
+                                            workspace_service=workspace)
+
+    if owner == "another_project":
+        with pytest.raises(ValueError, match="must belong to one project"):
+            plan()
+        assert not service.get_ticket(ticket_ids[1])["target_scope"].get("project_id")
+    else:
+        assert plan()["ready"] is True
+        assert service.get_ticket(ticket_ids[1])["target_scope"]["project_id"] == owner
 
 
 def test_autonomous_repair_links_builder_automation_and_resolves_with_evidence(tmp_path: Path) -> None:

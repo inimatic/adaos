@@ -135,6 +135,15 @@ def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = Non
                     actor_ref=op.actor_ref, subnet_ref=op.subnet_ref,
                     capability='applications.publish', recover=True)
             results.append({'operation_id': op.operation_id, 'status': result['status']})
+            if result['status'] == 'succeeded':
+                try:
+                    from adaos.services.builder.stable_acceptance import reconcile_stable_acceptance
+                    from adaos.services.builder.workflow import BuilderWorkflowService
+
+                    reconcile_stable_acceptance(BuilderWorkflowService.from_context(), operations.store, op.application_id)
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    _LOG.warning('Stable acceptance is committed; Builder projection deferred operation=%s',
+                                 op.operation_id, exc_info=True)
         except MutationLockTimeout:
             continue  # The foreground or another Core slot still owns this intent.
         except Exception:
