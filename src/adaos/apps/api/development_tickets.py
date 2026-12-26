@@ -19,6 +19,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.builder.repair import BuilderRepairService
 from adaos.services.builder.workspace import BuilderSourceRecoveryRequired
 from adaos.services.development_tickets import (
@@ -1997,6 +1998,14 @@ def start_builder_package(
         )
     except BuilderSourceRecoveryRequired as exc:
         raise _source_recovery_required(exc) from exc
+    except RuntimeChannelConflict as exc:
+        _LOG.warning("Builder package runtime conflict package=%s webspace=%s", package_id, body.webspace_id,
+                     exc_info=True)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "builder_runtime_channel_conflict",
+            "package_id": package_id,
+            "message": str(exc),
+        }) from exc
     except KeyError as exc:
         missing_id = str(exc).strip("'")
         raise HTTPException(

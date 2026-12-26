@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import development_tickets as tickets_api
+from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.builder.workspace import BuilderSourceRecoveryRequired
 from adaos.services.development_tickets import DevelopmentTicketService
 
@@ -25,6 +26,23 @@ def _client(service: DevelopmentTicketService) -> TestClient:
 
 def _headers() -> dict[str, str]:
     return {"X-AdaOS-Token": "dev-local-token"}
+
+
+def test_builder_package_returns_the_exact_runtime_conflict(tmp_path, monkeypatch):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    reason = "This Application runtime is inactive; reopen the selected channel"
+
+    def blocked(*args, **kwargs):
+        raise RuntimeChannelConflict(reason)
+
+    monkeypatch.setattr(DevelopmentTicketService, "start_autonomous_package", blocked)
+    monkeypatch.setattr(tickets_api, "_get_automation_service", object)
+    response = _client(service).post("/api/development-tickets/builder-packages/bpackage.test/start",
+                                     headers=_headers(), json={"webspace_id": "desktop"})
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "builder_runtime_channel_conflict", "package_id": "bpackage.test", "message": reason,
+    }
 
 
 def test_ticket_list_can_omit_duplicated_legacy_envelope(tmp_path, monkeypatch):
