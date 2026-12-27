@@ -191,6 +191,41 @@ def test_confirmed_implementation_conflict_becomes_a_specific_chat_question():
     assert result["sdk"]["intent"]["statement"] == text
 
 
+def test_missing_brief_keeps_the_confirmed_goal_and_requires_source_recovery(monkeypatch):
+    from adaos.services.builder import semantic_continuation
+    from adaos.services.builder.errors import PrototypeBriefUnavailable
+    from adaos.services.builder.semantic_request_scope import confirmed_decision
+
+    def missing_brief(_submission):
+        raise PrototypeBriefUnavailable(brief_ref="brief:retained", brief_digest="sha256:retained")
+
+    monkeypatch.setattr(semantic_continuation, "continue_reviewed_label", missing_brief)
+    text = 'Rename field "Size" to "File size" in English.'
+    project = "scenario:harbor"
+    thread = "prompt-project:" + project
+    port = FakePrototypeExecution()
+    with confirmed_decision({
+        "operation": "builder.prototype.edit", "input_text": text, "project_ref": project,
+        "change_ref": "change:edit", "prototype_revision": "008", "webspace_id": "desktop",
+        "source_message_id": "m.author", "response_id": "response.reviewed",
+        "conversation_id": "conversation", "thread_id": thread,
+    }):
+        result = submit_request(port, text, webspace_id="desktop", locale="en",
+                                expected_ui_revision="008", source_kind="chat", metadata={
+            "builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+            "message_id": "response.reviewed", "source_message_id": "m.author",
+            "builder_change_ref": "change:edit", "conversation_id": "conversation", "thread_id": thread,
+        })
+
+    outcome = result["sdk"]["decision_outcome"]
+    assert outcome["status"] == "input_required"
+    assert outcome["reason_code"] == "prototype_brief_recovery_required"
+    assert "original Brief" in outcome["message"] and "review" in outcome["message"]
+    assert result["sdk"]["intent"]["statement"] == text
+    assert result["recovery"]["brief_ref"] == "brief:retained"
+    assert port.turns == []
+
+
 @pytest.mark.parametrize(("confirmed", "head", "redesign"), [
     (False, {"head_revision": "001"}, False),
     (True, {"head_revision": "001"}, False),

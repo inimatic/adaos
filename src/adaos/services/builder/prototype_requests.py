@@ -8,7 +8,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
-from .errors import SemanticBaselineDrift
+from .errors import PrototypeBriefUnavailable, SemanticBaselineDrift
 
 
 class PrototypeExecutionPort(Protocol):
@@ -35,7 +35,7 @@ def _edit_outcome(
     """Translate the addressed execution owner's evidence for a signed chat decision."""
     if execution.get("ok") is not True:
         resolution = execution.get("message")
-        if (execution.get("status") == "semantic_implementation_resolution_required"
+        if (execution.get("status") in {"semantic_implementation_resolution_required", "prototype_brief_recovery_required"}
                 and isinstance(resolution, str) and resolution.strip()):
             return {"status": "input_required", "reason_code": execution["status"], "message": resolution}
         questions = execution.get("questions")
@@ -180,6 +180,16 @@ def submit_request(
         if execution is None:
             with request_target(target_ref):
                 execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
+    except PrototypeBriefUnavailable as missing:
+        if reviewed_submission is None:
+            raise
+        from .surface import builder_turn_decision
+
+        reason = "prototype_brief_recovery_required"
+        execution = {
+            "ok": False, "status": reason, "message": builder_turn_decision(reason, language),
+            "recovery": {"brief_ref": missing.brief_ref, "brief_digest": missing.brief_digest},
+        }
     except SemanticBaselineDrift as conflict:
         if reviewed_submission is None:
             raise

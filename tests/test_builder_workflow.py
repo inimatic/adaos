@@ -2046,6 +2046,9 @@ def test_optional_prototype_acceptance_is_preserved_for_automation(
     admitted = service.require_current_prototype_acceptance("scenario", "recipes")
     assert admitted is not None
     assert admitted["digest"] == accepted["acceptance"]["digest"]
+    from adaos.services.builder.accepted_prototype_source import read_accepted_source
+
+    assert read_accepted_source(service, "scenario", "recipes", admitted)["after_webui"] == webui
 
 
 def test_automation_followup_reuses_immutable_acceptance_after_source_changes(

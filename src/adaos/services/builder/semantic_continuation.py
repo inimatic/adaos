@@ -6,7 +6,7 @@ import copy
 import json
 from collections import Counter
 
-from .errors import SemanticBaselineDrift
+from .errors import PrototypeBriefUnavailable, SemanticBaselineDrift
 from .semantic_graph import _read, _retained_baseline_brief, digest, verify_baseline
 
 
@@ -126,8 +126,9 @@ def _changed_workspace_commands(baseline, previous, current, document):
 
 
 def _retained_lineage(workflow, object_id, root, revision, document, working, *, authoring=None):
+    from .accepted_prototype_source import read_accepted_source
     from .automation import BuilderAutomationService
-    from .automation_sources import accepted_legacy_revision_snapshot, retained_automation_ui
+    from .automation_sources import accepted_revision_snapshot, retained_automation_ui
     from .prototype_acceptance import admit_prototype_acceptance
 
     snapshot_root = workflow.automation_snapshot_root("scenario", object_id)
@@ -143,7 +144,7 @@ def _retained_lineage(workflow, object_id, root, revision, document, working, *,
     acceptance = basis["acceptance"]
     if acceptance.get("revision") != revision or acceptance.get("decision") != "accepted":
         return None
-    retained = accepted_legacy_revision_snapshot(root, acceptance)
+    retained = accepted_revision_snapshot(workflow, object_id, acceptance)
     if retained is None or (basis["revision_snapshot"] is not None and basis["revision_snapshot"] != retained):
         return None
     try:
@@ -156,7 +157,11 @@ def _retained_lineage(workflow, object_id, root, revision, document, working, *,
         raise SemanticBaselineDrift("The retained Automation acceptance needs reconciliation") from error
     baseline = authoring
     if baseline is None:
-        baseline = verify_baseline(document, retained["after_webui"], project_ref="project:" + object_id, runtime_root=root)
+        evidence = read_accepted_source(workflow, "scenario", object_id, acceptance) or {}
+        semantic = evidence.get("semantic_source") or {}
+        brief = semantic.get("brief") if semantic.get("document") == document else None
+        baseline = verify_baseline(document, retained["after_webui"], project_ref="project:" + object_id,
+                                   runtime_root=root, accepted_brief=brief)
     implemented = json.loads(basis["webui_bytes"])
     if implemented != working:
         _report_changed_implementation(baseline, implemented, working, document)
@@ -207,7 +212,25 @@ def recover_baseline(service, *, root, revision, document, working, locales):
     from .semantic_prototype import compile_semantic_prototype
 
     project_ref = receipt["compilation_ref"]
-    brief = _retained_baseline_brief(document, "scenario:" + object_id, root, (project_ref,))
+    try:
+        brief = _retained_baseline_brief(document, "scenario:" + object_id, root, (project_ref,))
+    except PrototypeBriefUnavailable:
+        from .accepted_prototype_source import read_accepted_source
+        from .automation import BuilderAutomationService
+        from .automation_sources import retained_automation_ui
+
+        automation = BuilderAutomationService.from_context()
+        retained = retained_automation_ui(
+            state_dir=service.workflow.state_dir, runs_root=automation.runs_root, factory=automation.factory,
+            object_type="scenario", object_id=object_id,
+        )
+        if (retained is None or retained["task_id"] != receipt["automation_task_id"]
+                or retained["acceptance"]["digest"] != receipt["prototype_acceptance_digest"]):
+            raise
+        evidence = read_accepted_source(service.workflow, "scenario", object_id, retained["acceptance"]) or {}
+        brief = (evidence.get("semantic_source") or {}).get("brief")
+        if brief is None:
+            raise
     with component_contract_for_webui(prior_webui):
         compiled = compile_semantic_prototype(
             document, brief=brief, project_ref=project_ref, primary_locale=receipt["primary_locale"],

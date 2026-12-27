@@ -13065,7 +13065,7 @@ class BuilderAutomationService:
         from .automation_form_contract import ARTIFACT_KEY as form_contract_artifact
         from .automation_sources import (
             accepted_automation_form_contract,
-            accepted_legacy_revision_snapshot,
+            accepted_revision_snapshot,
             capture_automation_sources,
             materialized_automation_matches_acceptance,
         )
@@ -13541,8 +13541,9 @@ class BuilderAutomationService:
                 "accepted_prototype_identity": retained_prototype_identity,
                 **({form_contract_artifact: form_contract} if form_contract else {}),
                 "accepted_prototype_revision_snapshot": (
-                    accepted_legacy_revision_snapshot(
-                        self.dev_scenarios_root / project_id,
+                    accepted_revision_snapshot(
+                        self._workflow(),
+                        project_id,
                         session.get("prototype_acceptance"),
                     ) if kind == "scenario" else None
                 ),

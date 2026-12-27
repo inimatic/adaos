@@ -103,6 +103,15 @@ _TURN_DECISIONS = {
         "en": "Prototype · More information is needed before starting.",
         "ru": "Прототип · Для запуска нужно уточнение.",
     },
+    "prototype_brief_recovery_required": {
+        "en": "Your request is saved. This graph refers to an earlier Prototype Brief. "
+              "Use the original Brief and its generation record if they are available. "
+              "Otherwise, confirm that I should prepare a new Brief from the working interface and retained requirements for review.",
+        "ru": "Запрос сохранён. Семантический граф ссылается на прежний бриф прототипа. "
+              "Если у вас сохранились исходный бриф и запись его согласования, их можно восстановить. "
+              "Иначе подтвердите подготовку нового брифа из рабочего интерфейса и сохранённых требований. "
+              "Я вынесу его на проверку перед продолжением.",
+    },
     "semantic_implementation_resolution_required": {
         "en": "Your request is saved in this conversation. The Prototype and the working implementation differ after Automation. "
               "For a label edit, specify the current and new text in quotes and its language. "

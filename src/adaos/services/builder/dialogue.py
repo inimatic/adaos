@@ -99,6 +99,9 @@ its agreed goal while clarifying the implementation boundary. A precise label co
 continue in Prototype. If the answer changes command behavior, carry the operation, destination,
 and invocation into the offered implementation planning action. Wait for the author's decision
 before offering another launch of the unresolved request.
+For prototype_brief_recovery_required, keep the original request attached to the Change.
+Ask whether the author can provide the exact retained Brief and its generation record or
+approve preparing a new Brief from the working interface and retained requirements for review.
 When process.clarification has a question, tell the author what choice the worker needs and
 why. Its options are suggestions. If the author answers, offer builder.clarification.answer
 with their actual words in input_text. Record one current answer at a time. Once the owner

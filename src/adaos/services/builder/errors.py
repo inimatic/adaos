@@ -10,5 +10,14 @@ class SemanticBaselineDrift(BuilderWorkflowError):
         self.commands = tuple(commands)
 
 
+class PrototypeBriefUnavailable(SemanticBaselineDrift):
+    """The graph refers to a Brief whose exact admission was not retained."""
+
+    def __init__(self, *, brief_ref, brief_digest):
+        super().__init__("the retained Prototype Brief is required to verify typed automation requirements")
+        self.brief_ref = brief_ref
+        self.brief_digest = brief_digest
+
+
 class PreviewOperationSuperseded(ValueError):
     """A different operation now owns the selected Preview."""

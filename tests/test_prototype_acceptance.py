@@ -19,7 +19,8 @@ def test_review_read_reports_capability_blockers_without_an_approval_plan():
     gap = {"code": "file_navigation_unsupported", "requirement_ref": "req:navigation",
            "detail": "The two panels cannot show this navigation path."}
     webui["ui"]["application"]["desktop"]["pageSchema"]["meta"] = {"builder": {"capability_gaps": [gap]}}
-    state = {"active_phase": "prototype", "prototype": {"head_revision": "006"}, "generation": 14}
+    state = {"active_phase": "prototype", "prototype": {"head_revision": "006"}, "generation": 14,
+             "change": {"change_id": "change-2", "status": "in_progress"}}
     source = {"project_ref": "scenario:files", "change_id": "change-2", "revision": "006", "webui": webui,
               "request": "Show a navigation path", "prototype_resources": []}
     workflow = SimpleNamespace(describe=lambda *_: state, _prototype_assessment_inputs=lambda *_: source)

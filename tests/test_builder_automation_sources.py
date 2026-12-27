@@ -28,6 +28,35 @@ def test_legacy_design_context_is_verified_and_bounded(tmp_path):
     assert accepted_legacy_revision_snapshot(root, {**acceptance, 'revision': '../008'}) is None
 
 
+def test_accepted_source_keeps_the_reviewed_webui_when_revision_snapshot_differs(tmp_path):
+    from adaos.services.builder.accepted_prototype_source import retain_accepted_source
+    from adaos.services.builder.automation_sources import accepted_revision_snapshot
+
+    scenarios = tmp_path / "scenarios"
+    root = scenarios / "demo"
+    (root / "ui_revisions").mkdir(parents=True)
+    archived = {"schema": "adaos.webui.v1", "ui": {"application": {"title": "Archived"}}}
+    frozen = {"schema": "adaos.webui.v1", "ui": {"application": {"title": "Reviewed"}}}
+    (root / "ui_revisions/008.json").write_text(json.dumps({
+        "schema": "adaos.builder.ui_revision.v1", "revision": "008", "scenario_id": "demo",
+        "change_id": "change1", "after_webui": archived,
+    }), encoding="utf-8")
+    acceptance = {
+        "decision": "accepted", "digest": "sha256:" + "1" * 64, "project_ref": "scenario:demo",
+        "revision": "008", "change_id": "change1", "webui_digest": prototype_webui_digest(frozen),
+    }
+    workflow = SimpleNamespace(
+        state_dir=tmp_path / "state", dev_scenarios_root=scenarios,
+        _committed_prototype_publication=lambda *args, **kwargs: None,
+    )
+    assert accepted_revision_snapshot(workflow, "demo", acceptance) is None
+    retain_accepted_source(workflow, "scenario", "demo", acceptance, frozen)
+    assert accepted_revision_snapshot(workflow, "demo", acceptance)["after_webui"] == frozen
+    retain_accepted_source(workflow, "scenario", "demo", acceptance, frozen)
+    with pytest.raises(ValueError, match="differs from the review"):
+        retain_accepted_source(workflow, "scenario", "demo", acceptance, archived)
+
+
 @pytest.mark.parametrize('defect', ['none', 'other_design', 'failed_task', 'corrupt_snapshot'])
 def test_implemented_base_requires_completed_task_and_exact_design_lineage(tmp_path, defect):
     state=tmp_path/'state';runs=tmp_path/'runs'

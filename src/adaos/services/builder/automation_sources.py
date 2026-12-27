@@ -50,6 +50,27 @@ def accepted_legacy_revision_snapshot(source_root, acceptance):
     return {key: value[key] for key in ("schema", "revision", "scenario_id", "change_id", "after_webui")}
 
 
+def accepted_revision_snapshot(workflow, scenario_id, acceptance):
+    """Prefer the accepted executable over the display revision's historical copy."""
+    from .accepted_prototype_source import read_accepted_source
+
+    if not isinstance(acceptance, dict) or acceptance.get("decision") != "accepted":
+        return None
+    project_type, _, project_id = str(acceptance.get("project_ref") or "").partition(":")
+    if project_type != "project":
+        project_type, project_id = "scenario", scenario_id
+    value = read_accepted_source(workflow, project_type, project_id, acceptance)
+    if value is not None:
+        if value["scenario_id"] != scenario_id:
+            raise ValueError("Accepted source belongs to another scenario")
+        return {
+            "schema": "adaos.builder.ui_revision.v1", "scenario_id": scenario_id,
+            "revision": acceptance["revision"], "change_id": acceptance["change_id"],
+            "after_webui": value["after_webui"],
+        }
+    return accepted_legacy_revision_snapshot(workflow.dev_scenarios_root / scenario_id, acceptance)
+
+
 def materialized_automation_matches_acceptance(*, state_dir, runs_root, factory, object_type, object_id, acceptance):
     """Recognize a trusted implemented base from this accepted design lineage."""
     if object_type != 'scenario' or not isinstance(acceptance, dict):

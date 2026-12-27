@@ -554,11 +554,13 @@ def _retained_baseline_brief(document: Mapping[str, Any], source_ref: str, runti
                 return brief
             except (OSError, KeyError, TypeError, AttributeError, ValueError, BuilderWorkflowError):
                 continue
-    raise BuilderWorkflowError("the retained Prototype Brief is required to verify typed automation requirements")
+    from .errors import PrototypeBriefUnavailable
+
+    raise PrototypeBriefUnavailable(brief_ref=document.get("brief_ref"), brief_digest=document.get("brief_digest"))
 
 
 def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str,
-                    runtime_root: Path | None = None) -> dict[str, Any]:
+                    runtime_root: Path | None = None, accepted_brief: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Compare the effective UI with recompilation under its admitted profile."""
     from adaos.services.ui_component_contracts import component_contract_for_webui
     from .semantic_request_scope import current_target
@@ -584,19 +586,28 @@ def verify_baseline(document: Mapping[str, Any], webui: Mapping[str, Any], *, pr
             compilation_refs = (f"project:{owner['id']}", *compilation_refs)
     with component_contract_for_webui(webui) as projection:
         result = _verify_baseline_profile(document, webui, source_ref=source_ref, runtime_root=runtime_root,
-                                          compilation_refs=compilation_refs)
+                                          compilation_refs=compilation_refs, accepted_brief=accepted_brief)
         return {**result, "component_contract": projection["provenance"]}
 
 
 def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, Any], *, source_ref: str,
-                             runtime_root: Path | None, compilation_refs: Sequence[str]) -> dict[str, Any]:
+                             runtime_root: Path | None, compilation_refs: Sequence[str],
+                             accepted_brief: Mapping[str, Any] | None = None) -> dict[str, Any]:
     if document.get("schema") != "adaos.webui.semantic.v2":
         raise BuilderWorkflowError("semantic baseline requires v2 source")
     from .semantic_admission import compiler_digest
     source_digest = digest(document)
     implementation_digest = compiler_digest()
     actual = _runtime_projection(webui)
-    brief = _retained_baseline_brief(document, source_ref, runtime_root, compilation_refs)
+    if accepted_brief is not None:
+        from .task_spec import verify_identity
+
+        verify_identity(accepted_brief, id_key="brief_id", prefix="brief:")
+        if (accepted_brief["brief_id"], accepted_brief["digest"]) != (document.get("brief_ref"), document.get("brief_digest")):
+            raise SemanticBaselineDrift("The accepted Prototype Brief belongs to another semantic source")
+        brief = accepted_brief
+    else:
+        brief = _retained_baseline_brief(document, source_ref, runtime_root, compilation_refs)
     for project_ref, locale in itertools.product(compilation_refs, ("en", "ru")):
         key = (project_ref, source_digest, implementation_digest, locale, brief.get("digest") if brief else None)
         with _LOCK:

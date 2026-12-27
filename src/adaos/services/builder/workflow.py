@@ -3143,6 +3143,8 @@ class BuilderWorkflowService:
         object_id: str,
         workflow: Mapping[str, Any],
         value: Mapping[str, Any] | None = None,
+        *,
+        retain_source: bool = False,
     ) -> dict[str, Any]:
         from adaos.services.builder.prototype_acceptance import (
             admit_prototype_acceptance,
@@ -3166,7 +3168,7 @@ class BuilderWorkflowService:
             webui=webui,
             webui_digest=webui_digest,
         )
-        _, locale_snapshot = self._prototype_locale_snapshot(
+        locale_dictionaries, locale_snapshot = self._prototype_locale_snapshot(
             object_type, object_id, webui, revision
         )
         if locale_snapshot is not None:
@@ -3210,6 +3212,11 @@ class BuilderWorkflowService:
                     or review.get("viewports") != observed
                     or any(row["evidence_ref"] != reference for row in accepted["visual_checks"])):
                 raise BuilderWorkflowError("The owner's review receipt does not match this Prototype acceptance")
+        if retain_source:
+            from .accepted_prototype_source import retain_accepted_source
+
+            retain_accepted_source(self, object_type, object_id, accepted, webui,
+                                   locale_dictionaries=locale_dictionaries)
         return accepted
 
     def _initial_prototype_canvas(self, object_type, object_id):
@@ -6622,8 +6629,9 @@ class BuilderWorkflowService:
                     self.require_current_prototype_acceptance(kind, project_id)
             if action_token == "stabilize_prototype" and self._initial_prototype_canvas(kind, project_id):
                 raise BuilderWorkflowError("Create the first working prototype before reviewing the initial canvas")
-            if action_token == "stabilize_prototype" and bool(
+            if action_token == "stabilize_prototype" and (
                 _mapping(workflow.get("prototype")).get("acceptance_required")
+                or bool(_mapping(details.get("acceptance")))
             ):
                 if details.get("review_evidence_ref") and details["review_evidence_ref"] != (
                         _mapping(workflow.get("prototype")).get("review_evidence") or {}).get("ref"):
@@ -6635,6 +6643,7 @@ class BuilderWorkflowService:
                     details.get("acceptance")
                     if isinstance(details.get("acceptance"), Mapping)
                     else None,
+                    retain_source=True,
                 )
             mutation_started = False
             mutation_change_id = str(
