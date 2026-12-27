@@ -21,6 +21,11 @@ def patch_contract():
             'webui_schema':{'ref':'abi:webui.v1.schema.json','digest':digest(schema)},
             'expressions':expression_contract(), 'effects':'none; preview never writes or admits a change',
             'target_inspection':'adaos.sdk.builder.semantic_ui.describe_patch_target; inspect the exact target/property with expected_digest before proposing input edits',
+            'command_graph':{
+                'import':'adaos.sdk.builder.semantic_ui.import_webui_commands',
+                'preview':'adaos.sdk.builder.semantic_ui.preview_webui_command_menu',
+                'scope':'Adjacent local navigation controls with exact existing state updates in one ui.actions widget',
+            },
             'validation_scope':'syntax and platform capability contracts; browser behavior remains unverified'}
 
 
