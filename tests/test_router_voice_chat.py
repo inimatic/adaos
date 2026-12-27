@@ -4542,14 +4542,16 @@ def test_builder_chat_stream_keeps_the_complete_review_within_a_bounded_tail() -
 
 
 @pytest.mark.parametrize(
-    "dispatch, suffix",
+    "dispatch, feedback",
     [
-        ({"status": "pending"}, "Confirmation received. Preparing to start."),
-        ({"status": "dispatched", "outcome": {"attempt_id": "job-1"}}, "The generation job was accepted."),
-        ({"status": "outcome_unknown"}, "The launch could not be confirmed."),
+        ({"status": "pending"}, "Prototype · Confirmation received. Preparing to start."),
+        ({"status": "dispatched", "outcome": {"attempt_id": "job-1"}}, "Prototype · The generation job was accepted."),
+        ({"status": "outcome_unknown"}, "Prototype · The launch could not be confirmed."),
+        ({"status": "input_required", "outcome": {"requested_input": "Where should Copy (F5) send the file?"}},
+         "Where should Copy (F5) send the file?"),
     ],
 )
-def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(monkeypatch, dispatch, suffix):
+def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(monkeypatch, dispatch, feedback):
     from adaos.services.builder.prototype_chat_feedback import project
 
     message = {
@@ -4575,7 +4577,7 @@ def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(m
     ]))
 
     assert states == [("review", dispatch["status"])]
-    assert view[0]["text"] == message["text"] + "\n\nPrototype · " + suffix
+    assert view[0]["text"] == message["text"] + "\n\n" + feedback
     assert view[1]["text"] == message["text"]
     assert all("interaction_consumed" not in row and not row.get("actions") for row in view)
 

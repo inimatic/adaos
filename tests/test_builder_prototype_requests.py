@@ -160,6 +160,37 @@ def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
     assert meta["message_id"] == "response.signed-decision"
 
 
+def test_confirmed_implementation_conflict_becomes_a_specific_chat_question():
+    from adaos.services.builder.errors import SemanticBaselineDrift
+    from adaos.services.builder.semantic_request_scope import confirmed_decision
+
+    class ChangedImplementation(FakePrototypeExecution):
+        def submit_turn(self, payload, *, timeout_seconds):
+            super().submit_turn(payload, timeout_seconds=timeout_seconds)
+            raise SemanticBaselineDrift("The destination binding changed", commands=[{"en": "Copy (F5)"}])
+
+    text = "Continue the file browser changes."
+    choice = {
+        "operation": "builder.prototype.edit", "input_text": text, "project_ref": "scenario:harbor",
+        "change_ref": "change:edit", "prototype_revision": "005", "webspace_id": "desktop",
+        "source_message_id": "m.author", "response_id": "response.reviewed",
+        "conversation_id": "conversation", "thread_id": "prompt-project:scenario:harbor",
+    }
+    with confirmed_decision(choice):
+        result = submit_request(ChangedImplementation(), text, webspace_id=choice["webspace_id"], locale="en",
+            expected_ui_revision=choice["prototype_revision"], source_kind="chat", metadata={
+                "builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+                "message_id": choice["response_id"], "source_message_id": choice["source_message_id"],
+                "builder_change_ref": choice["change_ref"], "conversation_id": choice["conversation_id"],
+                "thread_id": choice["thread_id"],
+            })
+    outcome = result["sdk"]["decision_outcome"]
+    assert outcome["status"] == "input_required"
+    assert outcome["reason_code"] == "semantic_implementation_resolution_required"
+    assert "Copy (F5)" in outcome["message"] and "destination" in outcome["message"]
+    assert result["sdk"]["intent"]["statement"] == text
+
+
 @pytest.mark.parametrize(("confirmed", "head", "redesign"), [
     (False, {"head_revision": "001"}, False),
     (True, {"head_revision": "001"}, False),

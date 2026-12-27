@@ -48,6 +48,39 @@ def graph_project(tmp_path):
     return make_graph_project(tmp_path)
 
 
+def test_implementation_reconciliation_replays_only_owned_caption(graph_project):
+    from adaos.services.builder.errors import SemanticBaselineDrift
+    from adaos.services.builder.semantic_continuation import reconcile_labels
+
+    _, _, root, document = graph_project
+    project = "project:semantic_labels"
+    original = graph._read(root / "webui.json")
+    baseline = graph.verify_baseline(document, original, project_ref=project, runtime_root=root)
+    operation = {"seq": 1, "kind": "label.set", "ref": "view:work-list", "locale": "en",
+                 "expected": next(view["title"]["en"] for view in document["views"] if view["id"] == "work-list"),
+                 "text": "Updated work list"}
+    candidate = graph.reduce_graph(document, [operation], write_refs=[operation["ref"]])["semantic_document"]
+    compiled = compile_semantic_prototype(candidate, project_ref=project, primary_locale=baseline["primary_locale"])
+    implementation = copy.deepcopy(baseline["compiled"]["webui"])
+    page = implementation["ui"]["application"]["desktop"]["pageSchema"]
+    call = {"type": "callSkill", "target": "work.copy", "params": {"destination": "$state.peer_folder"}}
+    page["autoActions"] = [call]
+    locale_assets = copy.deepcopy(baseline["compiled"]["locale_dictionaries"])
+    locale_assets["en"]["implementation.extra"] = "Live app copy"
+    result, dictionaries = reconcile_labels(baseline, compiled, implementation, locale_assets)
+    assert result["ui"]["application"]["desktop"]["pageSchema"]["autoActions"] == [call]
+    assert dictionaries["en"]["implementation.extra"] == "Live app copy"
+    assert "Updated work list" in dictionaries["en"].values()
+    assert result != compiled["webui"]
+
+    incompatible = copy.deepcopy(compiled)
+    incompatible["webui"]["ui"]["application"]["desktop"]["pageSchema"]["autoActions"] = [
+        {**call, "params": {"destination": "$state.active_folder"}},
+    ]
+    with pytest.raises(SemanticBaselineDrift, match="beyond the checked labels"):
+        reconcile_labels(baseline, incompatible, implementation, locale_assets)
+
+
 def operation(service, document, **changes):
     label = next(view["title"] for view in document["views"] if view["id"] == "work-list")
     projection = service.workflow.describe("scenario", "semantic_labels")

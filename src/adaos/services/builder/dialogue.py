@@ -94,6 +94,11 @@ For input_required, the owner's requested_input is the actual question to put to
 Use it to explain the wait in the author's language. When the author supplies the requested
 detail, carry it together with the original brief into the currently offered action for review.
 An earlier question from a completed or superseded attempt does not create a new obligation.
+When the current Prototype action reports semantic_implementation_resolution_required, preserve
+its agreed goal while clarifying the implementation boundary. A precise label correction can
+continue in Prototype. If the answer changes command behavior, carry the operation, destination,
+and invocation into the offered implementation planning action. Wait for the author's decision
+before offering another launch of the unresolved request.
 When process.clarification has a question, tell the author what choice the worker needs and
 why. Its options are suggestions. If the author answers, offer builder.clarification.answer
 with their actual words in input_text. Record one current answer at a time. Once the owner

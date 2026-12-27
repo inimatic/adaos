@@ -103,6 +103,24 @@ _TURN_DECISIONS = {
         "en": "Prototype · More information is needed before starting.",
         "ru": "Прототип · Для запуска нужно уточнение.",
     },
+    "semantic_implementation_resolution_required": {
+        "en": "Your request is saved in this conversation. The Prototype and the working implementation differ after Automation. "
+              "For a label edit, specify the current and new text in quotes and its language. "
+              "For a behavior change, tell me which command should act on which file or folder and how it should be invoked. "
+              "I can use that decision to prepare an implementation change.",
+        "ru": "Запрос сохранён в этом диалоге. После автоматизации прототип и рабочая реализация расходятся. "
+              "Если меняем подпись, укажите текущий и новый текст в кавычках и язык. "
+              "Если меняем поведение, уточните, какая команда должна работать с каким файлом или папкой и как её вызывать. "
+              "По этому решению я подготовлю изменение реализации.",
+    },
+    "semantic_implementation_command_resolution": {
+        "en": "Your request is saved. The working implementation differs from the completed Automation result for {commands}. "
+              "Should I preserve the last verified command behavior, or should the new behavior be included in this Change? "
+              "For new behavior, specify the destination and whether the same rule applies from the menu and the keyboard.",
+        "ru": "Запрос сохранён. Рабочая реализация расходится с результатом завершённой автоматизации для команд «{commands}». "
+              "Сохранить последнее проверенное поведение или включить новое в это изменение? "
+              "Для нового поведения укажите адресат и должно ли правило одинаково действовать из меню и с клавиатуры.",
+    },
     "prototype_launch_rejected": {
         "en": "Prototype · The launch was rejected.",
         "ru": "Прототип · Запуск отклонён.",

@@ -91,7 +91,9 @@ def project(messages):
             state = "outcome_unknown"
         decision = _FEEDBACK.get(state)
         if decision:
-            label = builder_turn_decision(decision, (interaction.get("locale_context") or {}).get("locale"))
+            question = (dispatch.get("outcome") or {}).get("requested_input")
+            label = (question if state == "input_required" and isinstance(question, str) and question.strip()
+                     else builder_turn_decision(decision, (interaction.get("locale_context") or {}).get("locale")))
             projected["text"] = f"{row['text']}\n\n{label}"
             states.append((row["id"], state))
     return visible, states

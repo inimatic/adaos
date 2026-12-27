@@ -802,14 +802,16 @@ def semantic_graph_to_document(graph: Mapping[str, Any], *, brief: Mapping[str, 
     return _graph_to_document_unchecked(graph)
 
 
-def canonicalize_semantic_graph(graph: Mapping[str, Any]) -> dict[str, Any]:
+def canonicalize_semantic_graph(
+    graph: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Rebuild digests and derived edges after an admitted node-payload edit."""
     _validate_graph_structure(graph, verify_digests=False)
     document = _graph_to_document_unchecked(graph)
     from .semantic_prototype import validate_semantic_prototype
 
-    validate_semantic_prototype(document)
-    return semantic_document_to_graph(document)
+    validate_semantic_prototype(document, brief=brief)
+    return semantic_document_to_graph(document, brief=brief)
 
 
 def semantic_graph_receipt(graph: Mapping[str, Any]) -> dict[str, Any]:
@@ -828,24 +830,27 @@ def semantic_graph_receipt(graph: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def semantic_graph_dependency_closure(
-    graph: Mapping[str, Any], roots: Sequence[str]
+    graph: Mapping[str, Any], roots: Sequence[str], *, brief: Mapping[str, Any] | None = None,
+    reverse: bool = False,
 ) -> list[str]:
-    return semantic_graph_dependency_closures(graph,[roots])[0]
+    return semantic_graph_dependency_closures(graph, [roots], brief=brief, reverse=reverse)[0]
 
 
 def semantic_graph_dependency_closures(
-    graph: Mapping[str, Any], root_groups: Sequence[Sequence[str]]
+    graph: Mapping[str, Any], root_groups: Sequence[Sequence[str]], *, brief: Mapping[str, Any] | None = None,
+    reverse: bool = False,
 ) -> list[list[str]]:
     """Validate one immutable graph once for multiple independent closures."""
-    validate_semantic_graph(graph)
+    validate_semantic_graph(graph, brief=brief)
     index = {str(item["ref"]) for item in graph["nodes"]}
     groups=[[str(ref) for ref in roots] for roots in root_groups]
     if any(ref not in index for roots in groups for ref in roots):
         raise SemanticGraphError("dependency roots are absent from the semantic graph")
     dependencies: dict[str, list[str]] = defaultdict(list)
+    source, target = ("target", "source") if reverse else ("source", "target")
     for edge in graph["edges"]:
         if edge["dependency"]:
-            dependencies[str(edge["source"])].append(str(edge["target"]))
+            dependencies[str(edge[source])].append(str(edge[target]))
     result=[]
     for roots in groups:
         pending=roots[:];visited: set[str] = set()
@@ -894,10 +899,10 @@ def _diff_values(
 
 
 def semantic_graph_diff(
-    before: Mapping[str, Any], after: Mapping[str, Any]
+    before: Mapping[str, Any], after: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    validate_semantic_graph(before)
-    validate_semantic_graph(after)
+    validate_semantic_graph(before, brief=brief)
+    validate_semantic_graph(after, brief=brief)
     left = {str(item["ref"]): item for item in before["nodes"]}
     right = {str(item["ref"]): item for item in after["nodes"]}
     changes: list[dict[str, Any]] = []

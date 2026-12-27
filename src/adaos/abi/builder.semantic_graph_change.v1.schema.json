@@ -13,6 +13,7 @@
     "source_revision": {"type": "string", "minLength": 1, "maxLength": 80},
     "base_publication_ref": {"type": "string", "pattern": "^prototype-publication:[a-f0-9]{24}$"},
     "base_hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "implementation_base_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
     "expected_generation": {"type": "integer", "minimum": 0},
     "write_refs": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": {"anyOf": [{"$ref": "#/$defs/ref"}, {"$ref": "#/$defs/momentRef"}]}},
     "ops": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/op"}},

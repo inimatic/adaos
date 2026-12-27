@@ -13,6 +13,7 @@ import hashlib
 import itertools
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -20,6 +21,7 @@ from typing import Any, Mapping, Sequence
 from jsonschema import Draft202012Validator, ValidationError
 
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
+from .errors import SemanticBaselineDrift
 from .semantic_prototype import compile_semantic_prototype, validate_semantic_prototype
 from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, BuilderWorkflowService, _LOCK
@@ -227,7 +229,7 @@ def _text_nodes(value: Any):
 
 
 def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, Any]], *,
-                          write_refs: Sequence[str]) -> dict[str, Any]:
+                          write_refs: Sequence[str], brief: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Pure ordered reduction over the canonical graph representation."""
     from .semantic_graph_model import (
         canonicalize_semantic_graph,
@@ -237,7 +239,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
         validate_semantic_graph,
     )
 
-    validate_semantic_graph(graph)
+    validate_semantic_graph(graph, brief=brief)
     original = copy.deepcopy(dict(graph))
     result = copy.deepcopy(dict(graph))
     schema = _contract()
@@ -246,7 +248,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
         raise BuilderWorkflowError("bounded semantic operation count required")
     inverse = []
     for seq, operation in enumerate(ops, 1):
-        document = semantic_graph_to_document(result)
+        document = semantic_graph_to_document(result, brief=brief)
         nodes = {item["ref"]: item for item in result["nodes"]}
         try:
             validator.validate(dict(operation))
@@ -269,7 +271,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             target = nodes[operation["ref"]]["payload"]
             target["fixture"]["initial_selection_ref"] = value
             target["proof"]["selected_ref"] = value
-            result = canonicalize_semantic_graph(result)
+            result = canonicalize_semantic_graph(result, brief=brief)
             continue
         if kind in WORKSPACE_LAYOUT_OPERATIONS:
             # Pure graph edits preserve all owner payloads. A modified accepted
@@ -323,7 +325,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
                     raise BuilderWorkflowError("semantic initial mode precondition failed")
                 inverse.append({**operation, "expected": operation["value"], "value": current})
                 target["mode_switcher"]["initial_mode"] = operation["value"]
-            result = canonicalize_semantic_graph(result)
+            result = canonicalize_semantic_graph(result, brief=brief)
             continue
         if operation['kind'] == 'command.guard.value.set':
             condition = guard_condition(document, operation['ref'])
@@ -335,7 +337,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             value = matching[0]
             inverse.append({**operation, 'expected': copy.deepcopy(value), 'value': copy.deepcopy(condition['value'])})
             nodes[operation['ref']]['payload']['guard']['when']['value'] = copy.deepcopy(value)
-            result = canonicalize_semantic_graph(result)
+            result = canonicalize_semantic_graph(result, brief=brief)
             continue
         if operation['kind'] == 'view.scope.value.set':
             view = _view(document, operation['ref'])
@@ -351,7 +353,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             target = next(item for item in nodes[operation['ref']]['payload']['scope_filters']
                           if item['field_ref'] == operation['field_ref'])
             target['value'] = copy.deepcopy(value)
-            result = canonicalize_semantic_graph(result)
+            result = canonicalize_semantic_graph(result, brief=brief)
             continue
         if operation["kind"] == "view.fields.reorder":
             view = _view(document, operation["ref"])
@@ -366,7 +368,7 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             inverse.append({**operation, "expected": copy.deepcopy(operation["field_refs"]),
                             "field_refs": copy.deepcopy(view["field_refs"])})
             nodes[operation['ref']]['payload']["field_refs"] = list(operation["field_refs"])
-            result = canonicalize_semantic_graph(result)
+            result = canonicalize_semantic_graph(result, brief=brief)
             continue
         label = _label(document, operation["ref"])
         if any(node is not label and node.get("key") == label["key"] for node in _text_nodes(document)):
@@ -381,11 +383,11 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
         if operation["ref"] not in nodes or property_name not in nodes[operation["ref"]]["payload"]:
             raise BuilderWorkflowError("semantic graph label node is missing")
         nodes[operation["ref"]]["payload"][property_name][locale] = operation["text"]
-        result = canonicalize_semantic_graph(result)
+        result = canonicalize_semantic_graph(result, brief=brief)
 
-    document = semantic_graph_to_document(result)
-    validate_semantic_prototype(document)
-    graph_diff = semantic_graph_diff(original, result)
+    document = semantic_graph_to_document(result, brief=brief)
+    validate_semantic_prototype(document, brief=brief)
+    graph_diff = semantic_graph_diff(original, result, brief=brief)
     if set(graph_diff["write_refs"]) - set(write_refs):
         raise BuilderWorkflowError("semantic graph reduction changed nodes outside the admitted write scope")
     inverse = [{**operation, "seq": seq} for seq, operation in enumerate(reversed(inverse), 1)]
@@ -396,7 +398,8 @@ def reduce_semantic_graph(graph: Mapping[str, Any], ops: Sequence[Mapping[str, A
             "reducer": BOUNDED_REDUCER if any(item["kind"] != "label.set" for item in ops) else REDUCER}
 
 
-def reduce_graph(document: Mapping[str, Any], ops: Sequence[Mapping[str, Any]], *, write_refs: Sequence[str]) -> dict[str, Any]:
+def reduce_graph(document: Mapping[str, Any], ops: Sequence[Mapping[str, Any]], *,
+                 write_refs: Sequence[str], brief: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Compatibility entry point backed by the canonical graph reducer."""
     from .semantic_graph_model import semantic_document_to_graph
 
@@ -413,7 +416,7 @@ def reduce_graph(document: Mapping[str, Any], ops: Sequence[Mapping[str, Any]], 
                     "column reordering requires an existing table collection view"
                 )
     return reduce_semantic_graph(
-        semantic_document_to_graph(document), ops, write_refs=write_refs
+        semantic_document_to_graph(document, brief=brief), ops, write_refs=write_refs, brief=brief
     )
 
 
@@ -608,7 +611,8 @@ def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, An
         if compiled["semantic_digest"] != source_digest:
             raise BuilderWorkflowError("semantic baseline source is not canonical; explicit normalization is required")
         if _runtime_projection(compiled["webui"]) == actual:
-            return {"compiled": compiled, "primary_locale": locale, "semantic_digest": source_digest}
+            return {"compiled": compiled, "primary_locale": locale, "semantic_digest": source_digest,
+                    "brief": brief, "compilation_ref": project_ref}
         projected = copy.deepcopy(compiled["webui"])
         page = projected["ui"]["application"]["desktop"]["pageSchema"]
         actual_title = webui['ui']['application']['desktop']['pageSchema'].get('title_i18n')
@@ -618,8 +622,9 @@ def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, An
         if title_binding:
             page["title_i18n"] = title_binding
             if _runtime_projection(projected) == actual:
-                return {"compiled": compiled, "primary_locale": locale, "semantic_digest": source_digest}
-    raise BuilderWorkflowError("semantic baseline drift: effective UI differs from compiled source")
+                return {"compiled": compiled, "primary_locale": locale, "semantic_digest": source_digest,
+                        "brief": brief, "compilation_ref": project_ref}
+    raise SemanticBaselineDrift("semantic baseline drift: effective UI differs from compiled source")
 
 
 def _bytes(value: Any) -> bytes:
@@ -656,6 +661,30 @@ class SemanticGraphService:
                 raise BuilderWorkflowError("semantic baseline drift: locale dictionary differs")
             values[locale] = existing
         return values
+
+    def _working_edit_baseline(self, root, revision, document, webui, *, allow_continuation):
+        project_ref = f"project:{root.name}"
+        try:
+            baseline = verify_baseline(document, webui, project_ref=project_ref, runtime_root=root)
+        except SemanticBaselineDrift:
+            if not allow_continuation:
+                raise
+            recovered = self._reconciled_edit_baseline(root, revision, document, webui)
+            if recovered is None:
+                raise
+            return recovered
+        return baseline, self.verify_locale_assets(root, baseline)
+
+    def _reconciled_edit_baseline(self, root, revision, document, webui):
+        from .semantic_continuation import implementation_digest, read_locales, recover_baseline
+
+        locales = read_locales(self, root)
+        baseline = recover_baseline(
+            self, root=root, revision=revision, document=document, working=webui, locales=locales,
+        )
+        if baseline is None:
+            return None
+        return {**baseline, "implementation_base_digest": implementation_digest(webui, locales)}, locales
 
     def _restore(self, root: Path, files: Mapping[str, Any]) -> None:
         for name, encoded in files.items():
@@ -726,21 +755,38 @@ class SemanticGraphService:
         with _LOCK:
             stage = "source_verification"
             try:
+                reconciled = False
                 published = PublicationEditBasis.current(self.workflow, object_id)
                 if published is not None:
                     document, revision = published.document, published.revision
+                    brief = published.brief
                     packet.update(source_authority="immutable_prototype_publication", publication_ref=published.publication_ref)
                 else:
                     if not self._file(root, "semantic.webui.json").is_file():
                         packet["status_label"] = "Semantic source is missing"
                         return packet
                     document = _read(self._file(root, "semantic.webui.json"))
-                    baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-                    stage = "locale_verification"
-                    self.verify_locale_assets(root, baseline)
                     revision = self.workflow.current_prototype_revision("scenario", object_id)
+                    webui = _read(self._file(root, "webui.json"))
+                    try:
+                        baseline = verify_baseline(document, webui, project_ref=f"project:{object_id}", runtime_root=root)
+                    except SemanticBaselineDrift:
+                        recovered = self._reconciled_edit_baseline(root, revision, document, webui)
+                        if recovered is None:
+                            raise
+                        baseline, _ = recovered
+                        reconciled = True
+                    else:
+                        stage = "locale_verification"
+                        self.verify_locale_assets(root, baseline)
+                    brief = baseline["brief"]
                 stage = "reference_inventory"
-                refs = semantic_refs(document)
+                refs = semantic_refs(document, brief=brief)
+                if reconciled:
+                    packet.update(supported_operations=["label.set"], supported_operations_text="label.set")
+                    for node in refs:
+                        properties = [name for name in node["supported_writes"] if name.startswith(("label.", "title."))]
+                        node.update(supported_writes=properties, writes_text=", ".join(properties))
                 packet.update(status="verified", source_revision=revision, base_hash=digest(document),
                               refs=refs, ref_count=len(refs), read_refs=sorted(item["ref"] for item in refs))
                 if any(item["kind"] == "surface" for item in refs):
@@ -776,7 +822,7 @@ class SemanticGraphService:
                         raise BuilderWorkflowError("semantic receipt base is invalid") from exc
                     if not isinstance(base_document, dict) or digest(base_document) != request["base_hash"]:
                         raise BuilderWorkflowError("semantic receipt base does not match its admitted digest")
-                    replayed = reduce_graph(base_document, request["ops"], write_refs=request["write_refs"])
+                    replayed = reduce_graph(base_document, request["ops"], write_refs=request["write_refs"], brief=brief)
                     if (replayed["semantic_digest"] != receipt["semantic_digest"]
                             or replayed["inverse_ops"] != receipt["inverse_ops"]
                             or receipt.get("write_set", replayed["write_set"]) != replayed["write_set"]
@@ -815,7 +861,7 @@ class SemanticGraphService:
                     packet["transaction_id"] = request["transaction_id"]
                     packet["transaction_source_revision"] = request["source_revision"]
                 packet["write_count"] = len(packet["write_set"])
-                packet["status_label"] = "Verified source"
+                packet["status_label"] = "Verified for label edits after Automation" if reconciled else "Verified source"
                 return packet
             except (BuilderWorkflowError, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
                 packet.update(status="blocked", status_label="Source or receipt verification failed",
@@ -876,12 +922,18 @@ class SemanticGraphService:
             revision = published.revision if published is not None else self.workflow.current_prototype_revision("scenario", object_id)
             if expected_revision and expected_revision != revision:
                 raise BuilderWorkflowError("stale label request revision")
+            implementation_base = None
             if published is not None:
                 document = published.document
+                brief = published.brief
             else:
                 document = _read(self._file(root, "semantic.webui.json"))
-                baseline = verify_baseline(document, _read(self._file(root, "webui.json")), project_ref=f"project:{object_id}", runtime_root=root)
-                self.verify_locale_assets(root, baseline)
+                baseline, _ = self._working_edit_baseline(
+                    root, revision, document, _read(self._file(root, "webui.json")),
+                    allow_continuation=parsed["kind"] == "rename" or parsed.get("undo_family") == "labels",
+                )
+                brief = baseline["brief"]
+                implementation_base = baseline.get("implementation_base_digest")
             if parsed["kind"] == "undo":
                 if published is not None:
                     native = read_current_edit(self.workflow, published)
@@ -907,11 +959,11 @@ class SemanticGraphService:
                     if published is not None:
                         return {"status": "clarification_required", "reason": "latest_edit_has_another_family"}
                     raise BuilderWorkflowError("undo request does not match the last semantic operation family")
-                reduced = reduce_graph(document, previous["inverse_ops"], write_refs=previous["write_refs"])
+                reduced = reduce_graph(document, previous["inverse_ops"], write_refs=previous["write_refs"], brief=brief)
                 planned = {"status": "planned", "ops": previous["inverse_ops"], "write_refs": previous["write_refs"],
                            "semantic_digest": reduced["semantic_digest"]}
             else:
-                planned = plan(document, parsed)
+                planned = plan(document, parsed, brief=brief)
             if planned["status"] != "planned":
                 return planned
             request = {"schema": SCHEMA, "project_ref": project_ref, "change_id": change_id,
@@ -920,6 +972,8 @@ class SemanticGraphService:
                        "ops": planned["ops"], "source_request": origin}
             if published is not None:
                 request["base_publication_ref"] = published.publication_ref
+            if implementation_base:
+                request["implementation_base_digest"] = implementation_base
             Draft202012Validator(_contract()).validate(request)
             return {"status": "planned", "request": request, "replayed": False}
 
@@ -944,7 +998,14 @@ class SemanticGraphService:
         object_id = value["project_ref"].partition(":")[2]
         root = self.workflow.project_root("scenario", object_id)
         operation_root = _operation_root(self.workflow, value["project_ref"])
-        with _LOCK, mutation_lock(operation_root / ".mutation.lock"):
+        implementation_base = value.get("implementation_base_digest")
+        source_admission = nullcontext()
+        if implementation_base:
+            from adaos.services.development_source_admission import source_write_admission
+            if "base_publication_ref" in value or any(item["kind"] != "label.set" for item in value["ops"]):
+                raise SemanticBaselineDrift("The requested change needs a separate review of its implementation effects")
+            source_admission = source_write_admission(self.workflow.dev_projects_root)
+        with source_admission, _LOCK, mutation_lock(operation_root / ".mutation.lock"):
             projection = self.workflow.prototype_edit_context("scenario", object_id)
             if (projection.get("change") or {}).get("change_id") != value["change_id"] or not projection["capabilities"].get("can_edit_prototype"):
                 raise BuilderWorkflowError("semantic transaction requires its active editable Change")
@@ -984,18 +1045,28 @@ class SemanticGraphService:
             if digest(document) != value["base_hash"]:
                 raise BuilderWorkflowError("semantic transaction base hash mismatch")
             before_ui = _read(self._file(root, "webui.json"))
-            # The first slice admits only the selected scenario's own namespace.
-            compilation_ref = f"project:{object_id}"
-            baseline = verify_baseline(document, before_ui, project_ref=compilation_ref, runtime_root=root)
-            self.verify_locale_assets(root, baseline)
-            reduced = reduce_graph(document, value["ops"], write_refs=value["write_refs"])
+            baseline, locale_assets = self._working_edit_baseline(
+                root, value["source_revision"], document, before_ui, allow_continuation=bool(implementation_base),
+            )
+            if baseline.get("implementation_base_digest") != implementation_base:
+                raise SemanticBaselineDrift("The checked implementation changed after the edit was prepared")
+            brief = baseline["brief"]
+            reduced = reduce_graph(document, value["ops"], write_refs=value["write_refs"], brief=brief)
             from adaos.services.ui_component_contracts import component_contract_for_webui
             with component_contract_for_webui(before_ui):
-                compiled = compile_semantic_prototype(reduced["semantic_document"], project_ref=compilation_ref,
-                                                      primary_locale=baseline["primary_locale"])
+                compiled = compile_semantic_prototype(
+                    reduced["semantic_document"], brief=brief, project_ref=baseline["compilation_ref"],
+                    primary_locale=baseline["primary_locale"],
+                )
             if compiled["semantic_digest"] != reduced["semantic_digest"]:
                 raise BuilderWorkflowError("semantic operation changes compiler normalization outside the admitted write set")
-            after_ui = copy.deepcopy(compiled["webui"])
+            if implementation_base:
+                from .semantic_continuation import reconcile_labels
+                after_ui, dictionaries = reconcile_labels(baseline, compiled, before_ui, locale_assets)
+            else:
+                after_ui = copy.deepcopy(compiled["webui"])
+                dictionaries = {locale: {**locale_assets[locale], **messages}
+                                for locale, messages in compiled["locale_dictionaries"].items()}
             before_page = before_ui["ui"]["application"]["desktop"]["pageSchema"]
             after_page = after_ui["ui"]["application"]["desktop"]["pageSchema"]
             for key in ("process_constraints", "automation_requirements", "scenario_id"):
@@ -1009,24 +1080,22 @@ class SemanticGraphService:
             after_page["meta"]["builder"].update(ui_revision=revision, proto=revision)
             if "version" in before_ui["ui"]:
                 after_ui["ui"]["version"] = before_ui["ui"]["version"]
-            scenario = _read(self._file(root, "scenario.json"))
-            scenario["ui"] = {"manifest": "webui.json"}
             after_files = {"semantic.webui.json": _bytes(reduced["semantic_document"]),
-                           "webui.json": _bytes(after_ui), "scenario.json": _bytes(scenario),
                            "ui_revisions/current.txt": (revision + "\n").encode("utf-8")}
-            app_resources = copy.deepcopy(before_ui["ui"]["application"].get("resources", {}))
-            for locale, messages in compiled["locale_dictionaries"].items():
+            for locale, messages in dictionaries.items():
                 name = f"assets/i18n/{locale}.json"
-                existing = _read(self._file(root, name))
-                # Compiler-owned keys must match the source before a label edit.
-                original = baseline["compiled"]["locale_dictionaries"][locale]
-                if self._file(root, name).exists() and any(existing.get(key) != text for key, text in original.items()):
-                    raise BuilderWorkflowError("semantic baseline drift: locale dictionary differs")
-                after_files[name] = _bytes({**existing, **messages})
-                app_resources[f"{after_page['id']}.i18n.{locale}"] = {
-                    "kind": "data", "role": "i18n", "locale": locale, "path": name,
-                    "mime": "application/json", "delivery": "core"}
-            after_ui["ui"]["application"]["resources"] = app_resources
+                if not implementation_base or messages != locale_assets[locale]:
+                    after_files[name] = _bytes(messages)
+            if not implementation_base:
+                scenario = _read(self._file(root, "scenario.json"))
+                scenario["ui"] = {"manifest": "webui.json"}
+                after_files["scenario.json"] = _bytes(scenario)
+                app_resources = copy.deepcopy(before_ui["ui"]["application"].get("resources", {}))
+                for locale in dictionaries:
+                    app_resources[f"{after_page['id']}.i18n.{locale}"] = {
+                        "kind": "data", "role": "i18n", "locale": locale, "path": f"assets/i18n/{locale}.json",
+                        "mime": "application/json", "delivery": "core"}
+                after_ui["ui"]["application"]["resources"] = app_resources
             after_files["webui.json"] = _bytes(after_ui)
             result = {"ok": True, "revision": revision, "revision_ref": f"ui_revision:{revision}",
                       "source_revision": value["source_revision"], "base_hash": value["base_hash"],
@@ -1039,8 +1108,26 @@ class SemanticGraphService:
                       "write_set": reduced["write_set"]}
             if "source_request" in value:
                 result["source_request"] = copy.deepcopy(value["source_request"])
+            if implementation_base:
+                from .semantic_continuation import SCHEMA as RECONCILIATION_SCHEMA, implementation_digest
+                from .semantic_graph_model import semantic_graph_dependency_closure
+
+                graph = reduced["semantic_graph"]
+                result["reconciliation"] = {
+                    "schema": RECONCILIATION_SCHEMA,
+                    **{key: baseline[key] for key in ("automation_task_id", "accepted_prototype_revision",
+                        "prototype_acceptance_digest", "compilation_ref", "primary_locale")},
+                    "semantic_base_digest": value["base_hash"],
+                    "semantic_result_digest": result["semantic_digest"],
+                    "implementation_base_digest": implementation_base,
+                    "implementation_result_digest": implementation_digest(after_ui, dictionaries),
+                    "authoring_webui_digest": digest(compiled["webui"]),
+                    "affected_refs": semantic_graph_dependency_closure(graph, value["write_refs"], brief=brief, reverse=True),
+                    "verified_effect": "compiler_owned_labels_only",
+                }
             after_files[f"ui_revisions/{revision}.json"] = _bytes({
                 "schema": "adaos.builder.ui_revision.v1", "revision": revision, "scenario_id": object_id,
+                "change_id": value["change_id"],
                 "patch": {"operation": "semantic_graph", "id": value["transaction_id"], "change_id": value["change_id"]},
                 "before_webui": before_ui, "after_webui": after_ui, "semantic_transaction": result,
                 "source_map": compiled["source_map"], "requirement_runtime_map": compiled["requirement_runtime_map"]})
@@ -1058,6 +1145,7 @@ class SemanticGraphService:
                     expected_generation=value["expected_generation"], metadata={
                         "revision": revision, "change_id": value["change_id"], "run_id": value["transaction_id"],
                         "input_refs": [f"ui_revision:{value['source_revision']}"], "output_refs": [f"ui_revision:{revision}"],
+                        **({"prototype_acceptance_required": True} if implementation_base else {}),
                         "evidence_refs": [f"semantic_graph_transaction:{value['transaction_id']}"],
                         "execution_metrics": metrics or {"source": "core.semantic_graph", "llm_calls": 0, "repair_attempts": 0,
                             "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,

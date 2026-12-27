@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+from .errors import SemanticBaselineDrift
 
 
 class PrototypeExecutionPort(Protocol):
@@ -33,6 +34,10 @@ def _edit_outcome(
 ) -> dict[str, str]:
     """Translate the addressed execution owner's evidence for a signed chat decision."""
     if execution.get("ok") is not True:
+        resolution = execution.get("message")
+        if (execution.get("status") == "semantic_implementation_resolution_required"
+                and isinstance(resolution, str) and resolution.strip()):
+            return {"status": "input_required", "reason_code": execution["status"], "message": resolution}
         questions = execution.get("questions")
         if (execution.get("error") == "prototype_task_interpretation_rejected"
                 and execution.get("next_action") == "answer_material_questions"
@@ -146,6 +151,7 @@ def submit_request(
                 raise ValueError('The selected semantic project and conversation target disagree')
         payload['_meta']['thread_id'] = thread_id
         payload['_meta']['builder_topic'] = {'scenario_id': selected['object_id'], 'thread_id': thread_id}
+    reviewed_submission = None
     if source_kind == "chat":
         submission = {
             "project_ref": project_ref,
@@ -160,10 +166,31 @@ def submit_request(
         }
         if matches_reviewed_edit(submission):
             payload["_meta"]["reviewed_native_edit"] = True
-            if reviewed_context is not None and selected.get("object_type") == "scenario":
+            if target_ref:
+                reviewed_submission = submission
+    try:
+        execution = None
+        if reviewed_submission is not None:
+            if (auto_apply and not meta.get("builder_reference_receipts")
+                    and meta.get("builder_semantic_context_mode") != "replace"):
+                from .semantic_continuation import continue_reviewed_label
+                execution = continue_reviewed_label(reviewed_submission)
+            if execution is None and reviewed_context is not None:
                 reviewed_context(payload["_meta"], selected["object_id"], payload.get("expected_ui_revision"))
-    with request_target(target_ref):
-        execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
+        if execution is None:
+            with request_target(target_ref):
+                execution = port.submit_turn(payload, timeout_seconds=max(0.1, timeout_seconds))
+    except SemanticBaselineDrift as conflict:
+        if reviewed_submission is None:
+            raise
+        from .surface import builder_turn_decision
+        reason = "semantic_implementation_resolution_required"
+        message = builder_turn_decision(reason, language)
+        if conflict.commands:
+            locale = language.split("-", 1)[0]
+            labels = ", ".join((row.get(locale) or next(iter(row.values())))[:100] for row in conflict.commands[:3])
+            message = builder_turn_decision("semantic_implementation_command_resolution", language).format(commands=labels)
+        execution = {"ok": False, "status": reason, "message": message}
     if not isinstance(execution, Mapping):
         raise RuntimeError("Builder Prototype execution port returned a non-object")
     receipt = {

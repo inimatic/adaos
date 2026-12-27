@@ -47,7 +47,9 @@ def parse_request(instruction: str) -> dict[str, Any] | None:
             'view': values[2], 'locale': locale}
 
 
-def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, Any]:
+def plan(
+    document: Mapping[str, Any], parsed: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     if parsed['kind'] == 'moment_order':
         from .activity_order_revision import plan_order_request
         return plan_order_request(document, parsed)
@@ -55,7 +57,7 @@ def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, An
         from .activity_advice_revision import plan_advice_request
         return plan_advice_request(document, parsed)
     if parsed['kind'] != 'reorder':
-        return labels.plan(document, parsed)
+        return labels.plan(document, parsed, brief=brief)
     matches = [(view, locale) for view in document['views'] for locale in ('en', 'ru')
                if (parsed.get('locale') is None or parsed['locale'] == locale)
                and view['title'].get(locale) == parsed['view']]
@@ -83,5 +85,5 @@ def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, An
         return {'status': 'no_change', 'reason': 'column_order_already_matches', 'candidates': []}
     op = {'seq': 1, 'kind': 'view.fields.reorder', 'ref': f"view:{view['id']}",
           'expected': list(view['field_refs']), 'field_refs': order}
-    reduced = reduce_graph(document, [op], write_refs=[op['ref']])
+    reduced = reduce_graph(document, [op], write_refs=[op['ref']], brief=brief)
     return {'status': 'planned', 'ops': [op], 'write_refs': [op['ref']], 'semantic_digest': reduced['semantic_digest']}
