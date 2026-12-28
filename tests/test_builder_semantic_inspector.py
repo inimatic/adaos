@@ -34,6 +34,26 @@ def table(document):
     return next(view for view in document['views'] if graph.supports_field_order(document, view))
 
 
+def test_modal_source_is_addressed_to_its_skill(graph_project):
+    service, workflow, _, _ = graph_project
+    root = Path(workflow.dev_skills_root) / "notes"
+    root.mkdir(parents=True)
+    source = {"registry": {"modals": {
+        "notes_edit": {"title": "Notes", "schema": {"widgets": [{"id": "editor"}]}},
+        "unbound": {"title": "Missing schema"},
+    }}}
+    path = root / "webui.json"
+    raw = json.dumps(source)
+    path.write_text(raw, encoding="utf-8")
+    report = service.inspect(project_ref="skill:notes")
+    schema = Path(graph.__file__).resolve().parents[2] / "abi" / "builder.semantic_inspector.v1.schema.json"
+    Draft202012Validator(json.loads(schema.read_text(encoding="utf-8"))).validate(report)
+    assert report["source_authority"] == "current_skill_modal_webui"
+    assert report["read_refs"] == ["surface:notes_edit"]
+    assert report["supported_operations"] == []
+    assert path.read_text(encoding="utf-8") == raw
+
+
 def reorder(document):
     view = table(document)
     return {'seq': 1, 'kind': 'view.fields.reorder', 'ref': f"view:{view['id']}",

@@ -779,9 +779,15 @@ class SemanticGraphService:
         from .publication_edit_basis import PublicationEditBasis
         from .publication_semantic_edits import read_current_edit
         from .semantic_inspector import semantic_refs, dependency_refs, write_rows
-        if not re.fullmatch(r"scenario:[A-Za-z0-9_.-]{1,160}", project_ref):
-            raise BuilderWorkflowError("semantic inspector requires a scenario ref")
-        object_id = project_ref.partition(":")[2]
+        if not re.fullmatch(r"(scenario|skill):[A-Za-z0-9_.-]{1,160}", project_ref):
+            raise BuilderWorkflowError("semantic inspector requires an addressed scenario or skill")
+        kind, _, object_id = project_ref.partition(":")
+        if kind == "skill":
+            from .modal_sources import inspect_skill_modals
+
+            root = self.workflow.project_root(kind, object_id)
+            path = self._file(root, "webui.json")
+            return inspect_skill_modals(_read(path) if path.is_file() else {}, project_ref=project_ref)
         root = self.workflow.project_root("scenario", object_id)
         packet = {"schema": "adaos.builder.semantic_inspector.v1", "project_ref": project_ref,
                   "status": "source_missing", "refs": [], "write_set": [], "read_refs": [],

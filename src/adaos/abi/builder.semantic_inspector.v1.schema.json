@@ -7,11 +7,11 @@
   "additionalProperties": false,
   "properties": {
     "schema": {"const": "adaos.builder.semantic_inspector.v1"},
-    "project_ref": {"type": "string", "pattern": "^scenario:[A-Za-z0-9_.-]{1,160}$"},
+    "project_ref": {"type": "string", "pattern": "^(scenario|skill):[A-Za-z0-9_.-]{1,160}$"},
     "status": {"enum": ["source_missing", "blocked", "verified"]},
     "status_label": {"type": "string", "maxLength": 240},
     "source_revision": {"type": "string", "maxLength": 80},
-    "source_authority": {"enum": ["immutable_prototype_publication", "current_webui"]},
+    "source_authority": {"enum": ["immutable_prototype_publication", "current_webui", "current_skill_modal_webui"]},
     "publication_ref": {"$ref": "#/$defs/publicationRef"},
     "base_hash": {"$ref": "#/$defs/digest"},
     "ref_count": {"type": "integer", "minimum": 0, "maximum": 1024},
@@ -61,6 +61,20 @@
         }
       },
       "else": {
+        "if": {"required": ["source_authority"], "properties": {"source_authority": {"const": "current_skill_modal_webui"}}},
+        "then": {
+          "required": ["base_hash"],
+          "properties": {
+            "project_ref": {"pattern": "^skill:"}, "status": {"enum": ["verified", "source_missing"]},
+            "publication_ref": false, "source_diagnostic": false,
+            "read_scope": {"const": "declared_skill_modal_source"},
+            "inventory_scope": {"const": "skill_modal_surfaces"},
+            "supported_operations": {"maxItems": 0}, "read_refs": {"$ref": "#/$defs/refs"},
+            "refs": {"items": {"properties": {"kind": {"const": "surface"}, "supported_writes": {"maxItems": 0}}}},
+            "transaction": {"type": "null"}, "write_set": {"maxItems": 0}, "admitted_write_refs": {"maxItems": 0}
+          }
+        },
+        "else": {
         "dependentRequired": {"source_authority": ["publication_ref"]},
         "properties": {
           "source_diagnostic": false,
@@ -69,6 +83,7 @@
           "supported_operations": {"items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]}},
           "read_refs": {"$ref": "#/$defs/refs"},
           "refs": {"items": {"properties": {"ref": {"$ref": "#/$defs/ref"}, "dependencies": {"$ref": "#/$defs/refs"}}}}
+        }
         }
       }
     }
