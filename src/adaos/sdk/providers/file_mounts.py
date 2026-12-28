@@ -38,7 +38,12 @@ class FileRange(TypedDict):
     data_base64: str
 
 
-_AUTHORITY = {"authority": "admitted_logical_partition_read", "capability": FILES_CAPABILITY}
+_AUTHORITY = {
+    "authority": "admitted_logical_partition_read", "capability": FILES_CAPABILITY,
+    "webui_action": "callCapability", "webui_target": FILES_CAPABILITY,
+    "webui_partition_parameter": "params.partition_id",
+    "webui_resource_parameter": "params.arguments.resource_ref",
+}
 _COMMON_ERRORS = ("file_mount_invocation_required", "file_mount_unavailable", "file_mount_root_changed",
                   "file_mount_path_invalid", "file_mount_link_disallowed", "file_mount_entry_unavailable")
 
@@ -71,7 +76,7 @@ def _mount(operation_id: str) -> Iterator[LocalFileMount]:
 
 @public_contract(
     capabilities=("workspace.read",), effects=(), errors=(*_COMMON_ERRORS, "file_mount_directory_scan_limit"),
-    boundedness={"maximum_items": MAX_DIRECTORY_PAGE}, runtime_support=_AUTHORITY,
+    boundedness={"maximum_items": MAX_DIRECTORY_PAGE}, runtime_support={**_AUTHORITY, "operation_id": "directory.list"},
     stability="experimental",
 )
 def list_directory(
@@ -85,7 +90,7 @@ def list_directory(
 
 
 @public_contract(capabilities=("workspace.read",), effects=(), errors=_COMMON_ERRORS,
-                 runtime_support=_AUTHORITY, stability="experimental")
+                 runtime_support={**_AUTHORITY, "operation_id": "entry.stat"}, stability="experimental")
 def stat_entry(relative: Annotated[str, {"maxLength": MAX_RELATIVE_PATH}]) -> FileEntry:
     """Read metadata for one entry on the admitted mount."""
     with _mount("entry.stat") as mount:
@@ -94,7 +99,7 @@ def stat_entry(relative: Annotated[str, {"maxLength": MAX_RELATIVE_PATH}]) -> Fi
 
 @public_contract(
     capabilities=("workspace.read",), effects=(), errors=(*_COMMON_ERRORS, "file_mount_file_changed"),
-    boundedness={"maximum_bytes": MAX_READ_BYTES}, runtime_support=_AUTHORITY,
+    boundedness={"maximum_bytes": MAX_READ_BYTES}, runtime_support={**_AUTHORITY, "operation_id": "file.read"},
     stability="experimental",
 )
 def read_range(

@@ -17,6 +17,7 @@
       "y": "live"
     },
     "actions": {
+      "callCapability": "request",
       "callHost": "request",
       "callMcp": "request",
       "callSkill": "request",
@@ -4137,15 +4138,15 @@
         "resultStateKey": {
           "type": "string",
           "minLength": 1,
-          "description": "Local page-state key that receives the successful callSkill or callMcp result."
+          "description": "Local page-state key that receives the successful callCapability, callSkill, or callMcp result."
         },
         "errorStateKey": {
           "type": "string", "minLength": 1,
-          "description": "Optional local state key receiving callSkill or callMcp failure {message, code, responseReceived}. Cleared before transport. Response receipt alone never proves no effect and never authorizes retry; observe the existing operation."
+          "description": "Optional local state key receiving callCapability, callSkill, or callMcp failure {message, code, responseReceived}. Cleared before transport. Response receipt alone never proves no effect and never authorizes retry; observe the existing operation."
         },
         "pendingStateKey": {
           "type": "string", "minLength": 1,
-          "description": "Local state boolean set during callSkill/callMcp transport and cleared on completion or failure. An already pending call using this key is suppressed. This is request feedback, never evidence of operation completion."
+          "description": "Local state boolean while callCapability, callSkill, or callMcp is in flight. An already pending call using this key is suppressed. This is request feedback, never evidence of operation completion."
         },
         "acceptedResultStatuses": {
           "type": "array",
@@ -4266,6 +4267,16 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "callCapability" } } },
+          "then": {
+            "required": ["target", "params"],
+            "properties": {
+              "target": { "type": "string", "pattern": "^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$" },
+              "params": { "$ref": "#/$defs/callCapabilityActionParams" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "type": { "const": "callMcp" } } },
           "then": {
             "required": ["target"],
@@ -4284,6 +4295,22 @@
           }
         }
       ]
+    },
+
+    "callCapabilityActionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id"],
+      "description": "Invoke a declared read-only capability from the mounted Application. Core resolves the provider. Arguments may use existing state and event bindings.",
+      "properties": {
+        "operation_id": { "type": "string", "maxLength": 200, "pattern": "^[a-z][a-z0-9_.-]*$" },
+        "requirement_ref": { "type": "string", "pattern": "^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$" },
+        "partition_id": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}|\\$(?:state|event)\\.[A-Za-z0-9_.-]+)$"
+        },
+        "arguments": { "type": "object" }
+      }
     },
 
     "resourceOperationActionParams": {

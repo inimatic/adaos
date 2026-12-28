@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from adaos.sdk.web import (
     diagnostic_catalog,
@@ -29,6 +31,30 @@ from adaos.services.webui_contract import (
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_builder_file_mount_contract_projects_an_admitted_webui_action():
+    from adaos.sdk.core.exporter import export
+    from adaos.services.webui_interaction import webui_interaction_policy
+
+    abi = json.loads((REPO_ROOT / "src/adaos/abi/webui.v1.schema.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator({"$defs": abi["$defs"], "$ref": "#/$defs/action"})
+    exports = export(query="adaos.sdk.providers.file_mounts")["tools"]
+    directory = next(row for row in exports if row["name"] == "adaos.sdk.providers.file_mounts.list_directory")
+    runtime = directory["contract"]["runtime_support"]
+    action = {
+        "type": runtime["webui_action"], "target": runtime["webui_target"],
+        "params": {
+            "operation_id": runtime["operation_id"], "partition_id": "$state.mount.partition_id",
+            "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$event.relative"},
+        },
+        "resultStateKey": "directory",
+    }
+    validator.validate(action)
+    assert webui_interaction_policy()["actions"][action["type"]] == "request"
+    assert not validator.is_valid({**action, "target": "adaos_drive_file_provider.list_directory"})
+    assert not validator.is_valid({**action, "params": {**action["params"], "target_node_id": "some-node"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "intent": "mutation"}})
 
 
 def _local_modal_application(params):
