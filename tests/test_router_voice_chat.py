@@ -4549,6 +4549,9 @@ def test_builder_chat_stream_keeps_the_complete_review_within_a_bounded_tail() -
         ({"status": "outcome_unknown"}, "Prototype · The launch could not be confirmed."),
         ({"status": "input_required", "outcome": {"requested_input": "Where should Copy (F5) send the file?"}},
          "Where should Copy (F5) send the file?"),
+        ({"status": "rejected", "outcome": {"reason_code": "prototype_current_source_unavailable"}},
+         "Your request is saved. Builder could not verify the current interface for this edit. "
+         "Use Dev tickets to report this problem from the current Change."),
     ],
 )
 def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(monkeypatch, dispatch, feedback):

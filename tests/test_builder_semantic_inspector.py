@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -175,6 +176,62 @@ def test_inspector_missing_source_is_read_only(graph_project):
     assert not (root / 'semantic.webui.json').exists()
 
 
+@pytest.mark.parametrize("manifest_ref", [None, "webui.json", "alternate.json"])
+def test_inspector_reads_the_current_declared_webui(graph_project, manifest_ref):
+    service, _workflow, root, _document = graph_project
+    (root / 'semantic.webui.json').unlink()
+    webui_path = root / 'webui.json'
+    webui = json.loads(webui_path.read_bytes())
+    page = webui["ui"]["application"]["desktop"]["pageSchema"]
+    page["meta"]["builder"].pop("semantic_digest")
+    webui_path.write_text(json.dumps(webui), encoding='utf-8')
+    if manifest_ref:
+        (root / 'scenario.yaml').write_text(f'id: semantic_labels\nui:\n  manifest: {manifest_ref}\n', encoding='utf-8')
+    before = webui_path.read_bytes()
+    packet = service.inspect(project_ref='scenario:semantic_labels')
+    schema = json.loads(Path('src/adaos/abi/builder.semantic_inspector.v1.schema.json').read_bytes())
+    Draft202012Validator(schema).validate(packet)
+    if manifest_ref == 'alternate.json':
+        assert packet['status'] == 'source_missing'
+    else:
+        assert packet['status'] == 'verified' and packet['source_authority'] == 'current_webui'
+        assert packet['read_scope'] == 'current_executable_webui'
+    assert packet['write_set'] == [] and webui_path.read_bytes() == before
+    assert not (root / 'semantic.webui.json').exists()
+
+
+def test_current_webui_replays_the_same_committed_presentation_edit(graph_project, monkeypatch):
+    from contextlib import nullcontext
+
+    from adaos.sdk.core import authoring
+    from adaos.services.builder.webui_continuation import continue_reviewed_webui
+
+    service, workflow, root, _document = graph_project
+    monkeypatch.setattr(authoring, '_authoring_context', lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(authoring, '_require_authoring_access', lambda **kwargs: None)
+    monkeypatch.setattr(graph.SemanticGraphService, 'from_context', lambda: service)
+    (root / 'semantic.webui.json').unlink()
+    path = root / 'webui.json'
+    webui = json.loads(path.read_bytes())
+    page = webui['ui']['application']['desktop']['pageSchema']
+    page['meta']['builder'].pop('semantic_digest')
+    page['widgets'].append({'id': 'photo', 'type': 'item.details', 'area': 'main',
+                            'inputs': {'fields': [{'key': 'size', 'label': 'Native size'}]}})
+    path.write_text(json.dumps(webui), encoding='utf-8')
+
+    submission = {'project_ref': 'scenario:semantic_labels', 'change_ref': 'change:labels-change',
+                  'prototype_revision': '001', 'source_message_id': 'm.author',
+                  'input_text': 'Rename field "Native size" to "Original size" in English.'}
+    first = continue_reviewed_webui(submission, locale='en')
+    assert first['revision'] == '002' and first['source_basis']['status'] == 'current'
+    candidate, revision, _ = workflow._prototype_webui_snapshot('scenario', root.name)
+    assert revision == '002'
+    page['widgets'][-1]['inputs']['fields'][0]['label_i18n'] = {'translations': {'en': 'Original size'}}
+    assert candidate == webui
+    assert continue_reviewed_webui(submission, locale='en') == first
+    assert not (root / 'ui_revisions/003.json').exists()
+
+
 @pytest.mark.parametrize('instruction', [
     'Move column "State" before "Name" in view "Records" in English',
     'Перемести колонку «Состояние» перед «Название» в таблице «Записи» на русском',
@@ -239,7 +296,6 @@ def test_native_column_move_obeys_the_selected_project_conversation_guard(_nativ
 
 
 def test_inspector_packets_follow_the_versioned_abi(graph_project):
-    from pathlib import Path
     service, _workflow, root, _document = graph_project
     schema = json.loads(Path('src/adaos/abi/builder.semantic_inspector.v1.schema.json').read_text(encoding='utf-8'))
     validator = Draft202012Validator(schema)

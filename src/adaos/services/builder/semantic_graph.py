@@ -21,7 +21,7 @@ from typing import Any, Mapping, Sequence
 from jsonschema import Draft202012Validator, ValidationError
 
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
-from .errors import SemanticBaselineDrift
+from .errors import PrototypeBriefUnavailable, SemanticBaselineDrift
 from .semantic_prototype import compile_semantic_prototype, validate_semantic_prototype
 from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, BuilderWorkflowService, _LOCK
@@ -554,8 +554,6 @@ def _retained_baseline_brief(document: Mapping[str, Any], source_ref: str, runti
                 return brief
             except (OSError, KeyError, TypeError, AttributeError, ValueError, BuilderWorkflowError):
                 continue
-    from .errors import PrototypeBriefUnavailable
-
     raise PrototypeBriefUnavailable(brief_ref=document.get("brief_ref"), brief_digest=document.get("brief_digest"))
 
 
@@ -705,6 +703,31 @@ class SemanticGraphService:
             else:
                 atomic_write_bytes(path, base64.b64decode(encoded, validate=True))
 
+    def _commit_working_edit(self, root, object_id, path, request, result, after_files, *,
+                             actor, metadata, base_artifacts=None):
+        before_files = {name: base64.b64encode(self._file(root, name).read_bytes()).decode("ascii")
+                        if self._file(root, name).is_file() else None for name in after_files}
+        for name, expected in (base_artifacts or {}).items():
+            saved = before_files[name]
+            if saved is None or digest(json.loads(base64.b64decode(saved))) != expected:
+                raise SemanticBaselineDrift("The working interface changed before the Prototype edit was recorded")
+        journal = {"schema": JOURNAL_SCHEMA, "status": "prepared", "request": request,
+                   "request_digest": digest(request), "result": result, "before_files": before_files,
+                   "after_files": {name: base64.b64encode(raw).decode("ascii") for name, raw in after_files.items()}}
+        if len(_bytes(journal)) > 2 * 1024 * 1024:
+            raise BuilderWorkflowError("Prototype transaction journal exceeds bounded capacity")
+        atomic_write_json(path, journal)
+        try:
+            self._restore(root, journal["after_files"])
+            self.workflow.transition("scenario", object_id, "prototype_revision_recorded", actor=actor,
+                                     expected_generation=request["expected_generation"], metadata=metadata)
+            journal["status"] = "committed"
+            atomic_write_json(path, journal)
+        except Exception:
+            self._recover(root, object_id)
+            raise
+        return result
+
     def _recover(self, root: Path, object_id: str) -> None:
         from .publication_semantic_edits import NATIVE_JOURNAL, reconcile_journal
 
@@ -774,6 +797,11 @@ class SemanticGraphService:
                     packet.update(source_authority="immutable_prototype_publication", publication_ref=published.publication_ref)
                 else:
                     if not self._file(root, "semantic.webui.json").is_file():
+                        from .current_webui import inspect_current
+
+                        projection = inspect_current(self, root, object_id)
+                        if projection:
+                            return {**packet, **projection}
                         packet["status_label"] = "Semantic source is missing"
                         return packet
                     document = _read(self._file(root, "semantic.webui.json"))
@@ -873,6 +901,20 @@ class SemanticGraphService:
                     packet["transaction_source_revision"] = request["source_revision"]
                 packet["write_count"] = len(packet["write_set"])
                 packet["status_label"] = "Verified for label edits after Automation" if reconciled else "Verified source"
+                return packet
+            except PrototypeBriefUnavailable as exc:
+                from .current_webui import inspect_current
+
+                try:
+                    projection = inspect_current(self, root, object_id, diagnostic={
+                        "code": "prototype_brief_unavailable", "brief_ref": exc.brief_ref, "brief_digest": exc.brief_digest,
+                    })
+                except (BuilderWorkflowError, OSError, ValueError, KeyError, TypeError):
+                    projection = None
+                if projection is not None:
+                    return {**packet, **projection}
+                packet.update(status="blocked", status_label="Prototype source cannot be verified",
+                              block_reason="prototype_brief_unavailable", block_detail=str(exc))
                 return packet
             except (BuilderWorkflowError, OSError, ValueError, KeyError, TypeError, ValidationError) as exc:
                 packet.update(status="blocked", status_label="Source or receipt verification failed",
@@ -1142,30 +1184,13 @@ class SemanticGraphService:
                 "patch": {"operation": "semantic_graph", "id": value["transaction_id"], "change_id": value["change_id"]},
                 "before_webui": before_ui, "after_webui": after_ui, "semantic_transaction": result,
                 "source_map": compiled["source_map"], "requirement_runtime_map": compiled["requirement_runtime_map"]})
-            before_files = {name: base64.b64encode(self._file(root, name).read_bytes()).decode("ascii")
-                            if self._file(root, name).is_file() else None for name in after_files}
-            journal = {"schema": JOURNAL_SCHEMA, "status": "prepared", "request": value,
-                       "request_digest": digest(value), "result": result, "before_files": before_files,
-                       "after_files": {name: base64.b64encode(raw).decode("ascii") for name, raw in after_files.items()}}
-            if len(_bytes(journal)) > 2 * 1024 * 1024:
-                raise BuilderWorkflowError("semantic transaction journal exceeds bounded capacity")
-            atomic_write_json(path, journal)
-            try:
-                self._restore(root, journal["after_files"])
-                self.workflow.transition("scenario", object_id, "prototype_revision_recorded", actor="builder.semantic_graph",
-                    expected_generation=value["expected_generation"], metadata={
-                        "revision": revision, "change_id": value["change_id"], "run_id": value["transaction_id"],
-                        "input_refs": [f"ui_revision:{value['source_revision']}"], "output_refs": [f"ui_revision:{revision}"],
-                        **({"prototype_acceptance_required": True} if implementation_base else {}),
-                        "evidence_refs": [f"semantic_graph_transaction:{value['transaction_id']}"],
-                        "execution_metrics": metrics or {"source": "core.semantic_graph", "llm_calls": 0, "repair_attempts": 0,
-                            "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-                            "cost_usd": 0, "cost_basis": "zero_model",
-                            "source_refs": [f"semantic_graph_transaction:{value['transaction_id']}"]}})
-                journal["status"] = "committed"
-                atomic_write_json(path, journal)
-            except Exception:
-                # Recovery uses the workflow commit point, never reruns inference.
-                self._recover(root, object_id)
-                raise
-            return result
+            return self._commit_working_edit(root, object_id, path, value, result, after_files,
+                actor="builder.semantic_graph", metadata={
+                    "revision": revision, "change_id": value["change_id"], "run_id": value["transaction_id"],
+                    "input_refs": [f"ui_revision:{value['source_revision']}"], "output_refs": [f"ui_revision:{revision}"],
+                    **({"prototype_acceptance_required": True} if implementation_base else {}),
+                    "evidence_refs": [f"semantic_graph_transaction:{value['transaction_id']}"],
+                    "execution_metrics": metrics or {"source": "core.semantic_graph", "llm_calls": 0, "repair_attempts": 0,
+                        "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+                        "cost_usd": 0, "cost_basis": "zero_model",
+                        "source_refs": [f"semantic_graph_transaction:{value['transaction_id']}"]}})

@@ -103,14 +103,15 @@ _TURN_DECISIONS = {
         "en": "Prototype · More information is needed before starting.",
         "ru": "Прототип · Для запуска нужно уточнение.",
     },
-    "prototype_brief_recovery_required": {
-        "en": "Your request is saved. This graph refers to an earlier Prototype Brief. "
-              "Use the original Brief and its generation record if they are available. "
-              "Otherwise, confirm that I should prepare a new Brief from the working interface and retained requirements for review.",
-        "ru": "Запрос сохранён. Семантический граф ссылается на прежний бриф прототипа. "
-              "Если у вас сохранились исходный бриф и запись его согласования, их можно восстановить. "
-              "Иначе подтвердите подготовку нового брифа из рабочего интерфейса и сохранённых требований. "
-              "Я вынесу его на проверку перед продолжением.",
+    "prototype_visible_target_required": {
+        "en": "Your request is saved. Tell me which screen and visible controls you want to change so I can prepare the Preview.",
+        "ru": "Запрос сохранён. Уточните экран и подписи элементов, которые нужно изменить. По ним я подготовлю предпросмотр.",
+    },
+    "prototype_current_source_unavailable": {
+        "en": "Your request is saved. Builder could not verify the current interface for this edit. "
+              "Use Dev tickets to report this problem from the current Change.",
+        "ru": "Запрос сохранён. Builder не смог проверить текущий интерфейс для этой правки. "
+              "Сообщить о сбое можно через Dev tickets в текущем изменении.",
     },
     "semantic_implementation_resolution_required": {
         "en": "Your request is saved in this conversation. The Prototype and the working implementation differ after Automation. "

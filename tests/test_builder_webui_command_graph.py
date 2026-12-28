@@ -53,3 +53,31 @@ def test_import_checks_the_source_and_rejects_an_event_dependent_action():
         semantic_ui.preview_webui_command_menu(original, graph, menu=MENU)
     with pytest.raises(BuilderWorkflowError, match="requires a separate review"):
         semantic_ui.preview_webui_command_menu(original, semantic_ui.import_webui_commands(original), menu=MENU)
+
+
+def test_current_webui_menu_uses_existing_command_order_for_a_confirmed_request():
+    from adaos.services.builder.current_webui import menu_preview, menu_request
+
+    original = _webui()
+    request = menu_request('Group buttons "about" and "sources" into the menu "Project".')
+    candidate, refs = menu_preview(original, request, locale="en")
+    toolbar = _toolbar(candidate)
+    assert [button["id"] for button in toolbar["inputs"]["buttons"][0]["options"]] == ["sources", "about"]
+    assert refs == ["widget:toolbar", "button:toolbar:sources", "button:toolbar:about"]
+
+
+def test_current_field_edit_keeps_fallback_and_rejects_ambiguous_names():
+    from adaos.services.builder.current_webui import label_preview
+    from adaos.services.builder.semantic_label_requests import parse_request
+
+    original = _webui()
+    page = original["ui"]["application"]["desktop"]["pageSchema"]
+    details = {"id": "photo", "type": "item.details", "inputs": {"fields": [{"key": "size", "label": "Размер"}]}}
+    page["widgets"].append(details)
+    request = parse_request("Переименуй поле «Размер» в «Размер исследования» на русском.")
+    candidate, refs = label_preview(original, request, locale="ru")
+    current = candidate["ui"]["application"]["desktop"]["pageSchema"]["widgets"][1]["inputs"]["fields"][0]
+    assert current == {"key": "size", "label": "Размер", "label_i18n": {"translations": {"ru": "Размер исследования"}}}
+    assert refs == ["field:photo:size"]
+    page["widgets"].append({**details, "id": "preview-photo"})
+    assert label_preview(original, request, locale="ru") is None

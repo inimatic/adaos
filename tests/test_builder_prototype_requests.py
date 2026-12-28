@@ -191,15 +191,24 @@ def test_confirmed_implementation_conflict_becomes_a_specific_chat_question():
     assert result["sdk"]["intent"]["statement"] == text
 
 
-def test_missing_brief_keeps_the_confirmed_goal_and_requires_source_recovery(monkeypatch):
-    from adaos.services.builder import semantic_continuation
+@pytest.mark.parametrize("current_available", [True, False])
+def test_missing_brief_routes_the_confirmed_goal_to_current_webui(monkeypatch, current_available):
+    from adaos.services.builder import semantic_continuation, webui_continuation
     from adaos.services.builder.errors import PrototypeBriefUnavailable
     from adaos.services.builder.semantic_request_scope import confirmed_decision
 
     def missing_brief(_submission):
         raise PrototypeBriefUnavailable(brief_ref="brief:retained", brief_digest="sha256:retained")
 
+    def apply_to_current(submission, *, locale, original_brief_missing=False):
+        assert submission["input_text"] == text and locale == "en"
+        if not original_brief_missing or not current_available:
+            return None
+        return {"ok": True, "status": "applied", "scenario_id": "harbor",
+                "ui_revision": {"revision": "009"}, "patch": {"status": "applied", "revision": "009"}}
+
     monkeypatch.setattr(semantic_continuation, "continue_reviewed_label", missing_brief)
+    monkeypatch.setattr(webui_continuation, "continue_reviewed_webui", apply_to_current)
     text = 'Rename field "Size" to "File size" in English.'
     project = "scenario:harbor"
     thread = "prompt-project:" + project
@@ -218,11 +227,12 @@ def test_missing_brief_keeps_the_confirmed_goal_and_requires_source_recovery(mon
         })
 
     outcome = result["sdk"]["decision_outcome"]
-    assert outcome["status"] == "input_required"
-    assert outcome["reason_code"] == "prototype_brief_recovery_required"
-    assert "original Brief" in outcome["message"] and "review" in outcome["message"]
+    if current_available:
+        assert outcome == {"status": "succeeded", "receipt_ref": "009"}
+    else:
+        assert outcome == {"status": "rejected", "reason_code": "prototype_current_source_unavailable"}
+        assert "Dev tickets" in result["message"]
     assert result["sdk"]["intent"]["statement"] == text
-    assert result["recovery"]["brief_ref"] == "brief:retained"
     assert port.turns == []
 
 

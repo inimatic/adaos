@@ -77,7 +77,7 @@ def compile_presentation(webui, graph, *, menu=None):
         raise BuilderWorkflowError("The menu needs one addressed action control")
     menu_id, labels, members = menu["id"], menu["labels"], menu["members"]
     if (not isinstance(menu_id, str) or not _ID.fullmatch(menu_id)
-            or not isinstance(labels, dict) or set(labels) != {"en", "ru"}
+            or not isinstance(labels, dict) or not labels or not labels.keys() <= {"en", "ru"}
             or any(not isinstance(text, str) or not text.strip() or len(text) > 160 for text in labels.values())
             or not isinstance(members, list) or not 2 <= len(members) <= 8
             or any(not isinstance(ref, str) for ref in members) or len(set(members)) != len(members)):
@@ -110,7 +110,7 @@ def compile_presentation(webui, graph, *, menu=None):
         options.append(copy.deepcopy(control))
         triggers[click] = f"select:{menu_id}:{control['id']}"
     widget["inputs"]["buttons"][indexes[0]:indexes[-1] + 1] = [{
-        "id": menu_id, "label": labels["en"], "label_i18n": {"translations": copy.deepcopy(labels)},
+        "id": menu_id, "label": labels.get("en") or labels["ru"], "label_i18n": {"translations": copy.deepcopy(labels)},
         "displaySelectedLabel": False, "overflow": "never", "options": options,
     }]
     contract = describe_patch_target(webui, widget_ref, ["inputs", "buttons"], expected_digest=graph["source_digest"])

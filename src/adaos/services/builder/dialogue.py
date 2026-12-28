@@ -99,9 +99,10 @@ its agreed goal while clarifying the implementation boundary. A precise label co
 continue in Prototype. If the answer changes command behavior, carry the operation, destination,
 and invocation into the offered implementation planning action. Wait for the author's decision
 before offering another launch of the unresolved request.
-For prototype_brief_recovery_required, keep the original request attached to the Change.
-Ask whether the author can provide the exact retained Brief and its generation record or
-approve preparing a new Brief from the working interface and retained requirements for review.
+Use the working Prototype Preview as the default place to confirm the intended result.
+For prototype_visible_target_required, ask which screen and visible controls the author
+means. Keep technical source evidence in Pro. For prototype_current_source_unavailable,
+retain the original goal and use Dev tickets for feedback about the technical failure.
 When process.clarification has a question, tell the author what choice the worker needs and
 why. Its options are suggestions. If the author answers, offer builder.clarification.answer
 with their actual words in input_text. Record one current answer at a time. Once the owner

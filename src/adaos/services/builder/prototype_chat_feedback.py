@@ -90,6 +90,8 @@ def project(messages):
         if state == "dispatched" and not (dispatch.get("outcome") or {}).get("attempt_id"):
             state = "outcome_unknown"
         decision = _FEEDBACK.get(state)
+        if state == "rejected" and (dispatch.get("outcome") or {}).get("reason_code") == "prototype_current_source_unavailable":
+            decision = "prototype_current_source_unavailable"
         if decision:
             question = (dispatch.get("outcome") or {}).get("requested_input")
             label = (question if state == "input_required" and isinstance(question, str) and question.strip()

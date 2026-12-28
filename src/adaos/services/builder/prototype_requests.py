@@ -35,9 +35,12 @@ def _edit_outcome(
     """Translate the addressed execution owner's evidence for a signed chat decision."""
     if execution.get("ok") is not True:
         resolution = execution.get("message")
-        if (execution.get("status") in {"semantic_implementation_resolution_required", "prototype_brief_recovery_required"}
+        reason = execution.get("status")
+        if reason == "prototype_current_source_unavailable":
+            return {"status": "rejected", "reason_code": reason}
+        if (reason in {"semantic_implementation_resolution_required", "prototype_visible_target_required"}
                 and isinstance(resolution, str) and resolution.strip()):
-            return {"status": "input_required", "reason_code": execution["status"], "message": resolution}
+            return {"status": "input_required", "reason_code": reason, "message": resolution}
         questions = execution.get("questions")
         if (execution.get("error") == "prototype_task_interpretation_rejected"
                 and execution.get("next_action") == "answer_material_questions"
@@ -174,7 +177,20 @@ def submit_request(
             if (auto_apply and not meta.get("builder_reference_receipts")
                     and meta.get("builder_semantic_context_mode") != "replace"):
                 from .semantic_continuation import continue_reviewed_label
-                execution = continue_reviewed_label(reviewed_submission)
+                from .surface import builder_turn_decision, normalize_builder_locale
+                from .webui_continuation import continue_reviewed_webui
+
+                locale_key = normalize_builder_locale(language)
+                execution = continue_reviewed_webui(reviewed_submission, locale=locale_key)
+                if execution is None:
+                    try:
+                        execution = continue_reviewed_label(reviewed_submission)
+                    except PrototypeBriefUnavailable:
+                        execution = continue_reviewed_webui(reviewed_submission, locale=locale_key, original_brief_missing=True)
+                        if execution is None:
+                            raise
+                if execution is not None and execution.get("status") == "prototype_visible_target_required":
+                    execution["message"] = builder_turn_decision(execution["status"], language)
             if execution is None and reviewed_context is not None:
                 reviewed_context(payload["_meta"], selected["object_id"], payload.get("expected_ui_revision"))
         if execution is None:
@@ -185,10 +201,11 @@ def submit_request(
             raise
         from .surface import builder_turn_decision
 
-        reason = "prototype_brief_recovery_required"
+        reason = "prototype_current_source_unavailable"
         execution = {
-            "ok": False, "status": reason, "message": builder_turn_decision(reason, language),
-            "recovery": {"brief_ref": missing.brief_ref, "brief_digest": missing.brief_digest},
+            "ok": False, "status": reason,
+            "source_diagnostic": {"code": "prototype_brief_unavailable",
+                                  "brief_ref": missing.brief_ref, "brief_digest": missing.brief_digest},
         }
     except SemanticBaselineDrift as conflict:
         if reviewed_submission is None:
@@ -203,6 +220,10 @@ def submit_request(
         execution = {"ok": False, "status": reason, "message": message}
     if not isinstance(execution, Mapping):
         raise RuntimeError("Builder Prototype execution port returned a non-object")
+    if execution.get("status") == "prototype_current_source_unavailable":
+        from .surface import builder_turn_decision
+
+        execution = {**execution, "message": builder_turn_decision(execution["status"], language)}
     receipt = {
         "schema": "adaos.builder.prototype_request_receipt.v1",
         "intent": intent,
