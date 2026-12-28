@@ -177,10 +177,6 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             row["hidden_on_desktop"] = bool(selected_beta)
             row["actions"]["open"] = dict((lifecycle.get("actions") or {}).get("open") or {"eligible": False}) if row["active"] else select(
                 "private_stable", stable_digest, eligible=(lifecycle.get("installation") or {}).get("stable_baseline_present", False))
-            stable_revision = revisions.get("stable") or {}
-            if stable_revision.get("release_digest") == stable_digest and stable_revision.get("status") in {"drift", "unavailable"}:
-                row["availability"] = "unavailable"
-                row["actions"]["open"].update(eligible=False, reason="StableSourceChanged")
 
     receipt = local.get("source_registry") or {}
     catalog_receipt = receipt.get("application_catalog_publication") or {}
@@ -321,8 +317,15 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
         "private_stable" if publisher else "public_stable")
     if not any(row["id"] == preferred and row.get("release_digest") == selected for row in positions):
         preferred = next((row["id"] for row in positions if row.get("release_digest") == selected and selected), preferred)
+    stable_revision = revisions.get("stable") or {}
+    stable_drift = (stable_revision.get("release_digest") == stable_digest
+                    and stable_revision.get("status") in {"drift", "unavailable"})
     for row in positions:
         row["active"] = bool(row["active"] and row["id"] == preferred)
+        if stable_drift and row["stage"] == "stable" and row.get("release_digest") == stable_digest:
+            row["availability"] = "unavailable"
+            if "open" in row["actions"]:
+                row["actions"]["open"].update(eligible=False, reason="StableSourceChanged")
         if busy:
             for name in ("remove_beta", "restore_stable", "renew_beta", "finalize", "update"):
                 if name in row["actions"]:

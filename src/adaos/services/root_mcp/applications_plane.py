@@ -595,6 +595,21 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             required_capability="applications.develop", metadata={**metadata, "handler": "publisher_work_plan_applications"},
         ),
         RootMcpToolContract(
+            id="applications.development.publication_reports",
+            title="Review addressed reports for publication",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="List publisher-accepted reports that may be attached to a reviewed public release.",
+            input_schema=schema_object(properties=application_id, required=["application_id"]),
+            output_schema=result_response(schema_object(properties={"reports": {
+                "type": "array", "maxItems": 100, "items": schema_object(properties={
+                    **application_id, "report_id": {"type": "string"}, "summary": {"type": "string"},
+                    "status": {"enum": ["planned", "still_reproduces"]},
+                }, required=["application_id", "report_id", "summary", "status"]),
+            }}, required=["reports"])),
+            required_capability="applications.publish",
+            metadata={**metadata, "handler": "publisher_publication_reports"},
+        ),
+        RootMcpToolContract(
             id="applications.development.conversation_context", title="Read the active Builder process",
             surface=RootMcpSurface.DEVELOPMENT,
             summary="Inspect the publisher's active Project, Change, phase, generation and offered commands for this Application. Read the work plan for track-specific queue state.",
@@ -3209,16 +3224,6 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={**published, "handler": "applications_list_development_reports"},
         ),
         RootMcpToolContract(
-            id="applications.development.publication_reports",
-            title="Review addressed reports for publication",
-            surface=RootMcpSurface.DEVELOPMENT,
-            summary="List publisher-accepted reports that may be attached to a reviewed public release.",
-            input_schema=schema_object(properties={"application_id": {"type": "string"}}, required=["application_id"]),
-            output_schema=response(),
-            required_capability="applications.publish",
-            metadata={**published, "handler": "applications_publication_reports"},
-        ),
-        RootMcpToolContract(
             id="applications.get_development_report_status",
             title="Get Development Report status",
             surface=RootMcpSurface.OPERATIONS,
@@ -4904,7 +4909,7 @@ def _handle_list_development_reports(
 
 
 def _handle_publication_reports(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
-    return {"reports": _sdk().list_publication_reports(arguments["application_id"])}
+    return {"reports": _builder_sdk().list_publication_reports(arguments["application_id"])}
 
 
 def _handle_development_report_status(

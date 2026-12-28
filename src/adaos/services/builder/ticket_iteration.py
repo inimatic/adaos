@@ -43,6 +43,9 @@ def review_tickets(plans, application, state, *, remaining_items, retained=None)
                 or ticket.get("release_obligations") or ticket["ticket_id"] in in_packages
                 or (ticket["ticket_id"], ticket["revision"]) in included):
             continue
+        report = (ticket.get("metadata") or {}).get("development_report") or {}
+        if report.get("status") == "verified" and (ticket.get("reopened_at") or "") <= (report.get("updated_at") or ""):
+            continue
         scope = plans.tickets.planning_scope_for_ticket(ticket, resolve_target=False)
         qualification = scope["qualification"]
         checks = qualification["acceptance_checks"]

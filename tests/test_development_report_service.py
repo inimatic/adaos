@@ -321,6 +321,8 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     publisher.receive()
     guest.receive()
     assert guest.public_status(report_id)["status"] == "verified"
+    publisher_ticket = publisher.ticket_service.list_tickets()[0]
+    assert publisher_ticket["metadata"]["development_report"]["status"] == "verified"
 
     verified = publisher.public_status(report_id)
     assert review() == decision

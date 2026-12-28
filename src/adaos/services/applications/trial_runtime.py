@@ -223,8 +223,6 @@ class NativeTrialRuntime:
             installed_beta = None if for_data_recovery else read_local_beta_admission(state, candidate_id, release_digest, record)
             review = _REVIEWED_BETA.get()
             reviewed = review is not None and review == (str(state.resolve()), candidate_id, release_digest)
-        if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc) and not for_data_recovery and not installed_beta and not reviewed:
-            raise TrialExpired("Trial has expired")
         identity = record.get("candidate_ref") or {}
         binding = record.get("runtime_binding") or {}
         with read_phase("trial_workspace_root"):
@@ -234,6 +232,8 @@ class NativeTrialRuntime:
                     or binding.get("kind") != "isolated_trial_workspace"
                     or Path(binding.get("path") or "").resolve() != root):
                 raise TrialRuntimeUnavailable("Trial binding does not match the exact Candidate")
+        if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc) and not for_data_recovery and not installed_beta and not reviewed:
+            raise TrialExpired("Trial has expired")
         try:
             with read_phase("trial_workspace_lock"):
                 lock = observe_workspace_lock(root / ".adaos/workspace.lock.json")

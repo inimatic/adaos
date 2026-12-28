@@ -23,6 +23,7 @@ from adaos.services.applications import (
     compile_setup_contract,
     get_application_distribution_service,
     get_application_service,
+    get_development_report_service,
     get_stable_source_publisher,
 )
 from adaos.services.applications.distribution import read_candidate_release_projection
@@ -1731,6 +1732,13 @@ def _complete_prerelease_publication(application_id: str, result: Mapping[str, A
     return completed
 
 
+def list_publication_reports(application_id: str) -> list[dict[str, Any]]:
+    from adaos.sdk.applications import _admit_active_skill_capability
+
+    _admit_active_skill_capability("applications.publish")
+    return get_development_report_service().publication_reports(application_id)
+
+
 def _publish_trial(
     application_id: str,
     candidate_id: str,
@@ -2895,6 +2903,7 @@ __all__ = [
     "promote_stable",
     "publish_link_trial",
     "publish_prerelease",
+    "list_publication_reports",
     "publish_to_registry",
     "publish_stable_source",
     "publisher_context",

@@ -645,6 +645,13 @@ class DevelopmentReportService:
         return {"event": event.to_dict(), "message_id": message_id, "relay": result}
 
     def receive(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with mutation_lock(self.store.root / ".receive.lock", timeout_s=30):
+            results = self._receive_once(limit=limit)
+        self.reconcile_report_status(limit=limit)
+        self.reconcile_ticket_verification(limit=limit)
+        return results
+
+    def _receive_once(self, *, limit: int) -> list[dict[str, Any]]:
         deliveries = self.relay.poll(self.subnet_ref, limit=limit)
         results: list[dict[str, Any]] = []
         for delivery in deliveries:
@@ -670,8 +677,42 @@ class DevelopmentReportService:
             )
             self.relay.acknowledge(ack)
             results.append({**result, "delivery_disposition": disposition})
-        self.reconcile_report_status(limit=limit)
         return results
+
+    def reconcile_ticket_verification(self, *, limit: int = 50) -> None:
+        """Return the reporter's outcome to the private ticket that owned the repair."""
+        state = self.store.read()
+        attempted = 0
+        for intake in state["intakes"].values():
+            history = state["events"].get(intake["report_id"]) or []
+            if intake["status"] != "accepted" or not history or history[-1]["status"] not in {"verified", "still_reproduces"}:
+                continue
+            event = history[-1]
+            for ticket_id in intake["internal_ticket_refs"]:
+                ticket = self.ticket_service.get_ticket(ticket_id)
+                if not ticket:
+                    continue
+                link = (ticket.get("metadata") or {}).get("development_report") or {}
+                origin = ticket.get("origin_scope") or {}
+                origin_report = origin.get("id") if origin.get("type") == "development_report" else None
+                if (link.get("report_id") or origin_report) != event["report_id"] or (
+                    link.get("status") == event["status"] and link.get("revision") == event["revision"]
+                ):
+                    continue
+                attempted += 1
+                try:
+                    if event["status"] == "still_reproduces" and ticket["status"] in {"resolved", "verified", "closed"}:
+                        self.ticket_service.reopen_ticket(
+                            ticket_id, actor="system:development_report", expected_revision=ticket["revision"],
+                            reason="The reporter still reproduces the issue on the addressed release",
+                            evidence_refs=[{"type": "development_report_status", "id": event["event_id"],
+                                            "release_digest": event["release_digest"]}],
+                        )
+                    self.ticket_service.link_development_report(ticket_id, report=event, relay={"local_status": "synced"})
+                except (KeyError, ValueError, OSError):
+                    _LOG.debug("Dev Ticket verification reconciliation will retry for %s", ticket_id, exc_info=True)
+                if attempted >= limit:
+                    return
 
     def _consume(self, envelope: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         kind = envelope["message_kind"]

@@ -771,6 +771,7 @@ def test_expired_beta_offers_exact_stable_repair_when_the_fallback_has_drift():
     value = project_application_dashboard(model, local_subnet_ref='subnet:owner')
     positions = {row['id']: row for row in value['positions']}
     assert positions['private_beta']['availability'] == 'expired'
-    assert positions['private_stable']['availability'] == 'unavailable'
-    assert positions['private_stable']['actions']['open']['reason'] == 'StableSourceChanged'
+    stable = next(row for row in positions.values() if row['stage'] == 'stable' and row['release_digest'] == 'stable')
+    assert stable['availability'] == 'unavailable'
+    assert stable['actions']['open']['reason'] == 'StableSourceChanged'
     assert value['actions']['review_repair']['arguments']['release_digest'] == 'stable'

@@ -5570,11 +5570,6 @@ def list_development_reports(*, actor_ref: str | None = None) -> list[dict[str, 
     return get_development_report_service().reporter_reviews(actor_ref or (principal.ref() if principal else None))
 
 
-def list_publication_reports(application_id: str) -> list[dict[str, Any]]:
-    _admit_active_skill_capability("applications.publish")
-    return get_development_report_service().publication_reports(application_id)
-
-
 def get_development_report(report_id: str) -> dict[str, Any]:
     report = get_development_report_service().get_report(report_id)
     if report is None:
@@ -7360,7 +7355,6 @@ __all__ = [
     "simulate_application_access",
     "simulate_removal",
     "submit_development_report",
-    "list_publication_reports",
     "submit_development_report_appeal",
     "sync_development_reports",
     "triage_development_report",
