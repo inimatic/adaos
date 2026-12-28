@@ -2581,7 +2581,7 @@ class ApplicationNavigationProjection:
         include_removed_installations: bool = True, include_all_empty_channels: bool = False,
     ) -> LifecycleRuntimeCut | None:
         """Locate live channels and return the settled lifecycle observations."""
-        from .registry_catalog import LifecycleRuntimeCut, installation_facts
+        from .registry_catalog import LifecycleRuntimeCut, empty_runtime_channels, installation_facts
 
         with self._read() as con:
             state = self._current_state(con)
@@ -2596,17 +2596,7 @@ class ApplicationNavigationProjection:
                    UNION SELECT application_id FROM application_navigation_intent WHERE fact='selection'
                    ORDER BY application_id""",
             ))
-            empty_scope = ("application_selected_edition_index e" if include_all_empty_channels else
-                           "json_each(?) ids JOIN application_selected_edition_index e ON e.application_id=ids.value")
-            empty_params = () if include_all_empty_channels else (json.dumps(definition_ids),)
-            empty_channels = tuple(RuntimeChannelSnapshot(row[0], row[1], None, (), row[2]) for row in con.execute(
-                f"""SELECT e.application_id,e.edition_revision,e.placements_revision FROM {empty_scope}
-                   WHERE e.payload_json IS NULL AND e.transition_pending=0
-                     AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
-                                     WHERE n.application_id=e.application_id AND n.fact='selection')
-                   ORDER BY e.application_id""",
-                empty_params,
-            ))
+            empty_channels = empty_runtime_channels(con, None if include_all_empty_channels else definition_ids)
             publisher_revisions = None
             pending_channels = frozenset()
             publisher_generation = 0
@@ -3072,37 +3062,6 @@ class ApplicationNavigationProjection:
                     state["epoch_id"], int(state["generation"]), tuple({
                         "application_id": row["application_id"], "release_digest": row["release_digest"],
                         "installation_revision": row["revision"], "relation": row["relation"],
-                    } for row in rows),
-                )
-        except sqlite3.DatabaseError as exc:
-            raise NavigationProjectionUnavailable("registry_read_failed") from exc
-
-    @observe_read("application_registry.installed_cbs_dependency_impact")
-    def installed_cbs_dependency_impact(
-        self, members: Mapping[str, tuple[str, str]], *, offset: int, limit: int,
-    ) -> InstalledApplicationImpactPage | None:
-        """Join matching committed CBS members with exact active installations."""
-        releases = json.dumps({application_id: value[0] for application_id, value in members.items()})
-        try:
-            with self._read() as con:
-                state = self._current_state(con)
-                if state is None:
-                    return None
-                if members and con.execute(
-                    """SELECT 1 FROM json_each(?) m CROSS JOIN application_navigation_intent n
-                       ON n.application_id=m.key AND n.fact='installation' LIMIT 1""", (releases,),
-                ).fetchone():
-                    raise NavigationProjectionUnavailable("addressed_projection_pending")
-                rows = con.execute(
-                    """SELECT i.application_id,i.release_digest,i.revision
-                       FROM json_each(?) m CROSS JOIN application_installation_index i
-                       ON i.application_id=m.key AND i.release_digest=m.value AND i.status='active'
-                       ORDER BY i.application_id LIMIT ? OFFSET ?""", (releases, limit, offset),
-                ).fetchall() if members else ()
-                return InstalledApplicationImpactPage(
-                    state["epoch_id"], int(state["generation"]), tuple({
-                        "application_id": row["application_id"], "release_digest": row["release_digest"],
-                        "installation_revision": row["revision"], "admission_digest": members[row["application_id"]][1],
                     } for row in rows),
                 )
         except sqlite3.DatabaseError as exc:

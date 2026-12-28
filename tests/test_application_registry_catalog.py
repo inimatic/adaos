@@ -73,7 +73,7 @@ def identities(rows):
     ) for value in rows]
 
 
-@pytest.mark.parametrize("options", [{"view": "summary"}, {"view": "full", "limit": 2},
+@pytest.mark.parametrize("options", [{}, {"view": "summary"}, {"view": "full", "limit": 2},
                                       {"view": "summary", "developed_only": True}])
 def test_serving_sdk_catalog_waits_for_its_prepared_membership(catalog, monkeypatch, options):
     _, projection, service = catalog
@@ -331,9 +331,10 @@ def test_serving_full_installed_catalog_uses_verified_current_installation_membe
     assert opened == ["alpha"]
 
     ready(projection, 0)
-    with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_unprepared"):
         sdk.list_applications(view="full", installed_only=True, include_development=False)
-    assert projection.navigation.diagnostics()["process_lookup_counts"]["installed_catalog.unprepared_fallback"] == 1
+    counts = projection.navigation.diagnostics()["process_lookup_counts"]
+    assert counts.get("installed_catalog.unprepared_fallback", 0) == 1
 
 
 def test_serving_full_catalog_reads_only_its_addressed_legacy_placements(catalog, monkeypatch):
@@ -450,6 +451,7 @@ def test_serving_full_catalog_preserves_all_models_without_opening_retired_insta
         sdk.list_applications(**options)
     with pytest.raises(NavigationProjectionUnavailable, match="operation_profile_unprepared"):
         service.list_models(summary=True, require_addressed=True)
+    monkeypatch.setattr(service, "list_models", lambda **_: pytest.fail("serving read bypassed catalog membership"))
     projection.navigation.rebuild_operations(store)
     opened = []
     scopes = []
@@ -490,7 +492,7 @@ def test_serving_full_catalog_preserves_all_models_without_opening_retired_insta
     assert scopes == [{runtime_channel_record_key(app_id) for app_id in ("alpha", "managed", "trial_app")}]
 
     ready(projection, 0)
-    with pytest.raises(NavigationProjectionUnavailable, match="installation_profile_unprepared"):
+    with pytest.raises(NavigationProjectionUnavailable, match="catalog_projection_unprepared"):
         sdk.list_applications(**options)
 
 

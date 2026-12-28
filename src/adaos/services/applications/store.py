@@ -2229,15 +2229,20 @@ class ApplicationStore:
         self, application_ids: tuple[str, ...], sources: CatalogRuntimeSources, *, pending_application_ids: set[str],
     ) -> tuple[tuple[ApplicationInstallation, ...], tuple[RuntimeChannelSnapshot, ...]]:
         """Verify the page's native installation and channel candidates."""
+        from .registry_navigation import NavigationProjectionUnavailable
         from .runtime_channel import runtime_channel_record_key
 
-        installations = self._verify_catalog_installations(sources.installations)
-        snapshots, _ = self.runtime_channel_catalog_snapshot(
-            include_pending=False, pending_application_ids=pending_application_ids,
-            channel_record_keys={runtime_channel_record_key(identity) for identity in sources.channel_application_ids},
-            legacy_application_ids=application_ids,
-        )
-        return installations, snapshots
+        archived_ids = {snapshot.application_id for snapshot in sources.empty_channels}
+        try:
+            installations = self._verify_catalog_installations(sources.installations)
+            snapshots, _ = self.runtime_channel_catalog_snapshot(
+                include_pending=False, pending_application_ids=pending_application_ids,
+                channel_record_keys={runtime_channel_record_key(identity) for identity in sources.channel_application_ids},
+                legacy_application_ids=tuple(identity for identity in application_ids if identity not in archived_ids),
+            )
+        except (OSError, ApplicationStoreError, TypeError, ValueError) as exc:
+            raise NavigationProjectionUnavailable("installation_catalog_source_unavailable") from exc
+        return installations, (*snapshots, *sources.empty_channels)
 
     def observe_installed_catalog(
         self, *, pending_application_ids: set[str], require_addressed: bool = False, include_all_channels: bool = False,

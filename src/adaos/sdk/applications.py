@@ -2033,12 +2033,10 @@ def _application_models(
 ) -> list[dict[str, Any]]:
     service = _service()
     if application_id is None:
-        profile = {"require_addressed": True} if _application_registry_profile_required() else {}
         values = service.list_models(
             installed_only=installed_only,
             subscriber_subnet_ref=_local_subnet_ref(),
             summary=summary,
-            **profile,
         )
     else:
         try:
@@ -2680,22 +2678,27 @@ def list_applications(
     compact = normalized_view == "summary"
     normalized_query = str(query or "").strip().casefold()
     owner_id = str(owner_application_id or "").strip().lower()
+    normalized_offset = max(0, int(offset))
+    if normalized_offset > 2**63 - 1:
+        return []
+    require_addressed = _application_registry_profile_required()
     development = _local_development_index() if include_development and developed_only else {}
-    if not developed_only and (compact or limit is not None or normalized_query or owner_id or catalog_only or available_only):
+    if not developed_only and (
+        require_addressed or compact or limit is not None or normalized_query
+        or owner_id or catalog_only or available_only
+    ):
         page_limit = max(1, int(limit)) if limit is not None else None
-        page_offset = max(0, int(offset))
-        if page_offset <= 2**63 - 1:
-            indexed = _indexed_summary_items(
-                installed_only=installed_only, catalog_only=catalog_only,
-                available_only=available_only, include_projects=include_projects,
-                owner_application_id=owner_application_id, query=query,
-                offset=page_offset, limit=page_limit, webspace_id=webspace_id,
-                full_models=not compact, include_development=include_development and not compact,
-            )
-            if indexed is not None:
-                return indexed
-            if _application_registry_profile_required():
-                raise NavigationProjectionUnavailable("catalog_projection_unprepared")
+        indexed = _indexed_summary_items(
+            installed_only=installed_only, catalog_only=catalog_only,
+            available_only=available_only, include_projects=include_projects,
+            owner_application_id=owner_application_id, query=query,
+            offset=normalized_offset, limit=page_limit, webspace_id=webspace_id,
+            full_models=not compact, include_development=include_development and not compact,
+        )
+        if indexed is not None:
+            return indexed
+        if require_addressed:
+            raise NavigationProjectionUnavailable("catalog_projection_unprepared")
     if developed_only and not development:
         return []
     development_page = None
@@ -2708,7 +2711,7 @@ def list_applications(
             include_projects=True, owner_application_id=None, query=None, offset=0,
             limit=len(development), candidate_ids=tuple(development), enrich=False, full_models=not compact,
         )
-        if development_page is None and _application_registry_profile_required():
+        if development_page is None and require_addressed:
             raise NavigationProjectionUnavailable("catalog_projection_unprepared")
     models = (list(development_page.models) if development_page is not None
               else _application_models(installed_only=installed_only, summary=compact))
@@ -2785,7 +2788,6 @@ def list_applications(
             )
 
         models = [item for item in models if matches_query(item)]
-    normalized_offset = max(0, int(offset))
     if limit is not None:
         normalized_limit = max(1, int(limit))
         models = models[normalized_offset : normalized_offset + normalized_limit]
@@ -3700,7 +3702,7 @@ def _get_application_cbs_dependency_impact_page(
     ctx = require_ctx("sdk.applications.cbs")
     owner = getattr(ctx, "authority_context", None) or ctx
     return observe_installed_cbs_impact(_state_dir(), Path(owner.paths.workspace_dir()), kind, digest,
-                                        offset=offset, limit=limit, assessment_ref=assessment_ref, require_prepared=True)
+                                        offset=offset, limit=limit, assessment_ref=assessment_ref)
 
 
 def _get_application_cbs_summary(application_id: str) -> dict[str, Any]:

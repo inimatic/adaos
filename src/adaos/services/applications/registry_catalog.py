@@ -84,6 +84,7 @@ class DesktopInstallationFact:
 class CatalogRuntimeSources:
     installations: tuple[DesktopInstallationFact, ...]
     channel_application_ids: tuple[str, ...]
+    empty_channels: tuple[RuntimeChannelSnapshot, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,6 +530,22 @@ def _installed_catalog_rows(
     return recent + tail
 
 
+def empty_runtime_channels(
+    con: sqlite3.Connection, application_ids: tuple[str, ...] | None,
+) -> tuple[RuntimeChannelSnapshot, ...]:
+    scope = ("application_selected_edition_index e" if application_ids is None else
+             "json_each(?) ids JOIN application_selected_edition_index e ON e.application_id=ids.value")
+    params = () if application_ids is None else (json.dumps(application_ids),)
+    return tuple(RuntimeChannelSnapshot(row[0], row[1], None, (), row[2]) for row in con.execute(
+        f"""SELECT e.application_id,e.edition_revision,e.placements_revision FROM {scope}
+            WHERE e.payload_json IS NULL AND e.transition_pending=0
+              AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
+                              WHERE n.application_id=e.application_id AND n.fact='selection')
+            ORDER BY e.application_id""",
+        params,
+    ))
+
+
 def catalog_candidates(
     con: sqlite3.Connection, *, generation: int, installed_only: bool,
     catalog_only: bool, available_only: bool, include_projects: bool,
@@ -625,14 +642,22 @@ def catalog_candidates(
             release_refs.update((app_id, str(digest)) for digest in digests if digest)
     runtime_sources = None
     if include_runtime_sources and application_ids:
+        installations = installation_facts(con, application_ids=application_ids, include_removed=False)
+        installed_ids = {item.application_id for item in installations}
+        empty_channels = empty_runtime_channels(con, application_ids)
+        archived_ids = {channel.application_id for channel in empty_channels} - installed_ids
+        channel_ids = {row[0] for row in con.execute(
+            """WITH ids(value) AS (SELECT value FROM json_each(?))
+               SELECT e.application_id FROM ids
+               JOIN application_selected_edition_index e ON e.application_id=ids.value
+               UNION SELECT n.application_id FROM ids
+               JOIN application_navigation_intent n ON n.application_id=ids.value AND n.fact='selection'""",
+            (json.dumps(application_ids),),
+        )}
         runtime_sources = CatalogRuntimeSources(
-            installations=installation_facts(con, application_ids=application_ids, include_removed=False),
-            channel_application_ids=tuple(row[0] for row in con.execute(
-                """SELECT e.application_id FROM json_each(?) ids
-                   JOIN application_selected_edition_index e ON e.application_id=ids.value
-                   ORDER BY e.application_id""",
-                (json.dumps(application_ids),),
-            )),
+            installations=installations,
+            channel_application_ids=tuple(sorted((channel_ids | installed_ids) - archived_ids)),
+            empty_channels=tuple(channel for channel in empty_channels if channel.application_id in archived_ids),
         )
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and

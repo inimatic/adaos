@@ -961,6 +961,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
 
     # A prior Workspace set still names the admitted resolution by its exact
     # digest, even after the latest admission has moved to another revision.
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
     from adaos.services.artifact_pipeline.storage import atomic_write_json
 
     resolution_dir = plan_record.parent.parent / "resolutions"
@@ -975,7 +976,7 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
         changed_application_ref=None,
     )
     committed_source.write_text(json.dumps({**legacy, "members": []}), encoding="utf-8")
-    with pytest.raises(NativeApplicationCBSActivationError, match="failed integrity validation"):
+    with pytest.raises(NavigationProjectionUnavailable, match="cbs_resolution_source_changed"):
         observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest, offset=0, limit=2)
     committed_source.write_bytes(committed_bytes)
     legacy.pop("resolution_set_digest")
@@ -990,22 +991,22 @@ def test_native_application_commits_all_requirement_resolutions_in_one_workspace
                                   "application_resolution_digest": legacy_digest})
     atomic_write_json(workspace_root / ".adaos/workspace.lock.json", legacy_lock.to_dict())
     with monkeypatch.context() as unprepared:
-        unprepared.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
-                           lambda *_args, **_kwargs: pytest.fail("ordinary impact read enumerated legacy Workspace members"))
-        assert observe_installed_cbs_impact(
-            state_dir, workspace_root, "capability_contract", contract, offset=0, limit=2, require_prepared=True,
-        ) == (None, None)
-    for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
-        basis, legacy_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
-        assert basis == legacy_lock.to_dict()["lock_digest"] and legacy_impact.applications == (row,)
+        unprepared.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                           staticmethod(lambda *_: pytest.fail("ordinary impact read enumerated Workspace members")))
+        for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+            assert observe_installed_cbs_impact(
+                state_dir, workspace_root, kind, digest, offset=0, limit=2,
+            ) == (None, None)
     assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state_dir, workspace_root)["status"] == "ready"
-    basis, prepared_impact = observe_installed_cbs_impact(
-        state_dir, workspace_root, "capability_contract", contract, offset=0, limit=2, require_prepared=True,
-    )
-    assert basis == legacy_lock.to_dict()["lock_digest"] and prepared_impact.applications == (row,)
+    for kind, digest in (("capability_contract", contract), ("binding_definition", definition)):
+        basis, prepared_impact = observe_installed_cbs_impact(state_dir, workspace_root, kind, digest, offset=0, limit=2)
+        assert basis == legacy_lock.to_dict()["lock_digest"] and prepared_impact.applications == (row,)
 
     omitted_slot = replace(lock, slots=tuple(slot for slot in lock.slots if slot.slot_id != "mail_client"))
     atomic_write_json(workspace_root / ".adaos/workspace.lock.json", omitted_slot.to_dict())
+    assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
+                                        offset=0, limit=2) == (None, None)
+    assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(state_dir, workspace_root)["status"] == "ready"
     assert observe_installed_cbs_impact(state_dir, workspace_root, "binding_instance", binding_digest,
                                         offset=0, limit=2)[1].applications == ()
 
@@ -1097,8 +1098,8 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
     assert [row["application_id"] for row in before.applications] == [app.application_id]
     assessment = admitted["evidence_assessments"][0]
     with monkeypatch.context() as addressed_assessment:
-        addressed_assessment.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
-                                     lambda *_args, **_kwargs: pytest.fail("assessment lookup scanned admission history"))
+        addressed_assessment.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                                     staticmethod(lambda *_: pytest.fail("assessment lookup scanned admission history")))
         basis, exact_assessment = registry_cbs_dependencies.observe_installed_cbs_impact(
             state, workspace, "evidence_assessment", assessment["assessment_digest"],
             offset=0, limit=2, assessment_ref=assessment["assessment_ref"],
@@ -1133,8 +1134,8 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         )
 
     with monkeypatch.context() as current:
-        current.setattr(registry_cbs_dependencies, "_read_compatibility_impact",
-                        lambda *_args, **_kwargs: pytest.fail("provider queried the compatibility inventory"))
+        current.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("provider queried the Workspace member inventory")))
         for observed in (first, latest):
             provider_cut, provider_results = provider_page(observed)
             assert provider_cut == previous.to_dict()["lock_digest"]
@@ -1154,11 +1155,9 @@ def test_native_cbs_retirement_commits_the_member_removal_and_reverse_cut(tmp_pa
         with monkeypatch.context() as legacy:
             legacy.setattr(NativeApplicationCBSActivationService, "_load_current_members",
                            staticmethod(lambda *_: pytest.fail("legacy prepared cut scanned the resolution set")))
-            legacy_basis, legacy_impacts = registry_cbs_dependencies.observe_installed_cbs_impact(
+            assert registry_cbs_dependencies.observe_installed_cbs_impact(
                 state, workspace, "binding_instance", binding_digest, offset=0, limit=2,
-            )
-        assert legacy_basis == previous.to_dict()["lock_digest"]
-        assert legacy_impacts.applications == before.applications
+            ) == (None, None)
         assert provider_page(latest) == (None, None)
         assert registry_cbs_dependencies.rebuild_current_cbs_dependencies(
             state, workspace, only_if_unprepared=True,
@@ -1258,7 +1257,8 @@ def test_prepared_cbs_impact_pages_current_installs_and_checks_pending_off_page(
     source_path.write_bytes(native_source + b"\n")
     assert impact.observe_committed_cbs_member(state, workspace, lock, "application:d_first") is None
     source_path.write_bytes(native_source)
-    monkeypatch.setattr(impact, "_read_compatibility_impact", lambda *_args, **_kwargs: pytest.fail("current cut fell back"))
+    monkeypatch.setattr(NativeApplicationCBSActivationService, "_load_current_members",
+                        staticmethod(lambda *_: pytest.fail("current cut opened Workspace member inventory")))
 
     def page(offset=0):
         basis, result = impact.observe_installed_cbs_impact(state, workspace, "state_contract", target, offset=offset, limit=1)
