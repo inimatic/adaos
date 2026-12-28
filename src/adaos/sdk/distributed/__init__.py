@@ -6,6 +6,7 @@ from typing import Annotated, Any, Iterable, Literal, Mapping, NotRequired, Type
 
 from adaos.domain.distributed_operations import TopologyPlan, TopologyPlanStep
 from adaos.domain.distributed_runtime import (
+    PARTITION_READ_ID_PATTERN,
     Dataset,
     DistributedRoute,
     LogicalServiceBinding,
@@ -434,6 +435,7 @@ class LogicalServiceObservation(TypedDict):
     execution_authority: Literal[False]
     execution_contract: NotRequired[LogicalOperationContractObservation]
     executor_observation: NotRequired[LogicalExecutorObservation]
+    partition_id: NotRequired[str]
 
 
 @public_contract(
@@ -447,8 +449,10 @@ class LogicalServiceObservation(TypedDict):
             "logical_membership_observation_incomplete", "logical_membership_observation_changed",
             "logical_binding_or_group_changed", "logical_activation_observation_incomplete",
             "logical_activation_observation_changed", "logical_route_owner_changed",
+            "logical_partition_scope_mismatch", "logical_partition_unavailable",
+            "logical_partition_observation_incomplete", "logical_partition_observation_changed",
             "logical_group_capacity_inconsistent", "addressed_node_inventory_unavailable"),
-    boundedness={"kind": "addressed_current_stateless_group", "maximum_items": 1000, "group_resolution_maximum": 2,
+    boundedness={"kind": "addressed_current_group", "maximum_items": 1000, "group_resolution_maximum": 2,
                  "operation_contract_max_bytes": 262144, "executor_observation_max_bytes": 16384,
                  "executor_probe_max_age_seconds": 15},
     stability="experimental",
@@ -471,8 +475,9 @@ def observe_logical_service(
     requirement_ref: Annotated[str, {"pattern": "^requirement:", "maxLength": 300}] | None = None,
     include_operation_contract: bool = False,
     include_executor_observation: bool = False,
+    partition_id: Annotated[str, {"pattern": PARTITION_READ_ID_PATTERN}] | None = None,
 ) -> LogicalServiceObservation:
-    """Observe one exact logical stateless service with current topology inspection.
+    """Observe one current logical service group or its addressed partition owner.
 
     The group is a logical address, not an instance or node selector.
     If omitted, only one complete exact desired binding relation may resolve;
@@ -498,7 +503,7 @@ def observe_logical_service(
         group_id=group_id, application_ref=application_ref,
         project_release_digest=project_release_digest, capability_ref=capability_ref,
         operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
-        include_executor_observation=include_executor_observation,
+        include_executor_observation=include_executor_observation, partition_id=partition_id,
     ).to_dict(include_operation_contract=include_operation_contract)
 
 

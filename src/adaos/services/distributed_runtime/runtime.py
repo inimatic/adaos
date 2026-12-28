@@ -217,14 +217,15 @@ class DistributedRuntime:
         capability_ref: str, operation_id: str, principal: DistributedPrincipal,
         requirement_ref: str | None = None,
         include_executor_observation: bool = False,
+        partition_id: str | None = None,
     ) -> LogicalServiceRouteObservation:
-        """Observe the current eligible stateless binding, never invoke it."""
+        """Observe the current eligible service or partition owner."""
         from .logical_service import observe_logical_service
 
         return observe_logical_service(self, group_id=group_id, application_ref=application_ref,
             project_release_digest=project_release_digest, capability_ref=capability_ref,
             operation_id=operation_id, principal=principal, requirement_ref=requirement_ref,
-            include_executor_observation=include_executor_observation)
+            include_executor_observation=include_executor_observation, partition_id=partition_id)
 
     def save_topology_plan(
         self, plan: TopologyPlan, *, principal: DistributedPrincipal
@@ -694,6 +695,10 @@ class DistributedRuntime:
         logical = group.logical_binding
         if logical is not None and not logical.matches_definition(definition):
             raise DistributedRuntimeError("logical_service_definition_mismatch")
+        if logical is not None and group.linked_datasets:
+            dataset = self.store.get_dataset(group.linked_datasets[0])
+            if dataset.consistency_profile != "external_authority" or dataset.contract != logical.capability_ref:
+                raise DistributedRuntimeError("logical_dataset_profile_mismatch")
         try:
             previous_group = self.store.get_group(group.group_id)
         except FileNotFoundError:
@@ -704,7 +709,8 @@ class DistributedRuntime:
             if ((previous_group.logical_binding is not None or logical is not None)
                     and (previous_group.route_policy != group.route_policy
                          or previous_group.placement != group.placement
-                         or previous_group.desired_instances != group.desired_instances)
+                         or previous_group.desired_instances != group.desired_instances
+                         or previous_group.linked_datasets != group.linked_datasets)
                     and group.desired_generation <= previous_group.desired_generation):
                 raise DistributedRuntimeError("logical_service_binding_change_requires_new_generation")
             if previous_group.definition_version != group.definition_version:

@@ -1,4 +1,4 @@
-"""Current logical stateless service observation over the existing owners.
+"""Current logical service observation over the existing owners.
 
 No invocation, bearer route, member assertion, or data/authority handoff is
 issued here. The local IIA adapter uses the same private owner observation
@@ -9,10 +9,14 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+import re
 from typing import Any, TYPE_CHECKING
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
-from adaos.domain.distributed_runtime import LogicalServiceBinding, ServiceDefinition, ServiceGroup, ServiceInstance, TopologyLease
+from adaos.domain.distributed_runtime import (
+    PARTITION_READ_ID_PATTERN, PARTITION_READ_PROTOCOL, PARTITION_READ_PROTOCOL_VERSION,
+    LogicalServiceBinding, ServiceDefinition, ServiceGroup, ServiceInstance, TopologyLease,
+)
 from adaos.domain.project_deployment import ComponentActivation, NodeInventoryRecord
 from adaos.services.applications.cbs_activation import ActiveApplicationBindingObservation, CurrentCBSBindingUnavailable
 from adaos.services.project_deployment.activation_observation import ActivationObservationIndex, ActivationObservationUnavailable
@@ -22,10 +26,10 @@ from adaos.services.project_deployment.store import ProjectDeploymentStoreError
 
 from .authorization import DistributedPrincipal
 from .relation_observation import (
-    DistributedObservationUnavailable, GroupBindingObservationIndex, ServiceInstanceObservationIndex,
+    DistributedObservationUnavailable, GroupBindingObservationIndex, ReplicaObservationIndex, ServiceInstanceObservationIndex,
     logical_group_binding_key,
 )
-from .runtime import DistributedRuntimeError
+from .runtime import DistributedRuntimeError, StaleAuthorityEpochError
 from .store import DistributedStoreError
 
 if TYPE_CHECKING:
@@ -95,6 +99,8 @@ class LogicalServiceRouteObservation:
     # or comparison on an unrelated WorkspaceLock member's revision.
     active_binding: ActiveApplicationBindingObservation = field(repr=False, compare=False)
     executor_observation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
+    partition_digest: str | None = field(default=None, repr=False)
+    partition_id: str | None = None
 
     @property
     def selected(self) -> LogicalRouteCandidate | None:
@@ -119,6 +125,8 @@ class LogicalServiceRouteObservation:
         }
         if include_operation_contract:
             result["execution_contract"] = self._operation_contract_projection()
+        if self.partition_id is not None:
+            result["partition_id"] = self.partition_id
         if self.executor_observation is not None:
             result["executor_observation"] = dict(self.executor_observation)
         return result
@@ -176,8 +184,7 @@ def _current_group(runtime: DistributedRuntime, group_id: str,
                    link: LogicalServiceBinding, *, observed: ServiceGroup | None = None
                    ) -> tuple[ServiceGroup, ServiceDefinition]:
     group = observed if observed is not None else runtime.store.get_group(group_id)
-    if (group.group_id != group_id or group.logical_binding != link
-            or group.linked_datasets or group.authority_policy != "none"):
+    if group.group_id != group_id or group.logical_binding != link or group.authority_policy != "none":
         raise LogicalServiceRouteUnavailable("logical_group_binding_mismatch")
     if group.status in {"removed", "unavailable", "reconciling"}:
         raise LogicalServiceRouteUnavailable("logical_group_unavailable")
@@ -186,6 +193,47 @@ def _current_group(runtime: DistributedRuntime, group_id: str,
             or not link.matches_definition(definition)):
         raise LogicalServiceRouteUnavailable("logical_service_definition_mismatch")
     return group, definition
+
+
+def _partition_owner(runtime: DistributedRuntime, group: ServiceGroup, partition_id: str) -> tuple[str, str, str]:
+    """Observe the single current owner without granting a route or reading data."""
+    try:
+        dataset = runtime.store.get_dataset(group.linked_datasets[0])
+        partition = runtime.store.get_partition(partition_id)
+        if (dataset.consistency_profile != "external_authority"
+                or dataset.contract != group.logical_binding.capability_ref
+                or dataset.status not in {"ready", "degraded"}
+                or partition.dataset_id != dataset.dataset_id or partition.status != "ready"
+                or partition.desired_replicas != 1 or partition.authority_lease_id is None):
+            raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
+        lease = runtime.store.get_lease(partition.authority_lease_id)
+        if (lease.kind != "authority" or lease.scope_ref != f"partition:{partition_id}"
+                or lease.epoch != partition.authority_epoch
+                or lease.topology_generation != partition.topology_generation
+                or lease.status != "active"
+                or datetime.fromisoformat(lease.valid_until.replace("Z", "+00:00")) <= runtime.clock()):
+            raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
+        observed = runtime.store.observe_replicas((partition_id,), limit_per_partition=100, require_addressed=True)
+        if observed.partial or observed.unavailable or observed.cut is None:
+            raise LogicalServiceRouteUnavailable("logical_partition_observation_incomplete")
+        owners = [replica for replica in observed.records[partition_id]
+                  if (replica.role == "authority" and replica.lifecycle == "ready"
+                      and replica.authority_epoch == partition.authority_epoch
+                      and replica.content_state in {"empty", "non_empty"}
+                      and replica.source_ref)]
+        if len(owners) != 1 or owners[0].instance_id != lease.owner_instance_id:
+            raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
+        owner = owners[0]
+        runtime.assert_authority(scope_ref=lease.scope_ref, instance_id=owner.instance_id, epoch=lease.epoch)
+        if not ReplicaObservationIndex(runtime.store).cut_current(observed.cut):
+            raise LogicalServiceRouteUnavailable("logical_partition_observation_changed")
+    except (FileNotFoundError, StaleAuthorityEpochError) as exc:
+        raise LogicalServiceRouteUnavailable("logical_partition_unavailable") from exc
+    digest = canonical_payload_digest({
+        "dataset": dataset.to_dict(), "partition": partition.to_dict(),
+        "lease": lease.to_dict(), "replica": owner.to_dict(),
+    })
+    return owner.instance_id, owner.node_id, digest
 
 
 def _unique_desired_group(runtime: DistributedRuntime, link: LogicalServiceBinding):
@@ -210,11 +258,14 @@ def _unique_desired_group(runtime: DistributedRuntime, link: LogicalServiceBindi
 def _collect(
     runtime: DistributedRuntime, group: ServiceGroup, definition: ServiceDefinition,
     link: LogicalServiceBinding, locality: str, members: tuple[ServiceInstance, ...],
+    *, partition_owner: tuple[str, str] | None = None,
 ) -> tuple[tuple[LogicalRouteCandidate, ...], tuple[tuple[str, str], ...]]:
     """One complete addressed candidate observation, with current native inputs."""
     blocked: dict[str, str] = {}
     selected: list[tuple[ServiceInstance, TopologyLease, ComponentActivation]] = []
     for instance in members:
+        if partition_owner is not None and (instance.instance_id, instance.node_id) != partition_owner:
+            continue
         if locality == "local" and instance.node_id != runtime.local_node_id:
             blocked[instance.instance_id] = "logical_locality_denied"
             continue
@@ -300,6 +351,9 @@ def _collect(
                 or node.protocols.get("distributed_runtime") != definition.protocol_version):
             blocked[instance.instance_id] = "node_trust_or_compatibility_changed"
             continue
+        if group.linked_datasets and node.protocols.get(PARTITION_READ_PROTOCOL) != PARTITION_READ_PROTOCOL_VERSION:
+            blocked[instance.instance_id] = "node_partition_read_protocol_unavailable"
+            continue
         if datetime.fromisoformat(lease.valid_until.replace("Z", "+00:00")) <= runtime.clock():
             blocked[instance.instance_id] = "instance_membership_not_active"
             continue
@@ -326,6 +380,7 @@ def observe_logical_service(
     runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
     capability_ref: str, operation_id: str, principal: DistributedPrincipal, requirement_ref: str | None = None,
     include_executor_observation: bool = False,
+    partition_id: str | None = None,
 ) -> LogicalServiceRouteObservation:
     """Operator/current owner observation; no Application or caller grant is minted."""
     principal.require("distributed.topology.inspect")
@@ -333,7 +388,7 @@ def observe_logical_service(
         raise LogicalServiceRouteUnavailable("invalid_logical_service_address")
     address = dict(group_id=group_id, application_ref=application_ref,
         project_release_digest=project_release_digest, capability_ref=capability_ref,
-        operation_id=operation_id, requirement_ref=requirement_ref,
+        operation_id=operation_id, requirement_ref=requirement_ref, partition_id=partition_id,
     )
     observed = _observe_logical_service_owner(runtime, **address)
     if not include_executor_observation:
@@ -363,6 +418,7 @@ def observe_logical_service(
     current = _observe_logical_service_owner(runtime, **address)
     if (current.binding_digest != observed.binding_digest or current.group_id != observed.group_id
             or current.group_revision != observed.group_revision or current.topology_generation != observed.topology_generation
+            or current.partition_digest != observed.partition_digest
             or current.selected != candidate):
         return replace(current, executor_observation=unavailable_executor(None, "executor_route_changed"))
     return replace(current, executor_observation=validate_executor_observation(request, witness))
@@ -370,13 +426,14 @@ def observe_logical_service(
 
 def _observe_logical_service_owner(
     runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
-    capability_ref: str, operation_id: str, requirement_ref: str | None = None,
+    capability_ref: str, operation_id: str, requirement_ref: str | None = None, partition_id: str | None = None,
 ) -> LogicalServiceRouteObservation:
     """Private owner port. Caller must establish its own access before disclosure/effect."""
     if (group_id is not None and (not isinstance(group_id, str) or not 1 <= len(group_id) <= 500)
             or not isinstance(application_ref, str) or not 1 <= len(application_ref) <= 300
             or not isinstance(capability_ref, str) or not 1 <= len(capability_ref) <= 300
             or not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 200
+            or partition_id is not None and (not isinstance(partition_id, str) or not re.fullmatch(PARTITION_READ_ID_PATTERN, partition_id))
             or requirement_ref is not None and (not isinstance(requirement_ref, str) or len(requirement_ref) > 300)):
         raise LogicalServiceRouteUnavailable("invalid_logical_service_address")
     if not runtime.local_node_id or runtime.logical_binding_observer is None:
@@ -392,11 +449,17 @@ def _observe_logical_service_owner(
             selected_group, group_cut = _unique_desired_group(runtime, link)
             group_id = selected_group.group_id
         group, definition = _current_group(runtime, group_id, link, observed=selected_group)
+        partitioned = group.route_policy.get("resource_profile") == "external_partition_read"
+        if partitioned != (partition_id is not None):
+            raise LogicalServiceRouteUnavailable("logical_partition_scope_mismatch")
+        owner = _partition_owner(runtime, group, partition_id) if partition_id is not None else None
+        owner_identity = owner[:2] if owner is not None else None
         locality = _locality(binding, group)
         members = runtime.store.observe_instances((group_id,), limit_per_group=1000, require_addressed=True)
         if members.partial or members.unavailable or members.cut is None:
             raise LogicalServiceRouteUnavailable("logical_membership_observation_incomplete")
-        candidates, blocked = _collect(runtime, group, definition, link, locality, members.records[group_id])
+        candidates, blocked = _collect(runtime, group, definition, link, locality, members.records[group_id],
+                                       partition_owner=owner_identity)
 
         # Current independently owned Application/binding, group, complete
         # room of members and actual candidate lease/node/activation facts
@@ -411,15 +474,19 @@ def _observe_logical_service_owner(
         if (current_members.cut != members.cut or current_members.records != members.records
                 or current_members.partial or current_members.unavailable):
             raise LogicalServiceRouteUnavailable("logical_membership_observation_changed")
-        final_candidates, final_blocked = _collect(runtime, group, definition, link, locality, current_members.records[group_id])
+        final_candidates, final_blocked = _collect(runtime, group, definition, link, locality,
+                                                   current_members.records[group_id], partition_owner=owner_identity)
         if ((final_candidates, final_blocked) != (candidates, blocked)
                 or not ServiceInstanceObservationIndex(runtime.store).cut_current(members.cut)):
             raise LogicalServiceRouteUnavailable("logical_route_owner_changed")
         if group_cut is not None and not GroupBindingObservationIndex(runtime.store).cut_current(group_cut):
             raise LogicalServiceRouteUnavailable("logical_group_selection_changed")
+        if partition_id is not None and owner != _partition_owner(runtime, group, partition_id):
+            raise LogicalServiceRouteUnavailable("logical_partition_observation_changed")
         return LogicalServiceRouteObservation(
             link, binding.binding_digest, binding.requirement.requirement_ref, operation_id, group.group_id,
             group.desired_revision, group.desired_generation, locality, candidates, blocked, current_binding,
+            partition_digest=owner[2] if owner is not None else None, partition_id=partition_id,
         )
     except LogicalServiceRouteUnavailable:
         raise

@@ -86,6 +86,7 @@ class MemberExecutionRequest:
             arguments = value["arguments"]
             mutating = value["mutating"]
             if (envelope.logical_target is None or envelope.executor_node_ref == envelope.admitted_by
+                    or (mutating and envelope.logical_target.address.partition_id is not None)
                     or (mutating and not envelope.control.idempotency_key)
                     or (not mutating and not side_effects_are_read_only(envelope.effect))
                     or envelope.control.deadline_at is None or envelope.input_digest != canonical_payload_digest(arguments)):

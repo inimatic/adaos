@@ -2228,6 +2228,9 @@ class MemberLinkClient:
                     or grant.subject_ref != envelope.principal.subject.ref() or grant.status != "active"
                     or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest):
                 raise InvocationAdmissionError("not_authorized", "member_execution_grant_mismatch")
+            resource_ref = envelope.logical_target.address.resource_ref
+            if resource_ref is not None and resource_ref not in grant.partition_scope:
+                raise InvocationAdmissionError("not_authorized", "resource_scope_mismatch")
             return grant
 
         def verify_authority(accepted: bool):

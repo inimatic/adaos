@@ -532,6 +532,9 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
             and datetime.fromisoformat(grant.expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
         ):
             raise InvocationAdmissionError("not_authorized", "application_grant_no_longer_current")
+        resource_ref = envelope.logical_target.address.resource_ref if envelope.logical_target is not None else None
+        if resource_ref is not None and resource_ref not in grant.partition_scope:
+            raise InvocationAdmissionError("not_authorized", "resource_scope_mismatch")
         return grant
     except InvocationAdmissionError:
         raise

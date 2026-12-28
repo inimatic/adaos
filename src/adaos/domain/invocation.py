@@ -14,6 +14,7 @@ import re
 from typing import Any, Literal, Mapping, get_args
 
 from adaos.domain.artifact_release import CanonicalJsonSizeExceeded, bounded_canonical_payload_digest, canonical_payload_digest
+from adaos.domain.distributed_runtime import PARTITION_READ_ID_PATTERN
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
@@ -425,6 +426,7 @@ class LogicalOperationAddress:
     capability_ref: str
     operation_id: str
     requirement_ref: str | None = None
+    partition_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.group_id is not None:
@@ -439,6 +441,20 @@ class LogicalOperationAddress:
             _text(self.requirement_ref, "logical requirement", 300),
         ):
             raise InvocationContractError("invalid logical requirement")
+        if self.partition_id is not None and (
+            not isinstance(self.partition_id, str) or not re.fullmatch(PARTITION_READ_ID_PATTERN, self.partition_id)
+        ):
+            raise InvocationContractError("invalid logical partition")
+
+    @property
+    def resource_ref(self) -> str | None:
+        return f"partition:{self.partition_id}" if self.partition_id is not None else None
+
+    def to_dict(self) -> dict[str, Any]:
+        result = asdict(self)
+        if self.partition_id is None:
+            result.pop("partition_id")
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +497,7 @@ class LogicalInvocationTarget:
 
     def to_dict(self) -> dict[str, Any]:
         result = {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+        result["address"] = self.address.to_dict()
         if self.group_resolution is None:
             result.pop("group_resolution")
         return result
@@ -495,14 +512,18 @@ class LogicalInvocationTarget:
         document = _wire_fields(value, expected, "logical target")
         if document.pop("schema") != LOGICAL_TARGET_SCHEMA:
             raise InvocationContractError("invalid logical target schema")
-        document["address"] = LogicalOperationAddress(**_dataclass_fields(
-            document["address"], LogicalOperationAddress, "logical operation address",
-        ))
+        address = document["address"]
+        address_fields = {"group_id", "capability_ref", "operation_id", "requirement_ref"}
+        if isinstance(address, Mapping) and "partition_id" in address:
+            if address["partition_id"] is None:
+                raise InvocationContractError("invalid logical partition")
+            address_fields.add("partition_id")
+        document["address"] = LogicalOperationAddress(**_wire_fields(address, address_fields, "logical operation address"))
         return cls(**document)
 
     def projection(self) -> dict[str, Any]:
         # No physical node, lease, activation, grants or routing witness.
-        return {**asdict(self.address), "binding_digest": self.binding_digest,
+        return {**self.address.to_dict(), "binding_digest": self.binding_digest,
                 **({"group_resolution": self.group_resolution} if self.group_resolution is not None else {})}
 
 

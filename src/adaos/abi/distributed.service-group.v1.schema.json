@@ -17,7 +17,8 @@
     "linked_datasets": { "$ref": "#/$defs/stringSet" },
     "route_policy": {
       "type": "object",
-      "properties": { "logical_binding": { "$ref": "#/$defs/logicalBinding" } }
+      "properties": { "logical_binding": { "$ref": "#/$defs/logicalBinding" } },
+      "dependentRequired": { "resource_profile": ["logical_binding"] }
     },
     "desired_revision": { "type": "integer", "minimum": 1 },
     "observed_revision": { "type": "integer", "minimum": 0 },
@@ -29,7 +30,6 @@
       "then": {
         "properties": {
           "authority_policy": { "const": "none" },
-          "linked_datasets": { "maxItems": 0 },
           "placement": {
             "additionalProperties": false,
             "properties": {
@@ -41,10 +41,14 @@
             "additionalProperties": false,
             "properties": {
               "logical_binding": { "$ref": "#/$defs/logicalBinding" },
-              "locality": { "enum": ["local", "remote_allowed"] }
+              "locality": { "enum": ["local", "remote_allowed"] },
+              "resource_profile": { "const": "external_partition_read" }
             }
           }
-        }
+        },
+        "if": { "properties": { "route_policy": { "required": ["resource_profile"] } } },
+        "then": { "properties": { "linked_datasets": { "minItems": 1, "maxItems": 1 } } },
+        "else": { "properties": { "linked_datasets": { "maxItems": 0 } } }
       }
     }
   ],

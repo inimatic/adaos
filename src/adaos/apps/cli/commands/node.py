@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import platform
 import time
 from urllib.parse import urlencode, urlparse, urlunparse
@@ -2888,6 +2889,27 @@ def node_join(
         else:
             typer.echo(f"[AdaOS] local member activation was skipped: {activation.get('reason') or activation.get('error') or 'unavailable'}")
     _print(out, json_output=json_output)
+
+
+@app.command("connect-file-mount")
+def node_connect_file_mount(
+    partition_id: Annotated[str, typer.Argument(help="Id of the Core data partition")],
+    root: Annotated[Path, typer.Argument(exists=True, file_okay=False, resolve_path=True,
+                                         help="Local directory to connect to this partition")],
+    json_output: bool = typer.Option(False, "--json", help="JSON output"),
+) -> None:
+    """Connect a read-only file source on this node."""
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.storage.file_mounts import connect_local_mount
+
+    ctx = get_ctx()
+    try:
+        value = connect_local_mount(ctx.paths.state_dir(), partition_id, root,
+                                    node_id=ctx.config.node_id, subnet_id=ctx.config.subnet_id_value)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"[AdaOS] File mount could not be connected: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    _print(value, json_output=json_output)
 
 
 @app.command("status")

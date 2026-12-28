@@ -1015,6 +1015,7 @@ class ApplicationAccessService:
         defer_audit: bool = False,
         fresh_inputs: bool = True,
         capture_grant_set: bool = True,
+        require_resource_scope: bool = False,
     ) -> ApplicationAccessDecisionReceipt:
         if fresh_inputs:
             # Explicit launch admission verifies the current owner records,
@@ -1053,6 +1054,7 @@ class ApplicationAccessService:
             actor_chain=chain,
             component_capabilities=component_capabilities,
             approval_id=approval_id,
+            require_resource_scope=require_resource_scope,
         )
         audit_payload = {
             "action": "permission_decision",

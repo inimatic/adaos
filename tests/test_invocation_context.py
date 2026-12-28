@@ -70,7 +70,7 @@ def world(tmp_path, request):
 
 
 def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
-                           resource_bundles=None, durable_tool=False):
+                           resource_bundles=None, durable_tool=False, partition_reads=False, file_mount_tools=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -121,6 +121,9 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
             "type": "object", "properties": {"value": {}, "require_other": {"type": "boolean"}},
             "additionalProperties": False,
         }
+        if partition_reads:
+            tools[0]["input_schema"]["properties"]["resource_ref"] = {"type": "string"}
+            tools[0]["application_access"]["resource_argument"] = "resource_ref"
         tools[0]["output_schema"] = {
             "type": "object", "required": ["value", "application", "invocation_id"],
         }
@@ -128,18 +131,37 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
             "type": "object", "required": ["count", "value", "invocation_id"],
             "properties": {"count": {"type": "string" if invalid_logical_output else "integer"}},
         }
+        operations = [{"operation_id": "value.read", "tool": "read", "errors": ["permission_denied"]},
+                      {"operation_id": "value.write", "tool": "write", "errors": ["permission_denied"]}]
+        capability_ref = "capability:fixture.worker.operations"
+        if file_mount_tools:
+            from adaos.services.storage.file_mounts import FILES_CAPABILITY
+
+            capability_ref = FILES_CAPABILITY
+            operations = []
+            for operation, tool, required_result in (
+                ("directory.list", "mount_list", "items"), ("file.read", "mount_read", "data_base64"),
+            ):
+                operations.append({"operation_id": operation, "tool": tool, "errors": ["permission_denied"]})
+                tools.append({
+                    "name": tool, "entry": f"handlers.main:{tool}", "side_effects": "read_only",
+                    "permissions": ["workspace.read"],
+                    "application_access": {"permission": "workspace.read", "capability": "app.view",
+                                           "resource_argument": "resource_ref"},
+                    "input_schema": {"type": "object", "required": ["resource_ref", "relative"],
+                        "properties": {"resource_ref": {"type": "string"}, "relative": {"type": "string"}},
+                        "additionalProperties": False},
+                    "output_schema": {"type": "object", "required": [required_result]},
+                })
         contracts = root / "contracts"
         contracts.mkdir()
         (contracts / "provider.cbs.yaml").write_text(json.dumps({
             "schema": "adaos.cbs.provider_authoring.v1",
             "authorship": {"origin": "human_authored"},
             "capability": {
-                "ref": "capability:fixture.worker.operations", "version": "1.0.0",
+                "ref": capability_ref, "version": "1.0.0",
                 "title": "Fixture worker operations",
-                "operations": [
-                    {"operation_id": "value.read", "tool": "read", "errors": ["permission_denied"]},
-                    {"operation_id": "value.write", "tool": "write", "errors": ["permission_denied"]},
-                ],
+                "operations": operations,
                 "authority_requirements": ["workspace.read", "workspace.write"],
                 "conformance_refs": ["test:logical_invocation"],
             },
@@ -182,7 +204,7 @@ from adaos.sdk.data import blob
 from adaos.services.agent_context import get_ctx
 import time
 
-def read(value=None, require_other=False):
+def read(value=None, require_other=False, resource_ref=None):
     access.require("workspace.read")
     if require_other:
         access.require("workspace.write")
@@ -211,6 +233,17 @@ def read_attachment(ref):
     blob.read_bytes(ref)
     return {"ok": True, "ref": ref}
 """, encoding="utf-8")
+    if file_mount_tools:
+        with (handlers / "main.py").open("a", encoding="utf-8") as stream:
+            stream.write("""
+from adaos.sdk.providers import file_mounts
+
+def mount_list(resource_ref, relative):
+    return file_mounts.list_directory(relative)
+
+def mount_read(resource_ref, relative):
+    return file_mounts.read_range(relative)
+""")
     if durable_tool:
         with (handlers / "main.py").open("a", encoding="utf-8") as stream:
             stream.write("""

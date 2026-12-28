@@ -1,9 +1,10 @@
 """Joined local logical address -> actual native CBS -> IIA -> real handler.
 
-The test topology has two independently registered eligible placements. Only
-the local worker is an executor in this profile; member invocation is never
-simulated by the legacy physical adapter.
+The topology has two independently registered eligible placements. The file
+provider test uses a receiver with its own installed slot and folder across an
+in-process MemberLink transport.
 """
+import base64
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -17,7 +18,10 @@ from jsonschema import Draft202012Validator
 from adaos.apps.api import tool_bridge
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import ApplicationRequirement
-from adaos.domain.distributed_runtime import ServiceDefinition, ServiceGroup, ServiceInstance
+from adaos.domain.distributed_runtime import (
+    PARTITION_READ_PROTOCOL, PARTITION_READ_PROTOCOL_VERSION,
+    Dataset, Partition, Replica, ServiceDefinition, ServiceGroup, ServiceInstance,
+)
 from adaos.domain.invocation import ComponentBinding, InvocationEnvelope
 from adaos.domain.personalization_access import SubjectRef
 from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
@@ -28,7 +32,9 @@ from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.desktop_access import DesktopPrincipal
 from adaos.services.distributed_runtime import runtime as runtime_module
 from adaos.services.distributed_runtime.logical_service import logical_service_binding
-from adaos.services.distributed_runtime.relation_observation import GroupBindingObservationIndex, ServiceInstanceObservationIndex
+from adaos.services.distributed_runtime.relation_observation import (
+    GroupBindingObservationIndex, ReplicaObservationIndex, ServiceInstanceObservationIndex,
+)
 from adaos.services.distributed_runtime.runtime import DistributedRuntime
 from adaos.services.distributed_runtime.store import DistributedRuntimeStore
 from adaos.services.invocation_journal import InvocationJournal
@@ -36,6 +42,7 @@ from adaos.services.policy.invocation import current_envelope
 from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 from adaos.services.project_deployment.inventory import SnapshotNodeInventoryProvider
 from adaos.services.project_deployment.store import ProjectDeploymentStore
+from adaos.services.storage.file_mounts import FILES_CAPABILITY, connect_local_mount
 from test_desktop_access_ingress import authority as desktop_authority, credential
 from test_distributed_runtime_service import Clock, _node, _principal
 from test_exact_invocation_ingress import executor, owner_headers, call
@@ -51,8 +58,13 @@ ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
 
 @pytest.fixture
 def world(tmp_path, request):
-    return build_invocation_world(tmp_path, logical_operations=True,
-                                  invalid_logical_output=getattr(request, "param", False))
+    mode = getattr(request, "param", False)
+    value = build_invocation_world(tmp_path, logical_operations=True,
+                                   invalid_logical_output=mode is True, partition_reads=mode == "partition",
+                                   file_mount_tools=mode == "file_mount")
+    value.partition_reads = mode in {"partition", "file_mount"}
+    value.file_mount_tools = mode == "file_mount"
+    return value
 
 
 @pytest.fixture
@@ -66,9 +78,11 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
     if shared:
         logical_release, plan = prepare_shared_consumer(executor, tmp_path)
     project = plan.release
+    capability = FILES_CAPABILITY if executor.world.file_mount_tools else CAP
+    executor.ctx.config.subnet_id_value = subnet_id
     target = {"profile_ref": "profile:local/default", "allowed_modes": ["production"]}
     requirement = ApplicationRequirement.create(
-        requirement_ref=REQ, capability_ref=CAP, contract_range="^1.0.0",
+        requirement_ref=REQ, capability_ref=capability, contract_range="^1.0.0",
         environment_target=target,
         policy_constraints={"locality": "remote_allowed", "privacy": "application-declared", "required_authorities": []},
         evidence_threshold={"required_claim_kinds": ["capability_conformance"], "allow_stale": False},
@@ -94,9 +108,9 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
     )
     active = owner.observe_current_binding(
         application_ref=compilation["application_ref"], project_release_digest=project.release_digest,
-        capability_ref=CAP, operation_id="value.read",
+        capability_ref=capability, operation_id="directory.list" if executor.world.file_mount_tools else "value.read",
     )
-    assert active.operation_entry_point == "worker.read"
+    assert active.operation_entry_point == ("worker.mount_list" if executor.world.file_mount_tools else "worker.read")
     assert activation.activation.status == "completed"
     link = logical_service_binding(active)
     deployments = ProjectDeploymentStore(state_dir=state)
@@ -116,6 +130,8 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
             created_at=clock().isoformat(), updated_at=clock().isoformat(),
         ))
     local = replace(_node("local"), subnet_id=subnet_id, observed_at=clock().isoformat())
+    if executor.world.partition_reads:
+        local = replace(local, protocols={**local.protocols, PARTITION_READ_PROTOCOL: PARTITION_READ_PROTOCOL_VERSION})
     remote = {"node_id": "member", "connected": True,
         "node_snapshot": {"node_id": "member", "subnet_id": subnet_id, "ready": True,
             "captured_at": clock().timestamp(),
@@ -131,14 +147,24 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
         logical_binding_observer=owner.observe_current_binding)
     definition = runtime.define_service(ServiceDefinition(
         definition_id="fixture-worker", version="1", release_digest=project.release_digest,
-        compatible_components=(active.package.key,), provided_contracts=(CAP,),
+        compatible_components=(active.package.key,), provided_contracts=(capability,),
         topology_mode="multi_instance", protocol_version="1", required_capabilities=("project.activate",),
     ), principal=_principal())
+    linked_datasets = ()
+    route_policy = {"logical_binding": link.to_dict()}
+    if executor.world.partition_reads:
+        dataset = runtime.define_dataset(Dataset(
+            dataset_id="fixture-storage", owner_ref="application:modal-app", contract=capability,
+            consistency_profile="external_authority", partition_scheme={"kind": "mounted_root"},
+            retention={"on_remove": "retain"}, data_class="external", desired_revision=1, status="ready",
+        ), expected_revision=0, principal=_principal())
+        linked_datasets = (dataset.dataset_id,)
+        route_policy["resource_profile"] = "external_partition_read"
     runtime.define_group(ServiceGroup(
         group_id=GROUP, definition_id=definition.definition_id, definition_version=definition.version,
         desired_generation=1, desired_instances=2, authority_policy="none",
-        placement={"max_instances_per_node": 1}, linked_datasets=(),
-        route_policy={"logical_binding": link.to_dict()}, desired_revision=1,
+        placement={"max_instances_per_node": 1}, linked_datasets=linked_datasets,
+        route_policy=route_policy, desired_revision=1,
     ), expected_revision=0, principal=_principal())
     for node_id in ("local", "member"):
         runtime.register_instance(ServiceInstance(
@@ -151,6 +177,8 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
     ServiceInstanceObservationIndex(runtime.store).rebuild()
     ActivationObservationIndex(deployments).rebuild()
     GroupBindingObservationIndex(runtime.store).rebuild()
+    if executor.world.partition_reads:
+        ReplicaObservationIndex(runtime.store).rebuild()
     monkeypatch.setattr(runtime_module, "_runtime", runtime)
 
     def forbid(*args, **kwargs):
@@ -221,19 +249,249 @@ def prepare_shared_consumer(executor, tmp_path):
     return selected, ReleasePlan(project, (scenario.ref, worker), (edge,), {worker.key: (scenario.ref.key,)})
 
 
-def logical_body(ref, *, operation="value.read", args=None, key=None, group=GROUP, context=None):
+def logical_body(ref, *, operation="value.read", args=None, key=None, group=GROUP, context=None,
+                 partition_id=None, capability=CAP):
     return {
         "schema": "adaos.invocation.capability_call.v1", "group_id": group,
-        "capability_ref": CAP, "operation_id": operation, "invocation_context_ref": ref,
+        "capability_ref": capability, "operation_id": operation, "invocation_context_ref": ref,
         "context": {"webspace_id": "desktop", **(context or {})},
         "arguments": args or {}, "request_id": key, "idempotency_key": key,
         "intent": "mutation" if operation == "value.write" else "read", "timeout": 30,
+        **({"partition_id": partition_id} if partition_id is not None else {}),
     }
 
 
 def logical_call(executor, ref, *, headers=None, **kwargs):
     return executor.client.post("/api/tools/invoke-capability", headers=headers or owner_headers(),
                                 json=logical_body(ref, **kwargs))
+
+
+def publish_partition(fixture, partition_id, node_id):
+    runtime = fixture.runtime
+    instance_id = f"fixture-worker-{node_id}"
+    runtime.put_partition(Partition(
+        partition_id=partition_id, dataset_id="fixture-storage", selector={"kind": "mounted_root"},
+        desired_replicas=1, topology_generation=1, authority_lease_id=None, authority_epoch=0,
+        checkpoint=None, status="pending",
+    ), expected_revision=0, principal=_principal())
+    lease = runtime.handoff_authority(
+        partition_id, instance_id, expected_partition_revision=1, expected_epoch=0,
+        operation_id="connect-" + partition_id, principal=_principal(),
+    )
+    runtime.observe_replica(Replica(
+        replica_id=f"{partition_id}-{node_id}", partition_id=partition_id, instance_id=instance_id, node_id=node_id,
+        role="authority", lifecycle="ready", content_state="non_empty", authority_epoch=lease.epoch,
+        checkpoint=None, source_ref=f"partition:{partition_id}", freshness_seconds=None, item_count=None,
+        byte_count=None, observed_at=runtime.clock().isoformat(),
+    ), expected_revision=0, principal=_principal())
+    partition = runtime.store.get_partition(partition_id)
+    runtime.put_partition(replace(partition, status="ready", revision=partition.revision + 1),
+                          expected_revision=partition.revision, principal=_principal())
+
+
+def scope_grant(fixture, *resource_refs):
+    grant = fixture.grant
+    fixture.grant = fixture.world.store.save_application_access_grant(
+        replace(grant, revision=grant.revision + 1, constraints={**grant.constraints, "partition_scope": list(resource_refs)}),
+        expected_revision=grant.revision,
+    )
+
+
+@pytest.mark.parametrize("world", ["partition"], indirect=True)
+def test_partition_read_requires_an_exact_scoped_grant_and_current_owner(logical_executor, monkeypatch):
+    f = logical_executor
+    publish_partition(f, "folder-a", "local")
+    publish_partition(f, "folder-b", "member")
+    ref = issue_modal(f.world).ref
+    request = {"partition_id": "folder-a", "args": {"resource_ref": "partition:folder-a", "value": "file"}}
+    denied = logical_call(f, ref, **request)
+    assert denied.status_code == 403, denied.text
+    assert "resource_scope_required" in denied.text, denied.text
+
+    scope_grant(f, "partition:folder-a")
+    assert call(f, ref, args={"value": "ordinary"}).status_code == 200
+    mismatch = logical_call(f, ref, partition_id="folder-b", args=request["args"])
+    assert mismatch.status_code == 403, mismatch.text
+    denied = logical_call(f, ref, partition_id="folder-b", args={"resource_ref": "partition:folder-b"})
+    assert denied.status_code == 403, denied.text
+
+    invocations = []
+    actual = f.manager.run_tool
+
+    def observe(*args, **kwargs):
+        invocations.append(current_envelope())
+        return actual(*args, **kwargs)
+
+    monkeypatch.setattr(f.manager, "run_tool", observe)
+    accepted = logical_call(f, ref, **request)
+    assert accepted.status_code == 200, accepted.text
+    envelope, = invocations
+    assert envelope.logical_target.address.resource_ref == "partition:folder-a"
+    assert envelope.logical_target.instance_id == LOCAL
+    assert InvocationEnvelope.from_mapping(envelope.to_dict()) == envelope
+    for name, record in (("envelope", envelope.to_dict()), ("context_projection", envelope.projection())):
+        Draft202012Validator(json.loads((ABI / f"invocation.{name}.v1.schema.json").read_text())).validate(record)
+
+    scope_grant(f, "partition:folder-a", "partition:folder-b")
+    from adaos.services.distributed_runtime.logical_service import _observe_logical_service_owner
+    route = _observe_logical_service_owner(
+        f.runtime, application_ref=f.active.application_ref, project_release_digest=f.active.project_release_digest,
+        capability_ref=CAP, operation_id="value.read", partition_id="folder-b",
+    )
+    assert route.selected.node_id == "member"
+    assert [item.node_id for item in route.candidates] == ["member"]
+    replica = f.runtime.store.get_replica("folder-b-member")
+    f.runtime.observe_replica(
+        replace(replica, lifecycle="unavailable", content_state="unavailable", revision=replica.revision + 1),
+        expected_revision=replica.revision, principal=_principal(),
+    )
+    unavailable = logical_call(f, ref, partition_id="folder-b", args={"resource_ref": "partition:folder-b"})
+    assert unavailable.status_code == 503, unavailable.text
+    assert unavailable.json()["detail"]["reason"] == "logical_partition_unavailable"
+    assert invocations == [envelope]
+
+
+@pytest.mark.parametrize("world", ["file_mount"], indirect=True)
+def test_packaged_provider_reads_the_admitted_folder(logical_executor, tmp_path):
+    fixture = logical_executor
+    root = tmp_path / "mounted-folder"
+    root.mkdir()
+    (root / "note.txt").write_bytes(b"first mounted file")
+    connect_local_mount(fixture.world.state, "files-a", root, node_id="local", subnet_id="home")
+    publish_partition(fixture, "files-a", "local")
+    scope_grant(fixture, "partition:files-a")
+    ref = issue_modal(fixture.world).ref
+    args = {"resource_ref": "partition:files-a", "relative": ""}
+    response = logical_call(fixture, ref, capability=FILES_CAPABILITY, operation="directory.list",
+                            args=args, partition_id="files-a")
+    assert response.status_code == 200, response.text
+    assert [entry["relative"] for entry in response.json()["result"]["items"]] == ["note.txt"]
+    assert str(root.name) not in response.text
+    response = logical_call(fixture, ref, capability=FILES_CAPABILITY, operation="file.read",
+                            args={**args, "relative": "note.txt"}, partition_id="files-a")
+    assert response.status_code == 200, response.text
+    assert base64.b64decode(response.json()["result"]["data_base64"]) == b"first mounted file"
+    physical = call(fixture, ref, tool="mount_list", args=args)
+    assert physical.status_code == 403, physical.text
+
+
+@pytest.mark.parametrize("world", ["file_mount"], indirect=True)
+def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch):
+    import asyncio
+    from contextvars import Context
+
+    from adaos.adapters.fs.path_provider import PathProvider
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.applications.member_invocation import (
+        MEMBER_EXECUTION_AUTHORIZATION_METHOD, MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION,
+        MemberAuthorizationRequest, authorize_member_dispatch,
+    )
+    from adaos.services.distributed_runtime import service_invocation
+    from adaos.services.distributed_runtime.executor_observation import EXECUTOR_OBSERVATION_METHOD, observe_local_executor
+    from adaos.services.skill.manager import SkillManager
+    from adaos.services.subnet import link_client, link_manager
+    from test_exact_invocation_ingress import prepare_worker_slot
+
+    fixture = logical_executor
+    paths = PathProvider(tmp_path / "member-runtime")
+    state = paths.state_dir()
+    receiver = replace(fixture.ctx, paths=paths, authority_state_dir=state)
+    receiver.config = SimpleNamespace(role="member", node_id="member", subnet_id_value="home")
+    package = fixture.active.package
+    hub_packages = ContentAddressedPackageStore(fixture.world.state / "artifact_pipeline/packages")
+    member_packages = ContentAddressedPackageStore(state / "artifact_pipeline/packages")
+    member_packages.put(hub_packages.read(package.digest), expected_digest=package.digest)
+    with use_ctx(receiver):
+        member_manager = SkillManager(git=receiver.git, paths=paths, caps=receiver.caps, settings=receiver.settings,
+                                      bus=receiver.bus)
+        prepare_worker_slot(member_manager, package, state)
+
+    activation = fixture.runtime.deployment_store.get_activation("fixture-worker-activation-member")
+    receiver_store = ProjectDeploymentStore(state_dir=state)
+    receiver_store.put_activation(activation)
+    ActivationObservationIndex(receiver_store).rebuild()
+    root = tmp_path / "remote-folder"
+    root.mkdir()
+    (root / "note.txt").write_bytes(b"present only on the member")
+    connect_local_mount(state, "files-b", root, node_id="member", subnet_id="home")
+    publish_partition(fixture, "files-b", "member")
+    scope_grant(fixture, "partition:files-b")
+
+    def observe_receiver(probe, issuer):
+        with use_ctx(receiver):
+            return observe_local_executor(probe, local_node_id="member", authenticated_issuer_node_id=issuer,
+                                          store=receiver_store, manager=member_manager)
+
+    monkeypatch.setattr(service_invocation, "_receiver_node_id", "member")
+    monkeypatch.setattr(service_invocation, "_receiver_observer", observe_receiver)
+    member = link_client.MemberLinkClient()
+    member._application_execution_version = MEMBER_EXECUTION_VERSION
+    member._hub_node_id = "local"
+    member._hello_ack_at = member._connected_at = time.time()
+    member._hello_ack_ok = True
+    member._connected.set()
+    monkeypatch.setattr(member, "_skill_manager", lambda: member_manager)
+    witness = ("local", member._hello_ack_at, member._connected_at)
+    socket = object()
+    link_ref = "member-link:" + "a" * 32
+    phases = []
+    receipts = []
+    wrong_scope = False
+
+    async def send(ws, message, *, lane):
+        assert ws is socket and lane == "rpc_authorization"
+        assert message["method"] == MEMBER_EXECUTION_AUTHORIZATION_METHOD
+        params = message["params"]
+        phases.append(params["phase"])
+        verification = authorize_member_dispatch(
+            fixture.ctx, MemberAuthorizationRequest.from_mapping(params["authorization"]),
+            authenticated_member_id="member", member_link_ref=link_ref, request_id=message["id"],
+            execution_phase=params["phase"],
+        )
+        if wrong_scope:
+            verification["grant"]["constraints"]["partition_scope"] = ["partition:other"]
+        member._receive_application_authorization(ws, {"id": message["id"], "ok": True, "result": verification})
+
+    def rpc(node_id, *, method, params, timeout, end_to_end_timeout, expected_link_ref, record_dispatch=None):
+        assert node_id == "member" and timeout > 0 and end_to_end_timeout and expected_link_ref == link_ref
+        params = json.loads(json.dumps(params))
+        if method == EXECUTOR_OBSERVATION_METHOD:
+            return service_invocation.observe_registered_service_executor(params, authenticated_issuer_node_id="local")
+        assert method == MEMBER_EXECUTION_METHOD and record_dispatch is not None
+        record_dispatch()
+
+        def receive():
+            with use_ctx(receiver):
+                return asyncio.run(member._execute_application_dispatch(socket, params, witness))
+
+        receipt = Context().run(receive)
+        receipts.append(receipt)
+        return receipt
+
+    monkeypatch.setattr(member, "_send_ws_message", send)
+    monkeypatch.setattr(link_manager, "get_hub_link_manager", lambda: SimpleNamespace(
+        application_execution_link_ref=lambda node_id, *, require_protocol: link_ref if node_id == "member" else None,
+        rpc_call_sync=rpc,
+    ))
+    ref = issue_modal(fixture.world).ref
+    request = {
+        "capability": FILES_CAPABILITY, "operation": "file.read", "partition_id": "files-b",
+        "args": {"resource_ref": "partition:files-b", "relative": "note.txt"},
+    }
+    response = logical_call(fixture, ref, **request)
+    assert response.status_code == 200, response.text
+    assert base64.b64decode(response.json()["result"]["data_base64"]) == b"present only on the member"
+    member_attempt = receipts[0]["attempt"]
+    assert member_attempt["node_ref"] == "node:member"
+    local_outcome = InvocationJournal(state).current(member_attempt["invocation_id"])
+    assert local_outcome.attempt.outcome == "completed"
+    assert "accept" in phases
+
+    wrong_scope = True
+    response = logical_call(fixture, ref, **request)
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["reason"] == "resource_scope_mismatch"
+    assert response.json()["detail"]["attempt"]["accepted"] is False
 
 
 def drain(executor):

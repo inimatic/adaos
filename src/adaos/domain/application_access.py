@@ -642,7 +642,10 @@ class ApplicationAccessGrant:
         object.__setattr__(self, "explicit_denies", _texts(self.explicit_denies, "explicit_denies"))
         if set(self.permission_ceiling) & set(self.explicit_denies):
             raise ApplicationAccessContractError("permission ceiling and denies must not overlap")
-        object.__setattr__(self, "constraints", _mapping(self.constraints or {}, "constraints"))
+        constraints = _mapping(self.constraints or {}, "constraints")
+        if "partition_scope" in constraints:
+            _refs(constraints["partition_scope"], "partition_scope")
+        object.__setattr__(self, "constraints", constraints)
         object.__setattr__(self, "issuer_ref", _ref(self.issuer_ref, "issuer_ref"))
         object.__setattr__(self, "reviewed_permission_profile_digest", _digest(self.reviewed_permission_profile_digest, "reviewed_permission_profile_digest"))
         if self.status not in GRANT_STATUSES:
@@ -652,6 +655,16 @@ class ApplicationAccessGrant:
         object.__setattr__(self, "revision", _revision(self.revision))
         object.__setattr__(self, "created_at", _timestamp(self.created_at, "created_at"))
         object.__setattr__(self, "updated_at", _timestamp(self.updated_at, "updated_at"))
+
+    @property
+    def resource_scope(self) -> tuple[str, ...]:
+        return _refs(self.constraints.get("resource_scope") or self.constraints.get("resource_refs") or (), "resource_scope")
+
+    @property
+    def partition_scope(self) -> tuple[str, ...]:
+        if "partition_scope" in self.constraints:
+            return _refs(self.constraints["partition_scope"], "partition_scope")
+        return self.resource_scope
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -828,6 +841,7 @@ def evaluate_application_access(
     component_capabilities: Iterable[str] = (),
     approval_id: str | None = None,
     now: str | None = None,
+    require_resource_scope: bool = False,
 ) -> ApplicationAccessDecision:
     permission = _identifier(permission_id, "permission_id")
     capability = _identifier(app_capability, "app_capability")
@@ -878,11 +892,15 @@ def evaluate_application_access(
     webspace_id = str(grant.constraints.get("webspace_id") or "").strip()
     if webspace_id and str(chain.get("webspace_id") or "").strip() != webspace_id:
         return decision("deny", "webspace_scope_mismatch", "Application grant is scoped to another webspace.")
-    resource_scope = grant.constraints.get("resource_scope") or grant.constraints.get("resource_refs") or ()
+    resource_scope = grant.resource_scope
+    if require_resource_scope:
+        if not grant.partition_scope:
+            return decision("deny", "resource_scope_required", "This operation requires an explicitly scoped resource grant.")
+        if str(chain.get("resource_ref") or "").strip() not in grant.partition_scope:
+            return decision("deny", "resource_scope_mismatch", "Application grant is scoped to another partition.")
     if resource_scope:
-        allowed_resources = set(_refs(resource_scope, "resource_scope"))
         resource_ref = str(chain.get("resource_ref") or "").strip()
-        if resource_ref not in allowed_resources:
+        if resource_ref not in resource_scope:
             return decision("deny", "resource_scope_mismatch", "Application grant is scoped to another resource.")
     if grant.constraints.get("requires_trusted_device") and not chain.get("device_trusted"):
         return decision("pending_action", "device_trust_required", "Application grant requires a trusted device.")

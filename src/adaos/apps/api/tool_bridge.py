@@ -33,6 +33,7 @@ from adaos.apps.api.invocation_context import (
     invocation_failure_http, verified_browser_invocation_principal,
 )
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.distributed_runtime import PARTITION_READ_ID_PATTERN
 from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, InvocationAttempt, InvocationContractError, InvocationControl, InvocationEnvelope,
     InvocationPrincipal, InvocationRequest, LogicalOperationAddress, RuntimeClosureProviderIdentity, normalize_idempotency_key,
@@ -2218,6 +2219,7 @@ class LogicalCapabilityCall(BaseModel):
     capability_ref: str = Field(pattern=r"^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
     operation_id: str = Field(min_length=1, max_length=200, pattern=r"^[a-z][a-z0-9_.-]*$")
     requirement_ref: str | None = Field(default=None, pattern=r"^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$")
+    partition_id: str | None = Field(default=None, pattern=PARTITION_READ_ID_PATTERN)
     invocation_context_ref: str = Field(pattern=r"^ic\.v1\.[A-Za-z0-9_-]{43}$")
     context: LogicalLaunchContext
     arguments: Dict[str, Any] | None = None
@@ -2906,6 +2908,9 @@ async def _authorize_application_tool_call(
             },
             defer_audit=True,
             **({"fresh_inputs": True} if prepared_invocation is not None else {}),
+            **({"require_resource_scope": True} if prepared_invocation is not None
+               and prepared_invocation.logical_address is not None
+               and prepared_invocation.logical_address.partition_id is not None else {}),
         )
 
     if prepared_invocation is not None:
@@ -3126,7 +3131,7 @@ async def _http_invoke_capability(
 
     try:
         address = LogicalOperationAddress(
-            body.group_id, body.capability_ref, body.operation_id, body.requirement_ref,
+            body.group_id, body.capability_ref, body.operation_id, body.requirement_ref, body.partition_id,
         )
     except InvocationContractError as exc:
         raise invocation_failure_http(InvocationAdmissionError("authority_invalid", "logical_address_invalid")) from exc
@@ -4074,7 +4079,7 @@ async def _prepare_tool_from_launch(
                 claimed_application_id=claims["application_id"],
                 claimed_release_digest=claims["application_release_digest"],
             )
-            logical_binding = prepare_logical_operation(ctx, selected.identity, logical_address)
+            logical_binding = prepare_logical_operation(ctx, selected.identity, logical_address, arguments=arguments)
             resolved_skill = logical_binding.package.artifact_id
             resolved_tool = logical_binding.operation_tool
             normalized = InvocationRequest.bind(
@@ -4694,6 +4699,8 @@ async def _execute_exact_invocation(
     )
     effect = str(prepared.contract["side_effects"])
     mutating = _action_risk_may_mutate(action_risk) or not _declared_side_effects_are_read_only(effect)
+    if mutating and prepared.logical_address is not None and prepared.logical_address.partition_id is not None:
+        raise InvocationAdmissionError("not_authorized", "logical_partition_read_required")
     key = prepared.request.idempotency_key
     if mutating and key is None:
         raise InvocationAdmissionError("authority_invalid", "mutation_idempotency_required")
