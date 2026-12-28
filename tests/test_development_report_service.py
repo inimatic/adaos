@@ -145,7 +145,8 @@ entrypoints: [{id: main, presentation: 'scenario:recipes', default: true, bindin
     assert approved["state"] == "approved" and not plans.repairs.list()
 
 
-def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("outcome", ["verified", "still_reproduces"])
+def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeypatch, outcome: str) -> None:
     clock = [datetime(2026, 9, 5, 12, tzinfo=timezone.utc)]
     base_release = _release("1.0.0", DIGEST_A)
     guest_store = ApplicationStore(tmp_path / "guest")
@@ -309,20 +310,30 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
         revision=2,
     ), expected_revision=1)
     assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "ready"
+    publisher_ticket_id = publisher.ticket_service.list_tickets()[0]["ticket_id"]
+    publisher.ticket_service.record_resolution(
+        publisher_ticket_id, actor="user:publisher", resolved_by_version="1.1.0",
+        evidence_refs=[{"type": "release_verification", "id": "test-notes-import",
+                        "release_digest": addressed_release.release_digest, "status": "passed"}],
+    )
     with pytest.raises(PermissionError, match="another user"):
-        guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest,
+        guest.verify_release(report_id, outcome=outcome, release_digest=addressed_release.release_digest,
                              reporter_ref="user:other")
-    guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest,
+    guest.verify_release(report_id, outcome=outcome, release_digest=addressed_release.release_digest,
                          reporter_ref="user:reporter")
     assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "submitted"
+    other_outcome = "still_reproduces" if outcome == "verified" else "verified"
     with pytest.raises(ValueError, match="another outcome"):
-        guest.verify_release(report_id, outcome="still_reproduces", release_digest=addressed_release.release_digest,
+        guest.verify_release(report_id, outcome=other_outcome, release_digest=addressed_release.release_digest,
                              reporter_ref="user:reporter")
     publisher.receive()
     guest.receive()
-    assert guest.public_status(report_id)["status"] == "verified"
-    publisher_ticket = publisher.ticket_service.list_tickets()[0]
-    assert publisher_ticket["metadata"]["development_report"]["status"] == "verified"
+    assert guest.public_status(report_id)["status"] == outcome
+    publisher_ticket = publisher.ticket_service.get_ticket(publisher_ticket_id)
+    assert publisher_ticket["metadata"]["development_report"]["status"] == outcome
+    assert publisher_ticket["status"] == ("resolved" if outcome == "verified" else "accepted")
+    assert publisher.validate_release_addresses("app_recipes", addressed_release.release_digest, (report_id,))["ok"]
+    assert publisher.announce_release("app_recipes", addressed_release.release_digest)[0]["event"]["status"] == outcome
 
     verified = publisher.public_status(report_id)
     assert review() == decision
@@ -334,7 +345,7 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     guest.request_resync(report_id, after_revision=0)
     publisher.receive()
     guest.receive()
-    assert guest.public_status(report_id)["status"] == "verified"
+    assert guest.public_status(report_id)["status"] == outcome
 
 
 def test_receive_refreshes_signed_directory_for_new_reporter(tmp_path: Path) -> None:

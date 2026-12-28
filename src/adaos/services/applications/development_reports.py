@@ -1128,7 +1128,7 @@ class DevelopmentReportService:
             if status in {"planned", "still_reproduces"}:
                 continue
             if (
-                status in {"prerelease_available", "released"}
+                status in _REVIEWABLE | {"verified"}
                 and current is not None
                 and current.get("release_digest") == release_digest
             ):
@@ -1157,6 +1157,11 @@ class DevelopmentReportService:
             report, intake = self._publisher_records(report_id)
             if report.application_id != application_id or intake.status != "accepted":
                 raise DevelopmentReportServiceError("addressed report is not an accepted intake for this Application")
+            current = self.public_status(report_id) or {}
+            if current.get("release_digest") == release_digest and current.get("status") in {"verified", "still_reproduces"}:
+                # Promotion of the same bytes must preserve the reporter's outcome.
+                results.append({"event": current, "duplicate": True})
+                continue
             results.append(self.set_public_status(report_id, status=status, release_digest=release_digest))
         return results
 
