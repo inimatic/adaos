@@ -167,25 +167,30 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     for client in (guest_directory, publisher_directory, relay_directory):
         client.update(projection)
     relay = DurableDevelopmentReportRelay(tmp_path / "root", zone_id="zone_a", directory=relay_directory, now=lambda: clock[0])
-    guest = DevelopmentReportService(tmp_path / "guest", subnet_ref="subnet:guest", application_store=guest_store, key_store=guest_keys, directory=guest_directory, relay=relay, now=lambda: clock[0])
+    notices = []
+    guest = DevelopmentReportService(tmp_path / "guest", subnet_ref="subnet:guest", application_store=guest_store, key_store=guest_keys, directory=guest_directory, relay=relay, now=lambda: clock[0],
+                                     verification_notice=lambda **notice: notices.append(notice))
     publisher = DevelopmentReportService(tmp_path / "publisher", subnet_ref="subnet:publisher", application_store=publisher_store, key_store=publisher_keys, directory=publisher_directory, relay=relay, now=lambda: clock[0])
 
     submitted = guest.create_report(
         application_id="app_recipes", summary="Import fails",
         details="Authorization: Bearer abcdefghijklmnopqrstuvwxyz should not enter Builder.",
         idempotency_key="report-import-1",
+        reporter_ref="user:reporter",
     )
     report_id = submitted["report"]["report_id"]
     assert guest.create_report(
         application_id="app_recipes", summary="Import fails",
         details="Authorization: Bearer abcdefghijklmnopqrstuvwxyz should not enter Builder.",
         idempotency_key="report-import-1",
+        reporter_ref="user:reporter",
     )["duplicate"] is True
     with pytest.raises(ValueError, match="idempotency identity collision"):
         guest.create_report(
             application_id="app_recipes", summary="Changed request",
             details="The same key must not identify changed report content.",
             idempotency_key="report-import-1",
+            reporter_ref="user:reporter",
         )
     with pytest.raises(ValueError, match="unknown release"):
         guest.create_report(
@@ -280,15 +285,22 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     guest.receive()
     addressed_release = _release("1.1.0", DIGEST_B, addresses=(report_id,))
     publisher_store.put_release(addressed_release)
-    guest_store.put_release(addressed_release)
     publisher.announce_release("app_recipes", addressed_release.release_digest)
     publisher.validate_release_addresses(
         "app_recipes", addressed_release.release_digest, (report_id,)
     )
     with pytest.raises(ValueError, match="not ready for release"):
         publisher.validate_release_addresses("app_recipes", DIGEST_C, (report_id,))
+    assert guest.receive()[0]["status"] == "awaiting_release_metadata"
+    assert not notices
+    guest_store.put_release(addressed_release)
+    guest.receive()
     guest.receive()
     assert guest.public_status(report_id)["release_digest"] == addressed_release.release_digest
+    assert len(notices) == 1
+    assert (notices[0]["principal_ref"], notices[0]["subnet_ref"]) == ("user:reporter", "subnet:guest")
+    assert not guest.reporter_reviews("user:other")
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "install_required"
 
     current_installation = guest_store.get_installation("app_recipes")
     guest_store.save_installation(replace(
@@ -296,7 +308,16 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
         component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_B, "lifecycle": "bound"},),
         revision=2,
     ), expected_revision=1)
-    guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest)
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "ready"
+    with pytest.raises(PermissionError, match="another user"):
+        guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest,
+                             reporter_ref="user:other")
+    guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest,
+                         reporter_ref="user:reporter")
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "submitted"
+    with pytest.raises(ValueError, match="another outcome"):
+        guest.verify_release(report_id, outcome="still_reproduces", release_digest=addressed_release.release_digest,
+                             reporter_ref="user:reporter")
     publisher.receive()
     guest.receive()
     assert guest.public_status(report_id)["status"] == "verified"

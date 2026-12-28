@@ -203,7 +203,9 @@ def create_local_development_report_service(
     directory_client: Any | None = None,
     root_client_for_zone: Callable[[str], Any] | None = None,
 ) -> Any:
+    from adaos.services.agent_context import get_ctx
     from .development_reports import DevelopmentReportService
+    from .report_verification_notices import publish_notice
     from .report_directory import SubnetKeyDirectoryAuthority, SubnetKeyDirectoryClient
     from .report_keys import SubnetPurposeKeyStore
     from .report_relay import (
@@ -330,6 +332,7 @@ def create_local_development_report_service(
         classifier=classifier,
         relay_peers=relay_peers,
         directory_refresher=refresh_directory if use_root_mailbox else None,
+        verification_notice=lambda **notice: publish_notice(get_ctx(), **notice),
     )
 
 

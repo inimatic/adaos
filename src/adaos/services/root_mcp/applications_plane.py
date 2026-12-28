@@ -3209,6 +3209,16 @@ def contracts() -> list[RootMcpToolContract]:
             metadata={**published, "handler": "applications_list_development_reports"},
         ),
         RootMcpToolContract(
+            id="applications.development.publication_reports",
+            title="Review addressed reports for publication",
+            surface=RootMcpSurface.DEVELOPMENT,
+            summary="List publisher-accepted reports that may be attached to a reviewed public release.",
+            input_schema=schema_object(properties={"application_id": {"type": "string"}}, required=["application_id"]),
+            output_schema=response(),
+            required_capability="applications.publish",
+            metadata={**published, "handler": "applications_publication_reports"},
+        ),
+        RootMcpToolContract(
             id="applications.get_development_report_status",
             title="Get Development Report status",
             surface=RootMcpSurface.OPERATIONS,
@@ -4889,7 +4899,12 @@ def _handle_get_prerelease_rollout(
 def _handle_list_development_reports(
     arguments: dict[str, Any], *, dry_run: bool
 ) -> dict[str, Any]:
-    return {"reports": _sdk().list_development_reports()}
+    actor, _ = _context(arguments)
+    return {"reports": _sdk().list_development_reports(actor_ref=actor)}
+
+
+def _handle_publication_reports(arguments: dict[str, Any], *, dry_run: bool) -> dict[str, Any]:
+    return {"reports": _sdk().list_publication_reports(arguments["application_id"])}
 
 
 def _handle_development_report_status(
@@ -5885,6 +5900,7 @@ def handlers() -> dict[str, Callable[..., dict[str, Any]]]:
         "applications.list_trial_access": _handle_list_trial_access,
         "applications.get_prerelease_rollout": _handle_get_prerelease_rollout,
         "applications.list_development_reports": _handle_list_development_reports,
+        "applications.development.publication_reports": _handle_publication_reports,
         "applications.get_development_report_status": _handle_development_report_status,
         "applications.list_development_report_intakes": _handle_development_report_intakes,
         "applications.list_development_report_appeals": _handle_development_report_appeals,

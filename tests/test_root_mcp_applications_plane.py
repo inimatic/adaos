@@ -364,6 +364,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.list_trial_access",
         "applications.get_prerelease_rollout",
         "applications.list_development_reports",
+        "applications.development.publication_reports",
         "applications.get_development_report_status",
         "applications.list_development_report_intakes",
         "applications.list_development_report_appeals",

@@ -256,6 +256,9 @@ def _forward_ticket_development_reports(
         application = _resolve_ticket_application(ticket, applications)
         if application is None or application.publisher_ref == reports.subnet_ref:
             continue
+        origin = dict(ticket.get("origin_scope") or {})
+        reporter = origin.pop("verified_reporter_ref", None)
+        addressed = {"reporter_ref": reporter} if isinstance(reporter, str) and reporter.startswith("user:") else {}
         try:
             created = reports.create_report(
                 application_id=application.application_id,
@@ -264,13 +267,14 @@ def _forward_ticket_development_reports(
                     {
                         "ticket_id": ticket_id,
                         "target_scope": ticket.get("target_scope") or {},
-                        "origin_scope": ticket.get("origin_scope") or {},
+                        "origin_scope": origin,
                     },
                     ensure_ascii=False,
                     sort_keys=True,
                     default=str,
                 )[:8_000],
                 idempotency_key=f"dev-ticket:{ticket_id}",
+                **addressed,
             )
             service.link_development_report(
                 ticket_id,
@@ -1720,7 +1724,12 @@ def create_ticket(
             kind=signal_kind,
             summary=body.summary,
             owner_scope=body.owner_scope or {"type": "workspace", "id": "local"},
-            origin_scope=body.origin_scope or {"type": "ui", "surface": "development_tickets"},
+            origin_scope=origin,
+        origin = dict(body.origin_scope or {"type": "ui", "surface": "development_tickets"})
+        origin.pop("verified_reporter_ref", None)
+        principal = getattr(request.state, "adaos_verified_caller", None)
+        if principal is not None and principal.kind == "user" and body.source in {"client_feedback", "ui_feedback"}:
+            origin["verified_reporter_ref"] = principal.ref()
             target_scope=body.target_scope,
             severity=body.severity,
             blocking=body.blocking,

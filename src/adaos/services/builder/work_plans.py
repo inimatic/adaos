@@ -157,6 +157,21 @@ class BuilderWorkPlans:
         return {"application_id": application_id, "revision": state["revision"],
                 "enabled": state.get("include_dev_tickets", True)}
 
+    def planned_ticket_ids(self, application_id: str) -> set[str]:
+        _, path = self._scope(application_id, "development")
+        selected = set()
+        for iteration in self._read(path)["iterations"]:
+            if iteration["state"] not in {"approved", "queued", "completed"}:
+                continue
+            if conversation := iteration.get("conversation"):
+                if (conversation.get("ticket_items")
+                        and conversation["dispatch"]["status"] not in {"awaiting_change", "reconcile_change"}
+                        and self._conversation_status(iteration)["status"] not in {"rejected", "superseded"}):
+                    selected.update(ticket["item_ref"] for ticket in conversation.get("ticket_items", ()))
+            else:
+                selected.update(card["ticket_id"] for package in iteration["packages"] for card in package["cards"])
+        return selected
+
     def record_discussion_turn(self, application_id: str, *, expected_revision: int, actor: str,
                                source_id: str, source_packet: dict, delta: list[dict]) -> dict:
         """Persist structured interpretations of a verified author turn, without dispatching work."""

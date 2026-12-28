@@ -1,5 +1,6 @@
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +34,21 @@ def emit(service, binding, **patch):
                   source_revision=1, payload={"title": "Document"})
     values.update(patch)
     return service.emit(binding, **values)
+
+
+def test_report_release_notice_is_private_and_retains_one_message_on_retry():
+    from adaos.services.applications.report_verification_notices import publish_notice
+
+    ctx = get_ctx()
+    options = dict(principal_ref="user:reporter", subnet_ref="subnet:A", notice_id="report_notice.1",
+                   report=SimpleNamespace(summary="Import fails"),
+                   release=SimpleNamespace(project_release=SimpleNamespace(version="1.1.0")),
+                   application_title="Recipes")
+    publish_notice(ctx, **options)
+    publish_notice(ctx, **options)
+    service = NotificationService(ctx)
+    assert len(service.list("user:reporter", source_id="report_notice.1")["items"]) == 1
+    assert not service.list("user:someone_else", source_id="report_notice.1")["items"]
 
 
 def test_source_commit_and_intent_are_atomic_with_restart_and_retry(notification_runtime):

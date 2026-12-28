@@ -5563,8 +5563,16 @@ def poll_operation_events(
     }
 
 
-def list_development_reports() -> list[dict[str, Any]]:
-    return get_development_report_service().list_reports()
+def list_development_reports(*, actor_ref: str | None = None) -> list[dict[str, Any]]:
+    from adaos.services.policy.caller import current_caller
+
+    principal = current_caller()
+    return get_development_report_service().reporter_reviews(actor_ref or (principal.ref() if principal else None))
+
+
+def list_publication_reports(application_id: str) -> list[dict[str, Any]]:
+    _admit_active_skill_capability("applications.publish")
+    return get_development_report_service().publication_reports(application_id)
 
 
 def get_development_report(report_id: str) -> dict[str, Any]:
@@ -5629,7 +5637,7 @@ def submit_development_report(
     capability: str,
     idempotency_key: str,
 ) -> dict[str, Any]:
-    _report_identity(
+    actor, _, _, _ = _report_identity(
         actor_ref,
         subnet_ref,
         capability,
@@ -5643,6 +5651,7 @@ def submit_development_report(
         evidence=evidence,
         installed_release_digest=installed_release_digest,
         idempotency_key=idempotency_key,
+        reporter_ref=actor if actor.startswith("user:") else None,
     )
 
 
@@ -5798,7 +5807,7 @@ def verify_development_report_release(
     capability: str,
     idempotency_key: str,
 ) -> dict[str, Any]:
-    _report_identity(
+    actor, _, _, _ = _report_identity(
         actor_ref,
         subnet_ref,
         capability,
@@ -5806,7 +5815,7 @@ def verify_development_report_release(
         required_capability="applications.report",
     )
     return get_development_report_service().verify_release(
-        report_id, outcome=outcome, release_digest=release_digest
+        report_id, outcome=outcome, release_digest=release_digest, reporter_ref=actor
     )
 
 
@@ -7351,6 +7360,7 @@ __all__ = [
     "simulate_application_access",
     "simulate_removal",
     "submit_development_report",
+    "list_publication_reports",
     "submit_development_report_appeal",
     "sync_development_reports",
     "triage_development_report",

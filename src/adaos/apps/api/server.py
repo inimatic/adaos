@@ -2674,6 +2674,42 @@ async def _runtime_context(app: FastAPI):
 
     _schedule_startup_tail(_recover_builder_reviews(), name="runtime-builder-review-delivery")
 
+    async def _deliver_development_reports() -> None:
+        from adaos.services.applications import get_development_report_service
+        from adaos.services.applications.development_reports import DevelopmentReportStore
+        from adaos.services.applications.report_verification_notices import publish_local_ticket_reviews
+        from adaos.services.development_tickets import DevelopmentTicketService
+
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        subnet = str(ctx.config.subnet_id)
+        store = DevelopmentReportStore(Path(ctx.paths.state_dir()), subnet_ref="subnet:" + subnet.removeprefix("subnet:"))
+
+        def deliver():
+            tickets = DevelopmentTicketService(state_dir=store.state_dir).list_tickets(status="resolved", limit=100)
+            if tickets:
+                publish_local_ticket_reviews(ctx, subnet_ref=store.subnet_ref, tickets=tickets)
+            saved = store.read()
+            if not (saved["reports"] or saved["intakes"] or saved["outbox"]):
+                return
+            service = get_development_report_service()
+            service.reconcile_report_status(limit=50)
+            service.reconcile_planned_tickets(limit=50)
+            service.flush_outbox(limit=50)
+            service.receive(limit=50)
+
+        while True:
+            if not is_draining() and runtime_shared_state_write_authorized():
+                try:
+                    await asyncio.to_thread(deliver)
+                except Exception:
+                    logging.getLogger("adaos.development_reports").debug("Report delivery will retry", exc_info=True)
+            await asyncio.sleep(30)
+
+    _schedule_startup_tail(_deliver_development_reports(), name="runtime-development-report-delivery")
+
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
         try:
