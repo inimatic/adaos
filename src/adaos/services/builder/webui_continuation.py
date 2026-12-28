@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
+import re
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.development_source_admission import source_write_admission
@@ -12,6 +14,11 @@ from .current_webui import label_preview, menu_preview, menu_request, read_basis
 from .errors import BuilderWorkflowError
 from .semantic_graph import SemanticGraphService, _LOCK, _operation_root, _read, digest
 from .semantic_label_requests import parse_request
+from .semantic_locale_projection import read_semantic_locale_dictionaries
+from .semantic_source_migration import plan_for_working_source, read_committed_migration, stamp_working_source
+
+
+_MIGRATE_SOURCE = re.compile(r"(?:migrate (?:the )?(?:prototype|semantic) source|мигрируй семантический источник(?: прототипа)?)\s*[.!]?", re.I)
 
 
 def _encoded(value):
@@ -25,7 +32,8 @@ def continue_reviewed_webui(submission, *, locale, original_brief_missing=False)
     menu = menu_request(text)
     rename = parse_request(text)
     rename = rename if rename and rename["kind"] == "rename" and rename["target_kind"] == "field" else None
-    if not (menu or rename):
+    migrate = bool(_MIGRATE_SOURCE.fullmatch(text.strip()))
+    if not (menu or rename or migrate):
         return None
 
     with _authoring_context("builder.prototype.continue_current_webui", effect="mutate"):
@@ -39,9 +47,6 @@ def continue_reviewed_webui(submission, *, locale, original_brief_missing=False)
         transaction_id = "webui-edit-" + digest([project_ref, submission["source_message_id"]])[7:39]
         requested_change = submission["change_ref"].removeprefix("change:")
         path = operation_root / (digest([requested_change, transaction_id])[7:] + ".json")
-        semantic_present = service._file(root, "semantic.webui.json").is_file()
-        if semantic_present and not original_brief_missing and not path.is_file():
-            return None
         with source_write_admission(workflow.dev_projects_root), _LOCK, mutation_lock(operation_root / ".mutation.lock"):
             service._recover(root, object_id)
             gate = workflow.prototype_edit_context("scenario", object_id)
@@ -62,29 +67,49 @@ def continue_reviewed_webui(submission, *, locale, original_brief_missing=False)
                 if saved["status"] == "committed":
                     return saved["result"]
                 raise BuilderWorkflowError("Retry the Prototype edit from its current review")
-            if service._file(root, "semantic.webui.json").is_file() and not original_brief_missing:
-                return None
-
             old_revision = workflow.current_prototype_revision("scenario", object_id)
             if not old_revision or not old_revision.isdigit() or old_revision != origin["source_revision"]:
                 return None
+            semantic_present = service._file(root, "semantic.webui.json").is_file()
             try:
-                basis = read_basis(service, root)
+                basis = read_basis(service, root, allow_semantic_source=semantic_present and not original_brief_missing)
             except (OSError, ValueError) as exc:
+                if semantic_present and not migrate:
+                    return None
                 return {"ok": False, "status": "prototype_current_source_unavailable",
                         "source_diagnostic": {"code": "working_webui_invalid", "error_type": type(exc).__name__}}
             if basis is None:
-                if original_brief_missing:
+                if original_brief_missing or (semantic_present and not migrate):
                     return None  # The caller retains the original Brief reference and digest.
                 return {"ok": False, "status": "prototype_current_source_unavailable",
                         "source_diagnostic": {"code": "working_webui_unverified"}}
             document, inline_manifest = basis
-            preview = menu_preview(document, menu, locale=locale) if menu else label_preview(document, rename, locale=locale)
+            committed = read_committed_migration(service, root, document, project_ref)
+            migration = None
+            if semantic_present and not committed and not original_brief_missing:
+                migration = plan_for_working_source(service, root, document, project_ref, check_compilation=True)
+                if not migration and not migrate:
+                    return None
+            if migrate and not migration:
+                if committed:
+                    return {"ok": True, "status": "source_already_migrated", "scenario_id": object_id,
+                            "ui_revision": {"revision": old_revision}, "migration_ref": committed["receipt_id"]}
+                return {"ok": False, "status": "prototype_current_source_unavailable"}
+
+            if migrate:
+                preview = deepcopy(document), []
+            else:
+                dictionaries = read_semantic_locale_dictionaries(root)
+                preview = (menu_preview(document, menu, locale=locale) if menu else
+                           label_preview(document, rename, locale=locale, dictionaries=dictionaries))
             if preview is None:
                 return {"ok": False, "status": "prototype_visible_target_required"}
             candidate, refs = preview
-            if candidate == document:
+            if candidate == document and not migration:
                 return None
+            if migration:
+                semantic, receipt = migration
+                stamp_working_source(candidate, change_id=change_id, transaction_id=transaction_id, receipt=receipt)
 
             known = [int(file.stem) for file in (root / "ui_revisions").glob("*.json") if file.stem.isdigit()]
             revision = f"{max([int(old_revision), *known]) + 1:03d}"
@@ -99,6 +124,9 @@ def continue_reviewed_webui(submission, *, locale, original_brief_missing=False)
                 "source_digest": request["source_digest"], "candidate_digest": digest(candidate), "affected_refs": refs,
                 **({"retained_semantic_diagnostic": "prototype_brief_unavailable"} if original_brief_missing else {}),
             }
+            if migration:
+                request["semantic_source_digest"] = receipt["source_digest"]
+                evidence["migration"] = receipt
             result = {
                 "ok": True, "status": "applied", "scenario_id": object_id, "revision": revision,
                 "ui_revision": {"revision": revision}, "patch": {"status": "applied", "revision": revision},
@@ -117,6 +145,10 @@ def continue_reviewed_webui(submission, *, locale, original_brief_missing=False)
                 after["scenario.json"] = _encoded({**inline_manifest, "ui": candidate["ui"]})
             evidence_refs = [f"ui_revision:{revision}", "sha256:" + hashlib.sha256(executable).hexdigest()]
             base_artifacts = {"webui.json": request["source_digest"]}
+            if migration:
+                after["semantic.webui.json"] = _encoded(semantic)
+                base_artifacts["semantic.webui.json"] = receipt["source_digest"]
+                evidence_refs.append(receipt["receipt_id"])
             if inline_manifest is not None:
                 base_artifacts["scenario.json"] = digest(inline_manifest)
             return service._commit_working_edit(root, object_id, path, request, result, after,

@@ -199,6 +199,21 @@
               "required": [
                 "ru"
               ]
+            },
+            {
+              "required": [
+                "fr"
+              ]
+            },
+            {
+              "required": [
+                "ch"
+              ]
+            },
+            {
+              "required": [
+                "ar"
+              ]
             }
           ],
           "properties": {
@@ -208,6 +223,21 @@
               "maxLength": 400
             },
             "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "fr": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ch": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ar": {
               "type": "string",
               "minLength": 1,
               "maxLength": 400
@@ -239,6 +269,21 @@
                   "required": [
                     "ru"
                   ]
+                },
+                {
+                  "required": [
+                    "fr"
+                  ]
+                },
+                {
+                  "required": [
+                    "ch"
+                  ]
+                },
+                {
+                  "required": [
+                    "ar"
+                  ]
                 }
               ],
               "properties": {
@@ -248,6 +293,21 @@
                   "maxLength": 400
                 },
                 "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "fr": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ch": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ar": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 400
@@ -580,6 +640,21 @@
           "required": [
             "ru"
           ]
+        },
+        {
+          "required": [
+            "fr"
+          ]
+        },
+        {
+          "required": [
+            "ch"
+          ]
+        },
+        {
+          "required": [
+            "ar"
+          ]
         }
       ],
       "properties": {
@@ -592,6 +667,21 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 160
+        },
+        "fr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
         }
       }
     },
@@ -599,10 +689,10 @@
       "type": "object",
       "additionalProperties": false,
       "description": "Body copy for an operation review or transfer confirmation. Keep each translation within 600 characters.",
-      "anyOf": [{"required": ["en"]}, {"required": ["ru"]}],
+      "anyOf": [{"required": ["en"]}, {"required": ["ru"]}, {"required": ["fr"]}, {"required": ["ch"]}, {"required": ["ar"]}],
       "properties": {
         "en": {"type": "string", "minLength": 1, "maxLength": 600},
-        "ru": {"type": "string", "minLength": 1, "maxLength": 600}
+        "ru": {"type": "string", "minLength": 1, "maxLength": 600}, "fr": {"type": "string", "minLength": 1, "maxLength": 600}, "ch": {"type": "string", "minLength": 1, "maxLength": 600}, "ar": {"type": "string", "minLength": 1, "maxLength": 600}
       }
     },
     "workspaceBrowsing": {
@@ -998,6 +1088,21 @@
           "required": [
             "ru"
           ]
+        },
+        {
+          "required": [
+            "fr"
+          ]
+        },
+        {
+          "required": [
+            "ch"
+          ]
+        },
+        {
+          "required": [
+            "ar"
+          ]
         }
       ],
       "properties": {
@@ -1007,6 +1112,21 @@
           "maxLength": 1000
         },
         "ru": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "fr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ar": {
           "type": "string",
           "minLength": 1,
           "maxLength": 1000
@@ -2059,10 +2179,13 @@
     "localizedText": {
       "type": "object",
       "additionalProperties": false,
-      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }],
+      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }, { "required": ["fr"] }, { "required": ["ch"] }, { "required": ["ar"] }],
       "properties": {
         "en": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "ru": { "type": "string", "minLength": 1, "maxLength": 500 }
+        "ru": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "fr": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ch": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ar": { "type": "string", "minLength": 1, "maxLength": 500 }
       }
     },
     "resource": {

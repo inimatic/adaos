@@ -10,8 +10,10 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from .interface_locales import INTERFACE_LOCALES
+
 _MAX_DICTIONARY_BYTES = 1024 * 1024
-_LOCALES = ("en", "ru")
+_LOCALES = INTERFACE_LOCALES
 _DISPLAY_SPEC_FIELDS = {"key", "fallback", "params", "translations", "dataParams"}
 _INERT_BRANCHES = {"dataSource", "actions", "initialState", "params", "dataParams", "dictionary"}
 _CHOICE_FIELDS = {"ui.table": "columns", "ui.list": "meta", "item.details": "fields", "collection.board": "cardFields"}

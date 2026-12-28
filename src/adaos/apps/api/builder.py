@@ -31,6 +31,64 @@ from adaos.services.builder import (
 router = APIRouter(dependencies=[Depends(require_token)])
 
 
+class InterfaceLanguageSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    languages: list[str] = Field(max_length=5)
+    user_locale: str = Field(default="en", max_length=24)
+
+
+class LocalizationApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    change_id: str = Field(min_length=1, max_length=160)
+    locale: str = Field(min_length=2, max_length=24)
+    expected_delta_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    translations: dict[str, str] = Field(max_length=4096)
+    confirmed: bool = False
+
+
+@router.get("/localization/{scenario_id}/settings", dependencies=[Depends(require_desktop_caller)])
+def get_interface_language_settings(scenario_id: str, user_locale: str = "en") -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.settings(scenario_id, user_locale=user_locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/localization/{scenario_id}/settings", dependencies=[Depends(require_desktop_caller)])
+def configure_interface_languages(scenario_id: str, body: InterfaceLanguageSettingsRequest) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.configure(scenario_id, languages=body.languages, user_locale=body.user_locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/localization/{scenario_id}/delta", dependencies=[Depends(require_desktop_caller)])
+def read_localization_delta(scenario_id: str, locale: str) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.plan(scenario_id, locale=locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/localization/{scenario_id}/delta", dependencies=[Depends(require_desktop_caller)])
+def apply_localization_delta(scenario_id: str, body: LocalizationApplyRequest) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    if not body.confirmed:
+        raise HTTPException(status_code=409, detail="Confirm the exact localization delta first")
+    try:
+        return localization.apply(scenario_id, change_id=body.change_id, locale=body.locale,
+                                  expected_delta_digest=body.expected_delta_digest, translations=body.translations)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 class ProjectSourceCheckpointRequest(BaseModel):
     change_id: str = Field(min_length=1, max_length=128)
     operation_id: str = Field(min_length=1, max_length=128)

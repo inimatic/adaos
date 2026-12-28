@@ -27,7 +27,7 @@ def menu_request(text):
     return tuple(value[1:-1] for value in match.groups()) if match else None
 
 
-def read_basis(service, root):
+def read_basis(service, root, *, allow_semantic_source=False):
     from .semantic_graph import _read
 
     path = service._file(root, "webui.json")
@@ -45,7 +45,7 @@ def read_basis(service, root):
         return None
     metadata = page.get("meta") or {}
     builder = metadata.get("builder", {}) if isinstance(metadata, dict) else None
-    if not isinstance(builder, dict) or builder.get("semantic_digest"):
+    if not isinstance(builder, dict) or (builder.get("semantic_digest") and not allow_semantic_source):
         return None
 
     # The runtime takes a YAML UI reference before looking at the legacy JSON descriptor.
@@ -106,32 +106,41 @@ def _widget_fields(webui):
         yield from fields(root.get("widgets") or [])
 
 
-def _visible_label(control, locale):
+def _visible_label(control, locale, dictionaries=None):
     binding = control.get("label_i18n")
+    if isinstance(binding, str):
+        binding = {"key": binding}
     if binding is not None:
-        if not isinstance(binding, dict) or set(binding) != {"translations"}:
+        if not isinstance(binding, dict) or set(binding) - {"key", "fallback", "translations"}:
             return None
-        translations = binding["translations"]
+        translations = binding.get("translations", {})
         if not isinstance(translations, dict):
             return None
         if isinstance(translations.get(locale), str) and translations[locale]:
             return translations[locale]
+        if key := binding.get("key"):
+            if dictionaries is None:
+                return None
+            return (dictionaries.get(locale, {}).get(key) or dictionaries.get("en", {}).get(key)
+                    or binding.get("fallback") or control.get("label"))
     return control.get("label")
 
 
-def label_preview(webui, request, *, locale):
+def label_preview(webui, request, *, locale, dictionaries=None):
     if "$" in request["text"]:
         return None
     candidate = copy.deepcopy(webui)
     language = request.get("locale") or locale
     matches = [(ref, field) for ref, field in _widget_fields(candidate)
-               if _visible_label(field, language) == request["expected"]]
+               if _visible_label(field, language, dictionaries) == request["expected"]]
     if len(matches) != 1:
         return None
     ref, field = matches[0]
     binding = field.get("label_i18n")
     if request.get("locale") or binding is not None:
-        field.setdefault("label_i18n", {"translations": {}})["translations"][language] = request["text"]
+        if isinstance(binding, str):
+            field["label_i18n"] = {"key": binding}
+        field.setdefault("label_i18n", {}).setdefault("translations", {})[language] = request["text"]
     else:
         field["label"] = request["text"]
     return candidate, [ref]
@@ -166,10 +175,13 @@ def inspect_current(service, root, object_id, *, diagnostic=None):
         return None
     webui, _ = basis
     graph = import_commands(webui)
+    from .semantic_locale_projection import read_semantic_locale_dictionaries
+
+    dictionaries = read_semantic_locale_dictionaries(root)
     def descriptor(ref, kind, control, dependencies):
         return {"ref": ref, "kind": kind, "dependencies": dependencies, "supported_writes": [],
                 "dependencies_text": ", ".join(dependencies), "writes_text": "",
-                **{f"label_{locale}": str(_visible_label(control, locale) or "")[:240] for locale in ("en", "ru")}}
+                **{f"label_{locale}": str(_visible_label(control, locale, dictionaries) or "")[:240] for locale in ("en", "ru")}}
 
     nodes = [descriptor(node["ref"], "command", node["control"], [group["ref"]])
              for group in graph["groups"] for node in group["commands"]]

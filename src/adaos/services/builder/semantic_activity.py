@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterator
 
+from .interface_locales import INTERFACE_LOCALES
 from .workflow import BuilderWorkflowError
 
 
@@ -117,15 +118,15 @@ def _parameter_value(parameter, owners, locales):
         if value is None:
             # Explicitly unobserved is different from a missing field. It
             # has the same local presentation fallback as the field stack.
-            return {"translations": {locale: {"en":"Not observed","ru":"Нет наблюдения"}[locale] for locale in locales}}
+            return {"translations": {locale: "Нет наблюдения" if locale == "ru" else "Not observed" for locale in locales}}
     else:
         value = surface
         for field in parameter["field"].split("."):
             value = value.get(field) if isinstance(value, Mapping) else None
-    if isinstance(value, Mapping) and value and set(value) <= {"key", "en", "ru"}:
+    if isinstance(value, Mapping) and value and set(value) <= {"key", *INTERFACE_LOCALES}:
         if not all(isinstance(value.get(locale), str) and value[locale].strip() for locale in locales):
             raise ValueError("Localized message parameter lacks a template locale")
-        return {"translations": {locale: value[locale] for locale in ("en", "ru") if locale in value}}
+        return {"translations": {locale: value[locale] for locale in INTERFACE_LOCALES if locale in value}}
     if isinstance(value, (str, bool, int, float)):
         return value
     raise ValueError("Message parameter field is not an existing scalar/localized value")
@@ -281,8 +282,8 @@ def activity_provider_profile(
     # Reviewed localized slots must survive strict wire admission unchanged.
     def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
         if isinstance(value, Mapping):
-            if value and set(value) <= {"en", "ru"}:
-                yield tuple(code for code in ("en", "ru") if code in value)
+            if value and set(value) <= set(INTERFACE_LOCALES):
+                yield tuple(code for code in INTERFACE_LOCALES if code in value)
             else:
                 for child in value.values():
                     yield from text_signatures(child)
@@ -654,7 +655,7 @@ def compile_activity_experience(
                "dataSource": {"kind": "static", "literal": True, "value": rows},
                "actions": [{"id": "inspect", "on": "select", "type": "updateState", "params": {inspected_key: "$event.id"}}]}
 
-    goal = group(root + "-goal", header, {k: v for k, v in document["title"].items() if k in {"en", "ru"}},
+    goal = group(root + "-goal", header, {k: v for k, v in document["title"].items() if k in INTERFACE_LOCALES},
                  activity["goal"], surface="plain", heading="page", level=1)
     widgets.insert(0, goal)
     activity_paths = [path(goal["id"])]

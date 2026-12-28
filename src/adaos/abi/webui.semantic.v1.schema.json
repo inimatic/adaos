@@ -132,11 +132,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["key"],
-      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }],
+      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }, { "required": ["fr"] }, { "required": ["ch"] }, { "required": ["ar"] }],
       "properties": {
         "key": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$" },
         "en": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "ru": { "type": "string", "minLength": 1, "maxLength": 500 }
+        "ru": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "fr": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ch": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ar": { "type": "string", "minLength": 1, "maxLength": 500 }
       }
     },
     "option": {

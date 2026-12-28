@@ -275,10 +275,15 @@ def set_preferences(
     workflow_state: str | None = None,
     archived: bool | None = None,
     prototype_generation_profile: str | None = None,
+    interface_locales: list[str] | None = None,
 ) -> dict[str, Any]:
     """Persist the small allowlisted Builder development preference set."""
 
     patch = {}
+    if interface_locales is not None:
+        from adaos.services.builder.interface_locales import locale_set
+
+        patch["builder_interface_locales"] = list(locale_set(interface_locales))
     if inherit_llm_model:
         if any(value is not None for value in (llm_model, llm_provider, llm_profile)):
             raise projects.DeveloperProjectError("Choose either an inherited or an explicit conversation model")

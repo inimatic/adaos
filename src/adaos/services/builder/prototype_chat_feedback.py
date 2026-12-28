@@ -92,6 +92,12 @@ def project(messages):
         decision = _FEEDBACK.get(state)
         if state == "rejected" and (dispatch.get("outcome") or {}).get("reason_code") == "prototype_current_source_unavailable":
             decision = "prototype_current_source_unavailable"
+        if state == "succeeded":
+            receipt = str((dispatch.get("outcome") or {}).get("receipt_ref") or "")
+            if receipt.startswith("interface-locales:"):
+                decision = "interface_locales_saved"
+            elif receipt.startswith("localization-delta:sha256:"):
+                decision = "locale_delta_ready"
         if decision:
             question = (dispatch.get("outcome") or {}).get("requested_input")
             label = (question if state == "input_required" and isinstance(question, str) and question.strip()

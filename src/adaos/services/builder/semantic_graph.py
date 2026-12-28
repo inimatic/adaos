@@ -22,6 +22,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from .errors import PrototypeBriefUnavailable, SemanticBaselineDrift
+from .interface_locales import INTERFACE_LOCALES
 from .semantic_prototype import compile_semantic_prototype, validate_semantic_prototype
 from .semantic_ui import _operation_root
 from .workflow import BuilderWorkflowError, BuilderWorkflowService, _LOCK
@@ -459,7 +460,7 @@ def _runtime_projection(webui: Mapping[str, Any]) -> dict[str, Any]:
     resources = app.get("resources", {})
     for identity, resource in list(resources.items()):
         locale = resource.get("locale")
-        if locale in {"en", "ru"} and resource == {
+        if locale in INTERFACE_LOCALES and resource == {
             "kind": "data", "role": "i18n", "locale": locale,
             "path": f"assets/i18n/{locale}.json", "mime": "application/json", "delivery": "core",
         } and identity == f"{page['id']}.i18n.{locale}":
@@ -606,7 +607,8 @@ def _verify_baseline_profile(document: Mapping[str, Any], webui: Mapping[str, An
         brief = accepted_brief
     else:
         brief = _retained_baseline_brief(document, source_ref, runtime_root, compilation_refs)
-    for project_ref, locale in itertools.product(compilation_refs, ("en", "ru")):
+    locales = tuple(locale for locale in INTERFACE_LOCALES if locale in document["title"])
+    for project_ref, locale in itertools.product(compilation_refs, locales):
         key = (project_ref, source_digest, implementation_digest, locale, brief.get("digest") if brief else None)
         with _LOCK:
             compiled = _BASELINE_COMPILE_CACHE.get(key)
@@ -651,7 +653,8 @@ class SemanticGraphService:
     @staticmethod
     def _file(root: Path, name: str) -> Path:
         if not (name in {"semantic.webui.json", "webui.json", "scenario.json", "ui_revisions/current.txt"}
-                or re.fullmatch(r"assets/i18n/(en|ru)\.json|ui_revisions/[0-9]{3,6}\.json", name)):
+                or name in {f"assets/i18n/{locale}.json" for locale in INTERFACE_LOCALES}
+                or re.fullmatch(r"ui_revisions/[0-9]{3,6}\.json", name)):
             raise BuilderWorkflowError("unsupported semantic transaction artifact path")
         target = (root / name).resolve()
         if not target.is_relative_to(root.resolve()):
@@ -709,7 +712,7 @@ class SemanticGraphService:
                         if self._file(root, name).is_file() else None for name in after_files}
         for name, expected in (base_artifacts or {}).items():
             saved = before_files[name]
-            if saved is None or digest(json.loads(base64.b64decode(saved))) != expected:
+            if (digest(json.loads(base64.b64decode(saved))) if saved is not None else None) != expected:
                 raise SemanticBaselineDrift("The working interface changed before the Prototype edit was recorded")
         journal = {"schema": JOURNAL_SCHEMA, "status": "prepared", "request": request,
                    "request_digest": digest(request), "result": result, "before_files": before_files,
@@ -772,6 +775,7 @@ class SemanticGraphService:
 
     def inspect(self, *, project_ref: str) -> dict[str, Any]:
         """On-demand source/ref/write-set inspection; never recovers or selects UI."""
+        from .authoring_scope import AuthoringScopeRejected, verify_frozen_authoring_scope
         from .publication_edit_basis import PublicationEditBasis
         from .publication_semantic_edits import read_current_edit
         from .semantic_inspector import semantic_refs, dependency_refs, write_rows
@@ -790,11 +794,19 @@ class SemanticGraphService:
             stage = "source_verification"
             try:
                 reconciled = False
-                published = PublicationEditBasis.current(self.workflow, object_id)
+                published = PublicationEditBasis.current(self.workflow, object_id, observe_history=True)
+                scope_changed = False
                 if published is not None:
                     document, revision = published.document, published.revision
                     brief = published.brief
                     packet.update(source_authority="immutable_prototype_publication", publication_ref=published.publication_ref)
+                    if published.source_scope is not None:
+                        try:
+                            verify_frozen_authoring_scope(self.workflow, published.source_scope)
+                        except AuthoringScopeRejected as exc:
+                            scope_changed = True
+                            packet.update(block_reason="prototype_authoring_scope_changed", block_detail=str(exc),
+                                          supported_operations=[], supported_operations_text="")
                 else:
                     if not self._file(root, "semantic.webui.json").is_file():
                         from .current_webui import inspect_current
@@ -807,6 +819,21 @@ class SemanticGraphService:
                     document = _read(self._file(root, "semantic.webui.json"))
                     revision = self.workflow.current_prototype_revision("scenario", object_id)
                     webui = _read(self._file(root, "webui.json"))
+                    from .current_webui import inspect_current
+                    from .semantic_source_migration import plan_for_working_source, read_committed_migration
+
+                    migrated = read_committed_migration(self, root, webui, project_ref)
+                    if migrated:
+                        current = inspect_current(self, root, object_id)
+                        if current is None:
+                            raise BuilderWorkflowError("The migrated executable is unavailable")
+                        return {**packet, **current, "source_migration_ref": migrated["receipt_id"],
+                                "block_detail": "Semantic source normalized. Checked edits use the current executable WebUI."}
+                    if migration := plan_for_working_source(self, root, webui, project_ref):
+                        return {**packet, "status": "blocked", "status_label": "Source migration available",
+                                "block_reason": "semantic_source_migration_available",
+                                "source_migration_ref": migration[1]["receipt_id"],
+                                "block_detail": "The retained selection links can be normalized during a confirmed Prototype edit."}
                     try:
                         baseline = verify_baseline(document, webui, project_ref=f"project:{object_id}", runtime_root=root)
                     except SemanticBaselineDrift:
@@ -828,6 +855,11 @@ class SemanticGraphService:
                         node.update(supported_writes=properties, writes_text=", ".join(properties))
                 packet.update(status="verified", source_revision=revision, base_hash=digest(document),
                               refs=refs, ref_count=len(refs), read_refs=sorted(item["ref"] for item in refs))
+                if scope_changed:
+                    packet["status_label"] = "Verified source. Authoring scope requires reconciliation"
+                    for node in refs:
+                        node.update(supported_writes=[], writes_text="")
+                    return packet
                 if any(item["kind"] == "surface" for item in refs):
                     packet["inventory_scope"] = "resources_fields_views_relationships_commands_surfaces"
                     if any(INSPECTION_PROPERTY in item["supported_writes"] for item in refs):

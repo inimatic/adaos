@@ -218,10 +218,11 @@ def test_compact_context_preserves_exact_inventory_without_repeated_statements()
 
 
 def test_output_locales_default_to_current_language_and_preserve_explicit_translations() -> None:
-    assert prototype.output_locales("Show a queue", locale="ru-RU") == ("ru",)
+    assert prototype.output_locales("Show a queue", locale="ru-RU") == ("en", "ru")
+    assert prototype.output_locales("Show a queue", locale="fr-FR") == ("en", "fr")
     assert prototype.output_locales("Make it bilingual EN/RU", locale="en") == ("en", "ru")
     assert prototype.output_locales("На русском и английском", locale="ru") == ("en", "ru")
-    assert prototype.output_locales("Show a queue", locale="ru", existing=["en"]) == ("en", "ru")
+    assert prototype.output_locales("Show a queue", locale="ru", existing=["en"]) == ("en",)
 
 
 def test_output_locale_agrees_with_admitted_brief_over_node_default() -> None:

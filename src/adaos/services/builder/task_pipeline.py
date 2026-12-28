@@ -600,7 +600,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     baseline_document = baseline.get('document') if baseline.get('schema') == 'adaos.builder.semantic_compiler_view.v1' else baseline
     from .source_field_bindings import binding_context
     source_bindings = binding_context(baseline,brief) if profile is not None and baseline_document else []
-    output_locales = list(task_output_locales(brief,baseline_document))
+    output_locales = list(task_output_locales(brief, baseline_document, preferred=metadata.get("builder_interface_locales") or ()))
     result['output_locales'] = output_locales
     dynamic['output_locales'] = output_locales
     result['base_request']['output_locales'] = output_locales

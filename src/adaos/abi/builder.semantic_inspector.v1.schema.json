@@ -27,6 +27,7 @@
     "transaction_source_revision": {"type": "string", "maxLength": 80},
     "block_reason": {"type": "string", "maxLength": 80},
     "block_detail": {"type": "string", "maxLength": 240},
+    "source_migration_ref": {"type": "string", "pattern": "^contract_migration_receipt:sha256:[a-f0-9]{64}$"},
     "source_diagnostic": {
       "type": "object", "additionalProperties": false,
       "required": ["code", "brief_ref", "brief_digest"],

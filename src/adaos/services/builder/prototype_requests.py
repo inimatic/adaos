@@ -52,6 +52,11 @@ def _edit_outcome(
     if execution.get("scenario_id") != scenario_id:
         return {"status": "input_required", "reason_code": "prototype_target_mismatch"}
 
+    if (execution.get("status") == "source_already_migrated" and execution.get("migration_ref")
+            and (execution.get("ui_revision") or {}).get("revision") == previous_revision):
+        return {"status": "succeeded", "receipt_ref": previous_revision}
+    if execution.get("status") in {"locale_delta_ready", "interface_locales_saved"} and execution.get("receipt_ref"):
+        return {"status": "succeeded", "receipt_ref": execution["receipt_ref"]}
     if execution.get("status") == "llm_pending":
         job = execution.get("llm_job")
         if isinstance(job, Mapping) and job.get("status") in ("queued", "running"):
@@ -96,6 +101,7 @@ def submit_request(
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
     meta.pop("reviewed_native_edit", None)
     meta.pop("builder_reviewed_working_source_ref", None)
+    meta.pop("builder_interface_locales", None)
     meta.setdefault("message_id", f"m.builder.request.{uuid4().hex}")
     source_ref = meta.get("source_message_id") if source_kind == "chat" else None
     from .task_spec import selected_target_ref
@@ -181,7 +187,9 @@ def submit_request(
                 from .webui_continuation import continue_reviewed_webui
 
                 locale_key = normalize_builder_locale(language)
-                execution = continue_reviewed_webui(reviewed_submission, locale=locale_key)
+                execution = _continue_localization(reviewed_submission, locale=language)
+                if execution is None:
+                    execution = continue_reviewed_webui(reviewed_submission, locale=locale_key)
                 if execution is None:
                     try:
                         execution = continue_reviewed_label(reviewed_submission)
@@ -246,10 +254,13 @@ def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revisio
     from adaos.sdk.core.authoring import _authoring_context
     from adaos.sdk.developer import prompt_context
     from .generation_profiles import profile_metadata
+    from .interface_locales import current_interface_locales
     from .workflow import BuilderWorkflowService
 
     with _authoring_context("builder.prototype.design_basis", effect="observe"):
         preferences = prompt_context.get("scenario", scenario_id)
+        meta["builder_interface_locales"] = (preferences.get("builder_interface_locales")
+                                           or list(current_interface_locales(meta.get("locale"))))
         basis = preferences.get("prototype_basis")
         effort = preferences.get("builder_llm_selected_reasoning_effort")
         profile = preferences.get("llm_profile") or {}
@@ -297,6 +308,34 @@ def _apply_design_basis(meta: dict[str, Any], scenario_id: str, expected_revisio
             raise ValueError("The existing application context exceeds the Prototype reference allowance")
         meta.update(builder_reference_receipts=[*references, history], builder_llm_output_mode="semantic_v2",
                     builder_task_pipeline="1", builder_reviewed_working_source_ref=history["ref"])
+
+
+def _continue_localization(submission, *, locale):
+    from .interface_locales import locale_request
+
+    if not (request := locale_request(submission["input_text"])):
+        return None
+    from adaos.sdk.builder import localization
+    from adaos.sdk.core.authoring import _authoring_context, _require_authoring_access
+    from .workflow import BuilderWorkflowService, _LOCK
+
+    identity = submission["project_ref"].partition(":")[2]
+    operation, value = request
+    with _authoring_context("builder.prototype.localization", effect="mutate"), _LOCK:
+        _require_authoring_access(effect="mutate")
+        workflow = BuilderWorkflowService.from_context()
+        gate = workflow.prototype_edit_context("scenario", identity)
+        if (submission["change_ref"] != "change:" + str((gate.get("change") or {}).get("change_id"))
+                or not gate["capabilities"]["can_edit_prototype"]
+                or submission["prototype_revision"] != workflow.current_prototype_revision("scenario", identity)):
+            return {"ok": False, "status": "prototype_current_source_unavailable"}
+        if operation == "configure":
+            result = localization.configure(identity, languages=list(value), user_locale=locale)
+            return {"ok": True, "status": "interface_locales_saved", "scenario_id": identity,
+                    "locale_settings": result, "receipt_ref": "interface-locales:" + ",".join(value)}
+        delta = localization.plan(identity, locale=value)
+        return {"ok": True, "status": "locale_delta_ready", "scenario_id": identity,
+                "localization_delta": delta, "receipt_ref": "localization-delta:" + delta["delta_digest"]}
 
 
 def candidate_status(

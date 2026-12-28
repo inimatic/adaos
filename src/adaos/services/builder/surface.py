@@ -87,6 +87,14 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "interface_locales_saved": {
+        "en": "Builder saved the interface languages for new Prototype work.",
+        "ru": "Builder сохранил набор языков для нового интерфейса.",
+    },
+    "locale_delta_ready": {
+        "en": "Builder identified the missing translations. The localization delta preserves existing wording.",
+        "ru": "Builder определил, каких переводов не хватает. В дельту локализации входят только эти строки.",
+    },
     "prototype_launch_preparing": {
         "en": "Prototype · Confirmation received. Preparing to start.",
         "ru": "Прототип · Подтверждение получено. Готовлю запуск.",

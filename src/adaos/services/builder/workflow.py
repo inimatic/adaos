@@ -9951,8 +9951,10 @@ class BuilderWorkflowService:
         temporary.mkdir(parents=True, exist_ok=False)
         copied: list[str] = []
         components: list[dict[str, Any]] = []
+        from .interface_locales import INTERFACE_LOCALES
+
         names = (
-            ("webui.json", "scenario.yaml", "scenario.json", "assets/i18n/en.json", "assets/i18n/ru.json")
+            ("webui.json", "scenario.yaml", "scenario.json", *(f"assets/i18n/{locale}.json" for locale in INTERFACE_LOCALES))
             if kind == "scenario"
             else ("skill.yaml",)
         )

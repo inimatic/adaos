@@ -100,6 +100,12 @@ continue in Prototype. If the answer changes command behavior, carry the operati
 and invocation into the offered implementation planning action. Wait for the author's decision
 before offering another launch of the unresolved request.
 Use the working Prototype Preview as the default place to confirm the intended result.
+An interface language preference is independent of the conversation language. A confirmed
+"Set interface languages en, fr" saves the Project's preferences for new Prototype work.
+"Add interface language fr" prepares the exact missing translation delta. Scope any proposal
+to that delta's stable keys and preserve all already approved wording and named parameters.
+The localization SDK applies the reviewed delta against its source revision and digest.
+"Migrate the Prototype source" applies a verified source migration under the current Change.
 For prototype_visible_target_required, ask which screen and visible controls the author
 means. Keep technical source evidence in Pro. For prototype_current_source_unavailable,
 retain the original goal and use Dev tickets for feedback about the technical failure.

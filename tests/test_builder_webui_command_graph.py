@@ -81,3 +81,21 @@ def test_current_field_edit_keeps_fallback_and_rejects_ambiguous_names():
     assert refs == ["field:photo:size"]
     page["widgets"].append({**details, "id": "preview-photo"})
     assert label_preview(original, request, locale="ru") is None
+
+
+def test_current_field_edit_keeps_a_string_dictionary_reference():
+    from adaos.services.builder.current_webui import label_preview
+    from adaos.services.builder.semantic_label_requests import parse_request
+
+    original = _webui()
+    page = original["ui"]["application"]["desktop"]["pageSchema"]
+    details = {"id": "message", "type": "item.details", "inputs": {"fields": [
+        {"key": "body", "label": "Body", "label_i18n": "message.body"}]}}
+    page["widgets"].append(details)
+    dictionaries = {"en": {"message.body": "Body"}, "ru": {"message.body": "Текст"}}
+    candidate, refs = label_preview(original, parse_request('Rename field "Body" to "Message body" in English.'),
+                                    locale="en", dictionaries=dictionaries)
+    field = candidate["ui"]["application"]["desktop"]["pageSchema"]["widgets"][1]["inputs"]["fields"][0]
+    assert field["label_i18n"] == {"key": "message.body", "translations": {"en": "Message body"}}
+    assert refs == ["field:message:body"]
+    assert dictionaries["en"]["message.body"] == "Body"

@@ -30,6 +30,8 @@ from .semantic_related_preconditions import (
     related_precondition_provider_profile, retained_related_precondition_findings,
 )
 from .semantic_selection import compile_selection_filters, selection_findings
+from .interface_locales import INTERFACE_LOCALES, locale_code
+from .semantic_source_migration import selection_filter_defaults
 
 
 FILTER_VALUE_TYPES = frozenset({"boolean", "choice", "date", "number", "short_text"})
@@ -308,7 +310,7 @@ def _candidate_choice_value(
         if any(
             isinstance(option.get("label"), Mapping)
             and str(option["label"].get(locale) or "").strip().casefold() == token
-            for locale in ("en", "ru")
+            for locale in INTERFACE_LOCALES
         )
     ]
     if len(matches) != 1:
@@ -945,8 +947,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         ["help_text", "placeholder"]
     )
     requested_locales = list(dict.fromkeys(locales))
-    if not requested_locales or set(requested_locales) - {"en", "ru"}:
-        raise ValueError("Prototype locales must be a nonempty subset of en, ru")
+    if not requested_locales or set(requested_locales) - set(INTERFACE_LOCALES):
+        raise ValueError("Prototype locales must be supported interface languages")
     text_schema = contract["$defs"]["localizedText"]
     text_schema.pop("anyOf", None)
     text_schema["required"] = requested_locales
@@ -1374,7 +1376,7 @@ def _mapped_candidate_ref(
 def _candidate_localized_text(value: Mapping[str, Any], *, key: str) -> dict[str, str]:
     return {
         "key": _canonical_candidate_identifier(key, namespace="text"),
-        **{locale: str(value[locale]) for locale in ("en", "ru") if locale in value},
+        **{locale: str(value[locale]) for locale in INTERFACE_LOCALES if locale in value},
     }
 
 
@@ -2221,15 +2223,13 @@ def _brief_primary_locale(brief: Mapping[str, Any] | None) -> str | None:
         and isinstance(brief.get("constraints"), Mapping)
         else {}
     )
-    locale = str(constraints.get("locale") or "").strip().lower().replace("_", "-")
-    primary = locale.split("-", 1)[0]
-    return primary if primary in {"en", "ru"} else None
+    return locale_code(constraints.get("locale"))
 
 
 def _text_locales(
     value: Mapping[str, Any], *, primary_locale: str | None = None
 ) -> tuple[str, ...]:
-    supported = [locale for locale in ("en", "ru") if locale in value]
+    supported = [locale for locale in INTERFACE_LOCALES if locale in value]
     primary = str(primary_locale or "").strip().lower()
     if primary in supported:
         supported.remove(primary)
@@ -3237,8 +3237,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
             view.setdefault("media", None)
             if view.get("selection_filter"):
                 view["selection_filter"].setdefault("source_field_ref", None)
-                view["selection_filter"].setdefault("effect", "filter")
-                view["selection_filter"].setdefault("empty_selection", "show_all")
+                selection_filter_defaults(view["selection_filter"])
     for command_index, command in enumerate(candidate.get("commands") or []):
         if not isinstance(command, dict):
             continue
@@ -5962,8 +5961,8 @@ def compile_semantic_prototype(
     primary_locale: str | None = None,
     collection_presentations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    if primary_locale not in {None, "en", "ru"}:
-        _fail("primary_locale must be en or ru")
+    if primary_locale is not None and primary_locale not in INTERFACE_LOCALES:
+        _fail("primary_locale must be a supported interface language")
     if value.get("schema") == SEMANTIC_PROTOTYPE_V2_SCHEMA:
         return _compile_semantic_prototype_v2_graph(
             value, brief=brief, project_ref=project_ref, primary_locale=primary_locale,

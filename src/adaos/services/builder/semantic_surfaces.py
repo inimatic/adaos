@@ -214,8 +214,10 @@ def restrict_functional_only_provider(contract: dict[str, Any], brief: Mapping[s
 
 
 def _fixture_heading(title: Mapping[str, Any]) -> dict[str, Any]:
-    return {"key": title["key"] + ".fixture", **{locale: str(title[locale]) + suffix
-        for locale, suffix in (("en", " — fixture"), ("ru", " — демонстрационные данные")) if locale in title}}
+    from .interface_locales import INTERFACE_LOCALES
+
+    return {"key": title["key"] + ".fixture", **{locale: str(title[locale]) +
+        (" — демонстрационные данные" if locale == "ru" else " — fixture") for locale in INTERFACE_LOCALES if locale in title}}
 
 
 def _local_token(document_id: str, surface_id: str, role: str) -> str:

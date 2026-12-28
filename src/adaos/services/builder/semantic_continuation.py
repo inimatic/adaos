@@ -7,6 +7,7 @@ import json
 from collections import Counter
 
 from .errors import PrototypeBriefUnavailable, SemanticBaselineDrift
+from .interface_locales import INTERFACE_LOCALES
 from .semantic_graph import _read, _retained_baseline_brief, digest, verify_baseline
 
 
@@ -65,7 +66,7 @@ def implementation_digest(webui, locales):
 def read_locales(service, root):
     return {
         locale: _read(path)
-        for locale in ("en", "ru")
+        for locale in INTERFACE_LOCALES
         if (path := service._file(root, f"assets/i18n/{locale}.json")).is_file()
     }
 

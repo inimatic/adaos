@@ -114,7 +114,9 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     labels = [mode["label"] for mode in (composition.get("mode_switcher") or {}).get("modes", [])]
     labels += [group["title"] for group in composition.get("groups", []) if group.get("title") is not None]
     labels += [member["label"] for member in (composition.get("compact_peers") or {}).get("members", [])]
-    signatures = sorted({tuple(code for code in ("en", "ru") if code in label) for label in labels})
+    from .interface_locales import INTERFACE_LOCALES
+
+    signatures = sorted({tuple(code for code in INTERFACE_LOCALES if code in label) for label in labels})
     signatures = signatures or [tuple(locales)]
     for name in ("workspaceText", "workspaceOperationDescription"):
         definition = contract["$defs"][name]

@@ -347,6 +347,25 @@ def test_conflicting_sections_are_rejected_instead_of_overwriting_content():
         compile_semantic_prototype_candidate(_multi_resource_candidate(semantic), brief=brief)
 
 
+def test_retained_selection_migration_replays_only_the_historical_defaults():
+    from adaos.services.builder.semantic_source_migration import migrate_selection_filters
+
+    brief, semantic = _multi_resource_fixture()
+    semantic['views'][0]['selection_filter'] = {'field_ref': 'work_owner_id', 'source_view_ref': 'people-list'}
+    expected = compile_semantic_prototype_candidate(_multi_resource_candidate(semantic), brief=brief)['semantic_document']
+    legacy = copy.deepcopy(expected)
+    link = legacy['views'][0]['selection_filter']
+    del link['effect']
+    del link['empty_selection']
+    migrated, receipt = migrate_selection_filters(legacy, project_ref='scenario:tasks', brief=brief)
+    assert migrated == expected
+    assert receipt['validated'] and receipt['transformed_paths'] == [
+        '$.views[0].selection_filter.effect', '$.views[0].selection_filter.empty_selection',
+    ]
+    assert migrate_selection_filters(migrated, project_ref='scenario:tasks', brief=brief) is None
+    assert 'effect' not in legacy['views'][0]['selection_filter']
+
+
 @pytest.mark.parametrize('inverse', [False, True])
 def test_selection_filter_resolves_source_action_and_preserves_independent_queries(inverse):
     brief, semantic = _multi_resource_fixture()
