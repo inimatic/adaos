@@ -21,6 +21,7 @@ from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.builder import release_basis
 from adaos.services.builder import discussion
+from adaos.services.builder.ticket_iteration import review_tickets
 from adaos.services.builder.work_plan_events import notify_work_plan_changed
 from adaos.services.builder.repair import BuilderRepairService, automation_work_status
 from adaos.services.development_tickets import MAX_BUILDER_PACKAGE_TARGET_FILES, TERMINAL_TICKET_STATES, DevelopmentTicketService
@@ -145,6 +146,17 @@ class BuilderWorkPlans:
         return {"revision": state["revision"], "max_tokens": state["draft"]["max_tokens"],
                 **discussion.observation(state["draft"])}
 
+    def ticket_iteration_policy(self, project_id: str) -> dict | None:
+        applications = [app for app in self.applications.list_source_applications("project", project_id)
+                        if app.publisher_ref == self.publisher_ref]
+        if len(applications) != 1:
+            return None
+        application_id = applications[0].application_id
+        _, path = self._scope(application_id, "development")
+        state = self._read(path)
+        return {"application_id": application_id, "revision": state["revision"],
+                "enabled": state.get("include_dev_tickets", True)}
+
     def record_discussion_turn(self, application_id: str, *, expected_revision: int, actor: str,
                                source_id: str, source_packet: dict, delta: list[dict]) -> dict:
         """Persist structured interpretations of a verified author turn, without dispatching work."""
@@ -190,7 +202,15 @@ class BuilderWorkPlans:
             raise PlanRevisionConflict("The scope or budget changed. Review the current draft")
         if len({ref for item in selected for ref in item["source_message_ids"]}) >= 100:
             raise ValueError("Review a smaller iteration to retain every source message")
+        # A reviewed plan owns an exact ticket selection. An unrelated new
+        # arrival must not change its signed scope during confirmation.
+        retained = reference.get("ticket_items", []) if "basis" in reference else None
+        tickets = review_tickets(self, app, state, remaining_items=discussion.MAX_ITEMS - len(selected),
+                                 retained=retained)
+        if retained is not None and tickets != retained:
+            raise PlanRevisionConflict("A selected Dev Ticket changed. Review the current draft")
         return {**reference, "items": selected, "basis": self._basis(app, "development"),
+                **({"ticket_items": tickets} if tickets else {}),
                 "other_draft_tickets": len(state["draft"]["cards"])}
 
     def reserve_discussion_plan(self, application_id: str, review: dict, *, response_id: str, actor: str,
@@ -218,6 +238,7 @@ class BuilderWorkPlans:
                       "approved_at": _now(), "packages": [], "state": "approved", "autostart": launch,
                       "conversation": {"target": target, "change_id": change_id, "response_id": response_id,
                                        "review_digest": _digest(review), "items": deepcopy(review["items"]),
+                                       **({"ticket_items": deepcopy(review["ticket_items"])} if review.get("ticket_items") else {}),
                                        "dispatch": {"status": "awaiting_change", "updated_at": _now()}}}
             state["application_id"] = application_id
             state["iterations"].append(record)
@@ -700,6 +721,10 @@ class BuilderWorkPlans:
                             raise ValueError("Select findings from the same reviewed Alpha edition")
                     self._edit(app, track, state["draft"], "add", {**finding, "before_ticket_id": data.get("before_ticket_id")},
                                actor, report_id=reports.get(finding["ticket_id"]))
+            elif action == "configure_ticket_work":
+                if track != "development" or data.keys() != {"enabled"} or type(data["enabled"]) is not bool:
+                    raise ValueError("Choose whether the development track includes Dev Tickets")
+                state["include_dev_tickets"] = data["enabled"]
             elif action in {"configure", "remove", "move"}:
                 self._edit(app, track, state["draft"], action, data, actor)
             elif action == "review_discussion":
@@ -1388,11 +1413,23 @@ class BuilderWorkPlans:
                             "queued" if iteration.get("autostart") else "planned")
                     for requirement in iteration["conversation"]["items"]:
                         archived[requirement["item_ref"]] = requirement_card(requirement, lane, iteration_id=iteration["iteration_id"])
+                    for ticket_item in iteration["conversation"].get("ticket_items", ()):
+                        ticket = tickets.get(ticket_item["item_ref"])
+                        if ticket and ticket["revision"] == ticket_item["ticket_revision"]:
+                            rows = [row for row in rows if row["id"] != ticket_item["item_ref"]]
+                            rows.append({
+                                **requirement_card(ticket_item, "in_verification" if lane == "verified" else lane,
+                                                   iteration_id=iteration["iteration_id"]),
+                                "source_kind": "dev_ticket", "ticket_id": ticket["ticket_id"],
+                                "ticket_revision": ticket["revision"], "ticket_status": ticket["status"],
+                            })
                 for requirement in discussion.observation(state["draft"])["items"]:
                     archived[requirement["item_ref"]] = requirement_card(requirement,
                         "planned" if requirement["state"] == "agreed" else "backlog", editable=True)
                 rows.extend(archived.values())
             tracks[track] = {**{key: state[key] for key in ("revision", "draft", "iterations")}, "cards": rows}
+            if track == "development":
+                tracks[track]["include_dev_tickets"] = state.get("include_dev_tickets", True)
             if track == "maintenance" and maintenance_notice:
                 tracks[track]["admission_notice"] = maintenance_notice
         return {"schema": "adaos.builder.work_plan_board.v1", "application_id": application_id,

@@ -109,6 +109,32 @@ def test_stale_review_cannot_consume_another_draft_or_source(planning, monkeypat
     assert plans.discussion_snapshot(app_id) == changed
 
 
+def test_qualified_tickets_are_reviewed_with_the_next_change(planning, monkeypatch):
+    from adaos.services.builder.ticket_iteration import execution_items
+    from test_builder_work_plans import command
+
+    plans, ticket_ids = planning
+    app_id = "app_recipes"
+    monkeypatch.setattr(BuilderWorkPlans, "_basis", lambda *_: {"ref": "implementation_basis:current", "digest": "current"})
+    ticket = plans.tickets.get_ticket(ticket_ids[0])
+    assert ticket["status"] in {"accepted", "ready_for_builder"}
+    draft = plans.record_discussion_turn(app_id, expected_revision=0, actor="user:owner", source_id="turn.0",
+        source_packet={"complete": True, "messages": []}, delta=[_requirement(0)])
+    reference = {"revision": draft["revision"], "max_tokens": 0, "digest": discussion.digest(draft["items"]),
+                 "item_refs": [draft["items"][0]["item_ref"]]}
+    review = plans.review_discussion_plan(app_id, reference)
+    assert {item["item_ref"] for item in review["ticket_items"]} == set(ticket_ids)
+    assert len(execution_items(review)) == 3
+    assert plans.board(app_id)["tracks"]["development"]["include_dev_tickets"] is True
+    assert not plans.repairs.list()
+    command(plans, "configure_ticket_work", draft["revision"], {"enabled": False})
+    assert plans.board(app_id)["tracks"]["development"]["include_dev_tickets"] is False
+    with pytest.raises(PlanRevisionConflict):
+        plans.review_discussion_plan(app_id, review)
+    next_review = plans.review_discussion_plan(app_id, {**reference, "revision": draft["revision"] + 1})
+    assert execution_items(next_review) == draft["items"]
+
+
 def test_historical_import_never_substitutes_an_already_reviewed_item():
     original = discussion.apply_delta(discussion.empty(), [_requirement(0)],
         source_id="turn.0", authorized_sources={"turn.0"})

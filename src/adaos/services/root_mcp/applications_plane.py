@@ -476,6 +476,7 @@ def _builder_contracts() -> list[RootMcpToolContract]:
     }
     revision = {"type": "integer", "minimum": 0}
     track_view = schema_object(properties={
+        "include_dev_tickets": {"type": "boolean"},
         "revision": revision,
         "admission_notice": {"type": "string"},
         "draft": schema_object(properties={
@@ -624,11 +625,12 @@ def _builder_contracts() -> list[RootMcpToolContract]:
             summary="Read the track revision with applications.development.work_plan first. Add edits the draft. Only an explicit enqueue can start approved work.",
             input_schema=schema_object(properties={
                 **application_id, "track": {"enum": ["development", "maintenance"]},
-                "action": {"enum": ["configure", "add", "add_review_findings", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation", "review_discussion"]},
+                "action": {"enum": ["configure", "configure_ticket_work", "add", "add_review_findings", "remove", "move", "approve", "enqueue", "withdraw", "return_to_draft", "verify_obligation", "review_discussion"]},
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 200},
                 "data": schema_object(properties={
                     "goal": {"type": "string", "maxLength": 1000}, "max_tokens": {"type": "integer", "minimum": 1},
+                    "enabled": {"type": "boolean"},
                     "item_ref": {"type": "string", "maxLength": 80},
                     "state": {"enum": ["proposed", "agreed", "deferred"]},
                     "ticket_id": {"type": "string", "maxLength": 180}, "outcome": {"type": "string", "maxLength": 500},

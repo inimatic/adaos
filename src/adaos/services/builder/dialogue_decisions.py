@@ -262,9 +262,12 @@ def reviewed_change_input(invocation, decision, action_id):
     sources = [[source] for _ in issues]
     if review:
         from .discussion import plan_requirements
-        if issues != plan_requirements(review["items"]):
+        from .ticket_iteration import execution_items
+
+        if issues != plan_requirements(execution_items(review)):
             raise ValueError("The signed scope no longer matches the approved discussion")
         sources = [list(dict.fromkeys([*item["source_message_ids"], source])) for item in review["items"]]
+        sources.extend([source] for _ in review.get("ticket_items", ()))
     result = {"request": text, "change_id": change_id, "change_set_id": change_id if planned else target["id"],
               "source_message_ids": list(dict.fromkeys([ref for refs in sources for ref in refs])),
               "issues": [{**issue, "issue_id": f"I-{token}-{index}", "source_message_ids": refs}

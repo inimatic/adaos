@@ -239,6 +239,9 @@ def present(turn, result, *, transport, review_snapshot=None):
             return unavailable(locale, "discussion_review_required")
         if discussion.plan_requirements(plan_review["items"]) != signed_requirements.get(actions[0]["action_id"]):
             return unavailable(locale, "discussion_review_required")
+        from .ticket_iteration import execution_items
+
+        signed_requirements[actions[0]["action_id"]] = discussion.plan_requirements(execution_items(plan_review))
     if launch and (not plan_review or len(actions) != 1 or actions[0]["value"] != "builder.change.plan"):
         return unavailable(locale, "discussion_review_required")
     for action in actions:
@@ -340,6 +343,8 @@ def present(turn, result, *, transport, review_snapshot=None):
             details.extend("• " + criterion for criterion in issue["acceptance_criteria"])
         if plan_review:
             details.append("Линия · Разработка" if locale == "ru" else "Track · Development")
+            if plan_review.get("ticket_items"):
+                details.append("Dev tickets · " + ", ".join(ticket["item_ref"] for ticket in plan_review["ticket_items"]))
             budget = plan_review["max_tokens"]
             details.append((f"Бюджет реализации: {budget:,} токенов (новые + выходные)" if locale == "ru"
                             else f"Implementation budget: {budget:,} fresh + output tokens") if budget else
