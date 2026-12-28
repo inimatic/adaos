@@ -1259,7 +1259,7 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
                                release_digest=value.release_digest)
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", exact)
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("exact launch did global Trial discovery"))
-    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint",
+    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint",
                         lambda *_: pytest.fail("current materialization walked global runtime state"))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(
@@ -1307,7 +1307,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     # A current observation may not reopen the old global collection paths.
     monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
-    monkeypatch.setattr(runtime_selection, "runtime_authority_fingerprint", lambda *_: pytest.fail("global authority scan"))
+    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", lambda *_: pytest.fail("global authority scan"))
 
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop", scenario_id="editor", source_mode="workspace",

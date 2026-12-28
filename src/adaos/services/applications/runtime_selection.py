@@ -137,7 +137,7 @@ def _selection_observation_is_current_locked(state_key, fingerprint, generation)
             and entry is not None and entry[1] == fingerprint)
 
 
-def _observe_selection_fingerprint(state_dir: Path, *, refresh: bool = False):
+def _observe_selection_fingerprint(state_dir: Path):
     """Collapse one authority read without holding a cache map lock over I/O."""
     state_key = str(state_dir)
     with _exact_trial_flight(("selection-fingerprint", state_key)):
@@ -146,7 +146,7 @@ def _observe_selection_fingerprint(state_dir: Path, *, refresh: bool = False):
                 generation = _PLACEMENT_OBSERVATION_GENERATION
                 entry = _TRIAL_SELECTION_FINGERPRINT_CACHE.get(state_key)
                 now = time.monotonic()
-                if not refresh and entry is not None and now - entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS:
+                if entry is not None and now - entry[0] <= _TRIAL_SELECTION_FINGERPRINT_TTL_SECONDS:
                     return entry[1], generation
             fingerprint = _trial_selection_fingerprint(state_dir)
             with _SELECTED_TRIAL_CACHE_LOCK:
@@ -154,20 +154,6 @@ def _observe_selection_fingerprint(state_dir: Path, *, refresh: bool = False):
                     continue
                 _TRIAL_SELECTION_FINGERPRINT_CACHE[state_key] = (time.monotonic(), fingerprint)
                 return fingerprint, generation
-
-
-def runtime_authority_fingerprint(state_dir: Path) -> str:
-    """Fingerprint mutable selections for standalone compatibility materialization."""
-    from .registry_navigation import record_application_inventory_fallback
-
-    state = Path(os.path.abspath(os.fspath(Path(state_dir).expanduser())))
-    record_application_inventory_fallback(state, "materialization_runtime_authority")
-    # Materialization always takes a fresh observation, and its subsequent
-    # authority lookups can reuse this just-observed token.
-    rows, _generation = _observe_selection_fingerprint(state, refresh=True)
-    return hashlib.sha256(
-        json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
 
 
 def addressed_runtime_authority_fingerprint(
@@ -179,8 +165,7 @@ def addressed_runtime_authority_fingerprint(
 
     APREG supplies the selected identity. Keep exact owner witnesses for the
     matching channel, release, installation and Trial admission/activation;
-    these dynamic fences are not grants copied into the registry. A caller
-    with an unprepared profile retains the explicit compatibility path.
+    these dynamic fences are not grants copied into the registry.
     """
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from .runtime_channel import ApplicationRuntimeChannel

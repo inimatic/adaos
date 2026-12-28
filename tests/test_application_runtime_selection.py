@@ -417,25 +417,6 @@ def test_selected_application_cache_tracks_selection_and_installation_generation
     assert calls["installations"] == 2
 
 
-def test_materialization_authority_observation_reuses_fresh_fingerprint(tmp_path, monkeypatch):
-    calls = []
-    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
-    generation = [1]
-    store = SimpleNamespace(list_runtime_selections=lambda: (), list_installations=lambda: ())
-    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: store)
-    def stamp(_):
-        calls.append(generation[0])
-        return (("channel", generation[0], 20),)
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", stamp)
-    before = runtime_selection.runtime_authority_fingerprint(tmp_path)
-    assert runtime_selection.selected_application(ctx, "desktop", "scenario", "home", workspace_is_dev=False) is None
-    assert calls == [1]
-    generation[0] += 1
-    after = runtime_selection.runtime_authority_fingerprint(tmp_path)
-    assert before != after
-    assert calls == [1, 2]  # identity must still observe fresh authority
-
-
 def test_committed_lazy_placement_invalidates_a_warm_stable_compatibility_read(monkeypatch):
     ctx = get_ctx()
     installation = SimpleNamespace(status="active", application_id="sample",

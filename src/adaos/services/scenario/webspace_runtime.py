@@ -4284,7 +4284,6 @@ def _scenario_switch_materialization_identity(
         indexed_trial_resolution,
         observed_scenario_open_authority,
         selected_application,
-        selected_trial,
         selected_trial_exact,
     )
 
@@ -4308,7 +4307,6 @@ def _scenario_switch_materialization_identity(
         application = None
         dependencies_fingerprint = None
     else:
-        from adaos.services.applications.runtime_selection import runtime_authority_fingerprint
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
@@ -4325,12 +4323,13 @@ def _scenario_switch_materialization_identity(
                         navigation.materialization_cut(space=source_mode, include_shared=want_shared,
                                                        webspace_id=target_webspace))
         phases_ms["registry_cut"] = _elapsed_ms(phase_started) if basis is None else 0.0
-        addressed = registry_cut is not None
-        current_generation = registry_cut.generation if addressed else None
-        if require_addressed and not addressed:
+        # A standalone rebuild can still resolve its source without a reusable
+        # materialization identity. Only the prepared cut certifies reuse.
+        if registry_cut is None:
             return None
+        current_generation = registry_cut.generation
         phase_started = time.perf_counter()
-        shared_cut = registry_cut.shared_render_cut if want_shared and addressed else None
+        shared_cut = registry_cut.shared_render_cut if want_shared else None
         desktop_runtime = None
         if basis is not None:
             desktop_scenarios = list(basis.desktop_scenarios)
@@ -4338,8 +4337,7 @@ def _scenario_switch_materialization_identity(
             desktop_runtime = WebspaceScenarioRuntime(ctx)
             desktop_scenarios = desktop_runtime._list_desktop_scenarios(
                 space=source_mode, webspace_id=target_webspace,
-                **({"require_addressed": True} if require_addressed else {}),
-                **({"observed_cut": registry_cut.desktop_cut} if addressed else {}),
+                require_addressed=True, observed_cut=registry_cut.desktop_cut,
             )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
@@ -4359,13 +4357,13 @@ def _scenario_switch_materialization_identity(
             "scenario",
             target_scenario,
             workspace_is_dev=False,
-            **({"require_addressed": True} if require_addressed else {}),
+            require_addressed=True,
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
-            **({"authority_observation": owner_observations} if addressed else {}),
+            authority_observation=owner_observations,
             **({"candidate_observation": candidate_observation} if candidate_observation is not None else {}),
         )
         if open_observations and (open_observations[0].generation, open_observations[0].epoch_id) != (
-                current_generation, registry_cut.epoch_id if addressed else None):
+                current_generation, registry_cut.epoch_id):
             return None
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4373,7 +4371,7 @@ def _scenario_switch_materialization_identity(
         ).strip()
         if application is None or runtime_root_ref != "workspace":
             phase_started = time.perf_counter()
-            if addressed and application is not None:
+            if application is not None:
                 # Once the selected Application/release is known, a shared
                 # provider elsewhere cannot redefine this launch authority.
                 selected = selected_trial_exact(
@@ -4388,13 +4386,10 @@ def _scenario_switch_materialization_identity(
                 indexed_trial = indexed_trial_resolution(
                     ctx, target_webspace, "scenario", target_scenario,
                     authority_observation=owner_observations,
-                ) if addressed else None
-                if indexed_trial is not None:
-                    selected, trial_authority = indexed_trial
-                elif require_addressed:
+                )
+                if indexed_trial is None:
                     return None
-                else:
-                    selected = selected_trial(ctx, target_webspace, "scenario", target_scenario)
+                selected, trial_authority = indexed_trial
             phases_ms["selected_trial"] = _elapsed_ms(phase_started)
         else:
             selected = None
@@ -4403,13 +4398,10 @@ def _scenario_switch_materialization_identity(
             state_dir, application, selected, trial_authority=trial_authority,
             prepared_generation=current_generation,
             observation=owner_observations[0] if owner_observations else None,
-        ) if addressed else None
+        )
         if runtime_authority is None:
-            if require_addressed:
-                return None
-            runtime_authority_source = "compatibility_global_scan"
-            runtime_authority = runtime_authority_fingerprint(state_dir)
-        elif application is None and selected is None:
+            return None
+        if application is None and selected is None:
             runtime_authority_source = "addressed_profile_no_selection"
         else:
             runtime_authority_source = "addressed_owner_witnesses"
@@ -4444,18 +4436,10 @@ def _scenario_switch_materialization_identity(
             phases_ms["shared_projection_context"] = _elapsed_ms(phase_started)
     if selected is not None:
         source_fingerprint = f"trial:{selected.release_digest}"
-        phases_ms["scenario_source"] = 0.0  # immutable release, no Workspace source walk
-        # The selected immutable Trial is itself the exact page authority.  A
-        # RuntimeSelection created before per-Webspace binding may not be found
-        # by ``selected_application`` even though ``selected_trial`` admitted
-        # this package.  Omitting the project id here forces every page data
-        # read to rediscover all installed Applications and makes first paint
-        # both slow and ambiguous.
-        application_id = (
-            trial_authority.application_id if trial_authority is not None else
-            application.application_id if application is not None and application.release_digest == selected.release_digest
-            else selected.project_id
-        )
+        phases_ms["scenario_source"] = 0.0
+        if trial_authority is None:
+            raise TrialRuntimeUnavailable("Selected Trial is missing its Application authority")
+        application_id = trial_authority.application_id
         application_release_digest = selected.release_digest
     else:
         phase_started = time.perf_counter()
@@ -4501,7 +4485,7 @@ def _scenario_switch_materialization_identity(
     cut_started = time.perf_counter()
     if require_addressed and is_dev_source:
         return None
-    if not is_dev_source and basis is None and addressed and (require_addressed or shared_projection_context):
+    if not is_dev_source and basis is None:
         # The final membership/desktop/optional access observation is one
         # read transaction. An access-cut change discards only shared
         # retention; an identity-cut change cannot certify exact Open.
@@ -4512,9 +4496,7 @@ def _scenario_switch_materialization_identity(
         except (OSError, RuntimeError, ValueError):
             current_cut = None
         if current_cut is None or not registry_cut.same_identity(current_cut):
-            if require_addressed:
-                return None
-            shared_projection_context = None
+            return None
         elif shared_projection_context and current_cut.shared_render_cut != shared_cut:
             shared_projection_context = None
     phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
