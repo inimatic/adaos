@@ -95,6 +95,14 @@ _TURN_DECISIONS = {
         "en": "Builder identified the missing translations. The localization delta preserves existing wording.",
         "ru": "Builder определил, каких переводов не хватает. В дельту локализации входят только эти строки.",
     },
+    "locale_current": {
+        "en": "This language already covers the localized interface keys in this Prototype.",
+        "ru": "Для этого языка уже есть переводы всех ключей локализации текущего прототипа.",
+    },
+    "semantic_source_current": {
+        "en": "The working Prototype already uses the migrated source.",
+        "ru": "Рабочий прототип уже использует источник после миграции.",
+    },
     "prototype_launch_preparing": {
         "en": "Prototype · Confirmation received. Preparing to start.",
         "ru": "Прототип · Подтверждение получено. Готовлю запуск.",

@@ -54,8 +54,8 @@ def _edit_outcome(
 
     if (execution.get("status") == "source_already_migrated" and execution.get("migration_ref")
             and (execution.get("ui_revision") or {}).get("revision") == previous_revision):
-        return {"status": "succeeded", "receipt_ref": previous_revision}
-    if execution.get("status") in {"locale_delta_ready", "interface_locales_saved"} and execution.get("receipt_ref"):
+        return {"status": "succeeded", "receipt_ref": "semantic-source-current:" + previous_revision}
+    if execution.get("status") in {"locale_delta_ready", "locale_current", "interface_locales_saved"} and execution.get("receipt_ref"):
         return {"status": "succeeded", "receipt_ref": execution["receipt_ref"]}
     if execution.get("status") == "llm_pending":
         job = execution.get("llm_job")
@@ -334,8 +334,10 @@ def _continue_localization(submission, *, locale):
             return {"ok": True, "status": "interface_locales_saved", "scenario_id": identity,
                     "locale_settings": result, "receipt_ref": "interface-locales:" + ",".join(value)}
         delta = localization.plan(identity, locale=value)
-        return {"ok": True, "status": "locale_delta_ready", "scenario_id": identity,
-                "localization_delta": delta, "receipt_ref": "localization-delta:" + delta["delta_digest"]}
+        current = not delta["missing"] and not delta["attach_resource"]
+        return {"ok": True, "status": "locale_current" if current else "locale_delta_ready", "scenario_id": identity,
+                "localization_delta": delta,
+                "receipt_ref": ("locale-current:" if current else "localization-delta:") + delta["delta_digest"]}
 
 
 def candidate_status(

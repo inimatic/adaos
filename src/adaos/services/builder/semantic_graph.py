@@ -828,7 +828,7 @@ class SemanticGraphService:
                         if current is None:
                             raise BuilderWorkflowError("The migrated executable is unavailable")
                         return {**packet, **current, "source_migration_ref": migrated["receipt_id"],
-                                "block_detail": "Semantic source normalized. Checked edits use the current executable WebUI."}
+                                "block_detail": "Completed source migration " + migrated["receipt_id"]}
                     if migration := plan_for_working_source(self, root, webui, project_ref):
                         return {**packet, "status": "blocked", "status_label": "Source migration available",
                                 "block_reason": "semantic_source_migration_available",

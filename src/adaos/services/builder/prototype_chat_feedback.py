@@ -98,6 +98,10 @@ def project(messages):
                 decision = "interface_locales_saved"
             elif receipt.startswith("localization-delta:sha256:"):
                 decision = "locale_delta_ready"
+            elif receipt.startswith("locale-current:sha256:"):
+                decision = "locale_current"
+            elif receipt.startswith("semantic-source-current:"):
+                decision = "semantic_source_current"
         if decision:
             question = (dispatch.get("outcome") or {}).get("requested_input")
             label = (question if state == "input_required" and isinstance(question, str) and question.strip()

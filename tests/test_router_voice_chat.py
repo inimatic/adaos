@@ -4556,6 +4556,10 @@ def test_builder_chat_stream_keeps_the_complete_review_within_a_bounded_tail() -
          "Builder saved the interface languages for new Prototype work."),
         ({"status": "succeeded", "outcome": {"receipt_ref": "localization-delta:sha256:example"}},
          "Builder identified the missing translations. The localization delta preserves existing wording."),
+        ({"status": "succeeded", "outcome": {"receipt_ref": "locale-current:sha256:example"}},
+         "This language already covers the localized interface keys in this Prototype."),
+        ({"status": "succeeded", "outcome": {"receipt_ref": "semantic-source-current:003"}},
+         "The working Prototype already uses the migrated source."),
     ],
 )
 def test_builder_chat_projects_the_actual_launch_status_on_the_consumed_review(monkeypatch, dispatch, feedback):
