@@ -757,3 +757,20 @@ def test_beta_row_names_the_stable_acceptance_blocker():
     beta = next(row for row in value['positions'] if row['id'] == 'private_beta')
     assert not beta['actions']['finalize']['eligible']
     assert beta['finalization_blocker'] == 'TrialPackageUnavailable'
+
+
+def test_expired_beta_offers_exact_stable_repair_when_the_fallback_has_drift():
+    model = dashboard_model()
+    model['lifecycle'].pop('transition')
+    model['installed_release'] = release('0.1.44', 'stable')
+    model['lifecycle']['runtime'].update(admission='expired', reason='TrialExpired')
+    model['runtime_revisions']['stable'] = {
+        'release_digest': 'stable', 'status': 'drift',
+        'components': [{'component_ref': 'skill:shared', 'status': 'drift', 'reasons': ['package_digest_mismatch']}],
+    }
+    value = project_application_dashboard(model, local_subnet_ref='subnet:owner')
+    positions = {row['id']: row for row in value['positions']}
+    assert positions['private_beta']['availability'] == 'expired'
+    assert positions['private_stable']['availability'] == 'unavailable'
+    assert positions['private_stable']['actions']['open']['reason'] == 'StableSourceChanged'
+    assert value['actions']['review_repair']['arguments']['release_digest'] == 'stable'

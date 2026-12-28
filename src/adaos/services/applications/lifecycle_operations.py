@@ -502,11 +502,9 @@ class ApplicationLifecycleOperations:
             if source and action != "restore_stable":
                 NativeTrialRuntime.resolve(self.owner, source["runtime_root_ref"].removeprefix("trial:"), source["release_digest"])
             elif binding.get("stable_release_digest"):
-                baseline = self.store.get_installation(application_id)
-                lock = WorkspaceLock.from_mapping(json.loads((self.workspace / ".adaos/workspace.lock.json").read_text(encoding="utf-8")))
-                if (baseline.status != "active" or baseline.installed_release_digest != binding["stable_release_digest"]
-                        or not any(s.project_id == candidate.project_id and s.release_digest == baseline.installed_release_digest for s in lock.slots)):
-                    raise RuntimeChannelConflict("StableSourceChanged")
+                self._verify_stable_source(application_id, candidate.project_id, binding["stable_release_digest"])
+            elif action == "restore_stable":
+                raise RuntimeChannelConflict("VerifiedStableBaselineRequired")
         plan = {"schema": PLAN_SCHEMA, "action": action, "application_id": application_id,
                 "source_version": snapshot['runtime'].get('version'),
                 "target_version": candidate.version if action in {'promote_stable', 'renew_beta', 'retain_local_beta'} else None,
@@ -975,6 +973,22 @@ class ApplicationLifecycleOperations:
                     raise PublicationPreconditionFailed("TrialPackageUnavailable") from exc
             return runtime
 
+    def _verify_stable_source(self, application_id: str, project_id: str, release_digest: str) -> None:
+        from .runtime_integrity import _release_observation
+
+        try:
+            baseline = self.store.get_installation(application_id)
+            lock = WorkspaceLock.from_mapping(json.loads((self.workspace / ".adaos/workspace.lock.json").read_text(encoding="utf-8")))
+            release = self.store.get_release(application_id, release_digest)
+        except (OSError, ValueError) as exc:
+            raise RuntimeChannelConflict("StableSourceChanged") from exc
+        if (baseline.status != "active" or baseline.installed_release_digest != release_digest
+                or not any(slot.project_id == project_id and slot.release_digest == release_digest for slot in lock.slots)):
+            raise RuntimeChannelConflict("StableSourceChanged")
+        observed = _release_observation(self.owner, release, root=self.workspace, runtime_root_ref="workspace", deep=False)
+        if observed["status"] in {"drift", "unavailable"}:
+            raise RuntimeChannelConflict("StableSourceChanged")
+
     def _restore_source(self, operation: ApplicationOperation) -> dict:
         from .local_release_transition import bind_local_data_lifecycle
 
@@ -992,12 +1006,9 @@ class ApplicationLifecycleOperations:
                 NativeTrialRuntime.resolve(self.owner, lifecycle.beta_source_ref[0].removeprefix("trial:"),
                                             lifecycle.beta_source_ref[1])
             elif lifecycle.stable_digest:
-                lock = WorkspaceLock.from_mapping(json.loads((metadata / "workspace.lock.json").read_text(encoding="utf-8")))
-                baseline = self.store.get_installation(operation.application_id)
-                if (baseline.status != "active" or baseline.installed_release_digest != lifecycle.stable_digest
-                        or not any(s.project_id == release.project_id and s.release_digest == lifecycle.stable_digest
-                                   for s in lock.slots)):
+                if plan["action"] == "restore_stable" and plan["stable_release_digest"] != lifecycle.stable_digest:
                     raise RuntimeChannelConflict("StableSourceChanged")
+                self._verify_stable_source(operation.application_id, release.project_id, lifecycle.stable_digest)
             else:
                 try:
                     installed = self.store.get_installation(operation.application_id)

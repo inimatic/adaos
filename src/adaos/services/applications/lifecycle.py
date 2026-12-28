@@ -392,7 +392,13 @@ class ApplicationLifecycleService:
                     break
         integrity = dict(runtime_revisions or {})
         if integrity.get("status") in {"unavailable", "drift"} and admission in {"admitted", "expiring"}:
-            admission, reason = "unavailable", "RuntimeIntegrityUnavailable"
+            expired = any(item.get("release_digest") == digest and item.get("reason") == "TrialExpired"
+                          for item in integrity.get("beta") or ())
+            admission, reason = ("expired", "TrialExpired") if is_beta and expired else (
+                "unavailable", "RuntimeIntegrityUnavailable")
+        stable_integrity = integrity.get("stable") or {}
+        stable_drift = (baseline_active and stable_integrity.get("release_digest") == baseline.installed_release_digest
+                        and stable_integrity.get("status") in {"drift", "unavailable"})
         operation = self.store.latest_application_operation(application_id,
             require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)))
         from .materialization import request_path, _materialization_identity
@@ -494,8 +500,8 @@ class ApplicationLifecycleService:
                 "ExactAcceptedTrialRequired", "applications.apply"),
             "deactivate_beta": _action(is_beta and transition is None,
                 "SelectedBetaRequired" if not is_beta else "ReviewRuntimeAndDataDisposition"),
-            "restore_stable": _action(is_beta and stable_baseline and transition is None,
-                "VerifiedStableBaselineRequired"),
+            "restore_stable": _action(is_beta and stable_baseline and not stable_drift and transition is None,
+                "StableSourceChanged" if stable_drift else "VerifiedStableBaselineRequired"),
             "uninstall_beta": _action(is_beta and not baseline_active and removable and transition is None,
                 "BetaOnlyInstallationRequired"),
             "uninstall": _action(bool(digest) and removable and transition is None,

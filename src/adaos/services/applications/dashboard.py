@@ -177,6 +177,10 @@ def project_application_dashboard(model: Mapping[str, Any], *, local_subnet_ref:
             row["hidden_on_desktop"] = bool(selected_beta)
             row["actions"]["open"] = dict((lifecycle.get("actions") or {}).get("open") or {"eligible": False}) if row["active"] else select(
                 "private_stable", stable_digest, eligible=(lifecycle.get("installation") or {}).get("stable_baseline_present", False))
+            stable_revision = revisions.get("stable") or {}
+            if stable_revision.get("release_digest") == stable_digest and stable_revision.get("status") in {"drift", "unavailable"}:
+                row["availability"] = "unavailable"
+                row["actions"]["open"].update(eligible=False, reason="StableSourceChanged")
 
     receipt = local.get("source_registry") or {}
     catalog_receipt = receipt.get("application_catalog_publication") or {}

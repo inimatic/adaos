@@ -74,6 +74,10 @@ class TrialRuntimeUnavailable(ValueError):
     pass
 
 
+class TrialExpired(TrialRuntimeUnavailable):
+    """The addressed temporary Trial has passed its execution deadline."""
+
+
 @dataclass(frozen=True, slots=True)
 class _TrialReleaseObservation:
     project_id: str
@@ -220,7 +224,7 @@ class NativeTrialRuntime:
             review = _REVIEWED_BETA.get()
             reviewed = review is not None and review == (str(state.resolve()), candidate_id, release_digest)
         if expiry and datetime.fromisoformat(expiry) <= datetime.now(timezone.utc) and not for_data_recovery and not installed_beta and not reviewed:
-            raise TrialRuntimeUnavailable("Trial has expired")
+            raise TrialExpired("Trial has expired")
         identity = record.get("candidate_ref") or {}
         binding = record.get("runtime_binding") or {}
         with read_phase("trial_workspace_root"):
