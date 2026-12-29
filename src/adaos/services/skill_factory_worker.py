@@ -14018,6 +14018,27 @@ Summarize behavior and checks. The worker records results, provenance and commit
 
         before_signature = signature(before)
         after_signature = signature(after)
+        before_provenance = before_signature["compiler_provenance"]
+        after_provenance = after_signature["compiler_provenance"]
+        if before_provenance[1] != after_provenance[1]:
+            from adaos.services.webui_interaction import webui_interaction_identity
+
+            before_meta = json.loads(before_provenance[1])
+            after_meta = json.loads(after_provenance[1])
+            current_interaction = webui_interaction_identity()
+            prior_interaction = before_meta.get("interaction_contract")
+            # The accepted source pins the previous policy. A refresh to the
+            # current policy within that version preserves the UI signature.
+            if (
+                isinstance(prior_interaction, dict)
+                and prior_interaction.keys() == current_interaction.keys()
+                and type(prior_interaction["version"]) is int
+                and prior_interaction["version"] == current_interaction["version"]
+                and isinstance(prior_interaction["source_digest"], str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", prior_interaction["source_digest"])
+                and {**before_meta, "interaction_contract": current_interaction} == after_meta
+            ):
+                before_provenance[1] = after_provenance[1]
         if before_signature != after_signature:
             changes = {
                 key: {

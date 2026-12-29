@@ -6278,6 +6278,9 @@ def test_bounded_task_admits_proportionate_semantic_webui_evolution(
 
 
 def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) -> None:
+    from adaos.services.webui_interaction import webui_interaction_identity
+
+    interaction = webui_interaction_identity()
     workspace = tmp_path / "workspace"
     scenario = workspace / "scenarios" / "demo"
     scenario.mkdir(parents=True)
@@ -6290,6 +6293,7 @@ def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) ->
             "meta": {"builder": {
                 "semantic_source": "adaos.webui.semantic.v2",
                 "semantic_digest": "sha256:" + "a" * 64,
+                "interaction_contract": {**interaction, "source_digest": "sha256:" + "b" * 64},
             }},
             "widgets": [{
             "id": "records", "type": "ui.table",
@@ -6328,6 +6332,19 @@ def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) ->
     )
 
     builder_meta = document["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"]
+    builder_meta["interaction_contract"] = interaction
+    manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    worker._validate_changed_paths(
+        assignment, worker._changed_from_baseline(workspace), workspace=workspace
+    )
+
+    builder_meta["interaction_contract"] = {**interaction, "source_digest": "sha256:" + "c" * 64}
+    manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="accepted semantic UI surface"):
+        worker._validate_changed_paths(
+            assignment, worker._changed_from_baseline(workspace), workspace=workspace
+        )
+    builder_meta["interaction_contract"] = interaction
     document["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"] = {}
     manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="accepted semantic UI surface"):
