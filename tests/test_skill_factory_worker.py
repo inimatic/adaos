@@ -13714,6 +13714,7 @@ def test_worker_compiles_exact_prototype_resource_handoff_and_rejects_drift(
     sdk_contracts_path = tmp_path / "input-blueprint/public-sdk-contracts.json"
     sdk_contracts = json.loads(sdk_contracts_path.read_text(encoding="utf-8"))
     from jsonschema import Draft202012Validator
+    from adaos.domain.invocation import LogicalOperationAddress
 
     capability_call = sdk_contracts["webui_actions"]["callCapability"]
     example = capability_call["example"]
@@ -13725,6 +13726,9 @@ def test_worker_compiles_exact_prototype_resource_handoff_and_rejects_drift(
     assert {"items", "next_after"} <= set(listing["output_schema"]["properties"])
     assert example["params"]["partition_id"] == "$state.mount.partition_id"
     assert example["params"]["arguments"]["resource_ref"] == "$state.mount.resource_ref"
+    mount = capability_call["example_state"]["mount"]
+    address = LogicalOperationAddress(None, example["target"], "directory.list", partition_id=mount["partition_id"])
+    assert mount["resource_ref"] == address.resource_ref == "partition:studio"
     assert "webui_actions.callCapability" in prompt
     sdk_names = {item["name"] for item in sdk_contracts["contracts"]}
     assert {

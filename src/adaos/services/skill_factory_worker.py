@@ -726,14 +726,17 @@ def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) 
         "params_schema": schema["$defs"]["callCapabilityActionParams"],
         "operations": operations,
         "app_admission": (
-            "Declare the capability as a Project CBS requirement with a compatible trusted delivery. "
+            "Declare a versioned Project CBS requirement, such as capability:workspace.files.read@^1.0.0, "
+            "with a compatible trusted delivery. "
             "Core resolves the Application launch, current binding, recipient and permission. "
             "For file mounts require workspace.read on the exact selected partition in the current environment. "
             "Core supplies the normal consent flow for an eligible read. The WebUI supplies no tokens, nodes, native paths or grants."
         ),
         "operation_usage": (
-            "Use the operation ID as params.operation_id and the capability as action.target. For partition reads set "
-            "params.partition_id and params.arguments.resource_ref from the same registered source. "
+            "Use the operation ID as params.operation_id and the capability as action.target. Set params.partition_id "
+            "to the raw registered partition ID, for example 'studio'. Set params.arguments.resource_ref to the canonical "
+            "resource reference 'partition:studio'. Core requires resource_ref to equal 'partition:' followed by the "
+            "exact partition_id. If the picker returns a resource reference, surface both values explicitly in UI data. "
             "Provider SDK methods run inside the admitted provider. Their argument schema covers the operation payload "
             "and the WebUI adds the resource_ref used for Core admission. Bind result, pending and error state to the originating panel."
         ),
@@ -745,6 +748,8 @@ def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) 
             },
             "resultStateKey": "directoryPage", "pendingStateKey": "directoryLoading", "errorStateKey": "directoryError",
         },
+        "example_state": {"mount": {"partition_id": "studio", "resource_ref": "partition:studio"},
+                          "folder": {"relative": ""}},
         "unavailable": "Display the unavailable source when Core cannot admit its binding or owner. Preserve the active folder on failure.",
         "preview": "Use fixture data for mock prototypes. Real partition calls require an admitted Workspace or Trial application.",
     }
