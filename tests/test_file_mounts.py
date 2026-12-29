@@ -143,6 +143,46 @@ def test_existing_cloud_login_keeps_only_the_selected_provider_credentials(tmp_p
     assert connections.status("yandex", identifier) == {"status": "connected"}
 
 
+def test_google_sign_in_can_use_a_node_client_without_uploading_credentials(tmp_path, monkeypatch):
+    from adaos.services.storage import cloud_connections
+
+    client_file = tmp_path / "desktop-client.json"
+    monkeypatch.setenv("ADAOS_GOOGLE_DRIVE_OAUTH_CLIENT_FILE", str(client_file))
+    connections = cloud_connections.CloudConnections(tmp_path / "state")
+    assert not connections.google_client_configured()
+    with pytest.raises(FileMountError, match="file_source_google_client_required"):
+        connections.start("drive", client_id=None, client_secret=None)
+
+    client = {"client_id": "test.apps.googleusercontent.com", "client_secret": "test-secret"}
+    client_file.write_text(json.dumps({"web": client}), encoding="utf-8")
+    assert not connections.google_client_configured()
+    client_file.write_text(json.dumps({"installed": client}), encoding="utf-8")
+    assert connections.google_client_configured()
+    with pytest.raises(FileMountError, match="file_source_google_client_required"):
+        connections.start("drive", client_id=client["client_id"], client_secret=None)
+
+    launches = []
+
+    def launch(args, **options):
+        launches.append((args, options["env"]))
+        return SimpleNamespace()
+
+    monkeypatch.setattr(cloud_connections, "_client_path", lambda: tmp_path / "rclone")
+    monkeypatch.setattr(cloud_connections, "_logins", {})
+    monkeypatch.setattr(cloud_connections.subprocess, "Popen", launch)
+    monkeypatch.setattr(cloud_connections, "Thread", lambda **_: SimpleNamespace(start=lambda: None))
+
+    identifier = connections.start("drive", client_id=None, client_secret=None)
+    args, environment = launches.pop()
+    assert args[1:4] == ["authorize", "drive", "--auth-no-open-browser"]
+    assert client["client_secret"] not in args
+    assert environment["RCLONE_DRIVE_CLIENT_ID"] == client["client_id"]
+    assert environment["RCLONE_DRIVE_CLIENT_SECRET"] == client["client_secret"]
+    assert environment["RCLONE_DRIVE_SCOPE"] == "drive.readonly"
+    assert "ADAOS_GOOGLE_DRIVE_OAUTH_CLIENT_FILE" not in environment
+    assert connections.status("drive", identifier) == {"status": "waiting", "url": None, "reason": None}
+
+
 def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch):
     from adaos.sdk.providers import file_mounts as sdk
     from adaos.services.distributed_runtime import store

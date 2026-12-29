@@ -22,6 +22,8 @@ REMOTE = "adaos"
 _AUTH_LINK = re.compile(rb"http://127\.0\.0\.1:53682/auth\?state=[a-zA-Z0-9_-]{16,512}(?![a-zA-Z0-9_-])")
 _ID = re.compile(r"[a-f0-9]{32}")
 _CLIENT_FIELD = re.compile(r"[a-zA-Z0-9._-]{1,256}")
+_GOOGLE_CLIENT_FILE = "ADAOS_GOOGLE_DRIVE_OAUTH_CLIENT_FILE"
+_MAX_CLIENT_FILE_BYTES = 16_384
 _LOCK = RLock()
 _MAX_LOGIN_SECONDS = 300
 
@@ -52,6 +54,35 @@ def _provider(provider: str) -> str:
     return provider
 
 
+def _google_client_options(client_id: object, client_secret: object) -> dict[str, str]:
+    if not (isinstance(client_id, str) and _CLIENT_FIELD.fullmatch(client_id)
+            and client_id.endswith(".apps.googleusercontent.com")
+            and isinstance(client_secret, str) and _CLIENT_FIELD.fullmatch(client_secret)):
+        raise FileMountError("file_source_google_client_required")
+    return {"client_id": client_id, "client_secret": client_secret, "scope": "drive.readonly"}
+
+
+def _node_google_client() -> dict[str, str] | None:
+    filename = os.environ.get(_GOOGLE_CLIENT_FILE)
+    if not filename:
+        return None
+    try:
+        path = Path(filename)
+        if not path.is_file():
+            return None
+        with path.open("rb") as source:
+            raw = source.read(_MAX_CLIENT_FILE_BYTES + 1)
+        if len(raw) > _MAX_CLIENT_FILE_BYTES:
+            return None
+        document = json.loads(raw)
+        client = document.get("installed") if isinstance(document, dict) else None
+        if isinstance(client, dict):
+            return _google_client_options(client.get("client_id"), client.get("client_secret"))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _read_connection(path: Path) -> configparser.SectionProxy:
     parser = configparser.ConfigParser(interpolation=None)
     with path.open(encoding="utf-8") as source:
@@ -74,6 +105,9 @@ def _save_connection(path: Path, provider: str, token: dict, options: dict[str, 
 class CloudConnections:
     def __init__(self, state_dir: Path):
         self.root = state_dir / "storage" / "cloud_connections"
+
+    def google_client_configured(self) -> bool:
+        return _node_google_client() is not None
 
     def _path(self, provider: str, connection_id: str) -> Path:
         if not _ID.fullmatch(connection_id):
@@ -123,15 +157,14 @@ class CloudConnections:
         _provider(provider)
         options: dict[str, str] = {}
         if provider == "drive":
-            if not (client_id and client_secret and _CLIENT_FIELD.fullmatch(client_id)
-                    and client_id.endswith(".apps.googleusercontent.com") and _CLIENT_FIELD.fullmatch(client_secret)):
-                raise FileMountError("file_source_google_client_required")
-            options = {"client_id": client_id, "client_secret": client_secret, "scope": "drive.readonly"}
+            configured = _node_google_client() if client_id is None and client_secret is None else None
+            options = configured or _google_client_options(client_id, client_secret)
         executable = _client_path()
         connection_id = uuid4().hex
         path = self._path(provider, connection_id)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
+        environment = {key: value for key, value in os.environ.items()
+                       if key != _GOOGLE_CLIENT_FILE and not key.upper().startswith("RCLONE_")}
         environment.update({f"RCLONE_DRIVE_{key.upper()}": value for key, value in options.items()})
         with _LOCK:
             if any(login.status == "waiting" for login in _logins.values()):

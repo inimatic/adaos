@@ -81,8 +81,12 @@ def browse(request: Request, webspace_id: str, scenario_id: str,
            cursor: Annotated[str | None, Query(max_length=512)] = None):
     manage = _scope(request, webspace_id, scenario_id)
     try:
-        return {**_sources().catalog(cursor=cursor), "manage": manage,
-                "connections": _connections().list() if manage and cursor is None else {}}
+        catalog = {**_sources().catalog(cursor=cursor), "manage": manage,
+                   "connections": {}, "google_client_configured": False}
+        if manage and cursor is None:
+            connections = _connections()
+            catalog.update(connections=connections.list(), google_client_configured=connections.google_client_configured())
+        return catalog
     except (OSError, ValueError, RuntimeError) as exc:
         raise _conflict(exc, "file_source_catalog_unavailable") from exc
 
