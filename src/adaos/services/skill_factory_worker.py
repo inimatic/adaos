@@ -802,6 +802,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                            "resultBindings": {"file_source": "source"}}},
                 "result": "source contains partition_id, resource_ref, label, provider and node_id. Confirming writes the scoped result binding. Cancelling leaves it unchanged and stops followups.",
                 "use": "Pass source.partition_id as callCapability.params.partition_id and source.resource_ref as params.arguments.resource_ref for capability:workspace.files.read. The original Application, edition and current permission question are enforced when the capability is invoked.",
+                "presentation": "Project the returned entries into the panel using page state or a read-only projection. Keep a directory read usable with folder read access. If an explicit action persists workspace data, declare every permission used by the handler and apply that action's own permission policy.",
                 "authority": "This Core browser surface owns node discovery, cloud authorization and folder publication. The Application builds its source selection entry point and uses the returned address through an admitted operation. Keep provider credentials and private paths outside its state.",
             },
             "application_project_archives": {
