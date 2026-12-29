@@ -59,10 +59,11 @@ ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
 @pytest.fixture
 def world(tmp_path, request):
     mode = getattr(request, "param", False)
-    file_mount_tools = mode in {"file_mount", "file_mount_consent"}
+    file_mount_tools = mode in {"file_mount", "file_mount_consent", "file_mount_optional"}
     value = build_invocation_world(tmp_path, logical_operations=True,
                                    invalid_logical_output=mode is True, partition_reads=mode == "partition",
-                                   file_mount_tools=file_mount_tools, roleless=mode == "file_mount_consent")
+                                   file_mount_tools=file_mount_tools, roleless=mode == "file_mount_consent",
+                                   optional_mount_read=mode == "file_mount_optional")
     value.partition_reads = mode == "partition" or file_mount_tools
     value.file_mount_tools = file_mount_tools
     return value
@@ -376,9 +377,17 @@ def test_packaged_provider_reads_the_admitted_folder(logical_executor, tmp_path)
     assert physical.status_code == 403, physical.text
 
 
-@pytest.mark.parametrize("world", ["file_mount_consent"], indirect=True)
+@pytest.mark.parametrize("world", ["file_mount_consent", "file_mount", "file_mount_optional"], indirect=True)
 def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_path, monkeypatch):
     fixture = logical_executor
+    original_grant = fixture.grant
+    if fixture.world.release.permission_profile.optional:
+        original_grant = fixture.access.change_access(
+            original_grant.grant_id, release_digest=fixture.world.release.release_digest,
+            application_roles=original_grant.application_roles, issuer_ref="user:owner",
+            expected_revision=original_grant.revision,
+            permission_ceiling=tuple(item for item in original_grant.permission_ceiling if item != "workspace.read"),
+        )
     root = tmp_path / "consented-folder"
     root.mkdir()
     (root / "note.txt").write_bytes(b"first mounted file")
@@ -431,6 +440,44 @@ def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_pa
                                      grant_id=folder_grant["grant_id"], expected_revision=folder_grant["revision"], **params)
     denied = logical_call(fixture, ref, key="open-after-denial", **call_args)
     assert denied.status_code == 403 and denied.json()["detail"]["reason"] == "explicit_deny", denied.text
+
+    if fixture.world.release.application_roles:
+        management.set_permission_choice(app_id, permission="workspace.read", choice="allow",
+                                         grant_id=folder_grant["grant_id"], expected_revision=folder_grant["revision"] + 1, **params)
+        assert logical_call(fixture, ref, key="open-allowed-before-revocation", **call_args).status_code == 200
+        management.access.revoke_access(original_grant.grant_id, issuer_ref="user:owner",
+                                        expected_revision=original_grant.revision)
+        revoked = logical_call(fixture, ref, key="open-after-role-revocation", **call_args)
+        assert revoked.status_code == 403 and revoked.json()["detail"]["reason"] == "grant_revoked", revoked.text
+
+
+def test_permission_settings_bind_the_transport_subject_and_active_webspace(logical_executor):
+    fixture = logical_executor
+    desktop = fixture.desktop_authority
+    owner = desktop.access.owner
+    member = SubjectRef("user", "reader")
+    member_headers = {"X-AdaOS-Desktop-Credential": credential(desktop, member)}
+    owner_session_headers = {"X-AdaOS-Desktop-Credential": credential(desktop, owner)}
+    app_id = fixture.world.app.application_id
+    path = f"/api/node/yjs/webspaces/desktop/applications/{app_id}/permissions"
+    assert fixture.client.get(path, headers=member_headers).status_code == 403
+    desktop.share(DesktopPrincipal(owner), "desktop", member)
+    member_grant = fixture.access.grant_access(
+        app_id, release_digest=fixture.world.release.release_digest, subject_ref=member.ref(),
+        application_roles=("operator",), issuer_ref=owner.ref(), idempotency_key="shared-reader",
+        permission_ceiling=("workspace.read",), explicit_denies=("workspace.write",),
+    )
+    own_settings = fixture.client.get(path, headers=member_headers)
+    assert own_settings.status_code == 200, own_settings.text
+    entries = next(item["entries"] for item in own_settings.json()["permissions"] if item["id"] == "workspace.read")
+    assert [entry["grant_id"] for entry in entries] == [member_grant.grant_id]
+    assert entries[0]["editable"] is False
+    response = fixture.client.patch(path + "/workspace.write", headers=member_headers,
+                                    json={"grant_id": member_grant.grant_id, "expected_revision": 1, "choice": "allow"})
+    assert response.status_code == 403, response.text
+    response = fixture.client.patch(path + "/workspace.read", headers=owner_session_headers,
+                                    json={"grant_id": fixture.grant.grant_id, "expected_revision": 1, "choice": "deny"})
+    assert response.status_code == 200 and response.json()["decision"] == "deny", response.text
 
 
 @pytest.mark.parametrize("world", ["file_mount"], indirect=True)

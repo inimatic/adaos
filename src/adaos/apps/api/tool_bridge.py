@@ -877,6 +877,8 @@ def _runtime_action_domain_ref(
             if verified_application.get("runtime_root_ref") != "workspace" else None,
             "intent_digest": verified_application.get("intent_digest"),
             "resource_ref": verified_application.get("consent_resource_ref"),
+            "consent_grant_id": verified_application.get("consent_grant_id"),
+            "consent_grant_revision": verified_application.get("consent_grant_revision"),
             "subject_ref": verified_application.get("subject_ref"),
             "permission_id": verified_application.get("permission_id"),
             "app_capability": verified_application.get("app_capability"),
@@ -1124,6 +1126,9 @@ async def _materialize_approved_application_grant(
         resource_ref=resource_ref,
         intent_digest=intent_digest if resource_ref else None,
         expires_at=expires_at,
+        source_grant_id=verified.get("consent_grant_id"),
+        source_grant_revision=verified.get("consent_grant_revision"),
+        app_capability=verified.get("app_capability"),
     )
     return grant.to_dict()
 
@@ -2942,7 +2947,7 @@ async def _authorize_application_tool_call(
     ) if resource and request_id else None
     offer_resource_consent = bool(
         intent_digest and permission_id == "workspace.read" and _declared_side_effects_are_read_only(declared_side_effects)
-        and not runtime["release"].application_roles and personalization_access_service(ctx).owner.ref() == subject_ref
+        and personalization_access_service(ctx).owner.ref() == subject_ref
     )
     actor_chain = {
         "user_ref": subject_ref if subject_ref.startswith("user:") else "",
@@ -3097,6 +3102,9 @@ async def _authorize_application_tool_call(
                 raise InvocationAdmissionError("authority_invalid", "decision_grant_mismatch")
             verified["grant_revision"] = grant.revision
             verified["grant_set_digest"] = access_receipt.grant_set_digest
+        if offer_resource_consent:
+            verified["consent_grant_id"] = grant.grant_id
+            verified["consent_grant_revision"] = grant.revision
         if permission_id in grant.constraints.get("ask_each_time", ()):
             verified["ask_each_time"] = True
         verified["durable_approval_allowed"] = bool(

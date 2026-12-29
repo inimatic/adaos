@@ -660,6 +660,12 @@ class ApplicationAccessGrant:
             constraints["runtime_root_ref"] = application_access_runtime_root(constraints["runtime_root_ref"])
         if "intent_digest" in constraints:
             constraints["intent_digest"] = _digest(constraints["intent_digest"], "intent_digest")
+        if "consent_source_grant" in constraints:
+            source = _mapping(constraints["consent_source_grant"], "consent_source_grant")
+            constraints["consent_source_grant"] = {
+                "id": _ref(source.get("id"), "consent_source_grant.id"),
+                "revision": _revision(source.get("revision"), "consent_source_grant.revision"),
+            }
         object.__setattr__(self, "constraints", constraints)
         object.__setattr__(self, "issuer_ref", _ref(self.issuer_ref, "issuer_ref"))
         object.__setattr__(self, "reviewed_permission_profile_digest", _digest(self.reviewed_permission_profile_digest, "reviewed_permission_profile_digest"))
@@ -848,6 +854,20 @@ def _standard_actor_chain(
 
 def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def resource_consent_roles(
+    profile: ApplicationPermissionProfile, roles: Iterable[ApplicationRoleDeclaration], grant: ApplicationAccessGrant,
+    *, permission_id: str, app_capability: str,
+) -> tuple[str, ...]:
+    """Keep role capabilities that fit a grant for just this permission."""
+    deferred = any(item.permission_id == permission_id and item.approval_policy == "ask_in_context" for item in profile.optional)
+    if not deferred and permission_id not in (*grant.permission_ceiling, *grant.constraints.get("ask_each_time", ())):
+        return ()
+    return tuple(
+        role.role_id for role in roles if role.role_id in grant.application_roles
+        and app_capability in role.grants and set(role.requires_permissions).issubset({permission_id})
+    )
 
 
 def evaluate_application_access(

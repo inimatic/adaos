@@ -96,6 +96,9 @@ def executor(world, desktop_authority, monkeypatch):
     )
     app = FastAPI()
     app.dependency_overrides[get_ctx] = lambda: ctx
+    from adaos.apps.api.application_access import permissions_router
+
+    app.include_router(permissions_router, prefix="/api/node")
     app.add_api_route("/api/tools/call", tool_bridge.call_tool, methods=["POST"],
                       dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/invoke-capability", tool_bridge._http_invoke_capability, methods=["POST"],

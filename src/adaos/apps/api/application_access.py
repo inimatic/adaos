@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.apps.api.desktop_access import require_desktop_caller
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.applications.access_management import (
     ROLE_TEMPLATES,
@@ -21,6 +22,7 @@ from adaos.services.applications.runtime import (
     get_application_distribution_service,
     get_application_service,
 )
+from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.pending_actions import (
     list_pending_actions_async,
     publish_pending_action_async,
@@ -32,6 +34,7 @@ from adaos.services.personalization_runtime import (
 
 
 router = APIRouter(tags=["application-access"], dependencies=[Depends(require_token)])
+permissions_router = APIRouter(tags=["application-access"])
 
 
 def _management(ctx: AgentContext) -> ApplicationAccessManagementService:
@@ -93,7 +96,6 @@ class RevokeRequest(BaseModel):
 
 
 class PermissionChoiceRequest(BaseModel):
-    webspace_id: str
     grant_id: str
     expected_revision: int = Field(ge=1)
     choice: Literal["allow", "ask", "deny"]
@@ -267,22 +269,34 @@ def users_access(ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
         _raise_access_error(exc)
 
 
-@router.get("/application-access/applications/{application_id}/permissions")
-def permission_settings(application_id: str, webspace_id: str, ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
+@permissions_router.get("/yjs/webspaces/{webspace_id}/applications/{application_id}/permissions")
+def permission_settings(
+    application_id: str, webspace_id: str, principal: DesktopPrincipal = Depends(require_desktop_caller),
+    ctx: AgentContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    desktop = DesktopAccessService()
+    subject, _ = desktop.invocation_subject(principal)
     try:
-        return _management(ctx).permission_settings(application_id, webspace_id=webspace_id, subject_ref=_issuer(ctx))
+        return _management(ctx).permission_settings(
+            application_id, webspace_id=webspace_id, subject_ref=subject.ref(),
+            is_local_owner=subject == desktop.access.owner,
+        )
     except Exception as exc:
         _raise_access_error(exc)
 
 
-@router.patch("/application-access/applications/{application_id}/permissions/{permission_id}")
+@permissions_router.patch("/yjs/webspaces/{webspace_id}/applications/{application_id}/permissions/{permission_id}")
 def set_permission_choice(
-    application_id: str, permission_id: str, body: PermissionChoiceRequest, ctx: AgentContext = Depends(get_ctx),
+    application_id: str, webspace_id: str, permission_id: str, body: PermissionChoiceRequest,
+    principal: DesktopPrincipal = Depends(require_desktop_caller), ctx: AgentContext = Depends(get_ctx),
 ) -> dict[str, Any]:
+    desktop = DesktopAccessService()
+    subject, _ = desktop.invocation_subject(principal)
     try:
         return _management(ctx).set_permission_choice(
-            application_id, webspace_id=body.webspace_id, subject_ref=_issuer(ctx), grant_id=body.grant_id,
+            application_id, webspace_id=webspace_id, subject_ref=subject.ref(), grant_id=body.grant_id,
             expected_revision=body.expected_revision, permission=permission_id, choice=body.choice,
+            is_local_owner=subject == desktop.access.owner,
         )
     except Exception as exc:
         _raise_access_error(exc)

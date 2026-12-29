@@ -71,7 +71,7 @@ def world(tmp_path, request):
 
 def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
                            resource_bundles=None, durable_tool=False, partition_reads=False, file_mount_tools=False,
-                           roleless=False):
+                           roleless=False, optional_mount_read=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -314,6 +314,11 @@ def resource_write(resource_type, record_id, title, expected_revision, direct=Fa
         compatibility={}, lifecycle={},
     )
     profile = operation_profile()
+    if optional_mount_read:
+        declaration = profile.to_dict()
+        declaration["required"] = [item for item in declaration["required"] if item["id"] != "workspace.read"]
+        declaration["optional"] = [{"id": "workspace.read", "purpose": "Read a connected folder", "approval_policy": "ask_in_context"}]
+        profile = ApplicationPermissionProfile.from_mapping(declaration)
     project = ProjectRelease(
         project_id=app.legacy_project_id, version=package.version, source_ref=source,
         components=(package,), composition_lock=lock, permissions=profile.flat_permissions,

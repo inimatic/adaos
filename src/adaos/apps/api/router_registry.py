@@ -70,6 +70,7 @@ def runtime_routers() -> tuple[RuntimeRouter, ...]:
         RuntimeRouter(nlu_teacher_api.router, "/api"),
         RuntimeRouter(builder.router, "/api/builder"),
         RuntimeRouter(application_access.router, "/api"),
+        RuntimeRouter(application_access.permissions_router, "/api/node"),
         RuntimeRouter(application_cbs.router, "/api"),
         RuntimeRouter(contract_evolution.router, "/api"),
         RuntimeRouter(application_registry_projection.router, "/api/application-registry"),

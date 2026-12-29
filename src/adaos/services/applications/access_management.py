@@ -26,10 +26,16 @@ from adaos.domain.application_access import (
     classify_access_profile_diff,
     evaluate_application_access,
     is_high_risk_permission,
+    resource_consent_roles,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 
-from .access import ApplicationAccessError, ApplicationAccessService
+from .access import (
+    ApplicationAccessError,
+    ApplicationAccessService,
+    application_consent_source_is_current,
+    resource_consent_can_narrow_grant,
+)
 from .service import ApplicationService
 from .store import ApplicationStoreError, ReleaseAccessDeclarations, _read
 from .read_observation import observe_read, read_phase
@@ -1016,14 +1022,14 @@ class ApplicationAccessManagementService:
         resource_ref: str | None = None,
         intent_digest: str | None = None,
         expires_at: str | None = None,
+        source_grant_id: str | None = None,
+        source_grant_revision: int | None = None,
+        app_capability: str | None = None,
     ) -> ApplicationAccessGrant:
         """Materialize an explicitly approved, least-privilege runtime grant.
 
-        The generic runtime-action approval is not itself Application access
-        authority.  For a release without an access-role matrix, an exact
-        Pending Action may create a durable grant for only the reviewed
-        permission.  Role-bearing releases remain fail-closed because choosing
-        an Application role requires the dedicated Applications access UI.
+        A folder approval can narrow a current role to the reviewed permission
+        and resource. Assigning a new role requires the dedicated role review.
         """
 
         release = self.store.get_release(application_id, release_digest)
@@ -1037,10 +1043,30 @@ class ApplicationAccessManagementService:
             raise ApplicationAccessError(
                 "pending action permission is not declared by the Application release"
             )
+        role_ids = ()
+        platform_role = None
+        consent_source = None
         if release.application_roles:
-            raise ApplicationAccessError(
-                "Application role selection is required before granting runtime access"
-            )
+            if not resource_ref or not source_grant_id or not app_capability:
+                raise ApplicationAccessError("Application role selection is required before granting runtime access")
+            source = self.store.get_application_access_grant(source_grant_id)
+            if (source.application_id != application_id or source.subject_ref != subject_ref
+                    or source.revision != source_grant_revision or source.status != "active"
+                    or source.runtime_root_ref != runtime_root_ref or source.reviewed_permission_profile_digest != profile.digest
+                    or not resource_consent_can_narrow_grant(source, resource_ref) or permission in source.explicit_denies):
+                raise ApplicationAccessError("Application role access has changed")
+            role_ids = resource_consent_roles(profile, release.application_roles, source,
+                                              permission_id=permission, app_capability=app_capability)
+            if not role_ids:
+                raise ApplicationAccessError("Application role does not grant the reviewed operation")
+            platform_role = source.constraints.get("platform_role") or "member"
+            consent_source = source.constraints.get("consent_source_grant")
+            if consent_source is None:
+                consent_source = {"id": source.grant_id, "revision": source.revision}
+            else:
+                parent = self.store.get_application_access_grant(consent_source["id"])
+                if not application_consent_source_is_current(source, {parent.grant_id: parent}):
+                    raise ApplicationAccessError("Application role access has changed")
         approval = str(approval_id or "").strip()
         if not approval:
             raise ApplicationAccessError("pending action approval identity is required")
@@ -1052,6 +1078,10 @@ class ApplicationAccessManagementService:
         if resource_ref:
             constraints["partition_scope"] = [resource_ref]
             constraints["resource_scope"] = [resource_ref]
+        if platform_role:
+            constraints["platform_role"] = platform_role
+        if consent_source:
+            constraints["consent_source_grant"] = consent_source
         if intent_digest:
             if not resource_ref or not expires_at:
                 raise ApplicationAccessError("one-use approval requires an expiring resource grant")
@@ -1060,7 +1090,7 @@ class ApplicationAccessManagementService:
             application_id,
             release_digest=release_digest,
             subject_ref=subject_ref,
-            application_roles=(),
+            application_roles=role_ids,
             issuer_ref=issuer_ref,
             idempotency_key=f"runtime-pending:{approval}",
             permission_ceiling=(permission,),
@@ -1322,7 +1352,9 @@ class ApplicationAccessManagementService:
         return findings
 
     @observe_read("application_access")
-    def permission_settings(self, application_id: str, *, webspace_id: str, subject_ref: str) -> dict[str, Any]:
+    def permission_settings(
+        self, application_id: str, *, webspace_id: str, subject_ref: str, is_local_owner: bool = False,
+    ) -> dict[str, Any]:
         from .invocation_authority import ApplicationInvocationAuthority
 
         selected = ApplicationInvocationAuthority(self.store.state_dir).selected(webspace_id, application_id)
@@ -1333,6 +1365,7 @@ class ApplicationAccessManagementService:
             if grant.runtime_root_ref == identity.runtime_root_ref
             and grant.reviewed_permission_profile_digest == identity.permission_profile_digest
         )
+        grants_by_id = {grant.grant_id: grant for grant in grants}
         last_use: dict[str, dict[str, Any]] = {}
         for item in self.store.list_application_access_audit(application_id=application_id, subject_ref=subject_ref, limit=200):
             chain = item.get("actor_chain") or {}
@@ -1351,14 +1384,16 @@ class ApplicationAccessManagementService:
                 if permission not in (*grant.permission_ceiling, *grant.explicit_denies,
                                       *grant.constraints.get("ask_each_time", ())):
                     continue
-                active = grant.status == "active" and (grant.expires_at is None or grant.expires_at > utc_now())
+                active = (grant.status == "active" and (grant.expires_at is None or grant.expires_at > utc_now())
+                          and application_consent_source_is_current(grant, grants_by_id))
                 decision = "revoked" if not active else (
                     "deny" if permission in grant.explicit_denies else
                     "ask" if permission in grant.constraints.get("ask_each_time", ()) else
                     "once" if grant.constraints.get("intent_digest") else "allow"
                 )
+                editable = active and decision != "once" and (is_local_owner or grant.issuer_ref == subject_ref)
                 entries.append({"grant_id": grant.grant_id, "revision": grant.revision, "decision": decision,
-                                "resources": list(grant.partition_scope), "editable": active and decision != "once"})
+                                "resources": list(grant.partition_scope), "editable": editable})
             permissions.append({"id": permission, "purpose": declaration.purpose, "last_use": last_use.get(permission),
                                 "entries": entries})
         return {"application_id": application_id, "title": selected.application_title,
@@ -1366,16 +1401,22 @@ class ApplicationAccessManagementService:
 
     def set_permission_choice(
         self, application_id: str, *, webspace_id: str, subject_ref: str,
-        grant_id: str, expected_revision: int, permission: str, choice: str,
+        grant_id: str, expected_revision: int, permission: str, choice: str, is_local_owner: bool = False,
     ) -> dict[str, Any]:
         from .invocation_authority import ApplicationInvocationAuthority
 
         selected = ApplicationInvocationAuthority(self.store.state_dir).selected(webspace_id, application_id)
         identity = selected.identity
         grant = self.store.get_application_access_grant(grant_id)
+        source = grant.constraints.get("consent_source_grant")
+        if source:
+            parent = self.store.get_application_access_grant(source["id"])
+            if not application_consent_source_is_current(grant, {parent.grant_id: parent}):
+                raise PermissionError("The Application role used for this permission is no longer current")
         ask = set(grant.constraints.get("ask_each_time", ()))
         allowed, denied = set(grant.permission_ceiling), set(grant.explicit_denies)
         if (grant.application_id != application_id or grant.subject_ref != subject_ref
+                or not (is_local_owner or grant.issuer_ref == subject_ref)
                 or grant.runtime_root_ref != identity.runtime_root_ref
                 or grant.reviewed_permission_profile_digest != identity.permission_profile_digest
                 or grant.status != "active" or grant.constraints.get("intent_digest")

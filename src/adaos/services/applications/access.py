@@ -22,6 +22,7 @@ from adaos.domain.application_access import (
     application_access_runtime_root,
     evaluate_application_access,
     is_high_risk_permission,
+    resource_consent_roles,
 )
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.invocation import InvocationEnvelope
@@ -64,10 +65,36 @@ def application_intent_digest(*, launch_id: str, request_id: str, tool_ref: str,
 def application_grants_for_context(
     grants: tuple[ApplicationAccessGrant, ...], *, runtime_root_ref: str, intent_digest: str | None,
 ) -> tuple[ApplicationAccessGrant, ...]:
+    by_id = {item.grant_id: item for item in grants}
     return tuple(
         item for item in grants if item.runtime_root_ref == runtime_root_ref
         and (not item.constraints.get("intent_digest") or item.constraints["intent_digest"] == intent_digest)
+        and application_consent_source_is_current(item, by_id)
     )
+
+
+def application_consent_source_is_current(
+    grant: ApplicationAccessGrant, grants: Mapping[str, ApplicationAccessGrant],
+) -> bool:
+    proof = grant.constraints.get("consent_source_grant")
+    if proof is None:
+        return True
+    source = grants.get(proof["id"])
+    return bool(source and source.status == "active" and source.revision == proof["revision"]
+                and source.expires_at is None and not source.constraints.get("consent_source_grant")
+                and source.application_id == grant.application_id
+                and source.runtime_root_ref == grant.runtime_root_ref and source.subject_ref == grant.subject_ref
+                and source.reviewed_permission_profile_digest == grant.reviewed_permission_profile_digest)
+
+
+def resource_consent_can_narrow_grant(grant: ApplicationAccessGrant, resource_ref: str | None) -> bool:
+    limited_fields = (
+        "webspace_id", "holder_ref", "session_ref", "session_bound", "device_ref",
+        "requires_trusted_device", "requires_trusted_session",
+    )
+    return (grant.expires_at is None and not any(grant.constraints.get(key) for key in limited_fields)
+            and (not grant.partition_scope or resource_ref in grant.partition_scope)
+            and (not grant.resource_scope or resource_ref in grant.resource_scope))
 
 
 def record_application_permission_use(store: ApplicationStore, envelope: InvocationEnvelope) -> None:
@@ -919,6 +946,8 @@ class ApplicationAccessService:
             raise ApplicationAccessError("Application grant runtime scope cannot change")
         if next_constraints.get("intent_digest") != current.constraints.get("intent_digest"):
             raise ApplicationAccessError("Application grant intent scope cannot change")
+        if next_constraints.get("consent_source_grant") != current.constraints.get("consent_source_grant"):
+            raise ApplicationAccessError("Application grant consent source cannot change")
         subject_kind = self._subject_kind(current.subject_ref, next_constraints)
         next_constraints.setdefault("subject_kind", subject_kind)
         platform_role = str(
@@ -1090,26 +1119,39 @@ class ApplicationAccessService:
             subject_grants, runtime_root_ref=runtime_root_ref, intent_digest=chain.get("intent_digest"),
         )
         candidates = subject_grants
+        resource = chain.get("resource_ref")
         if require_resource_scope:
-            resource = chain.get("resource_ref")
             addressed = tuple(item for item in candidates if resource in item.partition_scope)
-            candidates = addressed or tuple(item for item in candidates if not item.partition_scope) or candidates
+            unscoped = tuple(item for item in candidates if not item.partition_scope)
+            candidates = addressed or unscoped or (
+                () if offer_resource_consent and not release.application_roles else candidates
+            )
         else:
             applicable = tuple(item for item in candidates if not item.resource_scope or chain.get("resource_ref") in item.resource_scope)
             candidates = applicable or candidates
         profile_digest = release.permission_profile.digest
         matching = tuple(item for item in candidates if item.reviewed_permission_profile_digest == profile_digest)
         grant = (matching or candidates or (None,))[0]
-        if require_resource_scope and matching:
-            grant = next((item for item in matching if permission_id in item.explicit_denies), None) or next(
+        if require_resource_scope:
+            now = datetime.now(timezone.utc)
+            denial = next((
+                item for item in subject_grants if item.reviewed_permission_profile_digest == profile_digest
+                and item.status == "active" and permission_id in item.explicit_denies
+                and (item.expires_at is None or datetime.fromisoformat(item.expires_at.replace("Z", "+00:00")) > now)
+                and (not item.partition_scope or resource in item.partition_scope)
+                and (not item.resource_scope or resource in item.resource_scope)
+                and item.constraints.get("webspace_id", chain.get("webspace_id")) == chain.get("webspace_id")
+            ), None)
+            grant = denial or next(
                 (item for item in matching if item.constraints.get("intent_digest")), grant,
             )
         if offer_resource_consent and grant is not None:
-            limited_grant = any(grant.constraints.get(key) for key in (
-                "webspace_id", "holder_ref", "session_ref", "session_bound", "device_ref",
-                "requires_trusted_device", "requires_trusted_session",
+            offer_resource_consent = resource_consent_can_narrow_grant(grant, resource)
+        if offer_resource_consent and release.application_roles:
+            offer_resource_consent = bool(grant is not None and resource_consent_roles(
+                release.permission_profile, release.application_roles, grant,
+                permission_id=permission_id, app_capability=app_capability,
             ))
-            offer_resource_consent = not limited_grant and grant.expires_at is None
         decision = evaluate_application_access(
             profile=release.permission_profile,
             roles=release.application_roles,
