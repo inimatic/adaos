@@ -13696,6 +13696,19 @@ def test_worker_compiles_exact_prototype_resource_handoff_and_rejects_drift(
     )
     sdk_contracts_path = tmp_path / "input-blueprint/public-sdk-contracts.json"
     sdk_contracts = json.loads(sdk_contracts_path.read_text(encoding="utf-8"))
+    from jsonschema import Draft202012Validator
+
+    capability_call = sdk_contracts["webui_actions"]["callCapability"]
+    example = capability_call["example"]
+    Draft202012Validator(capability_call["params_schema"]).validate(example["params"])
+    operations = capability_call["operations"]["capability:workspace.files.read"]
+    listing = operations["directory.list"]
+    assert listing["provider_sdk"] == "adaos.sdk.providers.file_mounts.list_directory"
+    assert listing["capabilities"] == ["workspace.read"]
+    assert {"items", "next_after"} <= set(listing["output_schema"]["properties"])
+    assert example["params"]["partition_id"] == "$state.mount.partition_id"
+    assert example["params"]["arguments"]["resource_ref"] == "$state.mount.resource_ref"
+    assert "webui_actions.callCapability" in prompt
     sdk_names = {item["name"] for item in sdk_contracts["contracts"]}
     assert {
         "adaos.sdk.access.invocation",

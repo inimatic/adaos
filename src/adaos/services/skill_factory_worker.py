@@ -687,14 +687,67 @@ def _exported_implementation_functions():
         if item.get("kind") != "sdk_function" or not module.startswith("adaos.sdk."):
             continue
         fn = getattr(importlib.import_module(module), name.rsplit(".", 1)[-1])
-        functions[name] = {"name": name, "module": module, "signature": f"{name}{inspect.signature(fn)}",
-                           "summary": item.get("summary") or ""}
+        entry: dict[str, Any] = {
+            "name": name, "module": module, "signature": f"{name}{inspect.signature(fn)}",
+            "summary": item.get("summary") or "",
+        }
+        contract = item["contract"]
+        support = contract["runtime_support"]
+        if support.get("webui_action") == "callCapability":
+            entry["webui_operation"] = {
+                "target": support["webui_target"], "operation_id": support["operation_id"],
+                "provider_sdk": name, "provider_arguments": item["input_schema"],
+                "output_schema": item["output_schema"], "capabilities": contract["capabilities"],
+                "errors": contract["errors"], "boundedness": contract["boundedness"],
+            }
+        functions[name] = entry
     return functions
 
 
 def _named_sdk_signatures(bundle, checks):
     contracts = {entry["name"]: entry["signature"] for entry in bundle["contracts"]}
     return [contracts[name] for name in _named_sdk_functions(contracts, checks)]
+
+
+def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    from importlib.resources import files
+
+    from adaos.services.storage.file_mounts import FILES_CAPABILITY
+
+    schema = json.loads(files("adaos.abi").joinpath("webui.v1.schema.json").read_text(encoding="utf-8"))
+    operations: dict[str, dict[str, Any]] = {}
+    for function in functions.values():
+        operation = function.get("webui_operation")
+        if operation is not None:
+            operations.setdefault(operation["target"], {})[operation["operation_id"]] = operation
+    return {
+        "authority": "abi:webui.v1.schema.json#/$defs/callCapabilityActionParams",
+        "type": "callCapability",
+        "params_schema": schema["$defs"]["callCapabilityActionParams"],
+        "operations": operations,
+        "app_admission": (
+            "Declare the capability as a Project CBS requirement with a compatible trusted delivery. "
+            "Core resolves the Application launch, current binding, recipient and permission. "
+            "For file mounts require workspace.read on the exact selected partition in the current environment. "
+            "Core supplies the normal consent flow for an eligible read. The WebUI supplies no tokens, nodes, native paths or grants."
+        ),
+        "operation_usage": (
+            "Use the operation ID as params.operation_id and the capability as action.target. For partition reads set "
+            "params.partition_id and params.arguments.resource_ref from the same registered source. "
+            "Provider SDK methods run inside the admitted provider. Their argument schema covers the operation payload "
+            "and the WebUI adds the resource_ref used for Core admission. Bind result, pending and error state to the originating panel."
+        ),
+        "example": {
+            "on": "select", "type": "callCapability", "target": FILES_CAPABILITY,
+            "params": {
+                "operation_id": "directory.list", "partition_id": "$state.mount.partition_id",
+                "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$state.folder.relative"},
+            },
+            "resultStateKey": "directoryPage", "pendingStateKey": "directoryLoading", "errorStateKey": "directoryError",
+        },
+        "unavailable": "Display the unavailable source when Core cannot admit its binding or owner. Preserve the active folder on failure.",
+        "preview": "Use fixture data for mock prototypes. Real partition calls require an admitted Workspace or Trial application.",
+    }
 
 
 @lru_cache(maxsize=1)
@@ -724,6 +777,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             "missing_remote_import_is_not_a_capability_blocker": True,
         },
         "contracts": contracts,
+        "webui_actions": {"callCapability": _webui_capability_call_contract(functions)},
         "manifest_contracts": {
             "application_operation_activity": operation_activity_contract(),
             "application_execution": {
@@ -12896,6 +12950,9 @@ the accepted semantic Application.
             """## Commit-bound public AdaOS SDK contracts
 
 Read indexed `public-sdk-contracts.json`: authoritative signatures/response_contracts.
+For a declared read-only WebUI capability, use `webui_actions.callCapability` for the
+action shape, operation results and Core authorization. SDK provider methods and
+topology inspection have their own roles in the operation contract.
 Core is absent in isolation; origin validates. Parse selected entries, never print/search all.
 """
             if packet.get("public_sdk_contracts_ref")
