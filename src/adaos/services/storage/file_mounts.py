@@ -59,9 +59,10 @@ def save_file_mount(state_dir: Path, partition_id: str, record: dict, *, node_id
 
 
 def _read_file_mount(state_dir: Path, partition_id: str, *, node_id: str, subnet_id: str) -> dict:
+    path = _mount_path(state_dir, partition_id)
     scope = _scope(node_id, subnet_id)
     try:
-        record = json.loads(_mount_path(state_dir, partition_id).read_text(encoding="utf-8"))
+        record = json.loads(path.read_text(encoding="utf-8"))
         if record["partition_id"] != partition_id or any(record[key] != value for key, value in scope.items()):
             raise ValueError("different mount owner")
         return record

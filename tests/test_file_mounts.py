@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,12 +71,16 @@ def test_local_mount_refuses_linked_entries(tmp_path):
 def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, backend):
     config = tmp_path / "rclone.conf"
     config.write_text(f"[account]\ntype = {backend}\n", encoding="utf-8")
+    executable = tmp_path / "rclone"
+    executable.touch()
+    monkeypatch.setattr(cloud_file_mounts.shutil, "which", lambda _: str(executable))
     root = "account:Projects"
     file = {"Name": "Report.txt", "IsDir": False, "Size": 5, "ModTime": "2026-12-29T12:00:00Z", "ID": "report"}
     folder = {"Name": "Projects", "IsDir": True, "ModTime": "2026-12-29T12:00:00Z"}
     calls = []
 
-    def rclone(observed_config, args, maximum):
+    def rclone(observed_executable, observed_config, args, maximum):
+        assert observed_executable == executable
         assert observed_config == config
         calls.append(args)
         if args[0] == "listremotes":
@@ -112,3 +117,36 @@ def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, back
     with pytest.raises(FileMountError, match="file_mount_unavailable"):
         load_file_mount(state, "cloud-reports", node_id="node-a", subnet_id="other")
     assert len(calls) == count
+
+
+def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch):
+    from adaos.sdk.providers import file_mounts as sdk
+    from adaos.services.distributed_runtime import store
+
+    expired = "2026-01-01T00:00:00Z"
+    future = "2100-01-01T00:00:00Z"
+    partition = SimpleNamespace(
+        partition_id="archive", dataset_id="files", status="ready", authority_lease_id="authority",
+        selector={"kind": "mounted_root", "provider": "drive", "label": "Archive", "private_path": "/credentials"},
+    )
+    instance = SimpleNamespace(lease_id="membership", node_id="member", status="ready", readiness=True)
+    filesystem = SimpleNamespace(
+        list_partitions=lambda **_: ((partition, SimpleNamespace(
+            partition_id="other", dataset_id="other", status="ready", selector={"kind": "other"},
+        )), "cursor"),
+        get_dataset=lambda _: SimpleNamespace(contract=sdk.FILES_CAPABILITY),
+        get_lease=lambda key: SimpleNamespace(
+            status="active", valid_until=expired if key == "membership" else future, owner_instance_id="provider",
+        ),
+        get_instance=lambda _: instance,
+    )
+    monkeypatch.setattr(store, "DistributedRuntimeStore", lambda **_: filesystem)
+    monkeypatch.setattr(sdk, "require_ctx", lambda _: SimpleNamespace(authority_state_dir=tmp_path))
+    permissions = []
+    monkeypatch.setattr(sdk.access, "require", permissions.append)
+    assert sdk.list_sources() == {
+        "items": [{"partition_id": "archive", "resource_ref": "partition:archive", "label": "Archive",
+                   "provider": "drive", "node_id": "member", "available": False}],
+        "next_cursor": "cursor",
+    }
+    assert permissions == ["workspace.read"]

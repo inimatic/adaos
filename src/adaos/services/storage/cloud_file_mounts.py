@@ -27,15 +27,14 @@ _METADATA_BYTES = 8 * 1024 * 1024
 _OPERATION_SECONDS = 20
 
 
-def _rclone(config: Path, args: list[str], maximum: int) -> bytes:
-    executable = shutil.which("rclone")
-    if not executable:
-        raise FileMountError("file_mount_cloud_client_unavailable")
+def _rclone(executable: Path, config: Path, args: list[str], maximum: int) -> bytes:
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
     try:
         process = subprocess.Popen(
-            [executable, "--config", str(config), "--retries", "1", "--low-level-retries", "1",
+            [str(executable), "--config", str(config), "--retries", "1", "--low-level-retries", "1",
              "--contimeout", "5s", "--timeout", "15s", *args],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            cwd=config.parent, env=environment,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except OSError as exc:
@@ -61,8 +60,8 @@ def _rclone(config: Path, args: list[str], maximum: int) -> bytes:
             process.wait()
 
 
-def _json(config: Path, args: list[str]):
-    data = _rclone(config, args, _METADATA_BYTES)
+def _json(executable: Path, config: Path, args: list[str]):
+    data = _rclone(executable, config, args, _METADATA_BYTES)
     try:
         return json.loads(data)
     except (UnicodeError, ValueError) as exc:
@@ -71,6 +70,7 @@ def _json(config: Path, args: list[str]):
 
 @dataclass(frozen=True, slots=True)
 class CloudFileMount:
+    executable: Path
     config: Path
     remote: str
     backend: str
@@ -79,12 +79,13 @@ class CloudFileMount:
     @classmethod
     def from_record(cls, record: dict) -> CloudFileMount:
         try:
+            executable = Path(record["executable"])
             config = Path(record["config"])
             remote, backend = record["remote"], record["backend"]
-            if (record.get("schema") != _SCHEMA or not config.is_absolute()
+            if (record.get("schema") != _SCHEMA or not executable.is_absolute() or not config.is_absolute()
                     or not _REMOTE.fullmatch(remote) or backend not in _BACKENDS):
                 raise ValueError("invalid cloud mount")
-            return cls(config, remote, backend, _parts(record["root"]))
+            return cls(executable, config, remote, backend, _parts(record["root"]))
         except (KeyError, TypeError, ValueError) as exc:
             raise FileMountError("file_mount_unavailable") from exc
 
@@ -96,7 +97,9 @@ class CloudFileMount:
         return [*args, "--drive-skip-shortcuts"] if self.backend == "drive" else args
 
     def _stat(self, parts: tuple[str, ...]) -> dict:
-        row = _json(self.config, [*self._scope(["lsjson", "--stat", "--no-mimetype"]), "--", self._address(parts)])
+        row = _json(self.executable, self.config, [
+            *self._scope(["lsjson", "--stat", "--no-mimetype"]), "--", self._address(parts),
+        ])
         if not isinstance(row, dict):
             raise FileMountError("file_mount_cloud_result_invalid")
         return row
@@ -113,8 +116,9 @@ class CloudFileMount:
             raise FileMountError("file_mount_cursor_invalid")
         if not self._stat(parts).get("IsDir"):
             raise FileMountError("file_mount_directory_required")
-        rows = _json(self.config, [*self._scope(["lsjson", "--max-depth", "1", "--no-mimetype"]),
-                                   "--", self._address(parts)])
+        rows = _json(self.executable, self.config, [
+            *self._scope(["lsjson", "--max-depth", "1", "--no-mimetype"]), "--", self._address(parts),
+        ])
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise FileMountError("file_mount_cloud_result_invalid")
         if len(rows) > MAX_DIRECTORY_SCAN:
@@ -144,8 +148,9 @@ class CloudFileMount:
             raise FileMountError("file_mount_regular_file_required")
         data = b""
         if offset < size:
-            data = _rclone(self.config, [*self._scope(["cat", "--offset", str(offset), "--count", str(limit)]),
-                                         "--", self._address(parts)], limit)
+            data = _rclone(self.executable, self.config, [
+                *self._scope(["cat", "--offset", str(offset), "--count", str(limit)]), "--", self._address(parts),
+            ], limit)
             after = self._stat(parts)
             if any(before.get(key) != after.get(key) for key in ("ID", "ModTime", "Size", "IsDir")):
                 raise FileMountError("file_mount_file_changed")
@@ -170,10 +175,13 @@ def connect_cloud_mount(
     node_id: str, subnet_id: str,
 ) -> dict[str, str]:
     """Verify an operator-selected cloud folder before recording its private locator."""
+    executable = shutil.which("rclone")
+    if not executable:
+        raise FileMountError("file_mount_cloud_client_unavailable")
     record = {"schema": _SCHEMA, "config": str(config.resolve(strict=True)), "remote": remote,
-              "backend": backend, "root": root}
+              "backend": backend, "root": root, "executable": str(Path(executable).resolve(strict=True))}
     mount = CloudFileMount.from_record(record)
-    remotes = _json(mount.config, ["listremotes", "--json", "--exact", "--name", mount.remote])
+    remotes = _json(mount.executable, mount.config, ["listremotes", "--json", "--exact", "--name", mount.remote])
     if (not isinstance(remotes, list) or len(remotes) != 1 or not isinstance(remotes[0], dict)
             or remotes[0].get("type") != backend or remotes[0].get("source") != "file"):
         raise FileMountError("file_mount_cloud_connection_unavailable")

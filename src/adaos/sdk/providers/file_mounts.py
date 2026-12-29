@@ -86,23 +86,28 @@ def list_sources(
     for partition in partitions:
         if partition.selector.get("kind") != "mounted_root" or partition.status == "removed":
             continue
+        try:
+            dataset = store.get_dataset(partition.dataset_id)
+        except DistributedStoreError:
+            continue
+        if dataset.contract != FILES_CAPABILITY:
+            continue
         node_id = None
         available = False
         try:
-            if store.get_dataset(partition.dataset_id).contract != FILES_CAPABILITY:
-                continue
             if partition.authority_lease_id:
                 lease = store.get_lease(partition.authority_lease_id)
                 instance = store.get_instance(lease.owner_instance_id)
                 node_id = instance.node_id
+                membership = store.get_lease(instance.lease_id)
                 available = bool(
-                    partition.status == "ready" and instance.readiness and lease.status == "active"
+                    partition.status == "ready" and instance.readiness and instance.status == "ready"
+                    and lease.status == "active" and membership.status == "active"
                     and datetime.fromisoformat(lease.valid_until) > now
+                    and datetime.fromisoformat(membership.valid_until) > now
                 )
         except DistributedStoreError:
-            # A partial topology update leaves the previous source unavailable.
-            if node_id is None:
-                continue
+            pass
         backend = partition.selector.get("provider")
         sources.append({
             "partition_id": partition.partition_id, "resource_ref": f"partition:{partition.partition_id}",
