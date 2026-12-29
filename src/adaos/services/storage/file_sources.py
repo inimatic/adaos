@@ -62,12 +62,14 @@ def _mounts(runtime, *, cursor: str | None = None):
 
 
 class FileSources:
-    def __init__(self, runtime: DistributedRuntime, *, subnet_id: str, node_labels: dict[str, str] | None = None):
+    def __init__(self, runtime: DistributedRuntime, *, subnet_id: str, node_labels: dict[str, str] | None = None,
+                 node_connections: dict[str, bool] | None = None):
         self.runtime = runtime
         self.store = runtime.store
         self.subnet_id = subnet_id
         self.node_id = runtime.local_node_id
         self.node_labels = node_labels or {}
+        self.node_connections = node_connections or {}
 
     def _nodes(self) -> dict:
         return {node.node_id: node for node in self.runtime.inventory.list_nodes(self.subnet_id)
@@ -88,8 +90,11 @@ class FileSources:
                 membership = self.store.get_lease(instance.lease_id)
                 node = nodes.get(instance.node_id)
                 now = self.runtime.clock()
-                if node is None or not node.online:
+                connected = self.node_connections.get(instance.node_id, bool(node and node.online))
+                if not connected:
                     status = "node_offline"
+                elif node is None or not node.online:
+                    status = "provider_pending"
                 elif not _active(authority, now) or not _active(membership, now):
                     status = "lease_expired"
                 elif partition.status == "ready" and instance.readiness and instance.status == "ready":

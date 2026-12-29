@@ -18,6 +18,7 @@ _DYNAMIC_TOKEN_RE = re.compile(r"^\$")
 _NLU_CONTEXT_TOKEN_RE = re.compile(r"\$ctx(?:\.|$)")
 _FORM_CONTEXT_TOKEN_RE = re.compile(r"\$form(?:\.|$)")
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_SYSTEM_SELECTION_MODALS = {"adaos-drive-project-import", "adaos-drive-project-export", "adaos-file-sources"}
 _LOG_DEDUP_TTL_S = 300.0
 _LOG_DEDUP: dict[str, float] = {}
 _DIAGNOSTIC_CATALOG: dict[str, dict[str, str]] = {
@@ -158,7 +159,12 @@ _DIAGNOSTIC_CATALOG: dict[str, dict[str, str]] = {
     "webui.action.navigate_modal_unknown_target": {
         "severity": "error",
         "owner": "skill",
-        "remediation": "Point params.modalId to a modal declared in this application or skill registry.",
+        "remediation": "Point params.modalId to a declared local modal or a documented system picker.",
+    },
+    "webui.action.navigate_system_picker_route": {
+        "severity": "error",
+        "owner": "skill",
+        "remediation": "Open the system picker by modalId and use resultBindings to read the confirmed choice.",
     },
     "webui.action.navigate_modal_unknown_route": {
         "severity": "error",
@@ -476,7 +482,7 @@ def local_modal_opener_target(action: Mapping[str, Any]) -> str | None:
     if kind == 'navigateModal' and any(params.get(key) or address.get(key) for key in ('route', 'view', 'to')):
         return None
     target = _clean_token(params.get('modalId') or params.get('modal_id') or params.get('id'))
-    return target if target and not _is_dynamic(target) else None
+    return target if target and target not in _SYSTEM_SELECTION_MODALS and not _is_dynamic(target) else None
 
 
 def validate_application_ui_contract(
@@ -1152,9 +1158,15 @@ def _validate_action(
                 )
             )
     elif action_type == "navigateModal":
-        # Client supports both opening a declared local modal and navigating
-        # inside one. Resolve the explicit owner before checking its routes.
         target_id = _clean_token(params.get("modalId") or params.get("modal_id") or params.get("id"))
+        address = _mapping(params.get("address"))
+        if target_id in _SYSTEM_SELECTION_MODALS:
+            if any(params.get(key) or address.get(key) for key in ("route", "view", "to")):
+                issues.append(_issue("error", "webui.action.navigate_system_picker_route",
+                                     f"System picker '{target_id}' opens directly.", where,
+                                     skill_id=skill_id, modal_id=target_id, source=source))
+            return issues
+        # Resolve the declared owner before checking its local routes.
         if target_id:
             if _is_dynamic(target_id):
                 return issues  # Runtime owner cannot be resolved statically.
@@ -1177,7 +1189,6 @@ def _validate_action(
                 )
             )
             return issues
-        address = _mapping(params.get("address"))
         route_id = _clean_token(address.get("route") or params.get("route"))
         target_view = _clean_token(address.get("view") or params.get("view") or params.get("to"))
         if not route_id and target_view and not _is_dynamic(target_view):

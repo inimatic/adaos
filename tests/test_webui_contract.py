@@ -75,6 +75,18 @@ def test_application_actions_can_open_and_address_a_declared_local_modal(params)
     assert validate_application_ui_contract(_local_modal_application(params)) == []
 
 
+def test_system_file_source_picker_opens_without_an_application_modal():
+    params = {"modalId": "adaos-file-sources", "resultBindings": {"file_source": "source"}}
+    app = _local_modal_application(params)
+    app.pop("modals")
+    assert validate_application_ui_contract(app) == []
+    assert local_modal_opener_target({"type": "navigateModal", "params": params}) is None
+    params["address"] = {"route": "edit"}
+    assert [issue.code for issue in validate_application_ui_contract(app)] == [
+        "webui.action.navigate_system_picker_route",
+    ]
+
+
 @pytest.mark.parametrize(('params', 'code'), [
     ({}, 'navigate_modal_outside_modal'),
     ({"modalId": "missing"}, 'navigate_modal_unknown_target'),

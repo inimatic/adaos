@@ -48,11 +48,14 @@ def _sources() -> FileSources:
         node_id=config.node_id, role=config.role, node_names=list(config.node_names or []),
         route_mode=None, connected_to_hub=None, include_device_inventory=False,
     )
-    labels = {row["node_id"]: row["label"] for row in topology.get("known_members", ())
-              if row.get("label") and row.get("node_id")}
+    members = [row for row in topology.get("known_members", ()) if row.get("node_id")]
+    labels = {row["node_id"]: row["label"] for row in members if row.get("label")}
+    connections = {row["node_id"]: row.get("connected") is True for row in members}
+    connections[config.node_id] = True
     if config.node_names:
         labels[config.node_id] = config.node_names[0]
-    return FileSources(get_distributed_runtime(), subnet_id=config.subnet_id_value, node_labels=labels)
+    return FileSources(get_distributed_runtime(), subnet_id=config.subnet_id_value,
+                       node_labels=labels, node_connections=connections)
 
 
 def _connections() -> CloudConnections:

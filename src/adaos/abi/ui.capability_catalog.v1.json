@@ -1963,7 +1963,7 @@
               }
             }
           },
-          "modal_rule": "When navigateModal is used, declare that exact literal id under ui.application.modals and provide a schema object containing widgets. In a complete JSON document use create-item, never @create-item; @<id> is reserved for JSON Patch pointer paths."
+          "modal_rule": "For a local navigateModal action, declare that exact literal id under ui.application.modals and provide a schema object containing widgets. Documented system picker IDs are supplied by the host. In a complete JSON document use create-item, never @create-item; @<id> is reserved for JSON Patch pointer paths."
         }
       },
       "postconditions": [
