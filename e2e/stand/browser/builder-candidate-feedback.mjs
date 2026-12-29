@@ -1124,25 +1124,37 @@ try {
         '[data-webui-widget-type="navigation.tabs"] [role="tablist"]',
       ).filter({ visible: true }).first()
       const semanticTabs = semanticTabList.locator('[role="tab"]')
-      const tabCount = await semanticTabs.count()
-      const tabDescriptors = []
-      for (let index = 0; index < Math.min(tabCount, 12); index += 1) {
-        const tab = semanticTabs.nth(index)
-        if (!(await tab.isVisible())) continue
-        const descriptor = await tab.evaluate(element => ({
-          controls: element.getAttribute('aria-controls'),
+      const tabDescriptors = await semanticTabs.evaluateAll(elements => elements
+        .filter(element => element.getClientRects().length > 0)
+        .slice(0, 12)
+        .map(element => ({
+          widget: element.closest('[data-webui-widget-id]')?.getAttribute('data-webui-widget-id'),
           id: element.id,
-          text: String(element.textContent || '').replace(/\s+/g, ' ').trim(),
-        }))
-        tabDescriptors.push({ ...descriptor, index })
-      }
+          command: element.getAttribute('data-command-id'),
+          controls: element.getAttribute('aria-controls'),
+          name: element.getAttribute('aria-label') || String(element.textContent || '').replace(/\s+/g, ' ').trim(),
+        })))
+      let activatedTabCount = 0
       for (let index = 0; index < tabDescriptors.length; index += 1) {
         const descriptor = tabDescriptors[index]
-        const stableTab = semanticTabList.locator('[role="tab"]').nth(descriptor.index)
-        if (!(await stableTab.count()) || !(await stableTab.isVisible())) continue
-        if (await stableTab.isDisabled() || (await stableTab.getAttribute('aria-disabled')) === 'true') continue
-        const handle = await stableTab.elementHandle()
-        if (!handle) continue
+        const owner = descriptor.widget
+          ? interactionRoot.locator(`[data-webui-widget-id=${JSON.stringify(descriptor.widget)}]`)
+          : semanticTabList
+        const identity = [['id', descriptor.id], ['data-command-id', descriptor.command],
+          ['aria-controls', descriptor.controls]].find(([, value]) => value)
+        const stableTab = identity
+          ? owner.locator(`[role="tab"][${identity[0]}=${JSON.stringify(identity[1])}]`).filter({visible: true})
+          : owner.getByRole('tab', {name: descriptor.name, exact: true})
+        // A responsive rail can move a tab into overflow after it was observed.
+        // Snapshot the handle before checking its state and never fall through to a new index.
+        const handles = await stableTab.elementHandles()
+        if (handles.length !== 1) {
+          sample.warnings.push(`Semantic tab ${index + 1} is no longer uniquely visible`)
+          continue
+        }
+        const [handle] = handles
+        if (!await handle.evaluate(element => element.isConnected && !element.disabled
+            && element.getAttribute('aria-disabled') !== 'true')) continue
         console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:start`)
         try {
           await handle.focus()
@@ -1154,13 +1166,15 @@ try {
           console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:failed`)
           continue
         }
+        activatedTabCount += 1
         authoritativeDataSettled = await waitForAuthoritativeData(
           page,
           sample,
           `tab:${index + 1}`,
         ) && authoritativeDataSettled
-        const selected = await stableTab.getAttribute('aria-selected')
-        if (selected !== 'true') {
+        const selected = await stableTab.evaluateAll(elements => elements.length === 1
+          && elements[0].getAttribute('aria-selected') === 'true')
+        if (!selected) {
           sample.hard_failures.push(`Semantic tab ${index + 1} did not become selected`)
         }
         if (index < 6) {
@@ -1168,7 +1182,9 @@ try {
         }
         console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:captured`)
       }
-      if (tabCount) sample.checks.push({ kind: 'semantic-tabs', count: tabCount })
+      if (tabDescriptors.length) {
+        sample.checks.push({ kind: 'semantic-tabs', count: activatedTabCount, discovered: tabDescriptors.length })
+      }
 
       for (const navigation of localStackNavigation) {
         const rail = interactionRoot.locator(`[data-webui-widget-id="${navigation.widget_id}"]`).first()
