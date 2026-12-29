@@ -50,6 +50,11 @@ _RUNTIME_CONTEXT_CACHE: dict[
 ] = {}
 
 
+def _folder_read_preference(profile: ApplicationPermissionProfile, grant: ApplicationAccessGrant, permission: str) -> bool:
+    return (permission == "workspace.read" and profile.defers_optional_permission(permission)
+            and resource_consent_can_narrow_grant(grant, None))
+
+
 def _runtime_authority_signature(
     root: Path,
     *,
@@ -1381,19 +1386,26 @@ class ApplicationAccessManagementService:
             permission = declaration.permission_id
             entries = []
             for grant in grants:
-                if permission not in (*grant.permission_ceiling, *grant.explicit_denies,
-                                      *grant.constraints.get("ask_each_time", ())):
+                allowed = permission in grant.permission_ceiling
+                denied = permission in grant.explicit_denies
+                asked = permission in grant.constraints.get("ask_each_time", ())
+                preference = _folder_read_preference(release.permission_profile, grant, permission)
+                if not (allowed or denied or asked or preference):
                     continue
                 active = (grant.status == "active" and (grant.expires_at is None or grant.expires_at > utc_now())
                           and application_consent_source_is_current(grant, grants_by_id))
                 decision = "revoked" if not active else (
-                    "deny" if permission in grant.explicit_denies else
-                    "ask" if permission in grant.constraints.get("ask_each_time", ()) else
-                    "once" if grant.constraints.get("intent_digest") else "allow"
+                    "deny" if denied else "ask" if asked else "once" if grant.constraints.get("intent_digest")
+                    else "allow" if allowed else "default"
                 )
                 editable = active and decision != "once" and (is_local_owner or grant.issuer_ref == subject_ref)
+                choices = ["ask", "deny"]
+                if allowed or not preference:
+                    choices.insert(0, "allow")
+                if preference:
+                    choices.insert(0, "default")
                 entries.append({"grant_id": grant.grant_id, "revision": grant.revision, "decision": decision,
-                                "resources": list(grant.partition_scope), "editable": editable})
+                                "resources": list(grant.partition_scope), "editable": editable, "choices": choices})
             permissions.append({"id": permission, "purpose": declaration.purpose, "last_use": last_use.get(permission),
                                 "entries": entries})
         return {"application_id": application_id, "title": selected.application_title,
@@ -1415,20 +1427,24 @@ class ApplicationAccessManagementService:
                 raise PermissionError("The Application role used for this permission is no longer current")
         ask = set(grant.constraints.get("ask_each_time", ()))
         allowed, denied = set(grant.permission_ceiling), set(grant.explicit_denies)
+        preference = _folder_read_preference(selected.release.permission_profile, grant, permission)
         if (grant.application_id != application_id or grant.subject_ref != subject_ref
                 or not (is_local_owner or grant.issuer_ref == subject_ref)
                 or grant.runtime_root_ref != identity.runtime_root_ref
                 or grant.reviewed_permission_profile_digest != identity.permission_profile_digest
                 or grant.status != "active" or grant.constraints.get("intent_digest")
                 or grant.expires_at is not None and grant.expires_at <= utc_now()
-                or permission not in allowed | denied | ask):
+                or (not preference and permission not in allowed | denied | ask)):
             raise PermissionError("Permission must belong to a current editable grant in this Application")
+        if preference and choice == "allow" and permission not in allowed:
+            raise PermissionError("Folder access requires consent for the selected folder")
         choices = {"allow": allowed, "deny": denied, "ask": ask}
-        if choice not in choices:
+        if choice not in choices and (choice != "default" or not preference):
             raise ValueError("Invalid permission choice")
         for permissions in choices.values():
             permissions.discard(permission)
-        choices[choice].add(permission)
+        if choice != "default":
+            choices[choice].add(permission)
         changed = self.access.change_access(
             grant_id, release_digest=identity.release_digest, application_roles=grant.application_roles,
             issuer_ref=subject_ref, expected_revision=expected_revision,

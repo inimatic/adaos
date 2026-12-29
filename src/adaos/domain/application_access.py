@@ -369,6 +369,9 @@ class ApplicationPermissionProfile:
                 return item
         return None
 
+    def defers_optional_permission(self, permission_id: str) -> bool:
+        return any(item.permission_id == permission_id and item.approval_policy == "ask_in_context" for item in self.optional)
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": PERMISSION_PROFILE_SCHEMA,
@@ -861,7 +864,7 @@ def resource_consent_roles(
     *, permission_id: str, app_capability: str,
 ) -> tuple[str, ...]:
     """Keep role capabilities that fit a grant for just this permission."""
-    deferred = any(item.permission_id == permission_id and item.approval_policy == "ask_in_context" for item in profile.optional)
+    deferred = profile.defers_optional_permission(permission_id)
     if not deferred and permission_id not in (*grant.permission_ceiling, *grant.constraints.get("ask_each_time", ())):
         return ()
     return tuple(

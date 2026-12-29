@@ -13,6 +13,8 @@ SERVICE_GROUP_SCHEMA = "adaos.distributed.service_group.v1"
 LOGICAL_BINDING_SCHEMA = "adaos.distributed.logical_binding.v1"
 PARTITION_READ_PROTOCOL = "distributed_partition_read"
 PARTITION_READ_PROTOCOL_VERSION = "1"
+TRIAL_PARTITION_READ_PROTOCOL = "distributed_trial_partition_read"
+TRIAL_PARTITION_READ_PROTOCOL_VERSION = "1"
 # Keep the full partition:<id> reference within the Application grant limit.
 PARTITION_READ_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$"
 SERVICE_INSTANCE_SCHEMA = "adaos.distributed.service_instance.v1"

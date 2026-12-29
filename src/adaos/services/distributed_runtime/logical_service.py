@@ -15,6 +15,7 @@ from typing import Any, TYPE_CHECKING
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.domain.distributed_runtime import (
     PARTITION_READ_ID_PATTERN, PARTITION_READ_PROTOCOL, PARTITION_READ_PROTOCOL_VERSION,
+    TRIAL_PARTITION_READ_PROTOCOL, TRIAL_PARTITION_READ_PROTOCOL_VERSION,
     LogicalServiceBinding, ServiceDefinition, ServiceGroup, ServiceInstance, TopologyLease,
 )
 from adaos.domain.project_deployment import ComponentActivation, NodeInventoryRecord
@@ -284,7 +285,7 @@ def _unique_desired_group(runtime: DistributedRuntime, link: LogicalServiceBindi
 def _collect(
     runtime: DistributedRuntime, group: ServiceGroup, definition: ServiceDefinition,
     link: LogicalServiceBinding, locality: str, members: tuple[ServiceInstance, ...],
-    *, partition_owner: tuple[str, str] | None = None,
+    *, partition_owner: tuple[str, str] | None = None, trial_partition_read: bool = False,
 ) -> tuple[tuple[LogicalRouteCandidate, ...], tuple[tuple[str, str], ...]]:
     """One complete addressed candidate observation, with current native inputs."""
     blocked: dict[str, str] = {}
@@ -379,6 +380,10 @@ def _collect(
             continue
         if group.linked_datasets and node.protocols.get(PARTITION_READ_PROTOCOL) != PARTITION_READ_PROTOCOL_VERSION:
             blocked[instance.instance_id] = "node_partition_read_protocol_unavailable"
+            continue
+        if (trial_partition_read and instance.node_id != runtime.local_node_id
+                and node.protocols.get(TRIAL_PARTITION_READ_PROTOCOL) != TRIAL_PARTITION_READ_PROTOCOL_VERSION):
+            blocked[instance.instance_id] = "node_trial_partition_read_protocol_unavailable"
             continue
         if datetime.fromisoformat(lease.valid_until.replace("Z", "+00:00")) <= runtime.clock():
             blocked[instance.instance_id] = "instance_membership_not_active"
@@ -498,7 +503,7 @@ def _observe_logical_service_owner(
         if members.partial or members.unavailable or members.cut is None:
             raise LogicalServiceRouteUnavailable("logical_membership_observation_incomplete")
         candidates, blocked = _collect(runtime, group, definition, link, locality, members.records[group_id],
-                                       partition_owner=owner_identity)
+                                       partition_owner=owner_identity, trial_partition_read=scoped_trial)
 
         # Current independently owned Application/binding, group, complete
         # room of members and actual candidate lease/node/activation facts
@@ -518,7 +523,8 @@ def _observe_logical_service_owner(
                 or current_members.partial or current_members.unavailable):
             raise LogicalServiceRouteUnavailable("logical_membership_observation_changed")
         final_candidates, final_blocked = _collect(runtime, group, definition, link, locality,
-                                                   current_members.records[group_id], partition_owner=owner_identity)
+                                                   current_members.records[group_id], partition_owner=owner_identity,
+                                                   trial_partition_read=scoped_trial)
         if ((final_candidates, final_blocked) != (candidates, blocked)
                 or not ServiceInstanceObservationIndex(runtime.store).cut_current(members.cut)):
             raise LogicalServiceRouteUnavailable("logical_route_owner_changed")

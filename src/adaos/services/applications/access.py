@@ -1142,9 +1142,13 @@ class ApplicationAccessService:
                 and (not item.resource_scope or resource in item.resource_scope)
                 and item.constraints.get("webspace_id", chain.get("webspace_id")) == chain.get("webspace_id")
             ), None)
-            grant = denial or next(
-                (item for item in matching if item.constraints.get("intent_digest")), grant,
-            )
+            intent_grant = next((item for item in matching if item.constraints.get("intent_digest")), None)
+            ask_policy = next((
+                item for item in subject_grants if item.reviewed_permission_profile_digest == profile_digest
+                and item.status == "active" and permission_id in item.constraints.get("ask_each_time", ())
+                and resource_consent_can_narrow_grant(item, None)
+            ), None)
+            grant = denial or intent_grant or ask_policy or grant
         if offer_resource_consent and grant is not None:
             offer_resource_consent = resource_consent_can_narrow_grant(grant, resource)
         if offer_resource_consent and release.application_roles:

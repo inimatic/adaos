@@ -20,6 +20,7 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import ApplicationRequirement
 from adaos.domain.distributed_runtime import (
     PARTITION_READ_PROTOCOL, PARTITION_READ_PROTOCOL_VERSION,
+    TRIAL_PARTITION_READ_PROTOCOL, TRIAL_PARTITION_READ_PROTOCOL_VERSION,
     Dataset, Partition, Replica, ServiceDefinition, ServiceGroup, ServiceInstance,
 )
 from adaos.domain.invocation import ComponentBinding, InvocationEnvelope
@@ -133,7 +134,8 @@ def logical_executor(executor, monkeypatch, request, tmp_path):
         ))
     local = replace(_node("local"), subnet_id=subnet_id, observed_at=clock().isoformat())
     if executor.world.partition_reads:
-        local = replace(local, protocols={**local.protocols, PARTITION_READ_PROTOCOL: PARTITION_READ_PROTOCOL_VERSION})
+        local = replace(local, protocols={**local.protocols, PARTITION_READ_PROTOCOL: PARTITION_READ_PROTOCOL_VERSION,
+                                         TRIAL_PARTITION_READ_PROTOCOL: TRIAL_PARTITION_READ_PROTOCOL_VERSION})
     remote = {"node_id": "member", "connected": True,
         "node_snapshot": {"node_id": "member", "subnet_id": subnet_id, "ready": True,
             "captured_at": clock().timestamp(),
@@ -379,7 +381,12 @@ def test_packaged_provider_reads_the_admitted_folder(logical_executor, tmp_path)
 
 @pytest.mark.parametrize("world", ["file_mount_consent", "file_mount", "file_mount_optional"], indirect=True)
 def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_path, monkeypatch):
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+
     fixture = logical_executor
+    management = ApplicationAccessManagementService(fixture.access.applications)
+    params = {"webspace_id": "desktop", "subject_ref": "user:owner"}
+    app_id = fixture.world.app.application_id
     original_grant = fixture.grant
     if fixture.world.release.permission_profile.optional:
         original_grant = fixture.access.change_access(
@@ -408,6 +415,20 @@ def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_pa
     ref = issue_modal(fixture.world).ref
     call_args = dict(capability=FILES_CAPABILITY, operation="directory.list", partition_id="files-a",
                      args={"resource_ref": "partition:files-a", "relative": ""})
+    if fixture.world.release.permission_profile.optional:
+        settings = management.permission_settings(app_id, **params)
+        read = next(item for item in settings["permissions"] if item["id"] == "workspace.read")
+        assert read["entries"][0]["decision"] == "default"
+        assert read["entries"][0]["choices"] == ["default", "ask", "deny"]
+        grant_args = {**params, "grant_id": original_grant.grant_id, "permission": "workspace.read"}
+        with pytest.raises(PermissionError, match="selected folder"):
+            management.set_permission_choice(app_id, expected_revision=original_grant.revision, choice="allow", **grant_args)
+        denied = management.set_permission_choice(app_id, expected_revision=original_grant.revision, choice="deny", **grant_args)
+        blocked = logical_call(fixture, ref, key="open-before-consent", **call_args)
+        assert blocked.status_code == 403 and blocked.json()["detail"]["reason"] == "explicit_deny", blocked.text
+        assert not pending
+        management.set_permission_choice(app_id, expected_revision=denied["revision"], choice="default", **grant_args)
+        original_grant = fixture.access.store.get_application_access_grant(original_grant.grant_id)
     waiting = logical_call(fixture, ref, key="open-folder-once", **call_args)
     assert waiting.status_code == 403, waiting.text
     detail = waiting.json()["detail"]
@@ -428,11 +449,17 @@ def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_pa
     assert logical_call(fixture, ref, key="open-folder-again", **call_args).status_code == 200
     assert logical_call(fixture, ref, key="open-allowed-folder", **call_args).status_code == 200
 
-    from adaos.services.applications.access_management import ApplicationAccessManagementService
+    if not fixture.world.release.application_roles:
+        grant_args = {**params, "grant_id": original_grant.grant_id, "permission": "workspace.read"}
+        always_ask = management.set_permission_choice(app_id, expected_revision=original_grant.revision, choice="ask", **grant_args)
+        waiting_again = logical_call(fixture, ref, key="open-with-always-ask", **call_args)
+        assert waiting_again.status_code == 403, waiting_again.text
+        again = pending[waiting_again.json()["detail"]["pending_action_id"]]
+        again.update(status="responded", response=action["response"])
+        assert logical_call(fixture, ref, key="open-with-always-ask", **call_args).status_code == 200
+        assert logical_call(fixture, ref, key="another-use-with-always-ask", **call_args).status_code == 403
+        management.set_permission_choice(app_id, expected_revision=always_ask["revision"], choice="allow", **grant_args)
 
-    management = ApplicationAccessManagementService(fixture.access.applications)
-    params = {"webspace_id": "desktop", "subject_ref": "user:owner"}
-    app_id = fixture.world.app.application_id
     settings = management.permission_settings(app_id, **params)
     read = next(item for item in settings["permissions"] if item["id"] == "workspace.read")
     folder_grant = next(item for item in read["entries"] if item["resources"] == ["partition:files-a"] and item["editable"])
@@ -642,6 +669,25 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
     local_outcome = InvocationJournal(state).current(member_attempt["invocation_id"])
     assert local_outcome.attempt.outcome == "completed"
     assert "accept" in phases
+
+    original_get_node = fixture.runtime.inventory.get_node
+
+    def legacy_member(subnet_id, node_id):
+        node = original_get_node(subnet_id, node_id)
+        if node is not None and node_id == "member":
+            protocols = {key: value for key, value in node.protocols.items() if key != TRIAL_PARTITION_READ_PROTOCOL}
+            return replace(node, protocols=protocols)
+        return node
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(fixture.runtime.inventory, "get_node", legacy_member)
+        response = logical_call(fixture, ref, key="read-with-older-member", **request)
+        if trial:
+            assert response.status_code == 503, response.text
+            assert response.json()["detail"]["reason"] == "logical_trial_member_protocol_unavailable"
+            assert len(receipts) == 1
+        else:
+            assert response.status_code == 200 and len(receipts) == 2, response.text
 
     wrong_scope = True
     response = logical_call(fixture, ref, **request)

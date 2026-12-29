@@ -153,6 +153,8 @@ def _observe_logical_target(
         raise InvocationAdmissionError("binding_mismatch", "logical_operation_binding_changed")
     if candidate is None:
         reason = "logical_partition_unavailable" if address.partition_id is not None else "logical_service_unavailable"
+        if any(block_reason == "node_trial_partition_read_protocol_unavailable" for _, block_reason in observation.blocked):
+            reason = "logical_trial_member_protocol_unavailable"
         raise InvocationAdmissionError("binding_unavailable", reason)
     selected_locally = candidate.node_id == runtime.local_node_id
     if (selected_transport not in {"local", "member"} or candidate.transport != selected_transport

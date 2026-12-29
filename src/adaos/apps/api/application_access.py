@@ -98,7 +98,7 @@ class RevokeRequest(BaseModel):
 class PermissionChoiceRequest(BaseModel):
     grant_id: str
     expected_revision: int = Field(ge=1)
-    choice: Literal["allow", "ask", "deny"]
+    choice: Literal["allow", "ask", "deny", "default"]
 
 
 class SimulationRequest(BaseModel):

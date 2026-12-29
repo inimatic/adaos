@@ -19,7 +19,12 @@ import yaml
 from adaos.adapters.db import SqliteSkillRegistry
 from adaos.build_info import BUILD_INFO
 from adaos.domain.artifact_release import ArtifactPackageRef
-from adaos.domain.distributed_runtime import PARTITION_READ_PROTOCOL, PARTITION_READ_PROTOCOL_VERSION
+from adaos.domain.distributed_runtime import (
+    PARTITION_READ_PROTOCOL,
+    PARTITION_READ_PROTOCOL_VERSION,
+    TRIAL_PARTITION_READ_PROTOCOL,
+    TRIAL_PARTITION_READ_PROTOCOL_VERSION,
+)
 from adaos.domain.project_deployment import NodeEndpointRecord, NodeInventoryRecord
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.artifact_pipeline.channels import ReleaseRepository
@@ -179,6 +184,7 @@ def deployment_runtime_inventory_payload(ctx: AgentContext | None = None) -> dic
             "distributed_runtime": "1",
             "distributed_topology": "1",
             PARTITION_READ_PROTOCOL: PARTITION_READ_PROTOCOL_VERSION,
+            TRIAL_PARTITION_READ_PROTOCOL: TRIAL_PARTITION_READ_PROTOCOL_VERSION,
             EXECUTOR_OBSERVATION_PROTOCOL: EXECUTOR_OBSERVATION_PROTOCOL_VERSION,
         },
         "labels": labels,
