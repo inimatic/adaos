@@ -75,8 +75,9 @@ def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, back
     executable.touch()
     monkeypatch.setattr(cloud_file_mounts.shutil, "which", lambda _: str(executable))
     root = "account:Projects"
+    mounted_root = "account:" if backend == "drive" else root
     file = {"Name": "Report.txt", "IsDir": False, "Size": 5, "ModTime": "2026-12-29T12:00:00Z", "ID": "report"}
-    folder = {"Name": "Projects", "IsDir": True, "ModTime": "2026-12-29T12:00:00Z"}
+    folder = {"Name": "Projects", "IsDir": True, "ModTime": "2026-12-29T12:00:00Z", "ID": "folder-1"}
     calls = []
 
     def rclone(observed_executable, observed_config, args, maximum):
@@ -87,14 +88,19 @@ def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, back
             return json.dumps([{"name": "account", "type": backend, "source": "file"}]).encode()
         assert ("--drive-skip-shortcuts" in args) is (backend == "drive")
         args = [arg for arg in args if arg != "--drive-skip-shortcuts"]
+        if backend == "drive" and args[-1] != root:
+            option = args.index("--drive-root-folder-id")
+            assert args[option + 1] == "folder-1"
+            del args[option:option + 2]
         if args[0] == "cat":
-            assert args == ["cat", "--offset", "2", "--count", "3", "--", root + "/Report.txt"]
+            address = "account:Report.txt" if backend == "drive" else mounted_root + "/Report.txt"
+            assert args == ["cat", "--offset", "2", "--count", "3", "--", address]
             assert maximum == 3
             return b"llo"
         assert args[0] == "lsjson"
         if "--stat" in args:
-            return json.dumps(folder if args[-1] == root else file).encode()
-        assert args[-1] == root
+            return json.dumps(folder if args[-1] in {root, mounted_root} else file).encode()
+        assert args[-1] == mounted_root
         return json.dumps([file, {"Name": "Archive", "IsDir": True}]).encode()
 
     monkeypatch.setattr(cloud_file_mounts, "_rclone", rclone)
@@ -117,6 +123,24 @@ def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, back
     with pytest.raises(FileMountError, match="file_mount_unavailable"):
         load_file_mount(state, "cloud-reports", node_id="node-a", subnet_id="other")
     assert len(calls) == count
+
+
+def test_existing_cloud_login_keeps_only_the_selected_provider_credentials(tmp_path, monkeypatch):
+    from adaos.services.storage import cloud_connections
+
+    executable = tmp_path / "rclone"
+    executable.touch()
+    monkeypatch.setattr(cloud_connections.shutil, "which", lambda _: str(executable))
+    connections = cloud_connections.CloudConnections(tmp_path / "state")
+    authorized = '[disk]\ntype = yandex\ntoken = {"access_token":"test-token"}\nhard_delete = true\n'
+    with pytest.raises(FileMountError, match="file_source_existing_config_invalid"):
+        connections.adopt("drive", authorized)
+    identifier = connections.adopt("yandex", authorized)
+    assert connections.list() == {"drive": [], "yandex": [identifier]}
+    source = connections.mount("yandex", identifier)
+    assert source.remote == "adaos" and source.root == ()
+    assert "hard_delete" not in source.config.read_text(encoding="utf-8")
+    assert connections.status("yandex", identifier) == {"status": "connected"}
 
 
 def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch):

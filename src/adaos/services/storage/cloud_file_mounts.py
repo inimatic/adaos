@@ -75,6 +75,7 @@ class CloudFileMount:
     remote: str
     backend: str
     root: tuple[str, ...]
+    root_id: str | None = None
 
     @classmethod
     def from_record(cls, record: dict) -> CloudFileMount:
@@ -82,19 +83,27 @@ class CloudFileMount:
             executable = Path(record["executable"])
             config = Path(record["config"])
             remote, backend = record["remote"], record["backend"]
+            root_id = record.get("root_id")
             if (record.get("schema") != _SCHEMA or not executable.is_absolute() or not config.is_absolute()
-                    or not _REMOTE.fullmatch(remote) or backend not in _BACKENDS):
+                    or not _REMOTE.fullmatch(remote) or backend not in _BACKENDS
+                    or root_id is not None and (backend != "drive" or not isinstance(root_id, str)
+                                                or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", root_id))):
                 raise ValueError("invalid cloud mount")
-            return cls(executable, config, remote, backend, _parts(record["root"]))
+            return cls(executable, config, remote, backend, _parts(record["root"]), root_id)
         except (KeyError, TypeError, ValueError) as exc:
             raise FileMountError("file_mount_unavailable") from exc
 
     def _address(self, parts: tuple[str, ...]) -> str:
-        return f"{self.remote}:{'/'.join((*self.root, *parts))}"
+        return f"{self.remote}:{'/'.join(parts if self.root_id else (*self.root, *parts))}"
 
     def _scope(self, args: list[str]) -> list[str]:
         # A shortcut could otherwise expose a file outside the selected folder.
-        return [*args, "--drive-skip-shortcuts"] if self.backend == "drive" else args
+        if self.backend != "drive":
+            return args
+        drive_args = [*args, "--drive-skip-shortcuts"]
+        if self.root_id:
+            drive_args.extend(("--drive-root-folder-id", self.root_id))
+        return drive_args
 
     def _stat(self, parts: tuple[str, ...]) -> dict:
         row = _json(self.executable, self.config, [
@@ -108,7 +117,7 @@ class CloudFileMount:
         parts = _parts(relative)
         return _entry(self._stat(parts), parts)
 
-    def list(self, relative: str, *, limit: int, after: str | None) -> dict:
+    def list(self, relative: str, *, limit: int, after: str | None, folders_only: bool = False) -> dict:
         parts = _parts(relative)
         if type(limit) is not int or not 1 <= limit <= MAX_DIRECTORY_PAGE:
             raise FileMountError("file_mount_page_limit")
@@ -116,9 +125,10 @@ class CloudFileMount:
             raise FileMountError("file_mount_cursor_invalid")
         if not self._stat(parts).get("IsDir"):
             raise FileMountError("file_mount_directory_required")
-        rows = _json(self.executable, self.config, [
-            *self._scope(["lsjson", "--max-depth", "1", "--no-mimetype"]), "--", self._address(parts),
-        ])
+        args = ["lsjson", "--max-depth", "1", "--no-mimetype"]
+        if folders_only:
+            args.append("--dirs-only")
+        rows = _json(self.executable, self.config, [*self._scope(args), "--", self._address(parts)])
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise FileMountError("file_mount_cloud_result_invalid")
         if len(rows) > MAX_DIRECTORY_SCAN:
@@ -127,7 +137,7 @@ class CloudFileMount:
         if len(parts) < MAX_DEPTH:
             for row in rows:
                 name = row.get("Name")
-                if (not isinstance(name, str) or not _valid_name(name)
+                if (folders_only and row.get("IsDir") is not True or not isinstance(name, str) or not _valid_name(name)
                         or len("/".join((*parts, name))) > MAX_RELATIVE_PATH or after is not None and name <= after):
                     continue
                 if name in entries:
@@ -185,6 +195,12 @@ def connect_cloud_mount(
     if (not isinstance(remotes, list) or len(remotes) != 1 or not isinstance(remotes[0], dict)
             or remotes[0].get("type") != backend or remotes[0].get("source") != "file"):
         raise FileMountError("file_mount_cloud_connection_unavailable")
-    if not mount._stat(()).get("IsDir"):
+    directory = mount._stat(())
+    if not directory.get("IsDir"):
         raise FileMountError("file_mount_directory_required")
+    if backend == "drive" and root:
+        record["root_id"] = directory.get("ID")
+        if not record["root_id"]:
+            raise FileMountError("file_mount_cloud_folder_identity_unavailable")
+        CloudFileMount.from_record(record)
     return save_file_mount(state_dir, partition_id, record, node_id=node_id, subnet_id=subnet_id)

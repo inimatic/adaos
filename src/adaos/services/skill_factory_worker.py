@@ -797,6 +797,13 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
             },
             "owned_skill_data_lifecycle": automation_data_contract(),
+            "system_file_source_picker": {
+                "action": {"type": "navigateModal", "params": {"modalId": "adaos-file-sources",
+                           "resultBindings": {"file_source": "source"}}},
+                "result": "source contains partition_id, resource_ref, label, provider and node_id. Confirming writes the scoped result binding. Cancelling leaves it unchanged and stops followups.",
+                "use": "Pass source.partition_id as callCapability.params.partition_id and source.resource_ref as params.arguments.resource_ref for capability:workspace.files.read. The original Application, edition and current permission question are enforced when the capability is invoked.",
+                "authority": "This Core browser surface owns node discovery, cloud authorization and folder publication. The Application builds its source selection entry point and uses the returned address through an admitted operation. Keep provider credentials and private paths outside its state.",
+            },
             "application_project_archives": {
                 "manifest": {"project_archives": {"schema": "adaos.skill.project_archives.v1", "types": [
                     {"project_type": "example.project", "data_version": 1, "readable_versions": [1]},

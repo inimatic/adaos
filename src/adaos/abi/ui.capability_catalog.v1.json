@@ -2106,7 +2106,9 @@
         "selection": "For local selection, navigateModal.params.resultBindings maps field names in closeModal.params.data to state keys in the opening page. Set closeModal.params.role to select for a confirmed choice. A cancel or dismiss leaves scoped state intact. For a persisted selection, call the owning skill with the selected canonical id and invalidate the affected parent and modal data.",
         "creation": "Use a separate state-initialized ui.form for creation when no record is selected. Set closeOnSuccess only when the mutation succeeds, and invalidate the project collection plus the parent current-project projection.",
         "closing": "A successful modal form may use inputs.closeOnSuccess=true. Do not invent a private close action; use the Client modal lifecycle supplied by the declared modal surface.",
-        "boundary": "Use navigateModal only for a local ui.application.modals entry. Use navigate with params.to for a declared public view; never use openModal or place a modal id in action.target."
+        "boundary": "Use navigateModal for a local ui.application.modals entry or a documented system picker. Use navigate with params.to for a declared public view; never use openModal or place a modal id in action.target.",
+        "file_source_picker": {"type": "navigateModal", "params": {"modalId": "adaos-file-sources", "resultBindings": {"file_source": "source"}}},
+        "file_source_result": "Confirming returns source with partition_id, resource_ref, label, provider and node_id. Use partition_id and resource_ref in the admitted workspace.files.read capability. Core owns source discovery, credentials and folder connection."
       },
       "unsupported": [
         "An inline widget with presentation.kind=modal is not a modal declaration.",
