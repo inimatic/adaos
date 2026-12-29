@@ -40,7 +40,7 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     member = {'id': 'node:member:scenario:remote', 'application_id': 'remote',
               'application_release_digest': 'sha256:' + 'c' * 64}
     legacy = {'apps': [restricted, layout_alias, retained_action, ambient, member], 'widgets': [],
-              'applicationLaunchers': 'principal'}
+              'applicationLaunchers': 'principal', 'application_registry': private}
     catalog = {'apps': [ambient, member], 'widgets': [], 'applicationLaunchers': 'principal'}
     doc = Y.YDoc()
     with doc.begin_transaction() as txn:
@@ -60,6 +60,7 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     assert release.encode() in before and b"fixture-private-native-manifest" in before
     found, retained_http_catalog = _read_ydoc_json_path(doc, 'data/catalog/apps', shared_workspace_catalog=True)
     assert found and retained_http_catalog == catalog['apps']
+    assert _read_ydoc_json_path(doc, 'data/catalog/application_registry', shared_workspace_catalog=True) == (False, None)
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
     update = Y.encode_state_as_update(doc)

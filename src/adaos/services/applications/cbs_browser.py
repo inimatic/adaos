@@ -19,6 +19,7 @@ from adaos.services.artifact_pipeline.workspace_observation import (
 from .cbs import ApplicationCBSService
 from .cbs_contract_addresses import CBS_CONTRACT_KINDS, resolution_contract_addresses
 from .lifecycle import observe_effective_runtime_admission, timestamp
+from .presentation import effective_release_entrypoints
 from .registry_navigation import NavigationProjectionUnavailable
 from .runtime_channel import RuntimeChannelConflict
 from .store import ApplicationStore, ApplicationStoreError
@@ -220,13 +221,18 @@ def _observe_selected_release(
         admission = observe_effective_runtime_admission(state, application_id, edition, installation, store=store,
                                                         transition_pending=bool(pending_transitions))
         runtime = {**admission, "selected": bool(digest), "source": selection.get("source"), "release_digest": digest}
-        presentations = {item["presentation_ref"] for item in application.entrypoints}
-        # A legacy source must be both unambiguous in the definition and a
-        # member of this exact release. A logical presentation is no alias.
-        compatibility = next(iter(presentations)) if len(presentations) == 1 else None
-        if not (digest and compatibility and compatibility.startswith(("skill:", "scenario:"))
-                and store.release_owns_source(application_id, digest, compatibility)):
-            compatibility = None
+        compatibility = None
+        if digest:
+            release = store.get_verified_release_projection(application_id, digest)
+            entrypoints = effective_release_entrypoints(application.entrypoints, status=release["entrypoint_status"],
+                                                        release_entrypoints=release["entrypoints"])
+            presentations = {item["presentation_ref"] for item in entrypoints}
+            if len(presentations) == 1:
+                presentation, = presentations
+                # Only a release-owned presentation can name a pre-Application admission.
+                if (presentation.startswith(("skill:", "scenario:"))
+                        and store.release_owns_source(application_id, digest, presentation)):
+                    compatibility = presentation
         projection = project(ApplicationCBSService(state), f"application:{application_id}",
             runtime_selection=selection, runtime_admission=runtime,
             workspace_lock=lock, workspace_dir=workspace_dir, compatibility_application_ref=compatibility,

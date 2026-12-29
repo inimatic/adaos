@@ -119,8 +119,8 @@ def is_local_release_launcher(item: Mapping[str, Any]) -> bool:
 
 
 def shared_workspace_launcher_catalog(catalog: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep the shared projection independent of the current Application grants."""
-    result = dict(catalog)
+    """Export only the shared display branches of the Workspace catalog."""
+    result = {key: catalog[key] for key in ("apps", "widgets", "resources") if key in catalog}
     apps = result.get("apps")
     if isinstance(apps, list):
         result["apps"] = [item for item in apps

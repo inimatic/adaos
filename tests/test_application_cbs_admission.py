@@ -1537,6 +1537,76 @@ def test_lifecycle_distinguishes_unreadable_native_admission_from_unresolved(tmp
     assert after["resolution"]["admission_digest"] is None
 
 
+def test_selected_beta_detail_keeps_its_candidate_and_frozen_presentation(tmp_path, monkeypatch):
+    from adaos.domain.artifact_release import ProjectCompositionLock, ProjectMemberLock
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.cbs_browser import observe_cbs_browser_requirements
+    from test_application_registry_navigation import application, selection
+
+    plan, packages = _release(tmp_path)
+    state = tmp_path / "state"
+    store = ApplicationStore(state)
+    app = store.save_application(application("mail_client", "mail_client"), expected_revision=0)
+    composition = ProjectCompositionLock(
+        project_definition_digest=canonical_payload_digest(app.to_dict()), profiles=(),
+        members=tuple(ProjectMemberLock(ref=package.key, package_digest=package.digest,
+                                       role="primary" if package.key == "scenario:mail_client" else "supporting",
+                                       exposure="application", lifecycle="bound", relations=("uses",))
+                      for package in plan.release.components),
+        project_dependencies=(), entrypoints=({"id": "main", "presentation": "scenario:mail_client"},),
+        compatibility={}, lifecycle={},
+    )
+    project = replace(plan.release, composition_lock=composition, release_digest=None).seal()
+    plan = replace(plan, release=project)
+    frozen = store.put_release(ApplicationRelease(
+        application_id=app.application_id, publisher_ref=app.publisher_ref, project_release=project,
+        accepted_candidate_id="first-mail", acceptance_evidence=({"status": "passed"},),
+        provenance_refs=(project.release_digest,),
+    ))
+    store.save_runtime_selection(selection(frozen), expected_revision=0)
+    ApplicationRegistryProjection(state).navigation.rebuild(store)
+    owner = SimpleNamespace(application_registry_profile_required=True,
+                            paths=SimpleNamespace(workspace_dir=lambda: tmp_path / "workspace"))
+    admission_service = NativeApplicationCBSAdmissionService(state, now=lambda: FIXED_NOW)
+    compilation = _compilation()
+    common = dict(application_ref=compilation["application_ref"], compilation=compilation,
+                  release_plan=plan, package_store=packages)
+    first = admission_service.admit(**common, workspace_ref="trial:first-mail")
+    second = admission_service.admit(**common, workspace_ref="trial:another-mail")
+    assert first["admission_digest"] != second["admission_digest"]
+    store.save_application(replace(app, revision=app.revision + 1,
+                                   entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:next_ui"},)),
+                           expected_revision=app.revision)
+    store.save_application(application("neighbor"), expected_revision=0)
+
+    def forbid_release_history(*args, **kwargs):
+        pytest.fail("selected Beta used unscoped admission history")
+
+    monkeypatch.setattr(NativeApplicationCBSAdmissionService, "find_by_project_release", forbid_release_history)
+    cbs = ApplicationCBSService(state)
+    selected = selection(frozen).to_dict()
+    sources = cbs.observe_lifecycle_sources(f"application:{app.application_id}", runtime_selection=selected,
+                                            compatibility_application_ref="scenario:mail_client", release_only=True)
+    assert sources.admission["admission_digest"] == first["admission_digest"]
+
+    def detail():
+        return observe_cbs_browser_requirements(owner, store, app.application_id,
+                                                release_digest=frozen.release_digest, offset=0, limit=20)
+
+    observed = detail()
+    assert observed["state"] == "observed"
+    assert {row["basis"] for row in observed["requirements"]} == {"release_admission"}
+    assert {row["provenance"]["resolution_digest"] for row in observed["requirements"]} == {
+        row["resolution_digest"] for row in first["resolutions"]
+    }
+    admission_service._trial_pointer_path("trial:first-mail").unlink()
+    cbs.import_semantic_requirement_set(application_id=app.application_id, semantic_release=
+        _imported_requirement_projection("scenario:mail_client", frozen.release_digest))
+    available = detail()
+    assert available["state"] == "observed"
+    assert {row["basis"] for row in available["requirements"]} == {"requirements_only"}
+
+
 def test_exact_cbs_admission_address_rejects_different_self_verified_record(tmp_path):
     plan, packages = _release(tmp_path)
     service = NativeApplicationCBSAdmissionService(tmp_path / "state", now=lambda: FIXED_NOW)

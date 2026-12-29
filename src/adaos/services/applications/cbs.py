@@ -649,17 +649,37 @@ class ApplicationCBSService:
                                         and runtime_selection.get("source") == "stable_installation"
                                         and expected_release) else None
         canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
-        admission, workspace_admission, unavailable = (
-            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock, workspace_dir=workspace_dir)
-            if expected_release else (None, False, None)
-        )
+        runtime_root = str(runtime_selection.get("runtime_root_ref") or "")
+        trial = bool(expected_release and runtime_root.startswith("trial:"))
+        if trial:
+            # Another Candidate can have an admission for these same release bytes.
+            admission, workspace_admission, unavailable = None, False, None
+            try:
+                scoped = NativeApplicationCBSAdmissionService(self.state_dir).inspect_trial(runtime_root)
+            except (OSError, ValueError, KeyError, TypeError):
+                unavailable = "native_admission_unavailable"
+            else:
+                if scoped is not None:
+                    allowed_refs = {application_ref, compatibility_application_ref}
+                    if imported is not None:
+                        allowed_refs.add(canonical_ref)
+                    if scoped["project_release_digest"] == expected_release and scoped["application_ref"] in allowed_refs:
+                        admission = scoped
+                    else:
+                        unavailable = "trial_cbs_scope_changed"
+        elif expected_release:
+            admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
+                canonical_ref, expected_release, active_lock, workspace_dir=workspace_dir,
+            )
+        else:
+            admission, workspace_admission, unavailable = None, False, None
         compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
                                                          imported, release_only=release_only, import_alias=import_alias)
         if (compilation is None and not workspace_admission and not unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
             fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
-            if expected_release and fallback_ref != canonical_ref:
+            if expected_release and fallback_ref != canonical_ref and not trial:
                 admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
                     fallback_ref, expected_release, active_lock, workspace_dir=workspace_dir,
                 )
