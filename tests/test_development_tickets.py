@@ -221,7 +221,7 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
     result = development_tickets_module._default_builder_prototype_submitter(
         instruction="Rename Board to Dashboard.",
         object_id="flowboard",
-        project_id="flowboard",
+        project_id="flowboard_app",
         package_id="bpackage.test",
         repair_id="repair.test",
         ticket_ids=["dticket.test"],
@@ -242,6 +242,10 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
         "builder_repair:repair.test",
     ]
     assert params["instruction"] == "Rename Board to Dashboard."
+    assert params["_meta"]["builder_selected_target"] == {
+        "object_type": "project", "object_id": "flowboard_app",
+    }
+    assert params["_meta"]["builder_topic"]["scenario_id"] == "flowboard"
     assert params["_meta"]["builder_llm_async"] is False
     assert calls[0]["timeout"] == 900
 
@@ -3078,7 +3082,12 @@ def test_scenario_webui_package_requires_prototype_acceptance_before_automation(
     assert prototype_started["started"] is True
     assert prototype_started["stage"] == "prototype"
     assert prototype_started["status"] == "prototype_acceptance_required"
-    assert prototype_calls[0]["instruction"] == summary
+    assert prototype_calls[0]["instruction"].splitlines() == [
+        f"Dev Ticket {ticket['ticket_id']}",
+        summary,
+        "Target: page:board",
+        "Acceptance check: The heading is Board view.",
+    ]
     assert prototype_calls[0]["ticket_ids"] == [ticket["ticket_id"]]
     assert automation.calls == []
     assert prototype_started["repair"]["work_status"] == "in_progress"

@@ -1771,6 +1771,11 @@ def _builder_prototype_meta(
         "thread_id": topic_id,
         "topic_id": topic_id,
         "force_builder_project_topic": True,
+        "builder_selected_target": (
+            {"object_type": "project", "object_id": project_id}
+            if project_id
+            else {"object_type": "scenario", "object_id": object_id}
+        ),
         "builder_topic": {
             "schema": "adaos.conversation.topic_ref.v1",
             "thread_id": topic_id,
@@ -2273,6 +2278,28 @@ def _autonomous_package_brief(
         ],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+
+
+def _package_prototype_instruction(tickets: Sequence[Mapping[str, Any]]) -> str:
+    from adaos.services.builder.semantic_edit_requests import parse_request
+
+    if len(tickets) == 1:
+        summary = _text(tickets[0].get("summary"))
+        if parse_request(summary) is not None:
+            return summary
+
+    requests = []
+    for ticket in tickets:
+        hints = _bounded_repair_hints(ticket)
+        summary = _text(ticket.get("summary"))
+        lines = [f"Dev Ticket {ticket['ticket_id']}", summary]
+        qualified_change = _text(hints.get("change_summary"))
+        if qualified_change and qualified_change != summary:
+            lines.append(qualified_change)
+        lines.extend(f"Target: {ref}" for ref in hints.get("target_refs", ()))
+        lines.extend(f"Acceptance check: {check}" for check in hints.get("acceptance_checks", ()))
+        requests.append("\n".join(lines))
+    return "\n\n".join(requests)
 
 
 def _merge_refs(current: Sequence[Mapping[str, Any]], incoming: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -5418,9 +5445,7 @@ class DevelopmentTicketService:
             submit = prototype_submitter or _default_builder_prototype_submitter
             try:
                 submitted = submit(
-                    instruction="\n".join(
-                        _text(ticket.get("summary")) for ticket in ticket_list
-                    ),
+                    instruction=_package_prototype_instruction(ticket_list),
                     **prototype_kwargs,
                 )
                 if not isinstance(submitted, Mapping) or submitted.get("ok") is not True:
