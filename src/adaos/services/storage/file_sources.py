@@ -156,12 +156,16 @@ class FileSources:
                     or binding.capability_ref != FILES_CAPABILITY or len(group.linked_datasets) != 1):
                 continue
             dataset = self.store.get_dataset(group.linked_datasets[0])
-            if dataset.status != "ready" or dataset.contract != FILES_CAPABILITY:
+            owner_node = dataset.partition_scheme.get("owner_node_id")
+            if (dataset.status != "ready" or dataset.contract != FILES_CAPABILITY
+                    or owner_node is not None and owner_node != self.node_id):
                 continue
             for activation in activations:
                 if (activation.release_digest == binding.project_release_digest and activation.component_ref == binding.component_ref
                         and activation.package_digest == binding.package_digest):
                     candidates.append((group, activation, dataset))
+        assigned = [item for item in candidates if item[2].partition_scheme.get("owner_node_id") == self.node_id]
+        candidates = assigned or candidates
         if len(candidates) != 1:
             raise FileMountError("file_source_provider_unavailable")
         group, activation, dataset = candidates[0]

@@ -238,14 +238,22 @@ def _partition_owner(runtime: DistributedRuntime, group: ServiceGroup, partition
     return owner.instance_id, owner.node_id, digest
 
 
+def _partition_group(runtime: DistributedRuntime, partition_id: str) -> ServiceGroup:
+    """Resolve a group's address before independently validating the authority."""
+    try:
+        partition = runtime.store.get_partition(partition_id)
+        if not partition.authority_lease_id:
+            raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
+        lease = runtime.store.get_lease(partition.authority_lease_id)
+        instance = runtime.store.get_instance(lease.owner_instance_id)
+        return runtime.store.get_group(instance.group_id)
+    except FileNotFoundError as exc:
+        raise LogicalServiceRouteUnavailable("logical_partition_unavailable") from exc
+
+
 def _observe_trial_partition_provider(runtime, binding, partition_id, group_id):
     """Resolve a connected resource's stateless executor for the exact Trial contract."""
-    partition = runtime.store.get_partition(partition_id)
-    if not partition.authority_lease_id:
-        raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
-    lease = runtime.store.get_lease(partition.authority_lease_id)
-    instance = runtime.store.get_instance(lease.owner_instance_id)
-    group = runtime.store.get_group(instance.group_id)
+    group = _partition_group(runtime, partition_id)
     declared = group.logical_binding
     if (group_id is not None and group.group_id != group_id or declared is None
             or group.route_policy.get("resource_profile") != "external_partition_read"
@@ -489,7 +497,10 @@ def _observe_logical_service_owner(
             link = logical_service_binding(binding)
         group_cut = None
         if group_id is None:
-            selected_group, group_cut = _unique_desired_group(runtime, link)
+            if partition_id is None:
+                selected_group, group_cut = _unique_desired_group(runtime, link)
+            else:
+                selected_group = _partition_group(runtime, partition_id)
             group_id = selected_group.group_id
         group, definition = _current_group(runtime, group_id, link, observed=selected_group)
         partitioned = group.route_policy.get("resource_profile") == "external_partition_read"

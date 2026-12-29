@@ -306,6 +306,9 @@ def test_partition_read_requires_an_exact_scoped_grant_and_current_owner(logical
     f = logical_executor
     publish_partition(f, "folder-a", "local")
     publish_partition(f, "folder-b", "member")
+    group = f.runtime.store.get_group(GROUP)
+    f.runtime.define_group(replace(group, group_id="fixture-second-file-provider"),
+                           expected_revision=0, principal=_principal())
     ref = issue_modal(f.world).ref
     request = {"partition_id": "folder-a", "args": {"resource_ref": "partition:folder-a", "value": "file"}}
     denied = logical_call(f, ref, **request)
@@ -342,6 +345,7 @@ def test_partition_read_requires_an_exact_scoped_grant_and_current_owner(logical
         f.runtime, application_ref=f.active.application_ref, project_release_digest=f.active.project_release_digest,
         capability_ref=CAP, operation_id="value.read", partition_id="folder-b",
     )
+    assert route.group_id == GROUP
     assert route.selected.node_id == "member"
     assert [item.node_id for item in route.candidates] == ["member"]
     replica = f.runtime.store.get_replica("folder-b-member")
