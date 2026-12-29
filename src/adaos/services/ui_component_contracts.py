@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from functools import lru_cache
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -629,6 +630,32 @@ def discovery_policy_text(*, available: bool | None) -> str:
         "Do not search for an id already listed. Retrieval is read-only and cannot change project state."])
 
 
+def _workspace_projection_for_runtime(declared: Any) -> dict[str, Any] | None:
+    if not isinstance(declared, Mapping):
+        return None
+    version = declared.get("version")
+    if not isinstance(version, str) or (version != "1.3.0" and version not in _RETAINED_WORKSPACE_CONTRACTS):
+        return None
+    projection = project_workspace_component_contract(version)
+    expected = projection["provenance"]
+    if declared == expected:
+        return projection
+    if version not in _RETAINED_WORKSPACE_CONTRACTS:
+        return None
+
+    # These hashes identify the compiler's authoring grammars. A retained
+    # executable can keep them when the owned renderer declaration is exact.
+    grammar_keys = {"semantic_surface_grammar_digest", "workspace_composition_grammar_digest"}
+    for key in grammar_keys:
+        digest = declared.get(key)
+        if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
+            return None
+    identity = {key: value for key, value in declared.items() if key not in grammar_keys}
+    if identity == {key: value for key, value in expected.items() if key not in grammar_keys}:
+        return projection
+    return None
+
+
 def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Validate owned shapes, without claiming coverage of other renderers."""
     index = project_component_contract()["validation_index"]
@@ -647,9 +674,7 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
                          "path": "$.ui.application.desktop.pageSchema.meta.builder.component_contract",
                          "message": "Workspace observation requires the admitted scoped collection family, not its retained legacy profile."})
     if declared_workspace is not None:
-        workspace = next((projection for projection in (project_workspace_component_contract(),
-                         *(project_workspace_component_contract(version) for version in _RETAINED_WORKSPACE_CONTRACTS))
-                          if projection["provenance"] == declared_workspace), None)
+        workspace = _workspace_projection_for_runtime(declared_workspace)
         if workspace is None:
             findings.append({"code": "component.workspace_snapshot_incompatible", "severity": "error", "path": "$.ui.application.desktop.pageSchema.meta.builder.workspace_component_contract", "message": "Rebuild under the explicitly admitted workspace family; retain old snapshots."})
         else:
