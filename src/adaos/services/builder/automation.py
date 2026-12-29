@@ -16221,6 +16221,9 @@ class BuilderAutomationService:
                         introduced_trial_permissions=(
                             exc.requirements if isinstance(exc, TrialPermissionReviewRequired) else None
                         ),
+                        trial_permission_purposes=(
+                            (exc.review or {}).get("permission_purposes") if isinstance(exc, TrialPermissionReviewRequired) else None
+                        ),
                         evidence_refs=[
                             {
                                 "type": "trace",
@@ -17466,6 +17469,7 @@ class BuilderAutomationService:
         candidate_id: str | None = None,
         evidence_refs: Sequence[Mapping[str, Any]] = (),
         introduced_trial_permissions: Sequence[str] | None = None,
+        trial_permission_purposes: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
         object_type = str(session.get("object_type") or "").strip().lower().rstrip("s")
         object_id = str(session.get("object_id") or "").strip()
@@ -17497,6 +17501,8 @@ class BuilderAutomationService:
         permission_ids = list(introduced_trial_permissions or ())
         if permission_decision_required and introduced_trial_permissions is None:
             permission_ids = self._declared_trial_permission_ids(session)
+        permission_purposes = {permission: trial_permission_purposes[permission] for permission in permission_ids
+                               if trial_permission_purposes and permission in trial_permission_purposes}
         package_digest = ""
         package_version = None
         try:
@@ -17553,6 +17559,7 @@ class BuilderAutomationService:
                     else None
                 ),
                 "declared_permissions": permission_ids,
+                **({"permission_purposes": permission_purposes} if permission_purposes else {}),
                 "package_digest": package_digest or None,
                 "package_version": package_version,
                 "trial_project": trial_project,

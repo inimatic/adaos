@@ -49,6 +49,7 @@ def test_denied_trial_permissions_cannot_publish_and_approved_retry_reuses_versi
     assert 'workspace.read' in rejected.value.requirements
     review = rejected.value.review
     assert review['component_id'] == 'recipes' and review['release_digest'] and review['package_digest']
+    assert review['permission_purposes'] == {'workspace.read': 'Read this test workspace.'}
     if decision is None:
         scope = {'approved': True, 'reviewed_release_digest': review['release_digest'],
                  'package_digest': review['package_digest'], 'reviewed_permissions': sorted(rejected.value.requirements)}

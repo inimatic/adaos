@@ -2710,11 +2710,18 @@ class ArtifactPublicationService:
             else:
                 approved = decision is True
             if not approved:
+                from adaos.domain.application_access import ApplicationPermissionProfile
+
+                composition = plan.release.composition_lock
+                profile = ApplicationPermissionProfile.from_mapping(composition.permission_profile if composition else None)
+                introduced = set(permission_plan["introduced"])
                 raise TrialPermissionReviewRequired(permission_plan["introduced"], review={
                     "project_id": project_id, "version": plan.release.version, "candidate_id": candidate_id,
                     "release_digest": release_digest, "component_type": primary_package.kind,
                     "component_id": primary_package.artifact_id, "package_digest": primary_package.digest,
                     "package_version": primary_package.version,
+                    "permission_purposes": {item.permission_id: item.purpose for item in (*profile.required, *profile.optional)
+                                           if item.permission_id in introduced},
                 })
             permission_decision = decision
 
