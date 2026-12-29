@@ -1014,7 +1014,15 @@ def _pending_action_domain_matches(action: Dict[str, Any], domain_ref: Dict[str,
     candidate = _mapping(action.get("domain_ref"))
     if not candidate:
         return False
-    return all(str(candidate.get(key) or "") == str(value or "") for key, value in domain_ref.items())
+    for key, value in domain_ref.items():
+        observed = candidate.get(key)
+        if key == "consent_grant_revision":
+            # Yjs represents JSON numbers as doubles. Compare the exact revision.
+            if type(observed) not in (int, float) or observed != value:
+                return False
+        elif str(observed or "") != str(value or ""):
+            return False
+    return True
 
 
 def _pending_action_approval(action: Dict[str, Any], action_risk: Dict[str, Any]) -> Dict[str, Any] | None:
@@ -1272,8 +1280,8 @@ async def _ensure_runtime_action_pending_action(
                 },
             },
         )
-    except ValueError as exc:
-        if "already exists" not in str(exc):
+    except (ValueError, RuntimeError) as exc:
+        if not str(exc).endswith(f"pending action already exists: {action_id}"):
             raise
         existing = await _find_runtime_action_pending_action(
             webspace_id=webspace_id,

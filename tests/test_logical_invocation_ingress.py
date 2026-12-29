@@ -408,7 +408,10 @@ def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_pa
             kind=kwargs["kind"], response_topic=kwargs["response_route"]["topic"],
             choices=[choice["id"] for choice in kwargs["allowed_actions"]], domain_ref=kwargs["domain_ref"],
         )
-        action = {"id": kwargs["action_id"], "status": "pending", "domain_ref": kwargs["domain_ref"]}
+        domain_ref = dict(kwargs["domain_ref"])
+        if "consent_grant_revision" in domain_ref:
+            domain_ref["consent_grant_revision"] = float(domain_ref["consent_grant_revision"])
+        action = {"id": kwargs["action_id"], "status": "pending", "domain_ref": domain_ref}
         pending[action["id"]] = action
         return action
 
