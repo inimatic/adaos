@@ -46,10 +46,17 @@ def _sources() -> FileSources:
     config = get_ctx().config
     topology = hub_member_connection_state_snapshot(
         node_id=config.node_id, role=config.role, node_names=list(config.node_names or []),
-        route_mode=None, connected_to_hub=None, include_device_inventory=False,
+        route_mode=None, connected_to_hub=None,
     )
     members = [row for row in topology.get("known_members", ()) if row.get("node_id")]
-    labels = {row["node_id"]: row["label"] for row in members if row.get("label")}
+    labels = {}
+    for row in members:
+        node_id = row["node_id"]
+        choices = [row.get("label"), row.get("node_compact_label")]
+        label = next((name.strip() for name in choices if isinstance(name, str) and name.strip()
+                      and name.strip().casefold() != node_id.casefold()), None)
+        if label:
+            labels[node_id] = label
     connections = {row["node_id"]: row.get("connected") is True for row in members}
     connections[config.node_id] = True
     if config.node_names:
