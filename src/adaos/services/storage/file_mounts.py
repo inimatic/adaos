@@ -1,4 +1,4 @@
-"""Read an explicitly connected local folder on its owning node."""
+"""Connect and resolve a scoped file source on its owning node."""
 
 from __future__ import annotations
 
@@ -47,25 +47,41 @@ def _scope(node_id: str, subnet_id: str) -> dict[str, str]:
     return {"node_id": node, "subnet_id": subnet_id}
 
 
+def save_file_mount(state_dir: Path, partition_id: str, record: dict, *, node_id: str, subnet_id: str) -> dict[str, str]:
+    path = _mount_path(state_dir, partition_id)
+    scope = _scope(node_id, subnet_id)
+    record = {**record, **scope, "partition_id": partition_id}
+    with mutation_lock(path.with_suffix(".lock"), timeout_s=10):
+        if path.is_file() and json.loads(path.read_text(encoding="utf-8")) != record:
+            raise FileMountError("file_mount_already_connected")
+        atomic_write_json(path, record)
+    return {"resource_ref": f"partition:{partition_id}", **scope}
+
+
+def _read_file_mount(state_dir: Path, partition_id: str, *, node_id: str, subnet_id: str) -> dict:
+    scope = _scope(node_id, subnet_id)
+    try:
+        record = json.loads(_mount_path(state_dir, partition_id).read_text(encoding="utf-8"))
+        if record["partition_id"] != partition_id or any(record[key] != value for key, value in scope.items()):
+            raise ValueError("different mount owner")
+        return record
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise FileMountError("file_mount_unavailable") from exc
+
+
 def connect_local_mount(
     state_dir: Path, partition_id: str, root: Path, *, node_id: str, subnet_id: str,
 ) -> dict[str, str]:
     """Record an operator-selected directory in the node's private state."""
-    path = _mount_path(state_dir, partition_id)
-    scope = _scope(node_id, subnet_id)
     if not root.is_absolute():
         raise FileMountError("file_mount_absolute_root_required")
     root = root.resolve(strict=True)
     info = root.stat()
     if not stat.S_ISDIR(info.st_mode):
         raise FileMountError("file_mount_directory_required")
-    record = {"schema": _MOUNT_SCHEMA, "partition_id": partition_id, **scope,
-              "root": str(root), "device": info.st_dev, "inode": info.st_ino}
-    with mutation_lock(path.with_suffix(".lock"), timeout_s=10):
-        if path.is_file() and json.loads(path.read_text(encoding="utf-8")) != record:
-            raise FileMountError("file_mount_already_connected")
-        atomic_write_json(path, record)
-    return {"resource_ref": f"partition:{partition_id}", **scope}
+    return save_file_mount(state_dir, partition_id, {
+        "schema": _MOUNT_SCHEMA, "root": str(root), "device": info.st_dev, "inode": info.st_ino,
+    }, node_id=node_id, subnet_id=subnet_id)
 
 
 def _valid_name(name: str) -> bool:
@@ -152,13 +168,13 @@ class LocalFileMount:
 
     @classmethod
     def load(cls, state_dir: Path, partition_id: str, *, node_id: str, subnet_id: str) -> LocalFileMount:
-        path = _mount_path(state_dir, partition_id)
-        scope = _scope(node_id, subnet_id)
+        return cls.from_record(_read_file_mount(state_dir, partition_id, node_id=node_id, subnet_id=subnet_id))
+
+    @classmethod
+    def from_record(cls, record: dict) -> LocalFileMount:
         try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if (record["schema"] != _MOUNT_SCHEMA or record["partition_id"] != partition_id
-                    or any(record[key] != value for key, value in scope.items())):
-                raise ValueError("different mount owner")
+            if record["schema"] != _MOUNT_SCHEMA:
+                raise ValueError("different mount backend")
             root = Path(record["root"])
             if not root.is_absolute():
                 raise ValueError("non-absolute mount root")
@@ -265,3 +281,12 @@ def _entry(parts: tuple[str, ...], info: os.stat_result) -> dict:
     return {"name": parts[-1] if parts else "", "relative": "/".join(parts),
             "kind": "directory" if directory else "file", "size": None if directory else info.st_size,
             "modified_ns": info.st_mtime_ns}
+
+
+def load_file_mount(state_dir: Path, partition_id: str, *, node_id: str, subnet_id: str):
+    record = _read_file_mount(state_dir, partition_id, node_id=node_id, subnet_id=subnet_id)
+    if record.get("schema") == _MOUNT_SCHEMA:
+        return LocalFileMount.from_record(record)
+    from .cloud_file_mounts import CloudFileMount
+
+    return CloudFileMount.from_record(record)

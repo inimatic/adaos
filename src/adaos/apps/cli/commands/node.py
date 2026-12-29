@@ -2912,6 +2912,33 @@ def node_connect_file_mount(
     _print(value, json_output=json_output)
 
 
+@app.command("connect-cloud-mount")
+def node_connect_cloud_mount(
+    partition_id: Annotated[str, typer.Argument(help="ID of the Core data partition")],
+    backend: Annotated[str, typer.Argument(help="Cloud provider: drive or yandex")],
+    remote: Annotated[str, typer.Argument(help="Name of the configured rclone connection")],
+    config: Annotated[Path, typer.Option("--config", exists=True, dir_okay=False, resolve_path=True,
+                                       help="Private rclone configuration belonging to this node")],
+    folder: Annotated[str, typer.Option("--folder", help="Folder within the cloud connection")] = "",
+    json_output: bool = typer.Option(False, "--json", help="JSON output"),
+) -> None:
+    """Connect a cloud folder as a read-only file source for Core."""
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.storage.cloud_file_mounts import connect_cloud_mount
+
+    ctx = get_ctx()
+    try:
+        value = connect_cloud_mount(
+            ctx.paths.state_dir(), partition_id, config=config, remote=remote, backend=backend,
+            root=folder, node_id=ctx.config.node_id, subnet_id=ctx.config.subnet_id_value,
+        )
+    except (OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "file_mount_cloud_connection_unavailable"
+        typer.echo(f"[AdaOS] Cloud mount could not be connected: {reason}", err=True)
+        raise typer.Exit(1) from exc
+    _print(value, json_output=json_output)
+
+
 @app.command("status")
 def node_status(
     control: str | None = typer.Option(None, "--control", help="Control API base URL (default: active server)"),

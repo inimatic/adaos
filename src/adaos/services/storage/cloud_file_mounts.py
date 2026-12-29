@@ -1,0 +1,182 @@
+"""Use a node-owned rclone connection as a scoped file source."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from datetime import datetime
+import heapq
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from threading import Timer
+
+from .file_mounts import (
+    MAX_DEPTH, MAX_DIRECTORY_PAGE, MAX_DIRECTORY_SCAN, MAX_READ_BYTES, MAX_RELATIVE_PATH,
+    FileMountError, _parts, _valid_name, save_file_mount,
+)
+
+
+_SCHEMA = "adaos.storage.cloud_file_mount.v1"
+_REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_BACKENDS = {"drive", "yandex"}
+_METADATA_BYTES = 8 * 1024 * 1024
+_OPERATION_SECONDS = 20
+
+
+def _rclone(config: Path, args: list[str], maximum: int) -> bytes:
+    executable = shutil.which("rclone")
+    if not executable:
+        raise FileMountError("file_mount_cloud_client_unavailable")
+    try:
+        process = subprocess.Popen(
+            [executable, "--config", str(config), "--retries", "1", "--low-level-retries", "1",
+             "--contimeout", "5s", "--timeout", "15s", *args],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except OSError as exc:
+        raise FileMountError("file_mount_cloud_client_unavailable") from exc
+    deadline = Timer(_OPERATION_SECONDS, process.kill)
+    deadline.daemon = True
+    deadline.start()
+    try:
+        with process.stdout as stdout:
+            data = stdout.read(maximum + 1)
+            if len(data) > maximum:
+                raise FileMountError("file_mount_cloud_result_limit")
+        status = process.wait()
+        if status in {3, 4}:
+            raise FileMountError("file_mount_entry_unavailable")
+        if status:
+            raise FileMountError("file_mount_cloud_unavailable")
+        return data
+    finally:
+        deadline.cancel()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def _json(config: Path, args: list[str]):
+    data = _rclone(config, args, _METADATA_BYTES)
+    try:
+        return json.loads(data)
+    except (UnicodeError, ValueError) as exc:
+        raise FileMountError("file_mount_cloud_result_invalid") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class CloudFileMount:
+    config: Path
+    remote: str
+    backend: str
+    root: tuple[str, ...]
+
+    @classmethod
+    def from_record(cls, record: dict) -> CloudFileMount:
+        try:
+            config = Path(record["config"])
+            remote, backend = record["remote"], record["backend"]
+            if (record.get("schema") != _SCHEMA or not config.is_absolute()
+                    or not _REMOTE.fullmatch(remote) or backend not in _BACKENDS):
+                raise ValueError("invalid cloud mount")
+            return cls(config, remote, backend, _parts(record["root"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise FileMountError("file_mount_unavailable") from exc
+
+    def _address(self, parts: tuple[str, ...]) -> str:
+        return f"{self.remote}:{'/'.join((*self.root, *parts))}"
+
+    def _scope(self, args: list[str]) -> list[str]:
+        # A shortcut could otherwise expose a file outside the selected folder.
+        return [*args, "--drive-skip-shortcuts"] if self.backend == "drive" else args
+
+    def _stat(self, parts: tuple[str, ...]) -> dict:
+        row = _json(self.config, [*self._scope(["lsjson", "--stat", "--no-mimetype"]), "--", self._address(parts)])
+        if not isinstance(row, dict):
+            raise FileMountError("file_mount_cloud_result_invalid")
+        return row
+
+    def stat(self, relative: str) -> dict:
+        parts = _parts(relative)
+        return _entry(self._stat(parts), parts)
+
+    def list(self, relative: str, *, limit: int, after: str | None) -> dict:
+        parts = _parts(relative)
+        if type(limit) is not int or not 1 <= limit <= MAX_DIRECTORY_PAGE:
+            raise FileMountError("file_mount_page_limit")
+        if after is not None and (not isinstance(after, str) or not _valid_name(after)):
+            raise FileMountError("file_mount_cursor_invalid")
+        if not self._stat(parts).get("IsDir"):
+            raise FileMountError("file_mount_directory_required")
+        rows = _json(self.config, [*self._scope(["lsjson", "--max-depth", "1", "--no-mimetype"]),
+                                   "--", self._address(parts)])
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise FileMountError("file_mount_cloud_result_invalid")
+        if len(rows) > MAX_DIRECTORY_SCAN:
+            raise FileMountError("file_mount_directory_scan_limit")
+        entries = {}
+        if len(parts) < MAX_DEPTH:
+            for row in rows:
+                name = row.get("Name")
+                if (not isinstance(name, str) or not _valid_name(name)
+                        or len("/".join((*parts, name))) > MAX_RELATIVE_PATH or after is not None and name <= after):
+                    continue
+                if name in entries:
+                    raise FileMountError("file_mount_cloud_ambiguous_entry")
+                entries[name] = _entry(row, (*parts, name))
+        page = heapq.nsmallest(limit + 1, entries)
+        return {"items": [entries[name] for name in page[:limit]],
+                "next_after": page[limit - 1] if len(page) > limit else None}
+
+    def read(self, relative: str, *, offset: int, limit: int) -> dict:
+        parts = _parts(relative)
+        if type(offset) is not int or not 0 <= offset < 2**63 or type(limit) is not int or not 1 <= limit <= MAX_READ_BYTES:
+            raise FileMountError("file_mount_read_range_invalid")
+        before = self._stat(parts)
+        entry = _entry(before, parts)
+        size = entry["size"]
+        if size is None or size < 0:
+            raise FileMountError("file_mount_regular_file_required")
+        data = b""
+        if offset < size:
+            data = _rclone(self.config, [*self._scope(["cat", "--offset", str(offset), "--count", str(limit)]),
+                                         "--", self._address(parts)], limit)
+            after = self._stat(parts)
+            if any(before.get(key) != after.get(key) for key in ("ID", "ModTime", "Size", "IsDir")):
+                raise FileMountError("file_mount_file_changed")
+        next_offset = offset + len(data)
+        return {"entry": entry, "offset": offset, "next_offset": next_offset, "eof": next_offset >= size,
+                "data_base64": base64.b64encode(data).decode("ascii")}
+
+
+def _entry(row: dict, parts: tuple[str, ...]) -> dict:
+    try:
+        is_dir = row["IsDir"]
+        size = None if is_dir else int(row["Size"])
+        modified_ns = int(datetime.fromisoformat(row["ModTime"]).timestamp() * 1_000_000_000) if row.get("ModTime") else 0
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise FileMountError("file_mount_cloud_result_invalid") from exc
+    return {"name": parts[-1] if parts else "", "relative": "/".join(parts),
+            "kind": "directory" if is_dir else "file", "size": size, "modified_ns": modified_ns}
+
+
+def connect_cloud_mount(
+    state_dir: Path, partition_id: str, *, config: Path, remote: str, backend: str, root: str,
+    node_id: str, subnet_id: str,
+) -> dict[str, str]:
+    """Verify an operator-selected cloud folder before recording its private locator."""
+    record = {"schema": _SCHEMA, "config": str(config.resolve(strict=True)), "remote": remote,
+              "backend": backend, "root": root}
+    mount = CloudFileMount.from_record(record)
+    remotes = _json(mount.config, ["listremotes", "--json", "--exact", "--name", mount.remote])
+    if (not isinstance(remotes, list) or len(remotes) != 1 or not isinstance(remotes[0], dict)
+            or remotes[0].get("type") != backend or remotes[0].get("source") != "file"):
+        raise FileMountError("file_mount_cloud_connection_unavailable")
+    if not mount._stat(()).get("IsDir"):
+        raise FileMountError("file_mount_directory_required")
+    return save_file_mount(state_dir, partition_id, record, node_id=node_id, subnet_id=subnet_id)
