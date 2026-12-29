@@ -463,10 +463,9 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
 def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """Fence the actual acceptance point against changed current policy inputs.
 
-    The original evaluator observed the entire addressed subject grant set,
-    not just a chosen grant id. A later insertion, revocation or review makes
-    that observation stale. This is a recheck of owner facts, not a second
-    permission evaluator or a cached allow.
+    The original evaluator observed the addressed subject grant set for this
+    execution scope. A later insertion, revocation or review in that scope
+    makes the observation stale. Recheck the current owner records.
     """
     from adaos.services.agent_context import use_ctx
     from adaos.services.applications.access import application_grant_set_digest
@@ -519,9 +518,9 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
                     ):
                         raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
         with read_phase("access_grant_set"):
-            grants = tuple(ApplicationStore(state).list_application_access_grants(
+            grants = tuple(grant for grant in ApplicationStore(state).list_application_access_grants(
                 envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
-            ))
+            ) if grant.runtime_root_ref == envelope.application.runtime_root_ref)
         if application_grant_set_digest(grants) != envelope.grant_set_digest:
             raise InvocationAdmissionError("not_authorized", "application_grant_set_changed")
         grant = next((item for item in grants if item.grant_id == envelope.grant_ref), None)

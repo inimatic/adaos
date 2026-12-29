@@ -81,7 +81,10 @@ def _prepare_local_trial(
     verification = ApplicationAccessManagementService(service).admit_release_stage(
         application_id, release_digest=envelope.release_digest, stage="trial", candidate_release=envelope)
     service.register_release(envelope)
-    owner_access = ensure_publisher_owner_access(owner, service, application_id, release_digest=envelope.release_digest)
+    owner_access = ensure_publisher_owner_access(
+        owner, service, application_id, release_digest=envelope.release_digest,
+        runtime_root_ref=f"trial:{candidate_id}",
+    )
     binding_path = runtime.root / ".adaos/data-transition.json"
     effective_beta_data_source = (
         beta_data_source

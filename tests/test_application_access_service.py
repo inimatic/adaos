@@ -139,6 +139,51 @@ def _service(tmp_path: Path) -> tuple[ApplicationService, ApplicationAccessServi
     return service, ApplicationAccessService(service), _register_release(service, _profile())
 
 
+def test_publisher_trials_use_independent_grants_and_keep_revocation(tmp_path, monkeypatch):
+    from adaos.services.applications.publisher_owner_access import ensure_publisher_owner_access
+    from adaos.services import personalization_runtime
+
+    service = ApplicationService(ApplicationStore(tmp_path / "state"))
+    service.register(_application())
+    access = ApplicationAccessService(service)
+    monkeypatch.setattr(personalization_runtime, "current_user_id", lambda owner: "publisher")
+    profile = ApplicationPermissionProfile.from_mapping({
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [{"id": "workspace.read", "purpose": "Read tasks"}],
+        "optional": [],
+    })
+    workspace = _register_release(service, profile, lifecycle="stable")
+    trial = _register_release(service, profile, version="1.1.0")
+    scope = "trial:candidate.family_tasks.1.1.0"
+
+    def decide(release, runtime_root_ref):
+        return access.decide(
+            "family_tasks", release_digest=release, subject_ref="user:publisher",
+            permission_id="workspace.read", app_capability="app.view",
+            actor_chain={"runtime_root_ref": runtime_root_ref}, component_capabilities=("workspace.read",),
+        )
+
+    stable_grant = ensure_publisher_owner_access(None, service, "family_tasks", release_digest=workspace)
+    assert decide(workspace, "workspace").decision == "allow"
+    assert decide(trial, scope).reason_code == "application_grant_missing"
+
+    trial_grant = ensure_publisher_owner_access(
+        None, service, "family_tasks", release_digest=trial, runtime_root_ref=scope,
+    )
+    assert trial_grant["grant_id"] != stable_grant["grant_id"]
+    assert decide(trial, scope).grant_id == trial_grant["grant_id"]
+    assert decide(workspace, "workspace").grant_id == stable_grant["grant_id"]
+    revoked = access.revoke_access(
+        trial_grant["grant_id"], issuer_ref="user:publisher", expected_revision=trial_grant["revision"],
+    )
+    assert ensure_publisher_owner_access(
+        None, service, "family_tasks", release_digest=trial, runtime_root_ref=scope,
+    )["revision"] == revoked.revision
+    assert decide(trial, scope).reason_code == "grant_revoked"
+    assert decide(workspace, "workspace").decision == "allow"
+    assert decide(trial, "dev:family_tasks").reason_code == "application_grant_missing"
+
+
 def test_application_access_grant_decision_audit_and_revoke(tmp_path: Path, monkeypatch) -> None:
     from adaos.services import application_launcher_events
 

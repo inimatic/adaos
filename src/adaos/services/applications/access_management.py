@@ -1012,6 +1012,7 @@ class ApplicationAccessManagementService:
         permission_id: str,
         approval_id: str,
         issuer_ref: str,
+        runtime_root_ref: str = "workspace",
     ) -> ApplicationAccessGrant:
         """Materialize an explicitly approved, least-privilege runtime grant.
 
@@ -1051,6 +1052,7 @@ class ApplicationAccessManagementService:
             constraints={
                 "managed_by": "runtime.pending_action",
                 "approval_id": approval,
+                "runtime_root_ref": runtime_root_ref,
             },
         )
 

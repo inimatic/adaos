@@ -40,6 +40,7 @@ STANDARD_ACTOR_CHAIN_FIELDS = (
     "device_ref",
     "session_ref",
     "webspace_id",
+    "runtime_root_ref",
     "resource_ref",
     "approval_id",
 )
@@ -51,6 +52,15 @@ _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 class ApplicationAccessContractError(ValueError):
     pass
+
+
+def application_access_runtime_root(value: Any) -> str:
+    """Normalize the verified scope, with Workspace as the legacy grant scope."""
+    if value is None or value == "workspace":
+        return "workspace"
+    if isinstance(value, str) and re.fullmatch(r"(?:dev|trial):[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", value):
+        return value
+    raise ApplicationAccessContractError("invalid Application access runtime root")
 
 
 def utc_now() -> str:
@@ -645,6 +655,8 @@ class ApplicationAccessGrant:
         constraints = _mapping(self.constraints or {}, "constraints")
         if "partition_scope" in constraints:
             _refs(constraints["partition_scope"], "partition_scope")
+        if "runtime_root_ref" in constraints:
+            constraints["runtime_root_ref"] = application_access_runtime_root(constraints["runtime_root_ref"])
         object.__setattr__(self, "constraints", constraints)
         object.__setattr__(self, "issuer_ref", _ref(self.issuer_ref, "issuer_ref"))
         object.__setattr__(self, "reviewed_permission_profile_digest", _digest(self.reviewed_permission_profile_digest, "reviewed_permission_profile_digest"))
@@ -655,6 +667,10 @@ class ApplicationAccessGrant:
         object.__setattr__(self, "revision", _revision(self.revision))
         object.__setattr__(self, "created_at", _timestamp(self.created_at, "created_at"))
         object.__setattr__(self, "updated_at", _timestamp(self.updated_at, "updated_at"))
+
+    @property
+    def runtime_root_ref(self) -> str:
+        return application_access_runtime_root(self.constraints.get("runtime_root_ref"))
 
     @property
     def resource_scope(self) -> tuple[str, ...]:
@@ -823,6 +839,7 @@ def _standard_actor_chain(
         chain["approval_id"] = approval_id
     for field_name in STANDARD_ACTOR_CHAIN_FIELDS:
         chain.setdefault(field_name, None)
+    chain["runtime_root_ref"] = application_access_runtime_root(chain["runtime_root_ref"])
     return chain
 
 
@@ -879,6 +896,8 @@ def evaluate_application_access(
         return decision("deny", "component_capability_missing", "Component manifest did not declare this capability.")
     if grant is None:
         return decision("pending_action", "application_grant_missing", "No Application access grant covers this subject.")
+    if grant.runtime_root_ref != chain["runtime_root_ref"]:
+        return decision("deny", "runtime_scope_mismatch", "Application grant belongs to another execution environment.")
     if grant.reviewed_permission_profile_digest != profile.digest:
         return decision("pending_action", "permission_profile_review_required", "Grant reviewed another permission profile digest.")
     if grant.status != "active":

@@ -872,6 +872,8 @@ def _runtime_action_domain_ref(
             "application_id": verified_application.get("application_id"),
             "release_digest": verified_application.get("release_digest"),
             "permission_profile_digest": verified_application.get("permission_profile_digest"),
+            "runtime_root_ref": verified_application.get("runtime_root_ref")
+            if verified_application.get("runtime_root_ref") != "workspace" else None,
             "subject_ref": verified_application.get("subject_ref"),
             "permission_id": verified_application.get("permission_id"),
             "app_capability": verified_application.get("app_capability"),
@@ -1080,6 +1082,7 @@ async def _materialize_approved_application_grant(
         permission_id=permission_id,
         approval_id=approval_id,
         issuer_ref=_approval_actor_ref(approval),
+        runtime_root_ref=verified.get("runtime_root_ref") or "workspace",
     )
     return grant.to_dict()
 
@@ -1296,8 +1299,9 @@ async def _enforce_runtime_action_gate(
             "permission_profile_digest",
             "subject_ref",
             "holder_ref",
+            "runtime_root_ref",
         )
-        if verified_application.get(key)
+        if verified_application.get(key) and (key != "runtime_root_ref" or verified_application[key] != "workspace")
     }
     if grant_ref and not strict_application:
         grant = await asyncio.to_thread(
@@ -2575,6 +2579,7 @@ async def _authorize_application_tool_call(
             "application_id": application_id,
             "application_title": application_id,
             "runtime_source": "dev",
+            "runtime_root_ref": f"dev:{application_id}",
             "release_digest": authority.get("manifest_digest"),
             "project_ref": project_ref,
             "project_manifest_digest": authority.get("manifest_digest"),
@@ -2874,6 +2879,8 @@ async def _authorize_application_tool_call(
     payload = dict(body.arguments or {})
     resource_argument = _first_text(application_contract.get("resource_argument"))
     provider_argument = _first_text(application_contract.get("provider_argument"))
+    runtime_selection = _mapping(runtime.get("runtime_selection"))
+    runtime_root_ref = _first_text(runtime_selection.get("runtime_root_ref"), "workspace")
     actor_chain = {
         "user_ref": subject_ref if subject_ref.startswith("user:") else "",
         "subject_ref": subject_ref,
@@ -2885,6 +2892,7 @@ async def _authorize_application_tool_call(
         "session_ref": session_ref,
         "session_trusted": session_trusted,
         "webspace_id": _resolve_tool_webspace_id(payload, context=body.context),
+        "runtime_root_ref": runtime_root_ref,
         "resource_ref": _first_text(payload.get(resource_argument)) if resource_argument else "",
         "external_provider_ref": _first_text(payload.get(provider_argument)) if provider_argument else "",
     }
@@ -2960,8 +2968,6 @@ async def _authorize_application_tool_call(
     else:
         application = await asyncio.to_thread(management.store.get_application, runtime["application_id"])
         application_title = application.display["title"]
-    runtime_selection = _mapping(runtime.get("runtime_selection"))
-    runtime_root_ref = _first_text(runtime_selection.get("runtime_root_ref"), "workspace")
     runtime_source = "trial" if runtime_root_ref.startswith("trial:") else "workspace"
     if prepared_invocation is not None:
         package_digest = prepared_invocation.requirement.package_digest

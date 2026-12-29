@@ -259,7 +259,10 @@ class ApplicationService:
             # user's already-reviewed authority merely because the update UI
             # only asks about the delta. Carry the prior ceiling forward, but
             # never beyond permissions declared by the target release.
-            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            subject_grants = tuple(
+                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+                if grant.runtime_root_ref == "workspace"
+            )
             for prior in subject_grants:
                 if prior.status == "active":
                     install_permissions.update(
@@ -283,7 +286,10 @@ class ApplicationService:
         )
         result["application_roles"] = list(owner_roles)
         if not human_review:
-            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            subject_grants = tuple(
+                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+                if grant.runtime_root_ref == "workspace"
+            )
         profile_digest = release.permission_profile.digest
         if local_owner is not None and subject_grants:
             # Use the same current grant as runtime access. In particular, a

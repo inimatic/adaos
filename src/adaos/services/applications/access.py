@@ -19,6 +19,7 @@ from adaos.domain.application import TrialAccessGrant, utc_now
 from adaos.domain.application_access import (
     ApplicationAccessDecision,
     ApplicationAccessGrant,
+    application_access_runtime_root,
     evaluate_application_access,
     is_high_risk_permission,
 )
@@ -724,7 +725,7 @@ class ApplicationAccessService:
         unknown_roles = sorted(set(application_roles) - role_ids)
         if unknown_roles:
             raise ApplicationAccessError("unknown Application roles: " + ", ".join(unknown_roles))
-        ceiling = tuple(permission_ceiling or profile.flat_permissions)
+        ceiling = tuple(profile.flat_permissions if permission_ceiling is None else permission_ceiling)
         unknown_permissions = sorted(set(ceiling) - set(profile.flat_permissions))
         if unknown_permissions:
             raise ApplicationAccessError("unknown Application permissions: " + ", ".join(unknown_permissions))
@@ -732,6 +733,9 @@ class ApplicationAccessService:
         if deny_unknown:
             raise ApplicationAccessError("unknown explicit deny permissions: " + ", ".join(deny_unknown))
         constraint_payload = dict(constraints or {})
+        runtime_root_ref = application_access_runtime_root(constraint_payload.get("runtime_root_ref"))
+        if runtime_root_ref != "workspace":
+            idempotency_key = f"{runtime_root_ref}/{idempotency_key}"
         subject_kind = self._subject_kind(subject_ref, constraint_payload)
         constraint_payload.setdefault("subject_kind", subject_kind)
         platform_role = str(
@@ -871,6 +875,10 @@ class ApplicationAccessService:
         if unknown_permissions:
             raise ApplicationAccessError("unknown Application permissions: " + ", ".join(unknown_permissions))
         next_constraints = dict(current.constraints if constraints is None else constraints)
+        if "runtime_root_ref" in current.constraints:
+            next_constraints.setdefault("runtime_root_ref", current.runtime_root_ref)
+        if application_access_runtime_root(next_constraints.get("runtime_root_ref")) != current.runtime_root_ref:
+            raise ApplicationAccessError("Application grant runtime scope cannot change")
         subject_kind = self._subject_kind(current.subject_ref, next_constraints)
         next_constraints.setdefault("subject_kind", subject_kind)
         platform_role = str(
@@ -1031,6 +1039,13 @@ class ApplicationAccessService:
                 release_digest,
                 subject_ref,
             )
+        chain = {
+            **dict(actor_chain or {}),
+            "application_id": application_id,
+            "subject_ref": subject_ref,
+        }
+        runtime_root_ref = application_access_runtime_root(chain.get("runtime_root_ref"))
+        subject_grants = tuple(item for item in subject_grants if item.runtime_root_ref == runtime_root_ref)
         profile_digest = release.permission_profile.digest
         grant = next(
             (
@@ -1040,11 +1055,6 @@ class ApplicationAccessService:
             ),
             subject_grants[0] if subject_grants else None,
         )
-        chain = {
-            "application_id": application_id,
-            "subject_ref": subject_ref,
-            **dict(actor_chain or {}),
-        }
         decision = evaluate_application_access(
             profile=release.permission_profile,
             roles=release.application_roles,

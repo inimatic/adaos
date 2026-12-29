@@ -120,6 +120,7 @@ def _application_grant() -> tuple[dict[str, Any], Any, Any]:
         if (
             grant.application_id != envelope.application.application_id
             or grant.subject_ref != envelope.principal.subject.ref()
+            or grant.runtime_root_ref != envelope.application.runtime_root_ref
             or grant.status != "active" or grant.revision != envelope.grant_revision
             or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest
             or grant.expires_at is not None
@@ -136,6 +137,7 @@ def _application_grant() -> tuple[dict[str, Any], Any, Any]:
                 item
                 for item in grants
                 if item.status == "active"
+                and item.runtime_root_ref == (context.get("runtime_root_ref") or "workspace")
                 and item.reviewed_permission_profile_digest == context["permission_profile_digest"]
             ),
             None,

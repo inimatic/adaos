@@ -3,6 +3,9 @@
 Legacy managed_by and idempotency identities are retained for existing grants.
 """
 from typing import Any
+
+from adaos.domain.application_access import application_access_runtime_root
+
 from .access_management import ApplicationAccessManagementService
 
 
@@ -50,6 +53,7 @@ def ensure_publisher_owner_access(
     application_id: str,
     *,
     release_digest: str,
+    runtime_root_ref: str = "workspace",
     management=None,
 ) -> dict[str, Any]:
     """Materialize the publisher owner's reviewed access for an admitted release."""
@@ -57,6 +61,9 @@ def ensure_publisher_owner_access(
     from adaos.services.personalization_runtime import current_user_id
 
     release = service.store.get_release(application_id, release_digest)
+    runtime_root_ref = application_access_runtime_root(runtime_root_ref)
+    if runtime_root_ref not in {"workspace", f"trial:{release.accepted_candidate_id}"}:
+        raise ValueError("Publisher access requires the Workspace or the release's exact Trial")
     if release.application_roles:
         role_ids, resolution = publisher_owner_role_ids(release)
     else:
@@ -70,6 +77,7 @@ def ensure_publisher_owner_access(
         "platform_role": "owner",
         "subject_kind": "user",
         "managed_by": "builder.publisher_owner",
+        "runtime_root_ref": runtime_root_ref,
     }
     management = management or ApplicationAccessManagementService(service)
     managed = [
@@ -78,34 +86,27 @@ def ensure_publisher_owner_access(
             application_id,
             subject_ref=owner_ref,
         )
-        if grant.constraints.get("managed_by") == "builder.publisher_owner"
+        if grant.runtime_root_ref == runtime_root_ref
+        and grant.constraints.get("managed_by") == "builder.publisher_owner"
     ]
     if len(managed) > 1:
         raise ValueError("Builder publisher owner access is duplicated; reconcile grants")
     ceiling = tuple(release.permission_profile.flat_permissions)
     if managed:
         grant = managed[0]
-        exact = (
-            grant.status == "active"
-            and grant.application_roles == role_ids
-            and grant.permission_ceiling == ceiling
-            and not grant.explicit_denies
-            and dict(grant.constraints) == constraints
-            and grant.reviewed_permission_profile_digest
-            == release.permission_profile.digest
-            and grant.expires_at is None
-        )
-        if not exact:
+        # A reviewed launch cannot restore an access decision the owner changed.
+        # Copy only permissions still present when a Workspace profile changes.
+        if grant.status == "active" and grant.reviewed_permission_profile_digest != release.permission_profile.digest:
+            retained = set(ceiling)
             grant = management.access.change_access(
                 grant.grant_id,
                 release_digest=release_digest,
                 application_roles=role_ids,
                 issuer_ref=owner_ref,
                 expected_revision=grant.revision,
-                permission_ceiling=ceiling,
-                explicit_denies=(),
-                constraints=constraints,
-                expires_at=None,
+                permission_ceiling=tuple(item for item in grant.permission_ceiling if item in retained),
+                explicit_denies=tuple(item for item in grant.explicit_denies if item in retained),
+                constraints=dict(grant.constraints) | {"runtime_root_ref": runtime_root_ref},
             )
     else:
         grant = management.access.grant_access(
@@ -123,6 +124,7 @@ def ensure_publisher_owner_access(
         "required": True,
         "grant_id": grant.grant_id,
         "subject_ref": owner_ref,
+        "runtime_root_ref": runtime_root_ref,
         "application_roles": list(grant.application_roles),
         "permission_profile_digest": grant.reviewed_permission_profile_digest,
         "role_resolution": resolution,
