@@ -6730,14 +6730,14 @@ def test_builder_preview_sources_exact_prototype_and_retained_automation(monkeyp
     )
     monkeypatch.setattr("adaos.services.runtime_paths.current_state_dir", lambda: state_dir)
 
-    prototype_content, prototype_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    prototype_content, prototype_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="prototype",
         revision="002",
         label=None,
         operations=webspace_runtime_module._builder_publication_operations(),
     )
-    automation_content, automation_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    automation_content, automation_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="automation",
         revision="task.current",
@@ -6781,7 +6781,7 @@ def test_builder_publication_preview_reads_workspace_snapshot(monkeypatch) -> No
 
     monkeypatch.setattr(webspace_runtime_module.scenarios_loader, "read_content", _read_content)
 
-    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    content, source_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="publication",
         revision="0.2.0",
@@ -6846,7 +6846,7 @@ def test_builder_trial_preview_reads_exact_runtime_activation(monkeypatch, tmp_p
         lambda scenario_id, space: installed_scenario,
     )
 
-    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    content, source_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="trial",
         revision="0.2.0",
@@ -6962,7 +6962,7 @@ def test_builder_publication_preview_reads_verified_installed_package_when_slot_
     )
     monkeypatch.setattr("adaos.services.runtime_paths.current_state_dir", lambda: state_dir)
 
-    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    content, source_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "recipes",
         stage="publication",
         revision="0.2.0",
@@ -6994,7 +6994,7 @@ def test_builder_prototype_preview_synthesizes_an_empty_canvas_for_legacy_defaul
         lambda scenario_id, *, space: {"id": scenario_id, "name": "Recipe Book"},
     )
 
-    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    content, source_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "test01_recipes",
         stage="prototype",
         revision=None,
@@ -7038,7 +7038,7 @@ def test_builder_prototype_preview_repairs_an_existing_zero_widget_empty_canvas(
         lambda scenario_id, *, space: empty_canvas,
     )
 
-    content, source_space = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
+    content, source_space, _ = webspace_runtime_module._RUNTIME.builder_publication.preview_content_override(
         "test02_recipes",
         stage="prototype",
         revision=None,
