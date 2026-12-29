@@ -4832,8 +4832,11 @@ def test_room_bootstrap_uses_the_selected_alpha_version(monkeypatch, applied_ver
         webspace_id=webspace, scenario_id=scenario, revision=selected["revision"], preview=preview,
     )
     older_revision_is_applied = applied_version != "0.1.25"
-    persisted_identity = identity if older_revision_is_applied else {**identity, "revision": "task.new"}
-    page = {"id": scenario, "widgets": [], "_adaos": {"application": {**application, "version": applied_version}}}
+    persisted_identity = {
+        **identity, "revision": selected["revision"] if older_revision_is_applied else "task.new",
+        "preview": {**preview, "application": {**application, "version": applied_version}},
+    }
+    page = {"id": scenario, "widgets": [], "_adaos": {"version": "0.1.18"}}
     doc = Y.YDoc()
     with doc.begin_transaction() as txn:
         doc.get_map("ui").set(txn, "current_scenario", scenario)
@@ -4849,7 +4852,7 @@ def test_room_bootstrap_uses_the_selected_alpha_version(monkeypatch, applied_ver
         resolved.append(True)
         output = runtime.WebspaceResolverOutputs(
             webspace_id=webspace, scenario_id=scenario, source_mode="dev",
-            application={"desktop": {"pageSchema": {**page, "_adaos": {"application": application}}},
+            application={"desktop": {"pageSchema": page},
                          "modals": {"apps_catalog": {}, "widgets_catalog": {}}},
             catalog={"apps": [], "widgets": []}, registry={"modals": [], "widgets": []},
             installed={"apps": [], "widgets": []}, desktop={}, webio={}, routing={}, skill_decls=[],
@@ -4869,7 +4872,9 @@ def test_room_bootstrap_uses_the_selected_alpha_version(monkeypatch, applied_ver
     ))
     assert changed is (applied_version != "0.1.24")
     assert bool(resolved) is changed
-    assert gateway_module._applied_application(doc)["version"] == "0.1.24"
+    runtime_map = doc.get_map("runtime")
+    materialization = runtime_map.get("materialization") or runtime_map.get("environment")["materialization"]
+    assert gateway_module._preview_selection_matches(materialization["identity"], selected)
 
 
 def test_detached_materialization_commit_persists_cold_room_ready_marker() -> None:

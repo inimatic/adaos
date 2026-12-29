@@ -7907,21 +7907,15 @@ def _room_materialized_scenario(ydoc: Any) -> str | None:
         return None
 
 
-def _applied_application(ydoc: Any) -> Any:
-    desktop = _room_branch_get(effective_branch(ydoc, "ui", "application"), "desktop")
-    page = _room_branch_get(desktop, "pageSchema")
-    return _room_branch_get(_room_branch_get(page, "_adaos"), "application")
-
-
-def _preview_selection_matches(identity: Any, application: Any, selected: Mapping[str, Any]) -> bool:
+def _preview_selection_matches(identity: Any, selected: Mapping[str, Any]) -> bool:
     preview = _room_branch_get(identity, "preview")
+    application = _room_branch_get(preview, "application")
     expected_app = selected.get("application")
     return (
         _room_branch_get(identity, "revision") == selected.get("revision")
         and _room_branch_get(preview, "stage") == selected.get("stage")
         and all(
-            _room_branch_get(observed, key) == _room_branch_get(expected_app, key)
-            for observed in (_room_branch_get(preview, "application"), application)
+            _room_branch_get(application, key) == _room_branch_get(expected_app, key)
             for key in ("id", "version", "stage")
         )
     )
@@ -10003,9 +9997,7 @@ async def _ensure_room_effective_materialized(
         and _room_branch_get(projection_contract, "scenario_id") == expected_scenario
     )
     if projection_generation_ready and selected_preview is not None:
-        projection_generation_ready = _preview_selection_matches(
-            checkpoint_identity, _applied_application(ydoc), selected_preview,
-        )
+        projection_generation_ready = _preview_selection_matches(checkpoint_identity, selected_preview)
     persisted_checkpoint_ready = (
         str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
         and projection_generation_ready
@@ -10252,7 +10244,7 @@ async def _ensure_room_effective_materialized(
         if selected_preview is not None:
             metadata = payload.get("metadata") or {}
             resolved_identity = _room_branch_get(metadata.get("materialization"), "identity")
-            if (not _preview_selection_matches(resolved_identity, metadata.get("application"), selected_preview)
+            if (not _preview_selection_matches(resolved_identity, selected_preview)
                     or await run_runtime_interactive(read_selected_preview) != selected_preview):
                 raise BrowserControlBusy("preview_selection_changed")
         apply_options: dict[str, Any] = {}
