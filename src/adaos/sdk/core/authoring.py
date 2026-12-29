@@ -126,6 +126,7 @@ def _require_admitted_authoring(ctx, effect: str) -> None:
             "session_ref": principal.session_ref,
             "session_trusted": principal.session_trusted,
             "webspace_id": envelope.origin.webspace_id,
+            "runtime_root_ref": envelope.application.runtime_root_ref,
         },
         component_capabilities=facts.component_permissions,
     )
