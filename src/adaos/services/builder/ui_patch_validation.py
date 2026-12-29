@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
+from adaos.services.webui_interaction import webui_interaction_identity, webui_interaction_policy
 from .expression_contract import expression_contract, expression_findings
 from .semantic_ui import _schema, _widget_candidates
 from .traceability import digest
@@ -19,6 +20,13 @@ def patch_contract():
             'property_path':'1..8 existing dictionary parents and a final property name; id is immutable',
             'source_precondition':'expected_digest must equal the canonical JSON digest of the complete input',
             'webui_schema':{'ref':'abi:webui.v1.schema.json','digest':digest(schema)},
+            'interaction': {
+                'authority': 'abi:webui.v1.schema.json#/x-adaos-interaction',
+                'projection_path': '$.ui.application.desktop.pageSchema.meta.builder.interaction_contract',
+                'identity': webui_interaction_identity(),
+                'policy': copy.deepcopy(webui_interaction_policy()),
+                'validation': 'Check the editable projection against this policy and the WebUI schema before updating its identity. Retain the immutable editions.',
+            },
             'expressions':expression_contract(), 'effects':'none; preview never writes or admits a change',
             'target_inspection':'adaos.sdk.builder.semantic_ui.describe_patch_target; inspect the exact target/property with expected_digest before proposing input edits',
             'command_graph':{

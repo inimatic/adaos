@@ -46,6 +46,32 @@ def test_ternary_is_rejected_with_the_actual_expression_contract():
     assert 'if' in finding['supported_ops'] and finding['contract_digest']
 
 
+def test_interaction_repair_uses_the_same_abi_identity_as_candidate_validation():
+    from adaos.services.builder.ui_patch_validation import patch_contract
+    from adaos.services.ui_component_contracts import component_contract_findings, project_workspace_component_contract
+
+    source = document()
+    builder = {'interaction_contract': {'version': 1, 'source_digest': 'sha256:' + '0' * 64}}
+    source['ui']['application']['desktop']['pageSchema']['meta'] = {'builder': builder}
+    repair = patch_contract()['interaction']
+    finding, = component_contract_findings(source)
+    assert finding['code'] == 'component.interaction_contract_incompatible'
+    assert finding['path'] == repair['projection_path']
+    assert finding['expected'] == repair['identity']
+    assert repair['policy']['actions']['callCapability'] == 'request'
+    builder['interaction_contract'] = repair['identity']
+    assert component_contract_findings(source) == []
+
+    builder['workspace_component_contract'] = project_workspace_component_contract('1.3.0')['provenance']
+    group = {'id': 'localized-group', 'type': 'layout.group',
+             'inputs': {'layout': 'stack', 'description_i18n': 'drive.member.loading'}}
+    source['ui']['application']['desktop']['pageSchema']['widgets'].append(group)
+    finding, = component_contract_findings(source)
+    assert finding['expected'] == {'type': 'object'}
+    group['inputs']['description_i18n'] = {'key': 'drive.member.loading'}
+    assert component_contract_findings(source) == []
+
+
 def test_unsupported_tool_keyword_is_reported_before_any_call():
     schema={'type':'object','properties':{'photo_id':{'type':'string'}},'required':['photo_id'],'additionalProperties':False}
     assert validate_tool_arguments({'photo_id':'one'},schema)['ok']

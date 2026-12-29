@@ -655,13 +655,16 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
         else:
             index = {**index, **workspace["validation_index"]}
     interaction = builder.get("interaction_contract")
-    if interaction is not None and interaction != webui_interaction_identity():
-        findings.append({
-            "code": "component.interaction_contract_incompatible",
-            "severity": "error",
-            "path": "$.ui.application.desktop.pageSchema.meta.builder.interaction_contract",
-            "message": "Rebuild the WebUI projection under the admitted interaction contract.",
-        })
+    if interaction is not None:
+        expected = webui_interaction_identity()
+        if interaction != expected:
+            findings.append({
+                "code": "component.interaction_contract_incompatible",
+                "severity": "error",
+                "path": "$.ui.application.desktop.pageSchema.meta.builder.interaction_contract",
+                "message": "Rebuild the editable projection using development_validation.ui_patch.contract.interaction.",
+                "expected": expected,
+            })
     def visit(value: Any, path: str) -> None:
         if isinstance(value, Mapping):
             component = index.get(value.get("type")) if isinstance(value.get("type"), str) else None
@@ -671,8 +674,11 @@ def component_contract_findings(webui: Mapping[str, Any]) -> list[dict[str, Any]
                     if name not in inputs:
                         findings.append({"code": "component.required_input_missing", "severity": "error", "path": path + ".inputs." + name, "message": "Required by the owned component declaration."})
                 for name, kind in component["properties"].items():
-                    if name in inputs and not Draft202012Validator({"type": kind}).is_valid(inputs[name]):
-                        findings.append({"code": "component.input_shape_incompatible", "severity": "error", "path": path + ".inputs." + name, "message": "Input disagrees with the owned component declaration."})
+                    expected = {"type": kind}
+                    if name in inputs and not Draft202012Validator(expected).is_valid(inputs[name]):
+                        findings.append({"code": "component.input_shape_incompatible", "severity": "error",
+                                         "path": path + ".inputs." + name, "expected": expected,
+                                         "message": "Input disagrees with the owned component declaration."})
                 for name, schema in component["input_shapes"].items():
                     if value.get("type") == "ui.list" and name == "meta":
                         schema = runtime_list_metadata_shape(schema)
