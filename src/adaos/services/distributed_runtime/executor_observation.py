@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
 from adaos.services.subnet.rpc_errors import MemberRpcIncompatibleProtocol
+from adaos.services.subnet.peer_clock import peer_time_bounds
 
 from .operations import TopologyExecutionError
 
@@ -109,8 +110,14 @@ class ExecutorObservationRequest:
         _bounded(value)
         return cls(**{key: value[key] for key in cls.__dataclass_fields__})
 
-    def expired(self, now: float) -> bool:
-        return now >= self.deadline_at or self.issued_at > now + 5.0
+    def expired(self, now: float, *, earliest: float | None = None) -> bool:
+        return now >= self.deadline_at or self.issued_at > (now if earliest is None else earliest) + 5.0
+
+    def expired_for_receiver(self, clock: Callable[[], float] | None) -> bool:
+        if clock is not None:
+            return self.expired(clock())
+        earliest, latest = peer_time_bounds()
+        return self.expired(latest, earliest=earliest)
 
 
 def build_executor_observation_request(binding, candidate, *, issuer_node_id: str,
@@ -178,7 +185,7 @@ def _runtime_witness(request: ExecutorObservationRequest, manager: Any) -> dict[
 
 def observe_local_executor(request: ExecutorObservationRequest, *, local_node_id: str,
                            authenticated_issuer_node_id: str, store: Any, manager: Any,
-                           clock: Callable[[], float] = time.time) -> dict[str, Any]:
+                           clock: Callable[[], float] | None = None) -> dict[str, Any]:
     from adaos.domain.invocation import InvocationAdmissionError
     from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
 
@@ -187,7 +194,7 @@ def observe_local_executor(request: ExecutorObservationRequest, *, local_node_id
     if (request.target_node_id != local_node_id
             or request.issuer_node_id != authenticated_issuer_node_id or not local_node_id):
         raise TopologyExecutionError("executor_observation_scope_mismatch")
-    if request.expired(clock()):
+    if request.expired_for_receiver(clock):
         return unavailable_executor(request, "executor_probe_expired")
     try:
         cut = store.observe_activations((request.deployment_id,), limit_per_deployment=1000, require_addressed=True)
@@ -219,7 +226,7 @@ def observe_local_executor(request: ExecutorObservationRequest, *, local_node_id
                                    else "executor_runtime_unavailable")
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return unavailable_executor(request, "executor_runtime_unavailable")
-    if request.expired(clock()):
+    if request.expired_for_receiver(clock):
         return unavailable_executor(request, "executor_probe_expired")
     return {
         "schema": EXECUTOR_OBSERVATION_SCHEMA, "state": "ready", "request_digest": request.digest,
@@ -231,8 +238,8 @@ def observe_local_executor(request: ExecutorObservationRequest, *, local_node_id
 
 
 def validate_executor_observation(request: ExecutorObservationRequest, value: Any,
-                                  *, clock: Callable[[], float] = time.time) -> dict[str, Any]:
-    if request.expired(clock()):
+                                  *, clock: Callable[[], float] | None = None) -> dict[str, Any]:
+    if request.expired_for_receiver(clock):
         return unavailable_executor(request, "executor_probe_expired")
     if not isinstance(value, Mapping):
         return unavailable_executor(request, "executor_response_invalid")

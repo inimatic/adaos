@@ -123,6 +123,23 @@ def test_executor_probe_keeps_the_remaining_deadline(logical_executor):
     assert len(budgets) == 1
 
 
+@pytest.mark.parametrize("offset", [-35.0, 35.0])
+def test_executor_observes_issuer_time_without_accepting_expired_probes(logical_executor, offset):
+    from adaos.services.subnet.peer_clock import PeerClock, use_peer_clock
+
+    route = current_route(logical_executor)
+    request = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id="hub",
+                                                 now=time.time() + offset)
+    sample_at = time.monotonic()
+    current = PeerClock(request.issued_at + 0.1, sample_at - 0.02, sample_at)
+    assert local_observe(logical_executor, request, issuer="hub")["reason_code"] == "executor_probe_expired"
+    with use_peer_clock(current):
+        assert local_observe(logical_executor, request, issuer="hub")["state"] == "ready"
+    expired = PeerClock(request.deadline_at - 0.01, sample_at - 0.02, sample_at)
+    with use_peer_clock(expired):
+        assert local_observe(logical_executor, request, issuer="hub")["reason_code"] == "executor_probe_expired"
+
+
 @pytest.mark.asyncio
 async def test_executor_probe_uses_the_current_member_link_protocol_report(logical_executor, monkeypatch):
     import asyncio

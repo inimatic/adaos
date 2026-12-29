@@ -10,6 +10,7 @@ from uuid import uuid4
 from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.domain.invocation import InvocationAdmissionError, InvocationAttempt, InvocationControl, InvocationEnvelope
 from adaos.services.invocation_journal import InvocationJournal
+from adaos.services.subnet.peer_clock import authority_time
 
 
 class LocalInvocationAttempt:
@@ -34,8 +35,11 @@ class LocalInvocationAttempt:
         self._attempt = InvocationAttempt(
             attempt_id=attempt_id, invocation_id=envelope.invocation_id,
             ordinal=1, node_ref=envelope.executor_node_ref,
-            runtime_root_ref=envelope.binding.provider.runtime_root_ref, started_at=time.time(),
+            runtime_root_ref=envelope.binding.provider.runtime_root_ref, started_at=self._now(),
         )
+
+    def _now(self) -> float:
+        return time.time()
 
     def accept(self) -> None:
         with self._lock:
@@ -43,7 +47,7 @@ class LocalInvocationAttempt:
                 raise InvocationAdmissionError("cancelled", "attempt_cancelled_before_acceptance")
             if self._attempt.accepted_at is not None:
                 raise InvocationAdmissionError("authority_invalid", "attempt_already_accepted")
-            now = time.time()
+            now = self._now()
             deadline = self.envelope.control.deadline_at
             if deadline is not None and now >= deadline:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_acceptance")
@@ -53,7 +57,7 @@ class LocalInvocationAttempt:
                 # effect. A cancelled/reclaimed reservation cannot execute.
                 self.journal.accept(self.envelope, accepted)
             self._attempt = accepted
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and self._now() >= deadline:
                 # Persistence itself can consume the remaining budget. The
                 # durable reservation is now conservatively accepted, but
                 # the handler must not begin after its deadline.
@@ -74,7 +78,7 @@ class LocalInvocationAttempt:
         with self._lock:
             if self._attempt.finished_at is None:
                 terminal = replace(
-                    self._attempt, outcome=outcome, finished_at=time.time(),
+                    self._attempt, outcome=outcome, finished_at=self._now(),
                     failure_code=failure_code, result_digest=result_digest,
                 )
                 if persist and self.journal is not None:
@@ -124,6 +128,9 @@ class MemberInvocationAttempt(LocalInvocationAttempt):
         self._initialize(envelope, attempt_id, journal)
         self._verify_authority = verify_authority
         self._effect_authorized = False
+
+    def _now(self) -> float:
+        return authority_time()
 
     def verify_access(self) -> ApplicationAccessGrant:
         with self._lock:
