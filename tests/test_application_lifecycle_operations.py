@@ -1235,6 +1235,37 @@ def test_lifecycle_event_batch_preserves_exact_changed_events_and_one_transactio
     assert [item["observation"]["revision"] for item in history] == [1, 2, 3, 2]
 
 
+def test_prepared_lifecycle_observer_reads_retained_placements_by_address(tmp_path, monkeypatch):
+    from adaos.services.applications.lifecycle_events import LifecycleEvents
+    from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.artifact_pipeline.storage import atomic_write_json
+    from test_application_registry_navigation import application, release, selection
+
+    store = ApplicationStore(tmp_path)
+    app = store.save_application(application(), expected_revision=0)
+    frozen = store.put_release(release(app))
+    retained = selection(frozen)
+    identity = store._selection_identity(retained.webspace_id, app.application_id)
+    atomic_write_json(store._current_path("runtime_selections", identity), retained.to_dict())
+    navigation = store._navigation_projection()
+    navigation.rebuild(store)
+    navigation.rebuild_operations(store)
+    owner = SimpleNamespace(application_registry_profile_required=True,
+                            paths=SimpleNamespace(state_dir=lambda: tmp_path, workspace_dir=lambda: tmp_path / "workspace"))
+    list_current = ApplicationStore._list_current
+
+    def forbid_placement_inventory(store, collection, *args, **kwargs):
+        assert collection != "runtime_selections"
+        return list_current(store, collection, *args, **kwargs)
+
+    monkeypatch.setattr(ApplicationStore, "_list_current", forbid_placement_inventory)
+    assert observe_lifecycle_leases(owner) == {"applications": 1, "changed": 1}
+    observed, = LifecycleEvents(tmp_path).poll()["events"]
+    assert observed["observation"]["release_digest"] == retained.release_digest
+    assert observed["observation"]["webspace_ids"] == [retained.webspace_id]
+
+
 def test_prepared_lifecycle_observer_reads_definition_facts_and_batched_current_owner_collections(tmp_path, monkeypatch):
     from adaos.services.applications.lifecycle_runtime import observe_lifecycle_leases
     from adaos.services.applications.lifecycle_events import LifecycleEvents

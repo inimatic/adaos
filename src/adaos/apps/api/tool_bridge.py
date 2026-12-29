@@ -213,28 +213,10 @@ _TOOL_CALL_IDEMPOTENCY_WAIT_S = max(
 )
 _TOOL_CALL_IDEMPOTENCY_LOCK = threading.RLock()
 _TOOL_CALL_IDEMPOTENCY_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
-_EXACT_TRIAL_ASYNC_CACHE_TTL_S = max(
-    10.0,
-    min(
-        600.0,
-        float(os.getenv("ADAOS_EXACT_TRIAL_AUTHORITY_CACHE_TTL_S") or "120"),
-    ),
-)
-_EXACT_TRIAL_ASYNC_CACHE_MAX = 128
-_EXACT_TRIAL_ASYNC_CACHE: dict[tuple[object, ...], tuple[float, Any]] = {}
 _EXACT_TRIAL_ASYNC_INFLIGHT: dict[tuple[object, ...], asyncio.Task[Any]] = {}
 _EXACT_TRIAL_MANAGER_CACHE_MAX = 128
 _EXACT_TRIAL_MANAGER_CACHE: dict[tuple[object, ...], Any] = {}
 _EXACT_TRIAL_MANAGER_INFLIGHT: dict[tuple[object, ...], asyncio.Task[Any]] = {}
-_APPLICATION_RUNTIME_ASYNC_CACHE_TTL_S = max(
-    10.0,
-    min(
-        600.0,
-        float(os.getenv("ADAOS_APPLICATION_RUNTIME_AUTHORITY_CACHE_TTL_S") or "120"),
-    ),
-)
-_APPLICATION_RUNTIME_ASYNC_CACHE_MAX = 256
-_APPLICATION_RUNTIME_ASYNC_CACHE: dict[tuple[object, ...], tuple[float, Any]] = {}
 _APPLICATION_RUNTIME_ASYNC_INFLIGHT: dict[tuple[object, ...], asyncio.Task[Any]] = {}
 _APPLICATION_ACCESS_ASYNC_CACHE_TTL_S = max(
     1.0,
@@ -2424,6 +2406,28 @@ def _project_tool_context_meta(
     return projected
 
 
+async def _thread_singleflight(
+    *,
+    inflight: dict[tuple[object, ...], asyncio.Task[Any]],
+    key: tuple[object, ...],
+    invoke,
+) -> Any:
+    """Let concurrent readers wait for one in-flight worker observation."""
+    task = inflight.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(asyncio.to_thread(invoke))
+        inflight[key] = task
+
+        def finish(completed: asyncio.Task[Any]) -> None:
+            if inflight.get(key) is completed:
+                inflight.pop(key, None)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(finish)
+    return await asyncio.shield(task)
+
+
 async def _cached_thread_singleflight(
     *,
     cache: dict[tuple[object, ...], tuple[float, Any]],
@@ -2433,21 +2437,10 @@ async def _cached_thread_singleflight(
     max_entries: int,
     invoke,
 ) -> Any:
-    """Collapse duplicate bounded authority reads before they enter workers."""
-
-    now = time.monotonic()
     cached = cache.get(key)
-    if cached is not None and now < cached[0]:
+    if cached is not None and time.monotonic() < cached[0]:
         return cached[1]
-    task = inflight.get(key)
-    if task is None:
-        task = asyncio.create_task(asyncio.to_thread(invoke))
-        inflight[key] = task
-    try:
-        resolved = await asyncio.shield(task)
-    finally:
-        if inflight.get(key) is task and task.done():
-            inflight.pop(key, None)
+    resolved = await _thread_singleflight(inflight=inflight, key=key, invoke=invoke)
     cache[key] = (time.monotonic() + ttl_s, resolved)
     while len(cache) > max_entries:
         cache.pop(next(iter(cache)))
@@ -2520,6 +2513,10 @@ async def _dev_application_permissions_context_singleflight(
         ),
     )
     return copy.deepcopy(value) if isinstance(value, Mapping) else {}
+
+
+def _application_authority_unavailable() -> HTTPException:
+    return HTTPException(status_code=503, detail={"error": "application_authority_unavailable", "retryable": True})
 
 
 async def _authorize_application_tool_call(
@@ -2676,7 +2673,9 @@ async def _authorize_application_tool_call(
             "component_capabilities": list(component_capabilities),
         }
     from adaos.services.applications.access import ApplicationAccessError, application_intent_digest
-    from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.applications.access_management import (
+        ApplicationAccessManagementService, ApplicationRuntimeContextUnavailable,
+    )
     from adaos.services.applications.runtime import get_application_service
     from adaos.services.personalization_runtime import personalization_access_service
 
@@ -2697,7 +2696,7 @@ async def _authorize_application_tool_call(
     state_dir_getter = getattr(paths, "state_dir", None)
     if not callable(state_dir_getter) and not getattr(ctx, "authority_state_dir", None):
         if requested_application_id:
-            raise HTTPException(status_code=503, detail={"error": "application_authority_unavailable"})
+            raise _application_authority_unavailable()
         return body, None
     state_dir = Path(getattr(ctx, "authority_state_dir", None) or state_dir_getter())
     management = ApplicationAccessManagementService(get_application_service(state_dir))
@@ -2735,12 +2734,9 @@ async def _authorize_application_tool_call(
         )
         stage_started = time.perf_counter()
         try:
-            runtime = await _cached_thread_singleflight(
-                cache=_APPLICATION_RUNTIME_ASYNC_CACHE,
+            runtime = await _thread_singleflight(
                 inflight=_APPLICATION_RUNTIME_ASYNC_INFLIGHT,
                 key=runtime_context_key,
-                ttl_s=_APPLICATION_RUNTIME_ASYNC_CACHE_TTL_S,
-                max_entries=_APPLICATION_RUNTIME_ASYNC_CACHE_MAX,
                 invoke=lambda: management.resolve_runtime_context(
                     skill_name=skill_name,
                     requested_application_id=requested_application_id,
@@ -2749,6 +2745,8 @@ async def _authorize_application_tool_call(
                     webspace_id=runtime_webspace_id,
                 ),
             )
+        except ApplicationRuntimeContextUnavailable as exc:
+            raise _application_authority_unavailable() from exc
         except ApplicationAccessError as exc:
             ambiguous = "ambiguous" in str(exc).lower()
             # The page Application can legitimately have both Stable and Trial
@@ -2799,6 +2797,8 @@ async def _authorize_application_tool_call(
                         body.arguments or {}, context=body.context
                     ),
                 )
+            except ApplicationRuntimeContextUnavailable as exc:
+                raise _application_authority_unavailable() from exc
             except ApplicationAccessError as exc:
                 ambiguous = "ambiguous" in str(exc).lower()
                 raise HTTPException(
@@ -3846,7 +3846,9 @@ async def _authorize_scoped_tool_call(
 def _shared_skill_trial_address(ctx, manager, webspace, host_id, host_digest, skill):
     """Find a separately selected Trial behind a real host's shared skill."""
     from adaos.services.applications.access import ApplicationAccessError
-    from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.applications.access_management import (
+        ApplicationAccessManagementService, ApplicationRuntimeContextUnavailable,
+    )
     from adaos.services.applications.runtime import get_application_service
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
@@ -3871,6 +3873,8 @@ def _shared_skill_trial_address(ctx, manager, webspace, host_id, host_digest, sk
         return None
     try:
         provider = management.resolve_runtime_context(skill_name=skill, webspace_id=webspace)
+    except ApplicationRuntimeContextUnavailable:
+        raise
     except ApplicationAccessError as exc:
         raise TrialRuntimeUnavailable("Shared skill provider is ambiguous or unavailable") from exc
     selection = _mapping(_mapping(provider).get("runtime_selection"))
@@ -3896,13 +3900,7 @@ async def _selected_trial_exact_singleflight(
     component_id: str,
     workspace_classified: bool,
 ) -> Any:
-    """Collapse concurrent page reads onto one exact authority lookup.
-
-    The synchronous resolver already validates its filesystem fingerprint.
-    This event-loop layer prevents a first-paint fan-out from queueing the same
-    resolver N times in the shared worker pool, where unrelated Yjs and skill
-    filesystem work can otherwise turn each cache hit into a multi-second wait.
-    """
+    """Collapse concurrent reads while leaving exact source reuse to the resolver."""
 
     from adaos.services.applications.runtime_selection import selected_trial_exact
 
@@ -3915,37 +3913,12 @@ async def _selected_trial_exact_singleflight(
         str(component_id or "").strip(),
         bool(workspace_classified),
     )
-    now = time.monotonic()
-    cached = _EXACT_TRIAL_ASYNC_CACHE.get(key)
-    if cached is not None and now < cached[0]:
-        return cached[1]
-    task = _EXACT_TRIAL_ASYNC_INFLIGHT.get(key)
-    if task is None:
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                selected_trial_exact,
-                ctx,
-                webspace,
-                application_id,
-                release_digest,
-                kind,
-                component_id,
-                workspace_classified,
-            )
-        )
-        _EXACT_TRIAL_ASYNC_INFLIGHT[key] = task
-    try:
-        resolved = await asyncio.shield(task)
-    finally:
-        if _EXACT_TRIAL_ASYNC_INFLIGHT.get(key) is task and task.done():
-            _EXACT_TRIAL_ASYNC_INFLIGHT.pop(key, None)
-    _EXACT_TRIAL_ASYNC_CACHE[key] = (
-        time.monotonic() + _EXACT_TRIAL_ASYNC_CACHE_TTL_S,
-        resolved,
+    return await _thread_singleflight(
+        inflight=_EXACT_TRIAL_ASYNC_INFLIGHT,
+        key=key,
+        invoke=lambda: selected_trial_exact(ctx, webspace, application_id, release_digest, kind, component_id,
+                                            workspace_classified),
     )
-    while len(_EXACT_TRIAL_ASYNC_CACHE) > _EXACT_TRIAL_ASYNC_CACHE_MAX:
-        _EXACT_TRIAL_ASYNC_CACHE.pop(next(iter(_EXACT_TRIAL_ASYNC_CACHE)))
-    return resolved
 
 
 async def _ready_trial_manager_singleflight(trial_runtime: Any, skill_name: str) -> Any:
@@ -3996,7 +3969,7 @@ async def prewarm_selected_application_tool_authority(
     """
 
     from adaos.services.applications.access_management import (
-        ApplicationAccessManagementService,
+        ApplicationAccessManagementService, ApplicationRuntimeContextUnavailable,
     )
     from adaos.services.applications.runtime import get_application_service
     from adaos.services.applications.access import prewarm_application_access_inputs
@@ -4028,20 +4001,22 @@ async def prewarm_selected_application_tool_authority(
         scenario_id,
         webspace_id,
     )
-    resolved = await _cached_thread_singleflight(
-        cache=_APPLICATION_RUNTIME_ASYNC_CACHE,
-        inflight=_APPLICATION_RUNTIME_ASYNC_INFLIGHT,
-        key=runtime_key,
-        ttl_s=_APPLICATION_RUNTIME_ASYNC_CACHE_TTL_S,
-        max_entries=_APPLICATION_RUNTIME_ASYNC_CACHE_MAX,
-        invoke=lambda: management.resolve_runtime_context(
-            skill_name=skill_name,
-            requested_application_id=application_id,
-            requested_release_digest=release_digest,
-            requested_scenario_id=scenario_id,
-            webspace_id=webspace_id,
-        ),
-    )
+    try:
+        resolved = await _thread_singleflight(
+            inflight=_APPLICATION_RUNTIME_ASYNC_INFLIGHT,
+            key=runtime_key,
+            invoke=lambda: management.resolve_runtime_context(
+                skill_name=skill_name,
+                requested_application_id=application_id,
+                requested_release_digest=release_digest,
+                requested_scenario_id=scenario_id,
+                webspace_id=webspace_id,
+            ),
+        )
+    except ApplicationRuntimeContextUnavailable:
+        resolved = None
+    if resolved is None:
+        return {"ok": False, "reason": "application_authority_unavailable"}
     access_inputs = await asyncio.to_thread(
         prewarm_application_access_inputs,
         management.store,
@@ -4316,6 +4291,7 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             "authority_invalid", "invocation_contract_invalid",
         )) from exc
     # Authorization precedes cached results as well as new execution.
+    from adaos.services.applications.access_management import ApplicationRuntimeContextUnavailable
     from adaos.services.applications.runtime_selection import selected_trial
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
     from adaos.services.applications.runtime_channel import RuntimeChannelConflict
@@ -4415,6 +4391,8 @@ async def _call_tool_with_identity(body: ToolCall, request: Request, response: R
             response.headers["X-AdaOS-Runtime-Source"] = "trial"
             response.headers["X-AdaOS-Release-Digest"] = trial_runtime.release_digest
             response.headers["X-AdaOS-Package-Digest"] = context["runtime_selection"]["package_digest"]
+    except ApplicationRuntimeContextUnavailable as exc:
+        raise _application_authority_unavailable() from exc
     except (TrialRuntimeUnavailable, FileNotFoundError, RuntimeChannelConflict) as exc:
         raise HTTPException(status_code=409, detail={"error": "trial_runtime_unavailable", "message": str(exc)}) from exc
     finally:

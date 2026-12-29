@@ -67,8 +67,6 @@ def _reset_tool_bridge_runtime_guards(monkeypatch) -> None:
         tool_bridge_module._WORKSPACE_RUNTIME_LOCKS.clear()
     if hasattr(tool_bridge_module, "_TOOL_CALL_IDEMPOTENCY_CACHE"):
         tool_bridge_module._TOOL_CALL_IDEMPOTENCY_CACHE.clear()
-    if hasattr(tool_bridge_module, "_EXACT_TRIAL_ASYNC_CACHE"):
-        tool_bridge_module._EXACT_TRIAL_ASYNC_CACHE.clear()
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_ASYNC_INFLIGHT"):
         tool_bridge_module._EXACT_TRIAL_ASYNC_INFLIGHT.clear()
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_MANAGER_CACHE"):
@@ -76,7 +74,6 @@ def _reset_tool_bridge_runtime_guards(monkeypatch) -> None:
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_MANAGER_INFLIGHT"):
         tool_bridge_module._EXACT_TRIAL_MANAGER_INFLIGHT.clear()
     for cache_name in (
-        "_APPLICATION_RUNTIME_ASYNC_CACHE",
         "_APPLICATION_RUNTIME_ASYNC_INFLIGHT",
         "_APPLICATION_ACCESS_ASYNC_CACHE",
         "_APPLICATION_ACCESS_ASYNC_INFLIGHT",
@@ -2245,10 +2242,8 @@ def test_exact_application_authority_collapses_concurrent_first_paint(monkeypatc
         calls.append(args)
         # Keep the first worker alive long enough for the second request to
         # observe and join the same in-flight authority lookup.
-        import time
-
         time.sleep(0.03)
-        return "runtime"
+        return f"runtime-{len(calls)}"
 
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", resolve)
     ctx = _fake_ctx()
@@ -2262,16 +2257,16 @@ def test_exact_application_authority_collapses_concurrent_first_paint(monkeypatc
                 ctx, "desktop", "web_desktop", "sha256:test", "skill", "management", True
             ),
         )
-        cached = await tool_bridge_module._selected_trial_exact_singleflight(
+        current = await tool_bridge_module._selected_trial_exact_singleflight(
             ctx, "desktop", "web_desktop", "sha256:test", "skill", "management", True
         )
-        return values, cached
+        return values, current
 
-    values, cached = asyncio.run(run())
+    values, current = asyncio.run(run())
 
-    assert values == ["runtime", "runtime"]
-    assert cached == "runtime"
-    assert len(calls) == 1
+    assert values == ["runtime-1", "runtime-1"]
+    assert current == "runtime-2"
+    assert len(calls) == 2
 
 
 def test_exact_trial_manager_cache_is_release_and_package_scoped() -> None:
@@ -2867,21 +2862,25 @@ permission_profile:
     ]
 
 
-def test_production_application_context_ambiguity_is_a_bounded_conflict(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("profile_preparing", [False, True])
+def test_production_application_context_reports_conflict_or_retryable_preparation(
+    tmp_path, monkeypatch, profile_preparing,
 ) -> None:
     from adaos.services.applications.access import ApplicationAccessError
     from adaos.services.applications.access_management import (
         ApplicationAccessManagementService,
     )
 
-    monkeypatch.setattr(
-        ApplicationAccessManagementService,
-        "resolve_runtime_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            ApplicationAccessError("Application runtime context is ambiguous")
-        ),
-    )
+    if profile_preparing:
+        from adaos.services.applications.store import ApplicationStore
+        from test_application_registry_navigation import application
+
+        ApplicationStore(tmp_path).save_application(application(), expected_revision=0)
+    else:
+        def ambiguous(*args, **kwargs):
+            raise ApplicationAccessError("Application runtime context is ambiguous")
+
+        monkeypatch.setattr(ApplicationAccessManagementService, "resolve_runtime_context", ambiguous)
     ctx = SimpleNamespace(authority_state_dir=tmp_path, paths=None)
 
     with pytest.raises(HTTPException) as excinfo:
@@ -2905,6 +2904,10 @@ def test_production_application_context_ambiguity_is_a_bounded_conflict(
             )
         )
 
+    if profile_preparing:
+        assert excinfo.value.status_code == 503
+        assert excinfo.value.detail == {"error": "application_authority_unavailable", "retryable": True}
+        return
     assert excinfo.value.status_code == 409
     assert excinfo.value.detail == {
         "error": "application_context_ambiguous",

@@ -705,8 +705,6 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     monkeypatch.setattr(ApplicationStore, "list_applications", explode)
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", explode)
     monkeypatch.setattr(ApplicationStore, "list_installations", explode)
-    monkeypatch.setattr(ApplicationStore, "_entrypoint_index_for_paths", explode)
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", explode)
     assert r.store.application_ids_for_entrypoint("scenario:dev_new") == ("sample",)
     assert r.store.application_ids_for_entrypoint("scenario:editor") == ()
     assert r.store.runtime_application_ids_for_entrypoint("scenario:editor") == ("sample",)
@@ -792,36 +790,22 @@ def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monke
     assert "subnet:publisher" not in messages[0]
 
 
-@pytest.mark.parametrize(
-    ("lookup", "source"),
-    [
-        ("application_ids_for_entrypoint", "definition_candidates"),
-        ("runtime_application_ids_for_entrypoint", "runtime_candidates"),
-    ],
-)
-def test_unprepared_entrypoint_compatibility_scan_reports_slow_source(registry, monkeypatch, lookup, source):
+def test_entrypoints_and_placements_defer_while_the_native_profile_prepares(registry, monkeypatch):
     r = registry
-    warnings = []
-    clock_values = iter((1.0, 1.3))
-    monkeypatch.setattr(r.store, "_navigation_projection", lambda: SimpleNamespace(
-        lookup=lambda *_args, **_kwargs: None,
-    ))
-    monkeypatch.setattr(r.store, "_entrypoint_index_for_paths", lambda *_args: ("sample",))
-    monkeypatch.setattr(store_module._log, "warning", lambda message, *args: warnings.append(message % args))
+    with sqlite3.connect(r.nav.registry.db_path) as con:
+        con.execute("UPDATE application_navigation_state SET ready=0")
+    monkeypatch.setattr(r.store, "_list_current",
+                        lambda *_args, **_kw: pytest.fail("unprepared discovery opened the native inventory"))
 
-    key = f"{source}.unprepared_fallback"
-    before = r.nav.diagnostics()["process_lookup_counts"].get(key, 0)
-    if lookup == "runtime_application_ids_for_entrypoint":
-        with pytest.raises(RuntimeChannelConflict, match="projection is not prepared"):
-            r.store.runtime_application_ids_for_entrypoint("scenario:editor", require_addressed=True)
-        assert r.nav.diagnostics()["process_lookup_counts"].get(key, 0) == before
-    with monkeypatch.context() as clock:
-        clock.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
-        assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
-    assert r.nav.diagnostics()["process_lookup_counts"][key] == before + 1
-    assert len(warnings) == 1
-    assert f"source={source}" in warnings[0]
-    assert "candidate_paths=1" in warnings[0]
+    with pytest.raises(NavigationProjectionUnavailable, match="definition_entrypoint_projection_unprepared"):
+        r.store.application_ids_for_entrypoint("scenario:editor")
+    with pytest.raises(RuntimeChannelConflict, match="runtime_entrypoint_projection_unprepared"):
+        r.store.runtime_application_ids_for_entrypoint("scenario:editor")
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_unprepared"):
+        r.store.list_webspace_runtime_selections("desktop")
+    counts = r.nav.diagnostics()["process_lookup_counts"]
+    assert counts.get("runtime_candidates.unprepared_fallback", 0) == 0
+    assert counts.get("definition_candidates.unprepared_fallback", 0) == 0
 
 
 def test_selected_release_and_installation_edges_follow_owner_changes(registry):

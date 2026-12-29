@@ -5,7 +5,6 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import dataclass, field
-from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -41,13 +40,13 @@ if TYPE_CHECKING:
     from .registry_catalog import CatalogRuntimeSources, DesktopInstallationFact
     from .registry_channel_set_sources import ChannelSetSource
     from .registry_grants import AccessGrantReference, GrantReferenceSource
+    from .registry_navigation import DeliveryAuthorityCandidate
     from .registry_owner_operations import OperationSource, PreparedOperationSource
     from .registry_runtime_channel_sources import RuntimeChannelCatalogPreparation
     from .runtime_channel import RuntimeChannelObservation, RuntimeChannelSnapshot, RuntimePlacementReceipt
 
 
 _log = logging.getLogger(__name__)
-_SLOW_ENTRYPOINT_COMPATIBILITY_SCAN_MS = 250.0
 
 
 class ApplicationStoreError(RuntimeError):
@@ -169,22 +168,6 @@ def _read(
     if not isinstance(payload, Mapping):
         raise ApplicationStoreError(f"Application record {path.name} is not an object")
     return dict(payload)
-
-
-@lru_cache(maxsize=16)
-def _application_entrypoint_index(
-    definitions: tuple[tuple[Path, int, int, int], ...],
-) -> dict[str, tuple[str, ...]]:
-    entries: dict[str, set[str]] = {}
-    for path, _, _, _ in definitions:
-        application = Application.from_mapping(_read(path))
-        if path.parent.name != _key(application.application_id):
-            raise ApplicationStoreError("Application path identity mismatch")
-        for entrypoint in application.entrypoints:
-            ref = str(entrypoint.get("presentation_ref") or "")
-            if ref:
-                entries.setdefault(ref, set()).add(application.application_id)
-    return {ref: tuple(sorted(application_ids)) for ref, application_ids in entries.items()}
 
 
 def _write_derived_sequence_cache(path: Path, sequence: int) -> None:
@@ -673,6 +656,19 @@ class ApplicationStore:
 
         return ApplicationRegistryProjection(self.state_dir).navigation
 
+    def require_navigation_profile_or_pristine(self, reason: str, *, required: bool) -> None:
+        """Without a profile, prove only the absence of native Application sources."""
+        from .registry_navigation import NavigationProjectionUnavailable
+
+        if not required:
+            sources = ("definitions", "installations", "runtime_channels", "runtime_selections")
+            try:
+                if not any((self._records_dir / collection).exists() for collection in sources):
+                    return
+            except OSError as exc:
+                raise NavigationProjectionUnavailable(reason) from exc
+        raise NavigationProjectionUnavailable(reason)
+
     def _persist_definition(self, value: Application) -> None:
         """The caller owns the Application mutation lock."""
         projection = self._navigation_projection()
@@ -688,14 +684,8 @@ class ApplicationStore:
         projected = self._navigation_projection().lookup(presentation_ref, runtime=False)
         if projected is not None:
             return projected
-        # Compatibility only for a not-yet-prepared profile (old/runtime
-        # startup/standalone store). A dirty current projection never falls
-        # through to an unrelated definition scan.
-        return self._entrypoint_compatibility_lookup(
-            presentation_ref,
-            (self.root / "definitions").glob("*/current.json"),
-            source="definition_candidates",
-        )
+        self.require_navigation_profile_or_pristine("definition_entrypoint_projection_unprepared", required=False)
+        return ()
 
     def list_source_applications(
         self, source_kind: str, source_id: str, *, require_addressed: bool = False,
@@ -757,8 +747,10 @@ class ApplicationStore:
             raise NavigationProjectionUnavailable("source_delivery_projection_changed")
         return tuple(matches)
 
-    def _delivery_authority_owns_source(self, candidate, ref: str) -> bool:
-        """Check one exact selected/installed witness and its owned members."""
+    def observe_delivery_authority(
+        self, candidate: DeliveryAuthorityCandidate,
+    ) -> tuple[ApplicationInstallation | None, RuntimeChannelSnapshot]:
+        """Match one indexed delivery candidate to its exact native records."""
         from .registry_navigation import NavigationProjectionUnavailable
 
         app_id = candidate.application_id
@@ -772,12 +764,21 @@ class ApplicationStore:
         )
         if installed != (candidate.installed_digest, candidate.installation_revision, candidate.installation_status):
             raise NavigationProjectionUnavailable("source_installation_authority_changed")
-        snapshot = self.read_application_runtime_channel(app_id, require_addressed=True)
+        observation = self.observe_application_runtime_channel(app_id, require_addressed=True)
+        if observation.transition_pending:
+            raise NavigationProjectionUnavailable("source_selection_authority_pending")
+        snapshot = observation.snapshot
         edition = snapshot.selected_edition
         selected_digest = edition.release_digest if edition is not None else None
         selection_digest = snapshot.observation_digest() if edition is not None else None
         if (selected_digest, selection_digest) != (candidate.selected_digest, candidate.selection_digest):
             raise NavigationProjectionUnavailable("source_selection_authority_changed")
+        return baseline, snapshot
+
+    def _delivery_authority_owns_source(self, candidate, ref: str) -> bool:
+        baseline, snapshot = self.observe_delivery_authority(candidate)
+        app_id = candidate.application_id
+        selected_digest = snapshot.selected_edition.release_digest if snapshot.selected_edition is not None else None
         releases = {selected_digest} if selected_digest else set()
         if baseline is not None and baseline.status == "active":
             releases.add(baseline.installed_release_digest)
@@ -805,73 +806,18 @@ class ApplicationStore:
         ))
 
     def runtime_application_ids_for_entrypoint(self, presentation_ref: str, *, require_addressed: bool = False) -> tuple[str, ...]:
-        """Find candidate owners with a channel or legacy runtime selection.
-
-        Channel filenames and definition directories use the same identity
-        hash. Look at those definitions, not every historical/uninstalled
-        Application, and do not open unrelated SQLite channels just to find
-        an entrypoint. The caller must still read the matching channel and
-        verify exact release membership and admission.
-        """
+        """Find prepared candidates for the matching exact runtime channel."""
         from .registry_navigation import NavigationProjectionUnavailable
         from .runtime_channel import RuntimeChannelConflict
 
         try:
             projected = self._navigation_projection().lookup(presentation_ref, runtime=True)
+            if projected is not None:
+                return projected
+            self.require_navigation_profile_or_pristine("runtime_entrypoint_projection_unprepared", required=require_addressed)
         except NavigationProjectionUnavailable as exc:
             raise RuntimeChannelConflict(str(exc)) from exc
-        if projected is not None:
-            return projected
-        if require_addressed:
-            raise RuntimeChannelConflict("Application entrypoint projection is not prepared")
-        fallback_started = time.perf_counter()
-        root = self.root
-        keys = {path.stem for path in (root / "runtime_channels").glob("*.sqlite3")}
-        keys.update(
-            _key(selection.application_id)
-            for selection in self._list_current("runtime_selections", RuntimeSelection.from_mapping)
-        )
-        return self._entrypoint_compatibility_lookup(
-            presentation_ref,
-            (root / "definitions" / key / "current.json" for key in keys),
-            source="runtime_candidates",
-            started_at=fallback_started,
-        )
-
-    def _entrypoint_compatibility_lookup(
-        self, presentation_ref: str, paths: Iterable[Path], *, source: str,
-        started_at: float | None = None,
-    ) -> tuple[str, ...]:
-        """Measure the legacy path used only before profile readiness."""
-        from .registry_navigation import record_application_inventory_fallback
-
-        record_application_inventory_fallback(self.state_dir, source)
-        started = started_at if started_at is not None else time.perf_counter()
-        candidates = tuple(paths)
-        result = self._entrypoint_index_for_paths(presentation_ref, candidates)
-        duration_ms = (time.perf_counter() - started) * 1000.0
-        if duration_ms >= _SLOW_ENTRYPOINT_COMPATIBILITY_SCAN_MS:
-            _log.warning(
-                "application entrypoint compatibility scan slow source=%s "
-                "candidate_paths=%d duration_ms=%.3f",
-                source,
-                len(candidates),
-                duration_ms,
-            )
-        return result
-
-    @staticmethod
-    def _entrypoint_index_for_paths(
-        presentation_ref: str, paths: Iterable[Path],
-    ) -> tuple[str, ...]:
-        definitions = []
-        for path in sorted(paths):
-            try:
-                stat = path.stat()
-            except FileNotFoundError:
-                continue
-            definitions.append((path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
-        return _application_entrypoint_index(tuple(definitions)).get(presentation_ref, ())
+        return ()
 
     def list_managed_applications(
         self, owner_application_id: str, *, authority_only: bool = False
@@ -2052,15 +1998,10 @@ class ApplicationStore:
         navigation = self._navigation_projection()
         candidates = navigation.selections_for_webspace(webspace_id)
         if candidates is None:
-            if require_addressed:
-                raise NavigationProjectionUnavailable("workspace_selection_projection_unprepared")
-            # Compatibility for bootstrap/standalone stores with no prepared
-            # profile. A dirty current scope raises rather than using it.
-            started = time.perf_counter()
-            all_values = self.list_runtime_selections()
-            _log.info("workspace selection compatibility scan webspace=%s records=%s elapsed_ms=%.3f",
-                      webspace_id, len(all_values), (time.perf_counter() - started) * 1000)
-            return tuple(item for item in all_values if item.webspace_id == webspace_id)
+            self.require_navigation_profile_or_pristine(
+                "workspace_selection_projection_unprepared", required=require_addressed,
+            )
+            return ()
         try:
             values = tuple(self.get_runtime_selection(webspace_id, item.application_id) for item in candidates)
         except FileNotFoundError as exc:

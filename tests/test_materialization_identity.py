@@ -35,7 +35,7 @@ def test_builder_owner_derives_fingerprint_from_exact_decorated_content(monkeypa
     from adaos.services.resources.prototype import prototype_webui_digest
     content = {"ui": {"application": {"desktop": {"pageSchema": {"title": "active: reviewed", "_adaos": {"releaseStage": "ALPHA"}}}}}}
     service = WebspaceBuilderPublicationService()
-    monkeypatch.setattr(service, "preview_content_override", lambda *a, **kw: (content, "dev"))
+    monkeypatch.setattr(service, "preview_content_override", lambda *a, **kw: (content, "dev", None))
     state = SimpleNamespace(is_dev=True, source_mode="dev", kind="dev", effective_home_scenario="fixture",
         home_scenario="fixture", current_scenario_overlay="fixture", current_scenario="fixture", ui_overlay={})
     captured = []
@@ -256,8 +256,8 @@ def test_workspace_materialization_identity_tracks_launcher_authority(monkeypatc
     materialization_cut[0] = None
     monkeypatch.setattr(runtime_selection, "selected_application",
                         lambda *_args, **_kwargs: pytest.fail("identity used unprepared Application authority"))
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint",
-                        lambda *_: pytest.fail("identity scanned the unprepared runtime inventory"))
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution",
+                        lambda *_args, **_kwargs: pytest.fail("identity looked up a Trial before preparation"))
     assert webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
     ) is None

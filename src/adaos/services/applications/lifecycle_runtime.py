@@ -139,9 +139,13 @@ def observe_lifecycle_leases(
     installations = {item.application_id: item for item in installed}
     pending_applications: set[str] = set()
     if due_applications is None:
-        channels, _ = store.runtime_channel_catalog_snapshot(
-            include_pending=False, pending_application_ids=pending_applications, channel_record_keys=channel_record_keys,
-        )
+        try:
+            channels, _ = store.runtime_channel_catalog_snapshot(
+                include_pending=False, pending_application_ids=pending_applications, channel_record_keys=channel_record_keys,
+                legacy_application_ids=runtime_cut.channel_application_ids if runtime_cut is not None else None,
+            )
+        except NavigationProjectionUnavailable as exc:
+            return deferred(exc.reason_code)
         channel_sets = store.list_channel_sets() if projected_channel_revisions is None else None
         request_candidates = (state / "applications/materialization_requests").glob("*.json")
     else:

@@ -1234,7 +1234,7 @@ def test_addressed_materialization_fingerprint_changes_only_relevant_runtime_fac
     store, nav, _, app, value = fixture_state(tmp_path, trial=True)
     selected = store.get_runtime_selection("desktop", app.application_id)
     trial = SimpleNamespace(candidate_id=value.accepted_candidate_id, release_digest=value.release_digest)
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint",
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
                         lambda *_: pytest.fail("addressed identity used global fingerprint"))
     first = runtime_selection.addressed_runtime_authority_fingerprint(store.state_dir, selected, trial)
     unrelated = application("unrelated", "other_screen")
@@ -1259,7 +1259,7 @@ def test_exact_materialization_carries_application_not_legacy_project_identity(t
                                release_digest=value.release_digest)
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", exact)
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("exact launch did global Trial discovery"))
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint",
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
                         lambda *_: pytest.fail("current materialization walked global runtime state"))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
     monkeypatch.setattr(
@@ -1307,7 +1307,7 @@ def test_switch_observation_reuses_real_addressed_catalog_and_exact_payload_iden
     # A current observation may not reopen the old global collection paths.
     monkeypatch.setattr(ApplicationStore, "list_installations", lambda *_: pytest.fail("global installation scan"))
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", lambda *_: pytest.fail("global selection scan"))
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", lambda *_: pytest.fail("global authority scan"))
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions", lambda *_: pytest.fail("global authority scan"))
 
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop", scenario_id="editor", source_mode="workspace",

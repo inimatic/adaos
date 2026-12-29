@@ -3027,28 +3027,29 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
             raise RuntimeChannelConflict("Application service authority projection unavailable") from exc
 
     indexed = current_candidates()
-    editions = indexed.selected_editions if indexed is not None else store.list_selected_runtime_editions()
-    if len({item.application_id for item in editions}) != len(editions):
-        raise RuntimeChannelConflict("Service has conflicting Application runtime authorities")
-    matches = []
-    for edition in editions:
-        if not store.release_has_component(edition.application_id, edition.release_digest, kind="skill", artifact_id=name):
-            if indexed is not None:
-                raise RuntimeChannelConflict("Application service release membership changed")
-            continue
-        matches.append(edition)
-    if not matches:
+    if indexed is None:
+        owner = getattr(ctx, "authority_context", None) or ctx
+        try:
+            store.require_navigation_profile_or_pristine("application_component_projection_unprepared",
+                required=bool(getattr(owner, "application_registry_profile_required", False)))
+        except NavigationProjectionUnavailable as exc:
+            raise RuntimeChannelConflict("Application service authority projection unavailable") from exc
         return default
-    if len(matches) != 1:
+    editions = indexed.selected_editions
+    if not editions:
+        return default
+    if len(editions) != 1:
         raise RuntimeChannelConflict("Service has conflicting Application runtime authorities")
-    selection = matches[0]
+    selection, = editions
+    if not store.release_has_component(selection.application_id, selection.release_digest, kind="skill", artifact_id=name):
+        raise RuntimeChannelConflict("Application service release membership changed")
     identity = (selection.application_id, selection.runtime_root_ref, selection.release_digest)
     channel = ApplicationRuntimeChannel(state_dir, selection.application_id)
     native = channel.read_snapshot()
     # A legacy JSON-only channel can be adopted from its verified addressed
     # records. A native retirement is never absence or a Workspace fallback.
     snapshot = (native if native is not None else store.read_application_runtime_channel(
-        selection.application_id, require_addressed=indexed is not None,
+        selection.application_id, require_addressed=True,
     ))
     if snapshot.selected_edition is None:
         raise RuntimeChannelConflict("Service Application runtime was removed")
@@ -3056,10 +3057,9 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
         raise RuntimeChannelConflict("Application service edition changed during discovery")
     with channel.execution(selection.runtime_root_ref, selection.release_digest, legacy=snapshot.placements,
                            expected_edition=(selection.revision, selection.source) if native is not None else None):
-        if indexed is not None:
-            observed = current_candidates()
-            if observed is None or observed.selected_editions != indexed.selected_editions:
-                raise RuntimeChannelConflict("Application service authority changed during discovery")
+        observed = current_candidates()
+        if observed is None or observed.selected_editions != editions:
+            raise RuntimeChannelConflict("Application service authority changed during discovery")
         projection = {"ADAOS_APPLICATION_ID": selection.application_id,
                       "ADAOS_APPLICATION_RELEASE_DIGEST": selection.release_digest,
                       "ADAOS_APPLICATION_RELEASE_VERSION": store.get_release(selection.application_id, selection.release_digest).project_release.version,
@@ -3071,7 +3071,8 @@ def selected_application_service_supervisor(name: str, default: ServiceSkillSupe
             return default
         if not selection.runtime_root_ref.startswith("trial:"):
             raise RuntimeChannelConflict("Unsupported Application service runtime")
-        runtime = NativeTrialRuntime.resolve(ctx, selection.runtime_root_ref.removeprefix("trial:"), selection.release_digest)
+        runtime = NativeTrialRuntime.resolve(ctx, selection.runtime_root_ref.removeprefix("trial:"), selection.release_digest,
+                                             application_id=selection.application_id)
         runtime.ready_manager(name)
         cache_key = (str(state_dir.resolve()), *identity)
         with _APPLICATION_SUPERVISORS_LOCK:

@@ -67,14 +67,16 @@ def test_dev_ui_never_uses_production_shared_selection(monkeypatch):
 
 
 def test_bound_materialization_waits_for_the_prepared_ui_owner_profile(monkeypatch, tmp_path):
+    from adaos.services.applications.store import ApplicationStore
+
     ctx = SimpleNamespace(
         paths=SimpleNamespace(state_dir=lambda: tmp_path),
         application_registry_profile_required=True,
     )
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
-    monkeypatch.setattr(runtime_selection, "_observe_selection_fingerprint",
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
                         lambda *_: pytest.fail("bound UI read expanded the legacy Application inventory"))
-    with pytest.raises(TrialRuntimeUnavailable, match="component projection is not prepared"):
+    with pytest.raises(TrialRuntimeUnavailable, match="application_component_projection_unprepared"):
         WebspaceResolutionService().prepare_external_inputs(
             SimpleNamespace(ctx=ctx), object(), "desktop", "chat",
             source_mode="workspace", skill_decls=(), skill_decls_fingerprint="bound",
@@ -120,9 +122,6 @@ def test_materialization_classifies_workspace_once_for_shared_ui(monkeypatch, tm
         return "workspace"
 
     monkeypatch.setattr(index, "get_workspace_kind", get_workspace_kind)
-    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: (), list_installations=lambda: (),
-    ))
     monkeypatch.setattr(runtime_selection, "presentation_metadata", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime_selection, "trial_launcher_entries", lambda *_args: [])
     monkeypatch.setattr(runtime_selection, "trial_launcher_icon_resources", lambda *_args: {})

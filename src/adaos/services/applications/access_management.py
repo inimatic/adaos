@@ -8,8 +8,6 @@ import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import RLock
-import time
 from typing import Any, Iterable, Mapping, Sequence
 
 from adaos.domain.application import ApplicationRelease, SelectedRuntimeEdition, utc_now
@@ -42,128 +40,11 @@ from .read_observation import observe_read, read_phase
 
 
 _log = logging.getLogger("adaos.applications.access")
-_RUNTIME_CONTEXT_CACHE_LOCK = RLock()
-_RUNTIME_CONTEXT_KEY_LOCKS: dict[tuple[str, str, str, str, str, str], RLock] = {}
-_RUNTIME_CONTEXT_CACHE: dict[
-    tuple[str, str, str, str, str, str],
-    tuple[tuple[tuple[str, int, int], ...], dict[str, Any] | None],
-] = {}
 
 
 def _folder_read_preference(profile: ApplicationPermissionProfile, grant: ApplicationAccessGrant, permission: str) -> bool:
     return (permission == "workspace.read" and profile.defers_optional_permission(permission)
             and resource_consent_can_narrow_grant(grant, None))
-
-
-def _runtime_authority_signature(
-    root: Path,
-    *,
-    application_id: str = "",
-    release_digest: str = "",
-    webspace_id: str = "",
-) -> tuple[tuple[str, int, int], ...]:
-    """Cheap, cross-process invalidation for the runtime authority projection."""
-
-    def identity(value: str) -> str:
-        return hashlib.sha256(value.encode("utf-8")).hexdigest()
-
-    def append(path: Path) -> None:
-        try:
-            stat = path.stat()
-        except OSError:
-            values.append((path.relative_to(root).as_posix(), 0, 0))
-            return
-        values.append(
-            (
-                path.relative_to(root).as_posix(),
-                int(stat.st_mtime_ns),
-                int(stat.st_size),
-            )
-        )
-
-    values: list[tuple[str, int, int]] = []
-    if application_id:
-        key = identity(application_id)
-        append(root / "definitions" / key / "current.json")
-        append(root / "installations" / key / "current.json")
-        append(root / "runtime_channels" / f"{key}.sqlite3")
-        if webspace_id:
-            selection_key = identity(f"{webspace_id}:{application_id}")
-            append(root / "runtime_selections" / selection_key / "current.json")
-        else:
-            selection_root = root / "runtime_selections"
-            if selection_root.is_dir():
-                for path in sorted(selection_root.glob("*/current.json")):
-                    append(path)
-        if release_digest:
-            digest = release_digest.split(":", 1)[-1]
-            append(root / "releases" / key / f"{digest}.json")
-        else:
-            release_root = root / "releases" / key
-            if release_root.is_dir():
-                for path in sorted(release_root.glob("*.json")):
-                    append(path)
-        return tuple(values)
-
-    # A scenario-only caller has not carried the Application identity yet.  Its
-    # candidate set can still only be changed by active installations or
-    # runtime selections.  Track those records, their channels, and only the
-    # definitions/releases reachable from them; hundreds of unpublished local
-    # definitions are not runtime authority and must not tax every tool call.
-    active_keys: set[str] = set()
-    active_releases: set[tuple[str, str]] = set()
-    installations_root = root / "installations"
-    if installations_root.is_dir():
-        for path in sorted(installations_root.glob("*/current.json")):
-            append(path)
-            active_keys.add(path.parent.name)
-            try:
-                record = _read(path)
-                application = str(record.get("application_id") or "").strip()
-                digest = str(record.get("installed_release_digest") or "").strip()
-            except ApplicationStoreError:
-                application = ""
-                digest = ""
-            if application and digest:
-                active_releases.add((identity(application), digest.split(":", 1)[-1]))
-    selections_root = root / "runtime_selections"
-    if selections_root.is_dir():
-        for path in sorted(selections_root.glob("*/current.json")):
-            append(path)
-            try:
-                application = str(_read(path).get("application_id") or "").strip()
-            except ApplicationStoreError:
-                application = ""
-            if application:
-                application_key = identity(application)
-                active_keys.add(application_key)
-                try:
-                    digest = str(_read(path).get("release_digest") or "").strip()
-                except ApplicationStoreError:
-                    digest = ""
-                if digest:
-                    active_releases.add((application_key, digest.split(":", 1)[-1]))
-    channels_root = root / "runtime_channels"
-    if channels_root.is_dir():
-        for path in sorted(channels_root.glob("*.sqlite3")):
-            append(path)
-            active_keys.add(path.stem)
-    for key in sorted(active_keys):
-        append(root / "definitions" / key / "current.json")
-    # Releases are immutable and content addressed.  Only the exact releases
-    # referenced by an active installation or runtime selection can affect
-    # admission.  Scanning every historical release made every cache hit O(N)
-    # and amplified a first-paint burst into seconds of filesystem work.
-    for key, digest in sorted(active_releases):
-        append(root / "releases" / key / f"{digest}.json")
-    return tuple(values)
-
-
-def _runtime_context_key_lock(
-    key: tuple[str, str, str, str, str, str],
-) -> RLock:
-    with _RUNTIME_CONTEXT_CACHE_LOCK:
-        return _RUNTIME_CONTEXT_KEY_LOCKS.setdefault(key, RLock())
 
 
 def _verification_now() -> str:
@@ -438,6 +319,10 @@ def _person_projection(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+class ApplicationRuntimeContextUnavailable(ApplicationAccessError):
+    """The current runtime authority could not be established."""
+
+
 class ApplicationAccessManagementService:
     """Shared read/write model for Applications, Users & Access, Builder and chat."""
 
@@ -471,186 +356,7 @@ class ApplicationAccessManagementService:
             )
         return candidate_release
 
-    def _resolve_runtime_context_uncached(
-        self,
-        *,
-        skill_name: str,
-        requested_application_id: str = "",
-        requested_release_digest: str = "",
-        requested_scenario_id: str = "",
-        webspace_id: str = "",
-    ) -> dict[str, Any] | None:
-        def release_delivers_skill(release: ApplicationRelease) -> bool:
-            project_release = release.project_release
-            return any(
-                item.kind == "skill" and item.artifact_id == skill_name
-                for item in project_release.components
-            ) or any(
-                item.kind == "skill" and item.artifact_id == skill_name
-                for item in project_release.resolved_dependencies
-            )
-
-        def application_uses_scenario(candidate: Mapping[str, Any]) -> bool:
-            try:
-                application = self.store.get_application(
-                    str(candidate["application_id"])
-                )
-            except FileNotFoundError:
-                application = None
-            if application is not None and any(
-                str(item.get("presentation_ref") or "")
-                == f"scenario:{requested_scenario_id}"
-                for item in application.entrypoints
-            ):
-                return True
-            release = candidate["release"]
-            return any(
-                item.kind == "scenario" and item.artifact_id == requested_scenario_id
-                for item in release.project_release.components
-            ) or any(
-                item.kind == "scenario" and item.artifact_id == requested_scenario_id
-                for item in release.project_release.resolved_dependencies
-            )
-
-        candidates: list[dict[str, Any]] = []
-        exact_selection = None
-        if requested_application_id and webspace_id:
-            try:
-                exact_selection = self.store.get_runtime_selection(
-                    webspace_id, requested_application_id
-                )
-            except FileNotFoundError:
-                exact_selection = None
-            selected_values = (exact_selection,) if exact_selection is not None else ()
-        elif webspace_id:
-            # The compatibility caller still has a real host. Its prepared
-            # relation is addressed by that host, not a node-wide enumeration.
-            from .registry_navigation import NavigationProjectionUnavailable
-            try:
-                selected_values = self.store.list_webspace_runtime_selections(webspace_id)
-            except NavigationProjectionUnavailable as exc:
-                raise ApplicationAccessError("Application runtime context unavailable") from exc
-        elif requested_application_id:
-            edition = self.store.read_application_runtime_channel(requested_application_id).selected_edition
-            selected_values = (edition,) if edition is not None else ()
-        else:
-            selected_values = self.store.list_selected_runtime_editions()
-
-        def selection_fields(value):
-            if isinstance(value, SelectedRuntimeEdition):
-                return {"runtime_selection": None, "selected_edition": value.to_dict()}
-            return {"runtime_selection": value.to_dict() if value else None}
-        selected = {
-            (item.application_id, item.release_digest): item
-            for item in selected_values
-        }
-        # A shared-skill lookup does not carry the provider Application id.
-        # The host's exact channel is still authoritative for each provider;
-        # do not re-admit its installed Stable beside its selected Beta.
-        selected_by_application = (
-            {item.application_id: item for item in selected_values}
-            if webspace_id else {}
-        )
-        if requested_application_id:
-            try:
-                exact_installation = self.store.get_installation(
-                    requested_application_id
-                )
-            except FileNotFoundError:
-                exact_installation = None
-            installations = (
-                (exact_installation,) if exact_installation is not None else ()
-            )
-        else:
-            installations = self.store.list_installations()
-        for installation in installations:
-            if installation.status != "active":
-                continue
-            active_selection = selected_by_application.get(installation.application_id)
-            if (
-                active_selection is not None
-                and installation.installed_release_digest
-                != active_selection.release_digest
-            ):
-                # A webspace runtime selection is the exact active channel for
-                # this Application. Keeping the installed Stable release as a
-                # second candidate made every Stable+Trial caller ambiguous
-                # until the client happened to receive a release digest.
-                continue
-            release = self.store.get_release(
-                installation.application_id,
-                installation.installed_release_digest,
-            )
-            if not release_delivers_skill(release):
-                continue
-            selection = selected.get(
-                (installation.application_id, release.release_digest)
-            )
-            candidates.append(
-                {
-                    "application_id": installation.application_id,
-                    "release_digest": release.release_digest,
-                    "permission_profile_digest": release.permission_profile.digest,
-                    "installation_revision": installation.revision,
-                    **selection_fields(selection),
-                    "release": release,
-                }
-            )
-        installed_identities = {
-            (item["application_id"], item["release_digest"]) for item in candidates
-        }
-        for selection in selected.values():
-            identity = (selection.application_id, selection.release_digest)
-            if identity in installed_identities:
-                continue
-            try:
-                release = self.store.get_release(*identity)
-            except FileNotFoundError:
-                continue
-            if not release_delivers_skill(release):
-                continue
-            candidates.append(
-                {
-                    "application_id": selection.application_id,
-                    "release_digest": release.release_digest,
-                    "permission_profile_digest": release.permission_profile.digest,
-                    "installation_revision": None,
-                    **selection_fields(selection),
-                    "release": release,
-                }
-            )
-        if requested_application_id:
-            candidates = [
-                item
-                for item in candidates
-                if item["application_id"] == requested_application_id
-            ]
-        if requested_release_digest:
-            candidates = [
-                item
-                for item in candidates
-                if item["release_digest"] == requested_release_digest
-            ]
-        if requested_scenario_id:
-            candidates = [
-                item for item in candidates if application_uses_scenario(item)
-            ]
-        if not candidates:
-            return None
-        if len(candidates) != 1:
-            raise ApplicationAccessError("Application runtime context is ambiguous")
-        result = candidates[0]
-        logical = result.get("selected_edition")
-        if logical is not None:
-            # Legacy ingress cannot turn a logical Trial observation into a
-            # scoped invocation. The admitted InvocationEnvelope path owns
-            # logical provider binding and still checks the caller's scope.
-            if logical["runtime_root_ref"] != "workspace":
-                raise ApplicationAccessError("Application runtime context requires an actual Webspace placement")
-            if result["installation_revision"] is None:
-                raise ApplicationAccessError("Selected Workspace edition requires its exact installation")
-        return result
-
+    @observe_read("application_access.runtime_context")
     def resolve_runtime_context(
         self,
         *,
@@ -660,80 +366,76 @@ class ApplicationAccessManagementService:
         requested_scenario_id: str = "",
         webspace_id: str = "",
     ) -> dict[str, Any] | None:
-        """Resolve against a digest-like filesystem projection with single-flight reuse.
+        """Resolve candidates through the delivery cut and verify native authority."""
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .release_interface import declared_release_entrypoints
+        from .runtime_channel import RuntimeChannelConflict
 
-        First-paint data sources commonly ask the same shared provider for labels
-        and records in parallel. Re-reading every Application release for both
-        calls adds contention but no authority. The signature covers every
-        collection that can change the answer and therefore also invalidates
-        across a CLI or another process.
-        """
+        navigation = self.store._navigation_projection()
+        component_ref = f"skill:{skill_name}"
 
-        key = (
-            str(self.store.root),
-            str(skill_name),
-            str(requested_application_id),
-            str(requested_release_digest),
-            str(requested_scenario_id),
-            str(webspace_id),
-        )
-        started = time.perf_counter()
-        key_lock = _runtime_context_key_lock(key)
-        with key_lock:
-            signature = _runtime_authority_signature(
-                self.store.root,
-                application_id=requested_application_id,
-                release_digest=requested_release_digest,
-                webspace_id=webspace_id,
-            )
-            with _RUNTIME_CONTEXT_CACHE_LOCK:
-                cached = _RUNTIME_CONTEXT_CACHE.get(key)
-            if cached is not None and cached[0] == signature:
-                _log.debug(
-                    "application runtime context profile skill=%s cache_hit=true duration_ms=%.1f",
-                    skill_name,
-                    (time.perf_counter() - started) * 1000.0,
-                )
-                return dict(cached[1]) if cached[1] is not None else None
+        def observe_delivery():
+            return navigation.delivery_candidates(component_ref, webspace_id=webspace_id,
+                                                  application_id=requested_application_id)
 
-            result = self._resolve_runtime_context_uncached(
-                skill_name=skill_name,
-                requested_application_id=requested_application_id,
-                requested_release_digest=requested_release_digest,
-                requested_scenario_id=requested_scenario_id,
-                webspace_id=webspace_id,
-            )
-            stable_signature = _runtime_authority_signature(
-                self.store.root,
-                application_id=requested_application_id,
-                release_digest=requested_release_digest,
-                webspace_id=webspace_id,
-            )
-            if stable_signature != signature:
-                result = self._resolve_runtime_context_uncached(
-                    skill_name=skill_name,
-                    requested_application_id=requested_application_id,
-                    requested_release_digest=requested_release_digest,
-                    requested_scenario_id=requested_scenario_id,
-                    webspace_id=webspace_id,
-                )
-                stable_signature = _runtime_authority_signature(
-                    self.store.root,
-                    application_id=requested_application_id,
-                    release_digest=requested_release_digest,
-                    webspace_id=webspace_id,
-                )
-            with _RUNTIME_CONTEXT_CACHE_LOCK:
-                _RUNTIME_CONTEXT_CACHE[key] = (
-                    stable_signature,
-                    dict(result) if result is not None else None,
-                )
-            _log.debug(
-                "application runtime context profile skill=%s cache_hit=false duration_ms=%.1f",
-                skill_name,
-                (time.perf_counter() - started) * 1000.0,
-            )
-            return dict(result) if result is not None else None
+        try:
+            delivery = observe_delivery()
+            if delivery is None:
+                self.store.require_navigation_profile_or_pristine("application_delivery_projection_unprepared", required=False)
+                return None
+            candidates = []
+            for authority in delivery.authorities:
+                installation, channel = self.store.observe_delivery_authority(authority)
+                selection = channel.placement(webspace_id) if webspace_id else channel.selected_edition
+                editions = {selection.release_digest: (None, selection)} if selection is not None else {}
+                if installation is not None and installation.status == "active":
+                    digest = installation.installed_release_digest
+                    same_edition = selection is not None and selection.release_digest == digest
+                    if not webspace_id or selection is None or same_edition:
+                        editions[digest] = (installation.revision, selection if same_edition else None)
+                for digest, (revision, selected) in editions.items():
+                    if requested_release_digest and digest != requested_release_digest:
+                        continue
+                    release = self.store.get_release(authority.application_id, digest)
+                    project = release.project_release
+                    packages = (*project.components, *project.resolved_dependencies)
+                    if not any(item.key == component_ref for item in packages):
+                        continue
+                    if requested_scenario_id:
+                        presentation = f"scenario:{requested_scenario_id}"
+                        if not any(item.key == presentation for item in packages):
+                            status, entrypoints, _ = declared_release_entrypoints(project)
+                            if status == "legacy":
+                                entrypoints = self.store.get_application(authority.application_id).entrypoints
+                            if status == "invalid" or not any(item["presentation_ref"] == presentation for item in entrypoints):
+                                continue
+                    logical = isinstance(selected, SelectedRuntimeEdition)
+                    candidates.append({
+                        "application_id": authority.application_id,
+                        "release_digest": digest,
+                        "permission_profile_digest": release.permission_profile.digest,
+                        "installation_revision": revision,
+                        "runtime_selection": selected.to_dict() if selected is not None and not logical else None,
+                        **({"selected_edition": selected.to_dict()} if logical else {}),
+                        "release": release,
+                    })
+            if observe_delivery() != delivery:
+                raise NavigationProjectionUnavailable("application_delivery_projection_changed")
+        except (NavigationProjectionUnavailable, ApplicationStoreError, RuntimeChannelConflict, FileNotFoundError) as exc:
+            raise ApplicationRuntimeContextUnavailable("Application runtime context unavailable") from exc
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise ApplicationAccessError("Application runtime context is ambiguous")
+        result, = candidates
+        logical = result.get("selected_edition")
+        if logical is not None:
+            # The admitted InvocationEnvelope owns logical Trial invocation.
+            if logical["runtime_root_ref"] != "workspace":
+                raise ApplicationAccessError("Application runtime context requires an actual Webspace placement")
+            if result["installation_revision"] is None:
+                raise ApplicationAccessError("Selected Workspace edition requires its exact installation")
+        return result
 
     @staticmethod
     def runtime_permission(
