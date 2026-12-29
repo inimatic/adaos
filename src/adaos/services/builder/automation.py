@@ -14513,6 +14513,7 @@ class BuilderAutomationService:
         current: Mapping[str, Any],
         *,
         webspace_id: str,
+        application: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         from adaos.services.builder.workbench import BuilderWorkbenchService
 
@@ -14548,17 +14549,19 @@ class BuilderAutomationService:
         task_id = str(current.get("current_task_id") or "").strip()
         if not task_id:
             raise RuntimeError("Browser feedback requires an exact Automation task revision")
+        version = str((application or {}).get("version") or "").strip()
         target = {
-            **current_target,
             "schema": "adaos.builder.preview_target.v1",
             "object_type": str(current.get("object_type") or "scenario"),
             "object_id": scenario_id,
             "scenario_id": scenario_id,
             "stage": "automation",
             "revision": task_id,
-            "label": f"active: {scenario_id} @ {task_id}",
+            "label": f"active: {scenario_id} · {version}" if version else f"active: {scenario_id} @ {task_id}",
             "follow_active": bool(current_target.get("follow_active", True)),
         }
+        if application is not None:
+            target["application"] = dict(application)
         # Align the project selection before pinning the exact revision. Otherwise
         # ensure_dev_webspace() can clear the pin while reconciling a changed
         # selection, and an already-open scenario can retain its previous payload.
@@ -15479,6 +15482,7 @@ class BuilderAutomationService:
                             self._materialize_candidate_for_browser_feedback(
                                 current,
                                 webspace_id=webspace_id,
+                                application=(readiness.get("automation_snapshot") or {}).get("application"),
                             )
                         )
                     try:

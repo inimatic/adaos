@@ -13928,6 +13928,7 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
     service = _service(tmp_path)
     saved: list[dict] = []
     calls: list[str] = []
+    candidate_application = {"id": "recipes", "version": "0.1.1", "stage": "alpha"}
 
     monkeypatch.setattr(
         "adaos.services.core_update_policy.current_env_type", lambda: "dev"
@@ -13965,12 +13966,15 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
                     "object_id": "recipes",
                     "stage": "automation",
                     "revision": "task.previous",
+                    "application": {"id": "recipes", "version": "0.1.0", "stage": "alpha"},
                     "follow_active": True,
                 },
             }
 
         def set_preview_target(self, **kwargs):  # noqa: ANN003
             calls.append(f"pin:{kwargs['target']['revision']}")
+            assert kwargs["target"]["application"] == candidate_application
+            assert kwargs["target"]["label"] == "active: recipes · 0.1.1"
             return {"preview_target": kwargs["target"]}
 
         def set_active_draft(self, **kwargs):  # noqa: ANN003
@@ -13996,7 +14000,7 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
 
     class FakeWorkflow:
         def snapshot_current_automation(self, *args, **kwargs):  # noqa: ARG002
-            return {"path": "automation/0.1.1"}
+            return {"path": "automation/0.1.1", "application": candidate_application}
 
         def describe(self, *args, **kwargs):  # noqa: ARG002
             return {"active_phase": "automation", "automation": {}}
