@@ -1734,7 +1734,15 @@ def materialize_revision_via_owner(
             return None
 
         if exact_automation:
-            retained = observe_automation(90.0)
+            try:
+                retained = observe_automation(90.0)
+            except requests.ReadTimeout:
+                retry_budget = observation_budget(30.0)
+                if retry_budget <= 0:
+                    raise
+                # The initial request only observes the owner's receipt.
+                # Require a fresh answer before sending any apply request.
+                retained = observe_automation(retry_budget)
             if retained is not None:
                 if retained.get("status") == "pending":
                     retained = await_automation_observation(120.0)

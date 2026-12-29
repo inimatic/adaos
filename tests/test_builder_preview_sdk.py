@@ -522,7 +522,7 @@ def test_materialize_revision_via_owner_uses_active_local_control(monkeypatch) -
     assert captured["closed"] is True
 
 
-@pytest.mark.parametrize("when", ["already_ready", "after_timeout", "wrong_revision", "pending"])
+@pytest.mark.parametrize("when", ["already_ready", "after_timeout", "observation_timeout", "wrong_revision", "pending"])
 def test_exact_automation_observes_owner_after_timeout_without_another_apply(monkeypatch, when):
     from requests import ReadTimeout
     calls = []
@@ -534,6 +534,8 @@ def test_exact_automation_observes_owner_after_timeout_without_another_apply(mon
             calls.append("observe" if observed else "apply")
             if not observed:
                 raise ReadTimeout("owner response lost")
+            if when == "observation_timeout" and len(calls) == 1:
+                raise ReadTimeout("owner observation timed out")
             if when == "pending" and len(calls) == 1:
                 result = {"ok": False, "accepted": False, "status": "pending"}
             elif when == "after_timeout" and "apply" not in calls:
@@ -568,7 +570,7 @@ def test_exact_automation_observes_owner_after_timeout_without_another_apply(mon
     else:
         assert materialize()["retained_owner_materialization"] is True
     assert calls == (["observe", "apply", "observe"] if when == "after_timeout"
-                     else ["observe", "observe"] if when == "pending" else ["observe"])
+                     else ["observe", "observe"] if when in {"pending", "observation_timeout"} else ["observe"])
 
 
 @pytest.mark.parametrize("when", ["already_ready", "after_timeout", "pending", "wrong_operation", "wrong_revision", "dependency_changed"])
