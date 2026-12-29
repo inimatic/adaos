@@ -590,11 +590,16 @@ try {
       sample.console_errors.push(message.text())
       responseDiagnosticTasks.push(Promise.all(message.args().map(async argument => {
         try {
-          return await argument.evaluate(value => value instanceof Error ? {
-            name: value.name,
-            message: String(value.message || '').slice(0, 4000),
-            stack: String(value.stack || '').slice(0, 8000),
-          } : null)
+          return await argument.evaluate(value => {
+            if (!value || typeof value !== 'object' || typeof value.name !== 'string' || typeof value.message !== 'string') {
+              return null
+            }
+            return {
+              name: value.name.slice(0, 120),
+              message: value.message.slice(0, 4000),
+              stack: typeof value.stack === 'string' ? value.stack.slice(0, 8000) : '',
+            }
+          })
         } catch { return null }
       })).then(details => {
         const errors = details.filter(Boolean)
