@@ -24,6 +24,7 @@ REQUEST_SCHEMA = "adaos.invocation.request.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
 ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
 ATTEMPT_PROJECTION_SCHEMA = "adaos.invocation.attempt_projection.v1"
+READ_ONLY_SIDE_EFFECTS = frozenset({"safe", "none", "read", "read_only", "readonly"})
 _CONTEXT_REF = re.compile(r"ic\.v1\.[A-Za-z0-9_-]{43}\Z")
 _TOOL_REF = re.compile(r"tool:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MAX_JSON_INPUT_BYTES = 32 * 1024 * 1024
@@ -603,9 +604,9 @@ class InvocationEnvelope:
             raise InvocationContractError("deadline precedes admission")
         if self.logical_target is not None and (
             not isinstance(self.logical_target, LogicalInvocationTarget)
-            or self.application.runtime_source != "stable_installation"
-            or self.application.runtime_root_ref != "workspace"
-            or provider.runtime_root_ref != "workspace"
+            or provider.runtime_root_ref != self.application.runtime_root_ref
+            or (self.application.runtime_root_ref != "workspace"
+                and (self.logical_target.address.partition_id is None or self.effect.strip().lower() not in READ_ONLY_SIDE_EFFECTS))
         ):
             raise InvocationContractError("logical target/authority mismatch")
         if self.executor_node_ref != self.admitted_by and (
@@ -616,6 +617,12 @@ class InvocationEnvelope:
     @property
     def executor_node_ref(self) -> str:
         return self.logical_target.node_ref if self.logical_target is not None else self.admitted_by
+
+    @property
+    def executor_runtime_root_ref(self) -> str:
+        # A registered Member executor owns a Workspace slot. Its caller and
+        # semantic binding retain their separate Application runtime scope.
+        return "workspace" if self.executor_node_ref != self.admitted_by else self.binding.provider.runtime_root_ref
 
     def _admission_record(self) -> dict[str, str]:
         admission = {"admitted_by": self.admitted_by}

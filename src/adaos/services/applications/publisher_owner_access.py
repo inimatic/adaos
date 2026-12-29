@@ -91,13 +91,12 @@ def ensure_publisher_owner_access(
     ]
     if len(managed) > 1:
         raise ValueError("Builder publisher owner access is duplicated; reconcile grants")
-    ceiling = tuple(release.permission_profile.flat_permissions)
     if managed:
         grant = managed[0]
         # A reviewed launch cannot restore an access decision the owner changed.
         # Copy only permissions still present when a Workspace profile changes.
         if grant.status == "active" and grant.reviewed_permission_profile_digest != release.permission_profile.digest:
-            retained = set(ceiling)
+            retained = set(release.permission_profile.flat_permissions)
             grant = management.access.change_access(
                 grant.grant_id,
                 release_digest=release_digest,
@@ -116,7 +115,7 @@ def ensure_publisher_owner_access(
             application_roles=role_ids,
             issuer_ref=owner_ref,
             idempotency_key="builder-publisher-owner-v1",
-            permission_ceiling=ceiling,
+            permission_ceiling=tuple(item.permission_id for item in release.permission_profile.required),
             explicit_denies=(),
             constraints=constraints,
         )

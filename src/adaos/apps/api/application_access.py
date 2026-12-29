@@ -92,6 +92,13 @@ class RevokeRequest(BaseModel):
     expected_revision: int = Field(ge=1)
 
 
+class PermissionChoiceRequest(BaseModel):
+    webspace_id: str
+    grant_id: str
+    expected_revision: int = Field(ge=1)
+    choice: Literal["allow", "ask", "deny"]
+
+
 class SimulationRequest(BaseModel):
     release_digest: str
     subject_ref: str
@@ -256,6 +263,27 @@ def users_access(ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
         access = personalization_access_service(ctx)
         summary = access.admin_summary(actor=access.owner)
         return _management(ctx).users_access(summary)
+    except Exception as exc:
+        _raise_access_error(exc)
+
+
+@router.get("/application-access/applications/{application_id}/permissions")
+def permission_settings(application_id: str, webspace_id: str, ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
+    try:
+        return _management(ctx).permission_settings(application_id, webspace_id=webspace_id, subject_ref=_issuer(ctx))
+    except Exception as exc:
+        _raise_access_error(exc)
+
+
+@router.patch("/application-access/applications/{application_id}/permissions/{permission_id}")
+def set_permission_choice(
+    application_id: str, permission_id: str, body: PermissionChoiceRequest, ctx: AgentContext = Depends(get_ctx),
+) -> dict[str, Any]:
+    try:
+        return _management(ctx).set_permission_choice(
+            application_id, webspace_id=body.webspace_id, subject_ref=_issuer(ctx), grant_id=body.grant_id,
+            expected_revision=body.expected_revision, permission=permission_id, choice=body.choice,
+        )
     except Exception as exc:
         _raise_access_error(exc)
 

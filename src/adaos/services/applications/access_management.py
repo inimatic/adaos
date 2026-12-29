@@ -1013,6 +1013,9 @@ class ApplicationAccessManagementService:
         approval_id: str,
         issuer_ref: str,
         runtime_root_ref: str = "workspace",
+        resource_ref: str | None = None,
+        intent_digest: str | None = None,
+        expires_at: str | None = None,
     ) -> ApplicationAccessGrant:
         """Materialize an explicitly approved, least-privilege runtime grant.
 
@@ -1041,6 +1044,18 @@ class ApplicationAccessManagementService:
         approval = str(approval_id or "").strip()
         if not approval:
             raise ApplicationAccessError("pending action approval identity is required")
+        constraints: dict[str, Any] = {
+            "managed_by": "runtime.pending_action",
+            "approval_id": approval,
+            "runtime_root_ref": runtime_root_ref,
+        }
+        if resource_ref:
+            constraints["partition_scope"] = [resource_ref]
+            constraints["resource_scope"] = [resource_ref]
+        if intent_digest:
+            if not resource_ref or not expires_at:
+                raise ApplicationAccessError("one-use approval requires an expiring resource grant")
+            constraints["intent_digest"] = intent_digest
         return self.access.grant_access(
             application_id,
             release_digest=release_digest,
@@ -1049,11 +1064,8 @@ class ApplicationAccessManagementService:
             issuer_ref=issuer_ref,
             idempotency_key=f"runtime-pending:{approval}",
             permission_ceiling=(permission,),
-            constraints={
-                "managed_by": "runtime.pending_action",
-                "approval_id": approval,
-                "runtime_root_ref": runtime_root_ref,
-            },
+            constraints=constraints,
+            expires_at=expires_at,
         )
 
     def connected_accounts(
@@ -1308,6 +1320,81 @@ class ApplicationAccessManagementService:
             if role_id in sensitive_roles and count >= 3
         )
         return findings
+
+    @observe_read("application_access")
+    def permission_settings(self, application_id: str, *, webspace_id: str, subject_ref: str) -> dict[str, Any]:
+        from .invocation_authority import ApplicationInvocationAuthority
+
+        selected = ApplicationInvocationAuthority(self.store.state_dir).selected(webspace_id, application_id)
+        identity = selected.identity
+        release = selected.release
+        grants = tuple(
+            grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            if grant.runtime_root_ref == identity.runtime_root_ref
+            and grant.reviewed_permission_profile_digest == identity.permission_profile_digest
+        )
+        last_use: dict[str, dict[str, Any]] = {}
+        for item in self.store.list_application_access_audit(application_id=application_id, subject_ref=subject_ref, limit=200):
+            chain = item.get("actor_chain") or {}
+            if (item.get("action") != "permission_used" or item.get("subject_ref") != subject_ref
+                    or (chain.get("runtime_root_ref") or "workspace") != identity.runtime_root_ref):
+                continue
+            last_use.setdefault(item["permission_id"], {
+                "timestamp": item.get("occurred_at"),
+                "skill_ref": chain.get("component_ref"), "resource_ref": chain.get("resource_ref"),
+            })
+        permissions = []
+        for declaration in (*release.permission_profile.required, *release.permission_profile.optional):
+            permission = declaration.permission_id
+            entries = []
+            for grant in grants:
+                if permission not in (*grant.permission_ceiling, *grant.explicit_denies,
+                                      *grant.constraints.get("ask_each_time", ())):
+                    continue
+                active = grant.status == "active" and (grant.expires_at is None or grant.expires_at > utc_now())
+                decision = "revoked" if not active else (
+                    "deny" if permission in grant.explicit_denies else
+                    "ask" if permission in grant.constraints.get("ask_each_time", ()) else
+                    "once" if grant.constraints.get("intent_digest") else "allow"
+                )
+                entries.append({"grant_id": grant.grant_id, "revision": grant.revision, "decision": decision,
+                                "resources": list(grant.partition_scope), "editable": active and decision != "once"})
+            permissions.append({"id": permission, "purpose": declaration.purpose, "last_use": last_use.get(permission),
+                                "entries": entries})
+        return {"application_id": application_id, "title": selected.application_title,
+                "runtime_root_ref": identity.runtime_root_ref, "permissions": permissions}
+
+    def set_permission_choice(
+        self, application_id: str, *, webspace_id: str, subject_ref: str,
+        grant_id: str, expected_revision: int, permission: str, choice: str,
+    ) -> dict[str, Any]:
+        from .invocation_authority import ApplicationInvocationAuthority
+
+        selected = ApplicationInvocationAuthority(self.store.state_dir).selected(webspace_id, application_id)
+        identity = selected.identity
+        grant = self.store.get_application_access_grant(grant_id)
+        ask = set(grant.constraints.get("ask_each_time", ()))
+        allowed, denied = set(grant.permission_ceiling), set(grant.explicit_denies)
+        if (grant.application_id != application_id or grant.subject_ref != subject_ref
+                or grant.runtime_root_ref != identity.runtime_root_ref
+                or grant.reviewed_permission_profile_digest != identity.permission_profile_digest
+                or grant.status != "active" or grant.constraints.get("intent_digest")
+                or grant.expires_at is not None and grant.expires_at <= utc_now()
+                or permission not in allowed | denied | ask):
+            raise PermissionError("Permission must belong to a current editable grant in this Application")
+        choices = {"allow": allowed, "deny": denied, "ask": ask}
+        if choice not in choices:
+            raise ValueError("Invalid permission choice")
+        for permissions in choices.values():
+            permissions.discard(permission)
+        choices[choice].add(permission)
+        changed = self.access.change_access(
+            grant_id, release_digest=identity.release_digest, application_roles=grant.application_roles,
+            issuer_ref=subject_ref, expected_revision=expected_revision,
+            permission_ceiling=tuple(sorted(allowed)), explicit_denies=tuple(sorted(denied)),
+            constraints=dict(grant.constraints) | {"ask_each_time": sorted(ask)},
+        )
+        return {"revision": changed.revision, "decision": choice}
 
     @observe_read("application_access")
     def application_detail(

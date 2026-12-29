@@ -59,11 +59,12 @@ ABI = Path(__file__).resolve().parents[1] / "src/adaos/abi"
 @pytest.fixture
 def world(tmp_path, request):
     mode = getattr(request, "param", False)
+    file_mount_tools = mode in {"file_mount", "file_mount_consent"}
     value = build_invocation_world(tmp_path, logical_operations=True,
                                    invalid_logical_output=mode is True, partition_reads=mode == "partition",
-                                   file_mount_tools=mode == "file_mount")
-    value.partition_reads = mode in {"partition", "file_mount"}
-    value.file_mount_tools = mode == "file_mount"
+                                   file_mount_tools=file_mount_tools, roleless=mode == "file_mount_consent")
+    value.partition_reads = mode == "partition" or file_mount_tools
+    value.file_mount_tools = file_mount_tools
     return value
 
 
@@ -375,8 +376,66 @@ def test_packaged_provider_reads_the_admitted_folder(logical_executor, tmp_path)
     assert physical.status_code == 403, physical.text
 
 
+@pytest.mark.parametrize("world", ["file_mount_consent"], indirect=True)
+def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_path, monkeypatch):
+    fixture = logical_executor
+    root = tmp_path / "consented-folder"
+    root.mkdir()
+    (root / "note.txt").write_bytes(b"first mounted file")
+    connect_local_mount(fixture.world.state, "files-a", root, node_id="local", subnet_id="home")
+    publish_partition(fixture, "files-a", "local")
+    pending = {}
+
+    async def publish(**kwargs):
+        action = {"id": kwargs["action_id"], "status": "pending", "domain_ref": kwargs["domain_ref"]}
+        pending[action["id"]] = action
+        return action
+
+    async def list_actions(**kwargs):
+        return {"by_id": pending}
+
+    monkeypatch.setattr(tool_bridge, "publish_pending_action_async", publish)
+    monkeypatch.setattr(tool_bridge, "list_pending_actions_async", list_actions)
+    ref = issue_modal(fixture.world).ref
+    call_args = dict(capability=FILES_CAPABILITY, operation="directory.list", partition_id="files-a",
+                     args={"resource_ref": "partition:files-a", "relative": ""})
+    waiting = logical_call(fixture, ref, key="open-folder-once", **call_args)
+    assert waiting.status_code == 403, waiting.text
+    detail = waiting.json()["detail"]
+    assert detail["error"] == "application_approval_required", detail
+    action = pending[detail["pending_action_id"]]
+    action.update(status="responded", response={
+        "response_action_id": "approve", "responded_at": time.time(),
+        "responder": {"type": "transport", "verified": True, "actor": "user:owner"},
+    })
+    accepted = logical_call(fixture, ref, key="open-folder-once", **call_args)
+    assert accepted.status_code == 200, accepted.text
+    assert [entry["relative"] for entry in accepted.json()["result"]["items"]] == ["note.txt"]
+    other_intent = logical_call(fixture, ref, key="open-folder-again", **call_args)
+    assert other_intent.status_code == 403, other_intent.text
+    other_action = pending[other_intent.json()["detail"]["pending_action_id"]]
+    assert other_action["id"] != action["id"]
+    other_action.update(status="responded", response={**action["response"], "response_action_id": "approve_resource"})
+    assert logical_call(fixture, ref, key="open-folder-again", **call_args).status_code == 200
+    assert logical_call(fixture, ref, key="open-allowed-folder", **call_args).status_code == 200
+
+    from adaos.services.applications.access_management import ApplicationAccessManagementService
+
+    management = ApplicationAccessManagementService(fixture.access.applications)
+    params = {"webspace_id": "desktop", "subject_ref": "user:owner"}
+    app_id = fixture.world.app.application_id
+    settings = management.permission_settings(app_id, **params)
+    read = next(item for item in settings["permissions"] if item["id"] == "workspace.read")
+    folder_grant = next(item for item in read["entries"] if item["resources"] == ["partition:files-a"] and item["editable"])
+    management.set_permission_choice(app_id, permission="workspace.read", choice="deny",
+                                     grant_id=folder_grant["grant_id"], expected_revision=folder_grant["revision"], **params)
+    denied = logical_call(fixture, ref, key="open-after-denial", **call_args)
+    assert denied.status_code == 403 and denied.json()["detail"]["reason"] == "explicit_deny", denied.text
+
+
 @pytest.mark.parametrize("world", ["file_mount"], indirect=True)
-def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch):
+@pytest.mark.parametrize("trial", [False, True], ids=["workspace", "trial"])
+def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch, trial):
     import asyncio
     from contextvars import Context
 
@@ -473,7 +532,57 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
         application_execution_link_ref=lambda node_id, *, require_protocol: link_ref if node_id == "member" else None,
         rpc_call_sync=rpc,
     ))
-    ref = issue_modal(fixture.world).ref
+    if trial:
+        from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
+        from adaos.services.artifact_pipeline.storage import atomic_write_json
+        from adaos.services.artifact_pipeline.trial_activation import TrialActivationStore, trial_workspace_root
+        from test_invocation_context import selection
+
+        project = replace(fixture.logical_release.project_release, version="1.2.3", release_digest=None).seal()
+        trial_release = replace(fixture.logical_release, project_release=project,
+                                accepted_candidate_id="files-trial-candidate", lifecycle="trial")
+        trial_scope = f"trial:{trial_release.accepted_candidate_id}"
+        fixture.world.store.put_release(trial_release)
+        trial_root = trial_workspace_root(fixture.ctx.paths.workspace_dir(), trial_release.accepted_candidate_id)
+        lock = WorkspaceLock(
+            lock_revision=1, updated_at="2026-12-29T00:00:00Z", components=project.components,
+            slots=(WorkspaceSlot(trial_release.application_id, project.project_id, project.version, project.release_digest),),
+        )
+        atomic_write_json(trial_root / ".adaos/workspace.lock.json", lock.to_dict())
+        atomic_write_json(trial_root / ".adaos/releases" / (project.release_digest.split(":")[1] + ".json"), project.to_dict())
+        TrialActivationStore(fixture.world.state / "artifact_pipeline/trial-activations").save({
+            "schema": "adaos.trial.activation.v1", "status": "active", "data_mode": "empty",
+            "candidate_ref": {"candidate_id": trial_release.accepted_candidate_id, "release_digest": project.release_digest},
+            "runtime_binding": {"authority": "immutable_candidate", "kind": "isolated_trial_workspace",
+                                "path": str(trial_root), "workspace_lock_digest": lock.to_dict()["lock_digest"]},
+            "package_refs": [component.to_dict() for component in project.components],
+        })
+        fixture.world.store.save_runtime_selection(replace(selection(trial_release, trial=True), revision=2), expected_revision=1)
+        compilation = {
+            "application_ref": f"application:{trial_release.application_id}",
+            "semantic_revision_digest": fixture.admission["semantic_revision_digest"],
+            "requirements": fixture.admission["requirements"],
+            "environment_target": {"profile_ref": "profile:local/default", "allowed_modes": ["production"]},
+        }
+        compilation["compilation_digest"] = canonical_payload_digest(compilation)
+        trial_plan = ReleasePlan(project, project.components, (), {})
+        fixture.admission_service.admit(
+            application_ref=compilation["application_ref"], compilation=compilation, release_plan=trial_plan,
+            package_store=hub_packages, workspace_ref=trial_scope,
+        )
+        assert fixture.owner.observe_current_binding(
+            application_ref=compilation["application_ref"], project_release_digest=fixture.plan.release.release_digest,
+            capability_ref=FILES_CAPABILITY, operation_id="directory.list",
+        ).binding_digest == fixture.active.binding_digest
+        fixture.access.grant_access(
+            trial_release.application_id, release_digest=trial_release.release_digest, subject_ref="user:owner",
+            application_roles=("operator",), issuer_ref="user:owner", idempotency_key="read-trial-folder",
+            permission_ceiling=("workspace.read",),
+            constraints={"platform_role": "owner", "runtime_root_ref": trial_scope, "partition_scope": ["partition:files-b"]},
+        )
+        ref = issue_modal(fixture.world).ref
+    else:
+        ref = issue_modal(fixture.world).ref
     request = {
         "capability": FILES_CAPABILITY, "operation": "file.read", "partition_id": "files-b",
         "args": {"resource_ref": "partition:files-b", "relative": "note.txt"},

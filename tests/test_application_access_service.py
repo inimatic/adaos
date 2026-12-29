@@ -184,6 +184,32 @@ def test_publisher_trials_use_independent_grants_and_keep_revocation(tmp_path, m
     assert decide(trial, "dev:family_tasks").reason_code == "application_grant_missing"
 
 
+def test_install_and_trial_reviews_defer_optional_permissions_to_use(tmp_path, monkeypatch):
+    from adaos.services.applications.publisher_owner_access import ensure_publisher_owner_access
+    from adaos.services import personalization_runtime
+
+    service = ApplicationService(ApplicationStore(tmp_path / "state"))
+    service.register(_application())
+    profile = ApplicationPermissionProfile.from_mapping({
+        "schema": "adaos.application.permission_profile.v1",
+        "required": [{"id": "workspace.read", "purpose": "Read tasks"}],
+        "optional": [{"id": "workspace.write", "purpose": "Edit tasks", "approval_policy": "grant_on_install"}],
+    })
+    digest = _register_release(service, profile, lifecycle="stable")
+    release = service.store.get_release("family_tasks", digest)
+    review = service._permission_review(release)
+    assert review["approval_permissions"] == ["workspace.read"]
+    assert review["items"][1]["consent_stage"] == "on_use"
+    installed = service.ensure_install_access("family_tasks", release_digest=digest, subnet_ref="subnet:home",
+                                              issuer_ref="user:owner", reviewed_permissions=review["approval_permissions"])
+    assert installed["permissions"] == ["workspace.read"]
+    trial = _register_release(service, profile, version="1.1.0")
+    monkeypatch.setattr(personalization_runtime, "current_user_id", lambda owner: "owner")
+    result = ensure_publisher_owner_access(None, service, "family_tasks", release_digest=trial,
+                                           runtime_root_ref="trial:candidate.family_tasks.1.1.0")
+    assert service.store.get_application_access_grant(result["grant_id"]).permission_ceiling == ("workspace.read",)
+
+
 def test_application_access_grant_decision_audit_and_revoke(tmp_path: Path, monkeypatch) -> None:
     from adaos.services import application_launcher_events
 

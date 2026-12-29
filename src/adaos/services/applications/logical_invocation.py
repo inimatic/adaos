@@ -26,8 +26,8 @@ from .cbs_activation import ActiveApplicationBindingObservation, CurrentCBSBindi
 
 
 def _runtime(ctx: Any, application: ApplicationExecutionIdentity):
-    if application.runtime_source != "stable_installation" or application.runtime_root_ref != "workspace":
-        raise InvocationAdmissionError("binding_unavailable", "logical_production_workspace_required")
+    if application.runtime_source not in {"stable_installation", "local_trial", "prerelease_trial"}:
+        raise InvocationAdmissionError("binding_unavailable", "logical_runtime_not_admitted")
     authority = getattr(ctx, "authority_context", None) or ctx
     state = Path(getattr(ctx, "authority_state_dir", None) or authority.paths.state_dir()).resolve()
     node = node_identity_token(getattr(getattr(authority, "config", None), "node_id", None))
@@ -52,6 +52,7 @@ def _binding_address(application: ApplicationExecutionIdentity, address: Logical
         "capability_ref": address.capability_ref,
         "operation_id": address.operation_id,
         "requirement_ref": address.requirement_ref,
+        **({"runtime_root_ref": application.runtime_root_ref} if application.runtime_root_ref != "workspace" else {}),
     }
 
 
@@ -77,6 +78,8 @@ def prepare_logical_operation(
     existing IIA gate still evaluates the exact component tool and actor.
     """
     runtime = _runtime(ctx, application)
+    if application.runtime_root_ref != "workspace" and address.partition_id is None:
+        raise InvocationAdmissionError("binding_unavailable", "logical_trial_partition_read_required")
     try:
         binding = runtime.logical_binding_observer(**_binding_address(application, address))
     except (CurrentCBSBindingUnavailable, OSError, ValueError) as exc:
@@ -131,7 +134,7 @@ def _observe_logical_target(
             and current.package.version == binding.package_version
             and current.package.manifest_digest == binding.package_manifest_digest
             and current.operation_entry_point == binding.entry_point
-            and binding.provider.runtime_root_ref == "workspace"
+            and binding.provider.runtime_root_ref == application.runtime_root_ref
         )
         if selected_transport == "member":
             matches = (matches and current.operation_policy is not None
@@ -168,6 +171,7 @@ def _observe_logical_target(
         "topology_generation": observation.topology_generation,
         "candidate": candidate.to_dict(),
         **({"partition_digest": observation.partition_digest} if observation.partition_digest is not None else {}),
+        **({"executor_binding_digest": observation.executor_binding.binding_digest} if observation.executor_binding is not None else {}),
     })
     target = LogicalInvocationTarget(
         exact_address, observation.binding_digest, route_digest, "node:" + node_identity_token(candidate.node_id),

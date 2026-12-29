@@ -3832,7 +3832,10 @@ class SkillManager:
                 validate_component_input, verify_component_binding, verify_current_invocation_access,
             )
 
-            verify_component_binding(self, envelope.binding, status=status, manifest=data)
+            verify_component_binding(
+                self, envelope.binding, status=status, manifest=data,
+                executor_runtime_root_ref=envelope.executor_runtime_root_ref,
+            )
         _mark_phase("projections_ms")
         tools = data.get("tools") or {}
         target_tool = _resolve_runtime_tool_name(tool, data.get("default_tool"), tools)
@@ -3964,6 +3967,7 @@ class SkillManager:
                     with read_phase("slot_verification"):
                         execution_contract = verify_component_binding(
                             self, envelope.binding, resource_binding_sink=resource_binding_sink,
+                            executor_runtime_root_ref=envelope.executor_runtime_root_ref,
                         )
                     with read_phase("access_verification"):
                         execution_grant = verify_current_invocation_access(ctx, envelope)

@@ -90,7 +90,8 @@ def executor(world, desktop_authority, monkeypatch):
     access = ApplicationAccessService(ApplicationService(world.store))
     grant = access.grant_access(
         world.app.application_id, release_digest=world.release.release_digest, subject_ref="user:owner",
-        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="owner-operation",
+        application_roles=tuple(role.role_id for role in world.release.application_roles),
+        issuer_ref="user:owner", idempotency_key="owner-operation",
         constraints={"platform_role": "owner"},
     )
     app = FastAPI()
@@ -390,7 +391,7 @@ def closure_consumer(executor, *, trial=False):
     executor.access.grant_access(
         app.application_id, release_digest=value.release_digest, subject_ref="user:owner",
         application_roles=("operator",), issuer_ref="user:owner", idempotency_key="closure-operation",
-        constraints={"platform_role": "owner"},
+        constraints={"platform_role": "owner", "runtime_root_ref": f"trial:{value.accepted_candidate_id}" if trial else "workspace"},
     )
     identity = canonical_materialization_identity(
         webspace_id="desktop", scenario_id="closure-page", user_id="guest",

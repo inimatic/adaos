@@ -1394,7 +1394,7 @@ def application_execution(ctx: AgentContext, skill_name: str, *, timings: dict[s
         binding = envelope.binding
         if (
             binding.component_ref != f"skill:{skill_name}"
-            or str(getattr(ctx.paths, "runtime_channel_ref", "workspace")) != binding.provider.runtime_root_ref
+            or str(getattr(ctx.paths, "runtime_channel_ref", "workspace")) != envelope.executor_runtime_root_ref
         ):
             raise InvocationAdmissionError("binding_mismatch", "executor_identity_mismatch")
         member_execution = envelope.executor_node_ref != envelope.admitted_by

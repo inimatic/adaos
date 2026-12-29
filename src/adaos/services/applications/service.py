@@ -226,7 +226,7 @@ class ApplicationService:
         )
         install_permissions = {
             item.permission_id
-            for item in declarations
+            for item in release.permission_profile.required
             if item.approval_policy == "grant_on_install"
         }
         reviewed = {
@@ -248,6 +248,16 @@ class ApplicationService:
         human_review = issuer.startswith("user:")
         local_owner = self._local_install_owner(subnet) if not human_review and install_permissions else None
         subject_ref = issuer if human_review else local_owner or f"user:{subnet}"
+        def reusable_install_grants():
+            return tuple(
+                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+                if grant.runtime_root_ref == "workspace" and not grant.partition_scope and not grant.resource_scope
+                and grant.expires_at is None and not grant.constraints.get("intent_digest")
+                and not grant.constraints.get("session_bound") and not grant.constraints.get("holder_ref")
+                and not grant.constraints.get("webspace_id") and not grant.constraints.get("device_ref")
+                and not grant.constraints.get("session_ref")
+            )
+
         if local_owner is not None:
             # Automation can install opt-in defaults for this node's owner.
             # Its review cannot approve a sensitive permission.
@@ -259,10 +269,7 @@ class ApplicationService:
             # user's already-reviewed authority merely because the update UI
             # only asks about the delta. Carry the prior ceiling forward, but
             # never beyond permissions declared by the target release.
-            subject_grants = tuple(
-                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
-                if grant.runtime_root_ref == "workspace"
-            )
+            subject_grants = reusable_install_grants()
             for prior in subject_grants:
                 if prior.status == "active":
                     install_permissions.update(
@@ -286,10 +293,7 @@ class ApplicationService:
         )
         result["application_roles"] = list(owner_roles)
         if not human_review:
-            subject_grants = tuple(
-                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
-                if grant.runtime_root_ref == "workspace"
-            )
+            subject_grants = reusable_install_grants()
         profile_digest = release.permission_profile.digest
         if local_owner is not None and subject_grants:
             # Use the same current grant as runtime access. In particular, a
@@ -1617,7 +1621,8 @@ class ApplicationService:
     ) -> dict[str, Any]:
         profile = release.permission_profile
         items = [
-            {**item.to_dict(), "requirement": requirement}
+            {**item.to_dict(), "requirement": requirement,
+             "consent_stage": "on_use" if requirement == "optional" else "install_review"}
             for requirement, declarations in (
                 ("required", profile.required),
                 ("optional", profile.optional),
@@ -1626,8 +1631,9 @@ class ApplicationService:
         ]
         diff = None
         previous = None
-        approval_permissions = list(profile.flat_permissions)
-        approval_required = bool(approval_permissions)
+        required_permissions = {item.permission_id for item in profile.required}
+        approval_permissions = sorted(required_permissions)
+        approval_required = bool(profile.flat_permissions)
         if previous_declarations is not None:
             previous = {
                 "profile_digest": previous_declarations.permission_profile.digest,
@@ -1648,7 +1654,7 @@ class ApplicationService:
                 {
                     *changes.get("added", ()),
                     *changes.get("elevated", ()),
-                }
+                } & required_permissions
             )
             approval_required = access_profile_update_requires_review(diff)
         return {

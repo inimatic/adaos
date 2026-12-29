@@ -307,12 +307,17 @@ class NativeApplicationCBSAdmissionService:
         expected = acceptance.get("digest")
         change = workflow.get("change") or {}
         route = change.get("route") or (workflow.get("change_set") or {}).get("route")
-        admission = None
+        compilation = None
         if route == "automation_direct" and not acceptance and not prototype.get("acceptance_required") and release_digest:
             # A refinement may inherit an old presentation revision with no
             # accepted Prototype. Root has already checked the Project closure.
-            admission = self.find_by_project_release(release_digest, application_ref=f"application:{project_id}")
-        if admission is None:
+            application_ref = f"application:{project_id}"
+            source_admission = self.find_by_project_release(release_digest, application_ref=application_ref)
+            if source_admission is not None:
+                compilation = ApplicationCBSService(self.state_dir).inspect_digest(
+                    application_ref, source_admission["compilation_digest"],
+                )
+        if compilation is None:
             application_ref = f"scenario:{object_id}"
             compilation = ApplicationCBSService(self.state_dir).inspect(application_ref)
             if compilation is None and not prototype.get("acceptance_required"):
@@ -324,15 +329,15 @@ class NativeApplicationCBSAdmissionService:
                         "Builder Trial CBS compilation does not match the accepted Prototype; "
                         "recompile the exact accepted revision before Trial"
                     )
-            if not release_digest:
-                raise NativeApplicationCBSAdmissionError("Builder Trial has no exact release digest for CBS admission")
-            artifacts = Path(self.state_dir) / "artifact_pipeline"
-            plan = ReleaseRepository(artifacts / "release-cache").get_release(project_id, release_digest)
-            admission = self.admit(
-                application_ref=application_ref, compilation=compilation, release_plan=plan,
-                package_store=ContentAddressedPackageStore(artifacts / "packages"), workspace_ref=f"trial:{candidate_id}",
-                evidence_context={"candidate_id": candidate_id, "task_id": task_id, "source": source},
-            )
+        if not release_digest:
+            raise NativeApplicationCBSAdmissionError("Builder Trial has no exact release digest for CBS admission")
+        artifacts = Path(self.state_dir) / "artifact_pipeline"
+        plan = ReleaseRepository(artifacts / "release-cache").get_release(project_id, release_digest)
+        admission = self.admit(
+            application_ref=application_ref, compilation=compilation, release_plan=plan,
+            package_store=ContentAddressedPackageStore(artifacts / "packages"), workspace_ref=f"trial:{candidate_id}",
+            evidence_context={"candidate_id": candidate_id, "task_id": task_id, "source": source},
+        )
         if admission["status"] != "admitted":
             missing = ", ".join(item["requirement_ref"] for item in admission.get("unresolved") or [])
             raise NativeApplicationCBSAdmissionError(
@@ -343,6 +348,21 @@ class NativeApplicationCBSAdmissionService:
     def inspect(self, application_ref: str) -> dict[str, Any] | None:
         pointer = self._admission_pointer(application_ref)
         return self._pointed_admission(application_ref, pointer) if pointer is not None else None
+
+    def _trial_pointer_path(self, workspace_ref: str) -> Path:
+        return self.root / "trial-addresses" / f"{_key(workspace_ref)}.json"
+
+    def inspect_trial(self, workspace_ref: str) -> dict[str, Any] | None:
+        try:
+            pointer = json.loads(self._trial_pointer_path(workspace_ref).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not isinstance(pointer, dict) or pointer.get("schema") != CBS_ADMISSION_POINTER_SCHEMA:
+            raise NativeApplicationCBSAdmissionError("invalid Trial CBS admission pointer")
+        record = self._pointed_admission(pointer["application_ref"], pointer)
+        if record["workspace_ref"] != workspace_ref:
+            raise NativeApplicationCBSAdmissionError("Trial CBS admission belongs to another runtime scope")
+        return record
 
     def _admission_pointer(self, application_ref: str) -> dict[str, Any] | None:
         directory = self.root / _key(application_ref)
@@ -648,9 +668,10 @@ class NativeApplicationCBSAdmissionService:
             release_plan.release.release_digest
             or release_plan.release.computed_digest()
         )
-        current = self.inspect(application_ref)
+        current = self.inspect_trial(workspace_ref) if workspace_ref.startswith("trial:") else self.inspect(application_ref)
         if (
             current is not None
+            and current.get("application_ref") == application_ref
             and current.get("compilation_digest") == compilation.get("compilation_digest")
             and current.get("project_release_digest") == release_digest
             and current.get("workspace_ref") == workspace_ref
@@ -1052,6 +1073,7 @@ class NativeApplicationCBSAdmissionService:
         digest = str(record["admission_digest"])
         directory = self.root / _key(application_ref)
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
+        trial_scope = str(record["workspace_ref"]).startswith("trial:")
         pointer_path = directory / "latest.json"
         with mutation_lock(self.writer_lock_path):
             pointer = {
@@ -1077,6 +1099,12 @@ class NativeApplicationCBSAdmissionService:
             # The immutable record precedes the one owner publication of both
             # the latest selection and its historical lookup addresses.
             atomic_write_json(pointer_path, pointer)
+            if trial_scope:
+                # Runtime dispatch addresses this Candidate even after another
+                # admission advances the Application's inspection pointer.
+                atomic_write_json(self._trial_pointer_path(record["workspace_ref"]), {
+                    key: value for key, value in pointer.items() if not key.startswith("release_addresses")
+                })
 
     def _prepare_release_addresses(self, application_ref: str) -> dict[str, str | None] | None:
         try:

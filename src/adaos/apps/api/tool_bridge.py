@@ -3,6 +3,7 @@ import asyncio
 import copy
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -874,6 +875,8 @@ def _runtime_action_domain_ref(
             "permission_profile_digest": verified_application.get("permission_profile_digest"),
             "runtime_root_ref": verified_application.get("runtime_root_ref")
             if verified_application.get("runtime_root_ref") != "workspace" else None,
+            "intent_digest": verified_application.get("intent_digest"),
+            "resource_ref": verified_application.get("consent_resource_ref"),
             "subject_ref": verified_application.get("subject_ref"),
             "permission_id": verified_application.get("permission_id"),
             "app_capability": verified_application.get("app_capability"),
@@ -969,6 +972,17 @@ def _runtime_action_approval_presentation(
     })
     application_title = _first_text(verified_application.get("application_title"))
     permission_id = _first_text(verified_application.get("permission_id"))
+    resource_ref = _first_text(verified_application.get("consent_resource_ref"))
+    if resource_ref:
+        params["resource"] = resource_ref.removeprefix("partition:")
+        return {
+            "title": f"{application_title} wants to read a folder",
+            "summary": f"Allow {application_title} to read {params['resource']}?",
+            "title_i18n": {"key": "pending_actions.permissions.folder_title", "params": params},
+            "summary_i18n": {"key": "pending_actions.permissions.folder_summary", "params": params},
+            "waiting_i18n": {"key": "pending_actions.permissions.folder_summary", "params": params},
+            "params": params,
+        }
     title = _first_text(presentation.get("title")) or (
         f"{application_title} needs approval" if application_title else "Action approval required"
     )
@@ -1001,11 +1015,15 @@ def _pending_action_approval(action: Dict[str, Any], action_risk: Dict[str, Any]
     if str(action.get("status") or "").strip().lower() != "responded":
         return None
     response = _mapping(action.get("response"))
+    resource_approval = (response.get("response_action_id") == "approve_resource"
+                         and bool(_mapping(action.get("domain_ref")).get("intent_digest")))
     approval = {
-        "status": response.get("response_action_id"),
+        "status": "approve" if resource_approval else response.get("response_action_id"),
+        "resource_approval": resource_approval,
         "pending_action_id": action.get("id"),
         "risk_class": str(action_risk.get("risk_class") or "").strip(),
         "responder": response.get("responder"),
+        "responded_at": response.get("responded_at"),
     }
     if _approval_allows_runtime_action(approval, action_risk):
         return approval
@@ -1038,14 +1056,34 @@ async def _materialize_approved_application_grant(
 ) -> Dict[str, Any]:
     decision = _mapping(application_gate.get("decision"))
     verified = _mapping(application_gate.get("context"))
-    if str(decision.get("reason_code") or "").strip() != "application_grant_missing":
-        return {}
+    reason = str(decision.get("reason_code") or "").strip()
     application_id = _first_text(verified.get("application_id"))
     release_digest = _first_text(verified.get("release_digest"))
     profile_digest = _first_text(verified.get("permission_profile_digest"))
     subject_ref = _first_text(verified.get("subject_ref"))
     permission_id = _first_text(verified.get("permission_id"))
     approval_id = _first_text(approval.get("pending_action_id"), approval.get("approval_id"))
+    resource_ref = _first_text(verified.get("consent_resource_ref")) or None
+    intent_digest = _first_text(verified.get("intent_digest")) or None
+    expires_at = None
+    issuer_ref = _approval_actor_ref(approval)
+    if resource_ref:
+        responder = _mapping(approval.get("responder"))
+        responded_at = approval.get("responded_at")
+        if (reason not in {"application_grant_missing", "permission_not_granted", "resource_scope_required", "resource_scope_mismatch"}
+                or not intent_digest or responder.get("verified") is not True or responder.get("actor") != subject_ref
+                or not isinstance(responded_at, (int, float)) or not math.isfinite(responded_at)):
+            return {}
+        deadline = responded_at + 600
+        if deadline <= time.time():
+            return {}
+        if approval.get("resource_approval") is True:
+            intent_digest = None
+        else:
+            expires_at = datetime.fromtimestamp(deadline, timezone.utc).isoformat()
+        issuer_ref = subject_ref
+    elif reason != "application_grant_missing":
+        return {}
     if not all(
         (
             application_id,
@@ -1081,8 +1119,11 @@ async def _materialize_approved_application_grant(
         subject_ref=subject_ref,
         permission_id=permission_id,
         approval_id=approval_id,
-        issuer_ref=_approval_actor_ref(approval),
+        issuer_ref=issuer_ref,
         runtime_root_ref=verified.get("runtime_root_ref") or "workspace",
+        resource_ref=resource_ref,
+        intent_digest=intent_digest if resource_ref else None,
+        expires_at=expires_at,
     )
     return grant.to_dict()
 
@@ -1159,6 +1200,15 @@ async def _ensure_runtime_action_pending_action(
     )
     application_id = _first_text(verified_application.get("application_id"))
     subject_ref = _first_text(verified_application.get("subject_ref"))
+    resource_consent = bool(domain_ref.get("intent_digest") and domain_ref.get("resource_ref"))
+    permission_choices = [
+        {"id": "approve", "label": "Allow once", "label_i18n": {"key": "pending_actions.permissions.allow_once"}},
+        {"id": "refuse", "label": "Don't allow", "label_i18n": {"key": "pending_actions.permissions.deny"}},
+    ]
+    if resource_consent and not verified_application.get("ask_each_time"):
+        permission_choices.insert(1, {
+            "id": "approve_resource", "label": "Allow this folder", "label_i18n": {"key": "pending_actions.permissions.allow_folder"},
+        })
     try:
         return await publish_pending_action_async(
             ctx=ctx or get_ctx(),
@@ -1177,7 +1227,7 @@ async def _ensure_runtime_action_pending_action(
             producer={"type": "system", "system_id": "tool_bridge"},
             owner_scope=_without_empty({"webspace_id": webspace_id, "node_id": local_node_id}),
             domain_ref=domain_ref,
-            allowed_actions=["approve", "refuse", "postpone"],
+            allowed_actions=permission_choices if resource_consent else ["approve", "refuse", "postpone"],
             default_text_binding=False,
             response_route={
                 "type": "event",
@@ -1364,7 +1414,7 @@ async def _enforce_runtime_action_gate(
         if approval:
             pending_reason = str(application_decision.get("reason_code") or "")
             if application_decision:
-                if pending_reason == "application_grant_missing":
+                if pending_reason == "application_grant_missing" or verified_application.get("consent_resource_ref"):
                     application_grant = await _materialize_approved_application_grant(
                         application_gate=application_gate,
                         approval=approval,
@@ -2468,6 +2518,7 @@ async def _authorize_application_tool_call(
     application_contract: Mapping[str, Any],
     phase_timings: dict[str, float] | None = None,
     prepared_invocation: PreparedInvocation | None = None,
+    execution_payload: Mapping[str, Any] | None = None,
 ) -> tuple[ToolCall, dict[str, Any] | None]:
     """Resolve and enforce trusted Application context before action approval."""
 
@@ -2607,7 +2658,7 @@ async def _authorize_application_tool_call(
             "context": verified,
             "component_capabilities": list(component_capabilities),
         }
-    from adaos.services.applications.access import ApplicationAccessError
+    from adaos.services.applications.access import ApplicationAccessError, application_intent_digest
     from adaos.services.applications.access_management import ApplicationAccessManagementService
     from adaos.services.applications.runtime import get_application_service
     from adaos.services.personalization_runtime import personalization_access_service
@@ -2881,12 +2932,24 @@ async def _authorize_application_tool_call(
     provider_argument = _first_text(application_contract.get("provider_argument"))
     runtime_selection = _mapping(runtime.get("runtime_selection"))
     runtime_root_ref = _first_text(runtime_selection.get("runtime_root_ref"), "workspace")
+    logical_address = prepared_invocation.logical_address if prepared_invocation is not None else None
+    resource = logical_address.resource_ref if logical_address is not None else None
+    request_id = prepared_invocation.request.request_id if prepared_invocation is not None else None
+    tool_ref = f"tool:{skill_name}:{public_tool}"
+    intent_digest = application_intent_digest(
+        launch_id=prepared_invocation.launch.origin.launch_id, request_id=request_id,
+        tool_ref=tool_ref, input_digest=canonical_payload_digest(execution_payload if execution_payload is not None else payload),
+    ) if resource and request_id else None
+    offer_resource_consent = bool(
+        intent_digest and permission_id == "workspace.read" and _declared_side_effects_are_read_only(declared_side_effects)
+        and not runtime["release"].application_roles and personalization_access_service(ctx).owner.ref() == subject_ref
+    )
     actor_chain = {
         "user_ref": subject_ref if subject_ref.startswith("user:") else "",
         "subject_ref": subject_ref,
         "application_id": runtime["application_id"],
         "component_ref": f"skill:{skill_name}",
-        "tool_ref": f"tool:{skill_name}:{public_tool}",
+        "tool_ref": tool_ref,
         "device_ref": device_ref,
         "device_trusted": device_trusted,
         "session_ref": session_ref,
@@ -2894,6 +2957,7 @@ async def _authorize_application_tool_call(
         "webspace_id": _resolve_tool_webspace_id(payload, context=body.context),
         "runtime_root_ref": runtime_root_ref,
         "resource_ref": _first_text(payload.get(resource_argument)) if resource_argument else "",
+        "intent_digest": intent_digest,
         "external_provider_ref": _first_text(payload.get(provider_argument)) if provider_argument else "",
     }
     stage_started = time.perf_counter()
@@ -2916,9 +2980,7 @@ async def _authorize_application_tool_call(
             },
             defer_audit=True,
             **({"fresh_inputs": True} if prepared_invocation is not None else {}),
-            **({"require_resource_scope": True} if prepared_invocation is not None
-               and prepared_invocation.logical_address is not None
-               and prepared_invocation.logical_address.partition_id is not None else {}),
+            **({"require_resource_scope": True, "offer_resource_consent": offer_resource_consent} if resource else {}),
         )
 
     if prepared_invocation is not None:
@@ -2938,6 +3000,7 @@ async def _authorize_application_tool_call(
         admission_timings["application_access_queue_ms"] = queue_ms
         admission_timings["application_access_work_ms"] = work_ms
         decision = access_receipt.decision
+        offer_resource_consent = access_receipt.offer_resource_consent
     else:
         access_receipt = None
         decision_key = (
@@ -2992,7 +3055,9 @@ async def _authorize_application_tool_call(
         "permission_id": permission_id,
         "app_capability": app_capability,
         "component_ref": f"skill:{skill_name}",
-        "tool_ref": f"tool:{skill_name}:{public_tool}",
+        "tool_ref": tool_ref,
+        "consent_resource_ref": resource if offer_resource_consent else None,
+        "intent_digest": intent_digest if offer_resource_consent else None,
         "device_ref": device_ref,
         "session_ref": session_ref,
         "webspace_id": actor_chain["webspace_id"],
@@ -3032,6 +3097,8 @@ async def _authorize_application_tool_call(
                 raise InvocationAdmissionError("authority_invalid", "decision_grant_mismatch")
             verified["grant_revision"] = grant.revision
             verified["grant_set_digest"] = access_receipt.grant_set_digest
+        if permission_id in grant.constraints.get("ask_each_time", ()):
+            verified["ask_each_time"] = True
         verified["durable_approval_allowed"] = bool(
             grant.constraints.get("durable_approvals", True)
         )
@@ -4106,10 +4173,7 @@ async def _prepare_tool_from_launch(
     provider = requirement.provider.identity
     trial_runtime = None
     manager, binding, component_runtime = None, None, None
-    semantic_first = (
-        logical_binding is not None and logical_binding.operation_policy is not None
-        and provider.runtime_root_ref == "workspace"
-    )
+    semantic_first = logical_binding is not None and logical_binding.operation_policy is not None
     try:
         runtime_started_at = time.perf_counter()
         if semantic_first:
@@ -4598,7 +4662,7 @@ def _exact_idempotency_fingerprint(envelope: InvocationEnvelope, payload: Mappin
     })
 
 
-def _remember_exact_execution(request: Request, response: Response, envelope: InvocationEnvelope,
+def _remember_exact_execution(ctx: AgentContext, request: Request, response: Response, envelope: InvocationEnvelope,
                               manager: Any, result: Mapping[str, Any]) -> None:
     # Private request-local witness for a binary egress which uses the same
     # actual data root after its read tool authorizes an attachment.
@@ -4606,6 +4670,12 @@ def _remember_exact_execution(request: Request, response: Response, envelope: In
     request.state.adaos_invocation_manager = manager
     invocation = _mapping(result.get("invocation"))
     attempt = _mapping(result.get("attempt"))
+    if result.get("ok") is True and invocation.get("invocation_id") == envelope.invocation_id:
+        from adaos.services.applications.access import record_application_permission_use
+        from adaos.services.applications.runtime import get_application_service
+
+        state = Path(getattr(ctx, "authority_state_dir", None) or ctx.paths.state_dir())
+        record_application_permission_use(get_application_service(state).store, envelope)
     response.headers["X-AdaOS-Invocation-Id"] = str(invocation.get("invocation_id") or envelope.invocation_id)
     if attempt.get("attempt_id"):
         response.headers["X-AdaOS-Attempt-Id"] = str(attempt["attempt_id"])
@@ -4687,7 +4757,9 @@ async def _execute_exact_invocation(
     )
     from adaos.services.applications.member_execution import dispatch_member_execution, prepare_member_executor
     from adaos.services.applications.member_invocation import MemberExecutionRequest, verify_member_invocation_origin
+    from adaos.services.applications.runtime_channel import RuntimeChannelConflict
     from adaos.services.applications.runtime_selection import application_execution
+    from adaos.services.applications.trial_runtime import NativeTrialRuntime, TrialRuntimeUnavailable
     from adaos.services.invocation_journal import InvocationJournal, invocation_responses
     from adaos.apps.api.response_work import run_response_work
     from adaos.services.policy.invocation import admitted_invocation
@@ -4748,12 +4820,20 @@ async def _execute_exact_invocation(
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_admission")
             phase_started = time.perf_counter()
             try:
-                manager = await _skill_manager_for_context(ctx)
+                provider = prepared.requirement.provider.identity
+                if provider.runtime_root_ref.startswith("trial:"):
+                    trial_runtime = await asyncio.to_thread(
+                        NativeTrialRuntime.resolve, ctx, provider.runtime_root_ref.removeprefix("trial:"),
+                        prepared.launch.application.release_digest, application_id=prepared.launch.application.application_id,
+                    )
+                    manager = await _ready_trial_manager_singleflight(trial_runtime, skill)
+                else:
+                    manager = await _skill_manager_for_context(ctx)
                 binding, _ = await asyncio.to_thread(
                     prepare_component_binding, manager, prepared.requirement, public_tool,
                     logical_binding=prepared.logical_binding,
                 )
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, TrialRuntimeUnavailable, RuntimeChannelConflict) as exc:
                 raise InvocationAdmissionError("binding_unavailable", "selected_executor_unavailable") from exc
             if binding.contract_digest != canonical_payload_digest(prepared.contract):
                 raise InvocationAdmissionError("binding_mismatch", "logical_operation_policy_changed")
@@ -4849,7 +4929,7 @@ async def _execute_exact_invocation(
             if idempotency_key:
                 response.headers["X-AdaOS-Idempotency-Key"] = idempotency_key
             same_local_executor = member_executor is None and reservation.observation.attempt.node_ref == envelope.executor_node_ref
-            _remember_exact_execution(request, response, envelope, manager if same_local_executor else None, result)
+            _remember_exact_execution(ctx, request, response, envelope, manager if same_local_executor else None, result)
             return result
     elif key:
         journal = InvocationJournal(state_dir)
@@ -4875,7 +4955,7 @@ async def _execute_exact_invocation(
         # original accepted operation ran must prevent delivering it here.
         with admitted_invocation(envelope):
             await anyio.to_thread.run_sync(fence_replay)
-        _remember_exact_execution(request, response, envelope, manager, result)
+        _remember_exact_execution(ctx, request, response, envelope, manager, result)
         return result
 
     dispatch_started = time.perf_counter()
@@ -4901,7 +4981,7 @@ async def _execute_exact_invocation(
                       "invocation": envelope.projection(), "attempt": report.projection()}
             with anyio.CancelScope(shield=True):
                 await run_response_work(invocation_responses.put, durable, envelope.invocation_id, result)
-            _remember_exact_execution(request, response, envelope, None, result)
+            _remember_exact_execution(ctx, request, response, envelope, None, result)
             response.headers["Server-Timing"] = f"member_dispatch;dur={(time.perf_counter()-dispatch_started)*1000.0:.3f}"
             return result
         finally:
@@ -5068,7 +5148,7 @@ async def _execute_exact_invocation(
     if mode == "owner" and entry is not None:
         with anyio.CancelScope(shield=True):
             await run_response_work(_tool_call_idempotency_store_result, entry, result)
-    _remember_exact_execution(request, response, envelope, manager, result)
+    _remember_exact_execution(ctx, request, response, envelope, manager, result)
     dispatch_finished = time.perf_counter()
     response.headers["Server-Timing"] = ", ".join([
         f"runtime-selection;dur={float(phase_timings.get('runtime_selection_ms') or 0):.1f}",
@@ -5361,7 +5441,7 @@ async def _call_tool_impl(
         component_capabilities=declared_component_permissions,
         application_contract=declared_application_access,
         phase_timings=phase_timings,
-        **({"prepared_invocation": prepared_invocation} if prepared_invocation is not None else {}),
+        **({"prepared_invocation": prepared_invocation, "execution_payload": payload} if prepared_invocation is not None else {}),
     )
     phase_timings["application_admission_ms"] = (
         time.perf_counter() - phase_started
@@ -5456,7 +5536,7 @@ async def _call_tool_impl(
                 public_tool=public_tool, manager=mgr, declared_side_effects=declared_side_effects,
                 component_capabilities=declared_component_permissions,
                 application_contract=declared_application_access,
-                prepared_invocation=prepared_invocation,
+                prepared_invocation=prepared_invocation, execution_payload=payload,
             )
         return await _execute_exact_invocation(
             body, request, response, ctx, mgr, prepared_invocation,

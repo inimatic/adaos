@@ -101,6 +101,7 @@ class LogicalServiceRouteObservation:
     executor_observation: dict[str, Any] | None = field(default=None, repr=False, compare=False)
     partition_digest: str | None = field(default=None, repr=False)
     partition_id: str | None = None
+    executor_binding: ActiveApplicationBindingObservation | None = field(default=None, repr=False, compare=False)
 
     @property
     def selected(self) -> LogicalRouteCandidate | None:
@@ -234,6 +235,31 @@ def _partition_owner(runtime: DistributedRuntime, group: ServiceGroup, partition
         "lease": lease.to_dict(), "replica": owner.to_dict(),
     })
     return owner.instance_id, owner.node_id, digest
+
+
+def _observe_trial_partition_provider(runtime, binding, partition_id, group_id):
+    """Resolve a connected resource's stateless executor for the exact Trial contract."""
+    partition = runtime.store.get_partition(partition_id)
+    if not partition.authority_lease_id:
+        raise LogicalServiceRouteUnavailable("logical_partition_unavailable")
+    lease = runtime.store.get_lease(partition.authority_lease_id)
+    instance = runtime.store.get_instance(lease.owner_instance_id)
+    group = runtime.store.get_group(instance.group_id)
+    declared = group.logical_binding
+    if (group_id is not None and group.group_id != group_id or declared is None
+            or group.route_policy.get("resource_profile") != "external_partition_read"
+            or declared.capability_digest != binding.capability.digest
+            or declared.binding_definition_digest != binding.definition.digest
+            or declared.delivery_digest != binding.delivery.digest or declared.package_digest != binding.package.digest):
+        raise LogicalServiceRouteUnavailable("logical_partition_scope_mismatch")
+    provider = runtime.logical_binding_observer(
+        application_ref=declared.application_ref, project_release_digest=declared.project_release_digest,
+        capability_ref=declared.capability_ref, operation_id=binding.operation_id, requirement_ref=None,
+    )
+    if (logical_service_binding(provider) != declared or provider.operation_policy is None or binding.operation_policy is None
+            or provider.operation_policy.digest != binding.operation_policy.digest):
+        raise LogicalServiceRouteUnavailable("logical_partition_scope_mismatch")
+    return group, provider
 
 
 def _unique_desired_group(runtime: DistributedRuntime, link: LogicalServiceBinding):
@@ -427,6 +453,7 @@ def observe_logical_service(
 def _observe_logical_service_owner(
     runtime: DistributedRuntime, *, group_id: str | None = None, application_ref: str, project_release_digest: str,
     capability_ref: str, operation_id: str, requirement_ref: str | None = None, partition_id: str | None = None,
+    runtime_root_ref: str = "workspace",
 ) -> LogicalServiceRouteObservation:
     """Private owner port. Caller must establish its own access before disclosure/effect."""
     if (group_id is not None and (not isinstance(group_id, str) or not 1 <= len(group_id) <= 500)
@@ -440,11 +467,22 @@ def _observe_logical_service_owner(
         raise LogicalServiceRouteUnavailable("logical_service_observer_not_configured")
     address = dict(application_ref=application_ref, project_release_digest=project_release_digest,
                    capability_ref=capability_ref, operation_id=operation_id, requirement_ref=requirement_ref)
+    scoped_trial = runtime_root_ref.startswith("trial:")
+    if scoped_trial:
+        if partition_id is None:
+            raise LogicalServiceRouteUnavailable("logical_partition_scope_mismatch")
+        address["runtime_root_ref"] = runtime_root_ref
     try:
         binding = runtime.logical_binding_observer(**address)
-        link = logical_service_binding(binding)
+        provider_binding = None
+        if scoped_trial:
+            selected_group, provider_binding = _observe_trial_partition_provider(runtime, binding, partition_id, group_id)
+            group_id = selected_group.group_id
+            link = selected_group.logical_binding
+        else:
+            selected_group = None
+            link = logical_service_binding(binding)
         group_cut = None
-        selected_group = None
         if group_id is None:
             selected_group, group_cut = _unique_desired_group(runtime, link)
             group_id = selected_group.group_id
@@ -454,7 +492,8 @@ def _observe_logical_service_owner(
             raise LogicalServiceRouteUnavailable("logical_partition_scope_mismatch")
         owner = _partition_owner(runtime, group, partition_id) if partition_id is not None else None
         owner_identity = owner[:2] if owner is not None else None
-        locality = _locality(binding, group)
+        consumer_locality = _locality(binding, group)
+        locality = "local" if provider_binding is not None and _locality(provider_binding, group) == "local" else consumer_locality
         members = runtime.store.observe_instances((group_id,), limit_per_group=1000, require_addressed=True)
         if members.partial or members.unavailable or members.cut is None:
             raise LogicalServiceRouteUnavailable("logical_membership_observation_incomplete")
@@ -465,10 +504,14 @@ def _observe_logical_service_owner(
         # room of members and actual candidate lease/node/activation facts
         # are re-observed, not carried as an allow into a later attempt.
         current_binding = runtime.logical_binding_observer(**address)
+        if scoped_trial:
+            _, current_provider = _observe_trial_partition_provider(runtime, current_binding, partition_id, group_id)
+            if current_provider.binding_digest != provider_binding.binding_digest:
+                raise LogicalServiceRouteUnavailable("logical_partition_observation_changed")
         current_group, current_definition = _current_group(runtime, group_id, link)
         if (current_binding.binding_digest != binding.binding_digest
                 or current_group != group or current_definition != definition
-                or _locality(current_binding, current_group) != locality):
+                or _locality(current_binding, current_group) != consumer_locality):
             raise LogicalServiceRouteUnavailable("logical_binding_or_group_changed")
         current_members = runtime.store.observe_instances((group_id,), limit_per_group=1000, require_addressed=True)
         if (current_members.cut != members.cut or current_members.records != members.records
@@ -487,6 +530,7 @@ def _observe_logical_service_owner(
             link, binding.binding_digest, binding.requirement.requirement_ref, operation_id, group.group_id,
             group.desired_revision, group.desired_generation, locality, candidates, blocked, current_binding,
             partition_digest=owner[2] if owner is not None else None, partition_id=partition_id,
+            executor_binding=provider_binding,
         )
     except LogicalServiceRouteUnavailable:
         raise

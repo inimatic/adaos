@@ -277,7 +277,8 @@ def authorize_member_dispatch(
     if route.selected is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_member_route_changed")
     try:
-        probe = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id=config.node_id)
+        probe = build_executor_observation_request(route.executor_binding or route.active_binding, route.selected,
+                                                   issuer_node_id=config.node_id)
     except TopologyExecutionError as exc:
         raise InvocationAdmissionError("binding_unavailable", "member_executor_unavailable") from exc
     dispatched_envelope()

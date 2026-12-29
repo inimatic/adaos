@@ -70,7 +70,8 @@ def world(tmp_path, request):
 
 
 def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
-                           resource_bundles=None, durable_tool=False, partition_reads=False, file_mount_tools=False):
+                           resource_bundles=None, durable_tool=False, partition_reads=False, file_mount_tools=False,
+                           roleless=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -321,7 +322,7 @@ def resource_write(resource_type, record_id, title, expected_revision, direct=Fa
         application_id=app.application_id, publisher_ref=app.publisher_ref,
         project_release=project, accepted_candidate_id="modal-candidate",
         acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
-        permission_profile=profile, application_roles=operation_roles(profile),
+        permission_profile=profile, application_roles=() if roleless else operation_roles(profile),
     )
     store.save_application(app, expected_revision=0)
     store.put_release(release)

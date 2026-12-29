@@ -221,7 +221,7 @@ def prepare_semantic_operation_contract(
     """Project exact CBS policy for actor admission, without a local slot."""
     if logical_binding.package != requirement.package or logical_binding.operation_tool != public_tool:
         raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
-    if requirement.provider.identity.runtime_root_ref != "workspace" or logical_binding.operation_policy is None:
+    if logical_binding.operation_policy is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_operation_policy_unavailable")
     contract = logical_binding.operation_policy.runtime_contract()
     if not contract["side_effects"]:
@@ -393,6 +393,7 @@ def verify_component_binding(
     manager: Any, binding: ComponentBinding, *,
     status: Mapping[str, Any] | None = None, manifest: dict[str, Any] | None = None,
     resource_binding_sink: list[LocalResourceDeclarationBinding | None] | None = None,
+    executor_runtime_root_ref: str | None = None,
 ) -> dict[str, Any]:
     """Recheck at the receiver/actual execution fence, not a cached allow."""
     skill_name = binding.component_ref.removeprefix("skill:")
@@ -401,7 +402,7 @@ def verify_component_binding(
         status, manifest = _active_manifest(manager, skill_name)
     slot_ref = _verify_runtime_identity(
         manager, skill_name, status=status, manifest=manifest,
-        runtime_root_ref=binding.provider.runtime_root_ref,
+        runtime_root_ref=executor_runtime_root_ref or binding.provider.runtime_root_ref,
         version=binding.package_version, package_digest=binding.package_digest,
         package_manifest_digest=binding.package_manifest_digest,
     )
@@ -468,7 +469,9 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
     makes the observation stale. Recheck the current owner records.
     """
     from adaos.services.agent_context import use_ctx
-    from adaos.services.applications.access import application_grant_set_digest
+    from adaos.services.applications.access import (
+        application_grant_set_digest, application_grants_for_context, application_intent_digest,
+    )
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     from adaos.services.personalization_runtime import personalization_access_service
@@ -518,9 +521,20 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
                     ):
                         raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
         with read_phase("access_grant_set"):
-            grants = tuple(grant for grant in ApplicationStore(state).list_application_access_grants(
+            observed_grants = ApplicationStore(state).list_application_access_grants(
                 envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
-            ) if grant.runtime_root_ref == envelope.application.runtime_root_ref)
+            )
+            intent_digest = None
+            if envelope.logical_target is not None and envelope.logical_target.address.resource_ref is not None:
+                skill = envelope.binding.component_ref.removeprefix("skill:")
+                tool = envelope.binding.entry_point.removeprefix(f"{skill}.")
+                intent_digest = application_intent_digest(
+                    launch_id=envelope.origin.launch_id, request_id=envelope.control.request_id,
+                    tool_ref=f"tool:{skill}:{tool}", input_digest=envelope.input_digest,
+                )
+            grants = application_grants_for_context(
+                observed_grants, runtime_root_ref=envelope.application.runtime_root_ref, intent_digest=intent_digest,
+            )
         if application_grant_set_digest(grants) != envelope.grant_set_digest:
             raise InvocationAdmissionError("not_authorized", "application_grant_set_changed")
         grant = next((item for item in grants if item.grant_id == envelope.grant_ref), None)

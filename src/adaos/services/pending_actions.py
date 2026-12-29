@@ -886,6 +886,10 @@ def _respond_in_doc(
         from adaos.services.trial_permission_actions import is_current, require_response_authority
 
         require_response_authority(ctx, responder)
+    domain = _mapping(action.get("domain_ref"))
+    if action.get("kind") == "runtime.action_approval" and domain.get("intent_digest"):
+        if not responder or responder.get("verified") is not True or responder.get("actor") != domain.get("subject_ref"):
+            raise PermissionError("Application permission requires the verified requesting user")
     if status == "responded" and _same_terminal_response(
         action,
         response_action_id=response_action_id,

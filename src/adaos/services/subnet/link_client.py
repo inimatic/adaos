@@ -2226,6 +2226,7 @@ class MemberLinkClient:
             if (receipt["deadline_at"] != envelope.control.deadline_at or grant.grant_id != envelope.grant_ref
                     or grant.revision != envelope.grant_revision or grant.application_id != envelope.application.application_id
                     or grant.subject_ref != envelope.principal.subject.ref() or grant.status != "active"
+                    or grant.runtime_root_ref != envelope.application.runtime_root_ref
                     or grant.reviewed_permission_profile_digest != envelope.application.permission_profile_digest):
                 raise InvocationAdmissionError("not_authorized", "member_execution_grant_mismatch")
             resource_ref = envelope.logical_target.address.resource_ref

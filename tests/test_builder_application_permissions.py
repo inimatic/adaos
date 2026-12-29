@@ -44,6 +44,45 @@ from adaos.services.builder.application_permissions import (
 )
 
 
+def test_executable_operations_explain_their_permissions_when_skills_are_bound(tmp_path):
+    project = tmp_path / "projects/mount_reader"
+    project.mkdir(parents=True)
+    manifest = project / "project.yaml"
+    manifest.write_text("id: mount_reader\ncomponents:\n  owned: [{ref: 'scenario:mount_reader'}]\n", encoding="utf-8")
+    args = dict(component_ref="scenario:mount_reader", requested_project_ref="project:mount_reader",
+                dev_projects_root=tmp_path / "projects", dev_skills_root=tmp_path / "skills")
+    mock = application_permissions_context(**args)
+    assert mock["statically_inferred"] == [] and not mock["repair_required"]
+
+    skill = tmp_path / "skills/mount_reader"
+    skill.mkdir(parents=True)
+    manifest.write_text("""
+id: mount_reader
+components:
+  owned:
+    - ref: scenario:mount_reader
+    - ref: skill:mount_reader
+""".lstrip(), encoding="utf-8")
+    (skill / "skill.yaml").write_text("""
+name: mount_reader
+capabilities: [workspace.read]
+tools:
+  list_folder:
+    side_effects: read_only
+    permissions: [workspace.read]
+    application_access:
+      permission: workspace.read
+      capability: folder.list
+      resource_argument: folder_ref
+""".lstrip(), encoding="utf-8")
+    context = application_permissions_context(**args)
+    assert context["repair_required"]
+    operation, = context["inference_sources"][0]["operations"]
+    assert operation == {"tool_ref": "tool:mount_reader:list_folder", "permissions": ["workspace.read"],
+                         "app_capability": "folder.list", "resource_argument": "folder_ref", "effect": "read_only",
+                         "evidence": "authored_tool_contract"}
+
+
 def test_permission_context_declares_exact_trial_evidence_artifact(tmp_path: Path) -> None:
     projects = tmp_path / "projects"
     project = projects / "access_app"

@@ -24,11 +24,12 @@ from adaos.domain.application_access import (
     is_high_risk_permission,
 )
 from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.invocation import InvocationEnvelope
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, atomic_write_json, mutation_lock
 from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
 
 from .service import ApplicationService, ApplicationServiceError
-from .store import _read
+from .store import ApplicationStore, _read
 
 
 class TrialAccessError(ApplicationServiceError):
@@ -45,12 +46,49 @@ class ApplicationAccessDecisionReceipt:
     decision: ApplicationAccessDecision
     grant: ApplicationAccessGrant | None
     grant_set_digest: str | None
+    offer_resource_consent: bool = False
 
 
 def application_grant_set_digest(grants: tuple[ApplicationAccessGrant, ...]) -> str:
     return canonical_payload_digest([
         grant.to_dict() for grant in sorted(grants, key=lambda item: item.grant_id)
     ])
+
+
+def application_intent_digest(*, launch_id: str, request_id: str, tool_ref: str, input_digest: str) -> str:
+    return canonical_payload_digest({
+        "launch_id": launch_id, "request_id": request_id, "tool_ref": tool_ref, "input_digest": input_digest,
+    })
+
+
+def application_grants_for_context(
+    grants: tuple[ApplicationAccessGrant, ...], *, runtime_root_ref: str, intent_digest: str | None,
+) -> tuple[ApplicationAccessGrant, ...]:
+    return tuple(
+        item for item in grants if item.runtime_root_ref == runtime_root_ref
+        and (not item.constraints.get("intent_digest") or item.constraints["intent_digest"] == intent_digest)
+    )
+
+
+def record_application_permission_use(store: ApplicationStore, envelope: InvocationEnvelope) -> None:
+    address = envelope.logical_target.address if envelope.logical_target is not None else None
+    _defer_application_access_audit(store, {
+        "action": "permission_used",
+        "occurred_at": utc_now(),
+        "application_id": envelope.application.application_id,
+        "release_digest": envelope.application.release_digest,
+        "subject_ref": envelope.principal.subject.ref(),
+        "permission_id": envelope.permission_id,
+        "grant_id": envelope.grant_ref,
+        "invocation_id": envelope.invocation_id,
+        "actor_chain": {
+            "webspace_id": envelope.origin.webspace_id,
+            "runtime_root_ref": envelope.application.runtime_root_ref,
+            "component_ref": envelope.binding.component_ref,
+            "resource_ref": address.resource_ref if address is not None else None,
+            "operation_id": address.operation_id if address is not None else envelope.binding.entry_point,
+        },
+    })
 
 
 _log = logging.getLogger("adaos.applications.access")
@@ -879,6 +917,8 @@ class ApplicationAccessService:
             next_constraints.setdefault("runtime_root_ref", current.runtime_root_ref)
         if application_access_runtime_root(next_constraints.get("runtime_root_ref")) != current.runtime_root_ref:
             raise ApplicationAccessError("Application grant runtime scope cannot change")
+        if next_constraints.get("intent_digest") != current.constraints.get("intent_digest"):
+            raise ApplicationAccessError("Application grant intent scope cannot change")
         subject_kind = self._subject_kind(current.subject_ref, next_constraints)
         next_constraints.setdefault("subject_kind", subject_kind)
         platform_role = str(
@@ -1024,6 +1064,7 @@ class ApplicationAccessService:
         fresh_inputs: bool = True,
         capture_grant_set: bool = True,
         require_resource_scope: bool = False,
+        offer_resource_consent: bool = False,
     ) -> ApplicationAccessDecisionReceipt:
         if fresh_inputs:
             # Explicit launch admission verifies the current owner records,
@@ -1045,16 +1086,30 @@ class ApplicationAccessService:
             "subject_ref": subject_ref,
         }
         runtime_root_ref = application_access_runtime_root(chain.get("runtime_root_ref"))
-        subject_grants = tuple(item for item in subject_grants if item.runtime_root_ref == runtime_root_ref)
-        profile_digest = release.permission_profile.digest
-        grant = next(
-            (
-                item
-                for item in subject_grants
-                if item.reviewed_permission_profile_digest == profile_digest
-            ),
-            subject_grants[0] if subject_grants else None,
+        subject_grants = application_grants_for_context(
+            subject_grants, runtime_root_ref=runtime_root_ref, intent_digest=chain.get("intent_digest"),
         )
+        candidates = subject_grants
+        if require_resource_scope:
+            resource = chain.get("resource_ref")
+            addressed = tuple(item for item in candidates if resource in item.partition_scope)
+            candidates = addressed or tuple(item for item in candidates if not item.partition_scope) or candidates
+        else:
+            applicable = tuple(item for item in candidates if not item.resource_scope or chain.get("resource_ref") in item.resource_scope)
+            candidates = applicable or candidates
+        profile_digest = release.permission_profile.digest
+        matching = tuple(item for item in candidates if item.reviewed_permission_profile_digest == profile_digest)
+        grant = (matching or candidates or (None,))[0]
+        if require_resource_scope and matching:
+            grant = next((item for item in matching if permission_id in item.explicit_denies), None) or next(
+                (item for item in matching if item.constraints.get("intent_digest")), grant,
+            )
+        if offer_resource_consent and grant is not None:
+            limited_grant = any(grant.constraints.get(key) for key in (
+                "webspace_id", "holder_ref", "session_ref", "session_bound", "device_ref",
+                "requires_trusted_device", "requires_trusted_session",
+            ))
+            offer_resource_consent = not limited_grant and grant.expires_at is None
         decision = evaluate_application_access(
             profile=release.permission_profile,
             roles=release.application_roles,
@@ -1065,6 +1120,7 @@ class ApplicationAccessService:
             component_capabilities=component_capabilities,
             approval_id=approval_id,
             require_resource_scope=require_resource_scope,
+            offer_resource_consent=offer_resource_consent,
         )
         audit_payload = {
             "action": "permission_decision",
@@ -1102,6 +1158,7 @@ class ApplicationAccessService:
         return ApplicationAccessDecisionReceipt(
             decision=decision, grant=grant,
             grant_set_digest=application_grant_set_digest(subject_grants) if capture_grant_set else None,
+            offer_resource_consent=offer_resource_consent,
         )
 
 
