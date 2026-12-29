@@ -8,6 +8,7 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
@@ -126,7 +127,26 @@ RECEIVER_COMPATIBILITY_REASONS = {
     "stream_receiver_not_declared",
 }
 _LOCK = threading.RLock()
-_STATE_READ_CACHE: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+
+
+@dataclass
+class _TicketSnapshot:
+    fingerprint: tuple[int, int, int, int, int] | None
+    state: dict[str, Any]
+
+    @cached_property
+    def active_by_application(self) -> dict[str, int]:
+        """Count the default user-work inbox before list filters or pagination."""
+        counts: dict[str, int] = {}
+        for ticket in self.state["tickets"].values():
+            if ticket.get("status") in TERMINAL_TICKET_STATES or ticket.get("kind") == "runtime_compatibility_debt":
+                continue
+            if key := _ticket_application_key(ticket):
+                counts[key] = counts.get(key, 0) + 1
+        return counts
+
+
+_STATE_READ_CACHE: dict[str, _TicketSnapshot] = {}
 _log = logging.getLogger("adaos.development_tickets")
 
 
@@ -2441,6 +2461,33 @@ def _ticket_scope_tokens(ticket: Mapping[str, Any]) -> set[str]:
     _collect_scope_tokens(tokens, ticket.get("related_refs"))
     _collect_scope_tokens(tokens, _mapping(ticket.get("metadata")).get("invocation_context"))
     return tokens
+
+
+def _ticket_application_key(ticket: Mapping[str, Any]) -> str:
+    """Prefer the addressed application. Older feedback may only name its scenario."""
+    metadata = _mapping(ticket.get("metadata"))
+    scopes = (ticket.get("target_scope"), metadata, ticket.get("origin_scope"),
+              metadata.get("invocation_context"), metadata.get("classification"), metadata.get("context"))
+    for scope in scopes:
+        if not isinstance(scope, Mapping):
+            continue
+        scope_type = _text(scope.get("type") or scope.get("kind")).lower()
+        for kind in ("application", "project", "scenario"):
+            value = scope.get(f"{kind}_id") or scope.get(f"{kind}_ref")
+            if not value and scope_type == kind:
+                value = scope.get("id") or scope.get("name") or scope.get("ref")
+            if not value and kind == "scenario":
+                value = scope.get("current_scenario")
+            key = _text(value).lower().removeprefix(f"{kind}:")
+            if key and "$" not in key:
+                return key
+    # Earlier records can carry only a qualified component or source path.
+    for ref in sorted(_ticket_scope_tokens(ticket)):
+        match = re.search(r"(?:^|[.:])(application|project|scenario)[:.]([\w-]+)$|"
+                          r"/(?:applications|projects|scenarios)/([^/]+)", ref.lower().replace("\\", "/"))
+        if match:
+            return match[2] or match[3]
+    return ""
 
 
 def _ticket_owner_tokens(ticket: Mapping[str, Any]) -> set[str]:
@@ -8236,13 +8283,17 @@ class DevelopmentTicketService:
         search: str | None = None,
         limit: int | None = None,
         projection: str = "full",
+        active_by_application: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         projection_token = _text(projection).lower() or "full"
         if projection_token not in {"full", "summary"}:
             raise ValueError(f"unsupported Dev Ticket projection: {projection_token}")
+        snapshot = self._ticket_snapshot()
+        if active_by_application is not None:
+            active_by_application.update(snapshot.active_by_application)
         tickets = [
             _normalized_ticket_view(item)
-            for item in self._read_snapshot()["tickets"].values()
+            for item in snapshot.state["tickets"].values()
         ]
         if project_ids:
             projects = set(project_ids)
@@ -10873,18 +10924,20 @@ class DevelopmentTicketService:
         Public read operations detach the records they return. Mutation paths
         continue to use ``_read`` so a caller can never modify the shared cache.
         """
+        return self._ticket_snapshot().state
 
+    def _ticket_snapshot(self) -> _TicketSnapshot:
         path = self.state_path
         cache_key = str(path.resolve())
         for _ in range(2):
             try:
                 fingerprint = atomic_json_file_identity(path)
             except FileNotFoundError:
-                return {"schema": STATE_SCHEMA, "signals": {}, "tickets": {}, "command_receipts": {}}
+                return _TicketSnapshot(None, {"schema": STATE_SCHEMA, "signals": {}, "tickets": {}, "command_receipts": {}})
             with _LOCK:
                 cached = _STATE_READ_CACHE.get(cache_key)
-                if cached is not None and cached[0] == fingerprint:
-                    return cached[1]
+                if cached is not None and cached.fingerprint == fingerprint:
+                    return cached
             value = read_atomic_json(path)
             if atomic_json_file_identity(path) == fingerprint:
                 break
@@ -10924,9 +10977,10 @@ class DevelopmentTicketService:
                 if isinstance(receipt, Mapping)
             },
         }
+        snapshot = _TicketSnapshot(fingerprint, normalized)
         with _LOCK:
-            _STATE_READ_CACHE[cache_key] = (fingerprint, normalized)
-        return normalized
+            _STATE_READ_CACHE[cache_key] = snapshot
+        return snapshot
 
     def _write(self, state: Mapping[str, Any]) -> None:
         previous_tickets: Mapping[str, Any] = {}

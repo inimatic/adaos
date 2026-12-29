@@ -1605,6 +1605,7 @@ def list_tickets(
     search: str | None = None,
     projection: str = Query(default="full", pattern="^(full|summary)$"),
     envelope: str = Query(default="both", pattern="^(both|items)$"),
+    include_application_counts: bool = False,
     limit: int | None = Query(default=None, ge=0, le=1000),
     service: DevelopmentTicketService = Depends(_get_service),
 ) -> dict[str, Any]:
@@ -1633,6 +1634,7 @@ def list_tickets(
         scoped_tokens.update(_query_filter_tokens(request, name))
     for value in (scenario_id, skill_id, modal_id, component):
         _append_filter_tokens(scoped_tokens, value)
+    active_by_application: dict[str, int] | None = {} if include_application_counts else None
     tickets = service.list_tickets(
         status=status_filter,
         status_group=status_group,
@@ -1654,6 +1656,7 @@ def list_tickets(
         search=search,
         limit=limit,
         projection=projection,
+        active_by_application=active_by_application,
     )
     items = tickets
     result = {
@@ -1664,6 +1667,8 @@ def list_tickets(
     }
     if envelope != "items":
         result["tickets"] = items
+    if active_by_application is not None:
+        result["active_by_application"] = active_by_application
     return result
 
 
@@ -1720,16 +1725,16 @@ def create_ticket(
                                           ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")}
             if dedup_key:
                 dedup_key = canonical_payload_digest([dedup_key, metadata["reviewed_alpha"]])
-        signal_fields = dict(
-            kind=signal_kind,
-            summary=body.summary,
-            owner_scope=body.owner_scope or {"type": "workspace", "id": "local"},
-            origin_scope=origin,
         origin = dict(body.origin_scope or {"type": "ui", "surface": "development_tickets"})
         origin.pop("verified_reporter_ref", None)
         principal = getattr(request.state, "adaos_verified_caller", None)
         if principal is not None and principal.kind == "user" and body.source in {"client_feedback", "ui_feedback"}:
             origin["verified_reporter_ref"] = principal.ref()
+        signal_fields = dict(
+            kind=signal_kind,
+            summary=body.summary,
+            owner_scope=body.owner_scope or {"type": "workspace", "id": "local"},
+            origin_scope=origin,
             target_scope=body.target_scope,
             severity=body.severity,
             blocking=body.blocking,

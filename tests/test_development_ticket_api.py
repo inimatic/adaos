@@ -1806,6 +1806,53 @@ def test_development_ticket_list_excludes_platform_debt_before_limit(tmp_path: P
     ]
 
 
+def test_header_counts_survive_filters_and_limits_and_refresh_after_close(tmp_path, monkeypatch):
+    from adaos.services import development_tickets
+
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    client = _client(service)
+    base = "/api/development-tickets"
+
+    def create(summary, target, **extra):
+        response = client.post(base + "?projection=evidence", headers=_headers(), json={
+            "summary": summary, "target_scope": target, **extra,
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["ticket"]["ticket_id"]
+
+    form = create("Edit drive file", {"type": "modal", "id": "rename_file", "scenario_id": "drive"},
+                  origin_scope={"scenario_ref": "scenario:drive"})
+    create("Second drive note", {"type": "application", "id": "drive"}, origin_scope={"scenario_id": "catalog"})
+    create("Catalog note", {"type": "scenario", "id": "catalog"})
+    create("Legacy report", {"type": "client", "id": "browser"}, metadata={"current_scenario": "legacy_app"})
+    create("Platform finding", {"type": "scenario", "id": "drive"}, kind="runtime_compatibility_debt")
+
+    classified = []
+    classify = development_tickets._ticket_application_key
+
+    def observe(ticket):
+        classified.append(ticket["ticket_id"])
+        return classify(ticket)
+
+    monkeypatch.setattr(development_tickets, "_ticket_application_key", observe)
+    path = base + "?projection=summary&include_application_counts=true&limit=1"
+    payload = client.get(path, headers=_headers()).json()
+    assert len(payload["items"]) == 1
+    expected = {"drive": 2, "catalog": 1, "legacy_app": 1}
+    assert payload["active_by_application"] == expected
+    assert len(classified) == 4
+    filtered = client.get(path + "&search=unmatched", headers=_headers()).json()
+    assert filtered["items"] == []
+    assert filtered["active_by_application"] == expected
+    assert len(classified) == 4
+    assert "active_by_application" not in client.get(base + "?projection=summary", headers=_headers()).json()
+
+    closed = client.post(f"{base}/{form}/close", headers=_headers(), json={"reason": "refused"})
+    assert closed.status_code == 200, closed.text
+    assert client.get(path, headers=_headers()).json()["active_by_application"] == {"drive": 1, "catalog": 1, "legacy_app": 1}
+
+
 def test_development_ticket_list_applies_target_before_limit(tmp_path: Path) -> None:
     service = DevelopmentTicketService(state_dir=tmp_path)
     client = _client(service)
