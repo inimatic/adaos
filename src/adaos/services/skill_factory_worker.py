@@ -9513,6 +9513,16 @@ class LocalSkillFactoryWorker:
                     raise ValueError(f"{op} requires a JSON file: {relative}")
                 original_text = before_bytes.decode("utf-8")
                 document = json.loads(original_text)
+                original_body = original_text.strip()
+                indentation = re.search(r"[\r\n]([ \t]+)\S", original_body)
+                indent = indentation[1] if indentation else None
+                ensure_ascii = original_body.isascii() and "\\u" in original_body
+                separators = None
+                compact_separators = (",", ":")
+                if indent is None and original_body == json.dumps(
+                    document, ensure_ascii=ensure_ascii, separators=compact_separators
+                ):
+                    separators = compact_separators
                 pointer = str(operation.get("pointer") or "")
                 if op == "json_add":
                     _json_pointer_add(
@@ -9551,14 +9561,16 @@ class LocalSkillFactoryWorker:
                         )
                     moved = _json_pointer_remove(document, from_pointer)
                     _json_pointer_add(document, pointer, moved)
-                newline = "\r\n" if "\r\n" in original_text else "\n"
-                trailing = original_text.endswith(("\n", "\r"))
-                rendered = json.dumps(document, ensure_ascii=False, indent=2)
-                if newline != "\n":
-                    rendered = rendered.replace("\n", newline)
-                if trailing:
-                    rendered += newline
-                path.write_bytes(rendered.encode("utf-8"))
+                line_break = re.search(r"\r\n?|\n", original_text)
+                newline = line_break[0] if line_break else "\n"
+                rendered = json.dumps(
+                    document, ensure_ascii=ensure_ascii, indent=indent, separators=separators
+                )
+                leading = original_text[: len(original_text) - len(original_text.lstrip())]
+                trailing = original_text[len(original_text.rstrip()) :]
+                path.write_bytes(
+                    (leading + _text_for_newline_style(rendered, newline) + trailing).encode("utf-8")
+                )
             else:
                 raise ValueError(
                     f"unsupported structured edit operation: {op or '<missing>'}"

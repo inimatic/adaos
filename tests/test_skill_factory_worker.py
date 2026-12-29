@@ -5557,24 +5557,43 @@ def test_fully_qualified_surgical_ui_prompt_forbids_model_discovery(
     assert "Locate one exact target ID" not in prompt
 
 
-def test_structured_edits_apply_with_exact_preconditions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("indent", "separators", "newline", "trailing", "ensure_ascii"),
+    [
+        (2, None, "\n", "\n", False),
+        (4, None, "\r\n", "\r\n", False),
+        ("\t", None, "\n", "", True),
+        (None, (",", ":"), "\n", "", False),
+        (None, None, "\n", "\n", False),
+    ],
+)
+def test_structured_edits_apply_with_exact_preconditions(
+    tmp_path: Path,
+    indent: int | str | None,
+    separators: tuple[str, str] | None,
+    newline: str,
+    trailing: str,
+    ensure_ascii: bool,
+) -> None:
     workspace = tmp_path / "workspace"
     skill = workspace / "skills" / "demo"
     (skill / "handlers").mkdir(parents=True)
-    (skill / "webui.json").write_text(
-        json.dumps(
-            {
-                "title": "Metrics",
-                "actions": [
-                    {"id": "refresh", "label": "Refresh"},
-                    {"id": "create", "label": "Create"},
-                ],
-            },
-            indent=2,
+    manifest = {
+        "title": "Metrics",
+        "actions": [
+            {"id": "refresh", "label": "Refresh"},
+            {"id": "create", "label": "Create"},
+        ],
+        "locales": {"fr": "État"},
+    }
+
+    def render(document: dict) -> bytes:
+        contents = json.dumps(
+            document, ensure_ascii=ensure_ascii, indent=indent, separators=separators
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        return (contents.replace("\n", newline) + trailing).encode("utf-8")
+
+    (skill / "webui.json").write_bytes(render(manifest))
     (skill / "handlers" / "main.py").write_text(
         'SUMMARY = "Technical status"\n',
         encoding="utf-8",
@@ -5633,9 +5652,9 @@ def test_structured_edits_apply_with_exact_preconditions(tmp_path: Path) -> None
 
     receipt = worker._apply_structured_edits(assignment, workspace)
 
-    webui = json.loads((skill / "webui.json").read_text(encoding="utf-8"))
-    assert webui["title"] == "Live metrics"
-    assert [item["id"] for item in webui["actions"]] == ["create", "refresh"]
+    manifest["title"] = "Live metrics"
+    manifest["actions"].reverse()
+    assert (skill / "webui.json").read_bytes() == render(manifest)
     assert 'SUMMARY = "Current usage"' in (skill / "handlers" / "main.py").read_text(
         encoding="utf-8"
     )
