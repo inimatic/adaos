@@ -859,6 +859,9 @@ def _runtime_action_domain_ref(
     )
     fingerprint = hashlib.sha256(_stable_json(fingerprint_payload).encode("utf-8")).hexdigest()
     verified_application = _mapping(_mapping(body.context).get("_verified_application_access"))
+    approval_mode = None
+    if verified_application.get("intent_digest") and verified_application.get("consent_resource_ref"):
+        approval_mode = "folder_read_once" if verified_application.get("ask_each_time") else "folder_read"
     return _without_empty(
         {
             "tool": str(body.tool or ""),
@@ -877,6 +880,7 @@ def _runtime_action_domain_ref(
             if verified_application.get("runtime_root_ref") != "workspace" else None,
             "intent_digest": verified_application.get("intent_digest"),
             "resource_ref": verified_application.get("consent_resource_ref"),
+            "approval_mode": approval_mode,
             "consent_grant_id": verified_application.get("consent_grant_id"),
             "consent_grant_revision": verified_application.get("consent_grant_revision"),
             "subject_ref": verified_application.get("subject_ref"),
@@ -1205,12 +1209,12 @@ async def _ensure_runtime_action_pending_action(
     )
     application_id = _first_text(verified_application.get("application_id"))
     subject_ref = _first_text(verified_application.get("subject_ref"))
-    resource_consent = bool(domain_ref.get("intent_digest") and domain_ref.get("resource_ref"))
+    resource_consent = bool(domain_ref.get("approval_mode"))
     permission_choices = [
         {"id": "approve", "label": "Allow once", "label_i18n": {"key": "pending_actions.permissions.allow_once"}},
         {"id": "refuse", "label": "Don't allow", "label_i18n": {"key": "pending_actions.permissions.deny"}},
     ]
-    if resource_consent and not verified_application.get("ask_each_time"):
+    if domain_ref.get("approval_mode") == "folder_read":
         permission_choices.insert(1, {
             "id": "approve_resource", "label": "Allow this folder", "label_i18n": {"key": "pending_actions.permissions.allow_folder"},
         })

@@ -625,10 +625,12 @@ def _normalize_pending_action(
     route = _normalize_response_route(response_route=response_route, response_topic=response_topic, ctx=ctx)
     selected_actions = allowed_actions if allowed_actions is not None else actions
     normalized_actions = _normalize_allowed_actions(selected_actions)
+    normalized_domain_ref = _mapping(domain_ref)
     publication_contract = validate_legacy_publication(
         kind=kind_token,
         response_topic=_text(route.get("topic")),
         choices=[_text(item.get("id")) for item in normalized_actions],
+        domain_ref=normalized_domain_ref,
     )
     action = {
         "id": normalized_id,
@@ -644,7 +646,7 @@ def _normalize_pending_action(
         "preferred_locales": [_text(item) for item in _list(preferred_locales) if _text(item)],
         "producer": producer_actor,
         "owner_scope": normalized_owner_scope,
-        "domain_ref": _mapping(domain_ref),
+        "domain_ref": normalized_domain_ref,
         "allowed_actions": normalized_actions,
         "default_text_binding": bool(default_text_binding),
         "response_route": route,

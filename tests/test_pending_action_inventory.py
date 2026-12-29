@@ -74,6 +74,19 @@ def test_dynamic_clarification_choices_are_bounded_by_family_contract() -> None:
         )
 
 
+def test_folder_choice_contract_requires_the_exact_resource_approval_mode() -> None:
+    route = {"kind": "runtime.action_approval", "response_topic": "runtime.action_approval.response"}
+    folder = {"permission_id": "workspace.read", "resource_ref": "partition:test-folder",
+              "intent_digest": "sha256:" + "a" * 64, "approval_mode": "folder_read"}
+    allow_folder = ["approve", "approve_resource", "refuse"]
+    validate_legacy_publication(**route, choices=allow_folder, domain_ref=folder)
+    once = {**folder, "approval_mode": "folder_read_once"}
+    validate_legacy_publication(**route, choices=["approve", "refuse"], domain_ref=once)
+    for domain_ref in (None, {**folder, "intent_digest": ""}, once):
+        with pytest.raises(ValueError, match="choice_contract_mismatch"):
+            validate_legacy_publication(**route, choices=allow_folder, domain_ref=domain_ref)
+
+
 def test_projection_audit_is_redacted_and_reports_orphans_and_latency() -> None:
     snapshot = {
         "by_id": {

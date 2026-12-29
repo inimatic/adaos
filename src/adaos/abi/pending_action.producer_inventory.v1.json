@@ -1,7 +1,7 @@
 {
   "schema": "adaos.pending_action.producer_inventory.v1",
-  "inventory_version": 2,
-  "observed_at": "2026-11-29",
+  "inventory_version": 3,
+  "observed_at": "2026-12-29",
   "families": [
     {
       "roadmap_id": "PA6-01",
@@ -9,6 +9,26 @@
       "kind": "runtime.action_approval",
       "publisher": {"path": "src/adaos/apps/api/tool_bridge.py", "symbol": "_ensure_runtime_action_pending_action"},
       "choices": ["approve", "refuse", "postpone"],
+      "choice_variants": [
+        {
+          "domain_ref_patterns": {
+            "permission_id": "workspace\\.read",
+            "resource_ref": "partition:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}",
+            "intent_digest": "sha256:[0-9a-f]{64}",
+            "approval_mode": "folder_read"
+          },
+          "choices": ["approve", "approve_resource", "refuse"]
+        },
+        {
+          "domain_ref_patterns": {
+            "permission_id": "workspace\\.read",
+            "resource_ref": "partition:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}",
+            "intent_digest": "sha256:[0-9a-f]{64}",
+            "approval_mode": "folder_read_once"
+          },
+          "choices": ["approve", "refuse"]
+        }
+      ],
       "response_topic": "runtime.action_approval.response",
       "consumer": {"status": "partial", "source": {"path": "src/adaos/apps/api/tool_bridge.py", "symbol": "_pending_action_approval"}, "binding": "projection_poll"},
       "responder_admission": "server_transport",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -90,6 +91,7 @@ def validate_legacy_publication(
     kind: str,
     response_topic: str,
     choices: Sequence[str],
+    domain_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate that a legacy card cannot advertise an unbound choice."""
 
@@ -100,11 +102,16 @@ def validate_legacy_publication(
         raise ValueError(
             f"pending_action_response_route_mismatch: {kind}; expected={expected_topic or '<none>'}"
         )
-    expected_choices = {
-        str(choice or "").strip()
-        for choice in contract.get("choices") or []
-        if str(choice or "").strip()
-    }
+    reference = domain_ref or {}
+    variants = [
+        variant["choices"]
+        for variant in contract.get("choice_variants", [])
+        if all(isinstance(reference.get(key), str) and re.fullmatch(pattern, reference[key])
+               for key, pattern in variant["domain_ref_patterns"].items())
+    ]
+    if len(variants) > 1:
+        raise ValueError(f"pending_action_choice_contract_ambiguous: {kind}")
+    expected_choices = set(variants[0] if variants else contract.get("choices", []))
     actual_choices = {
         str(choice or "").strip() for choice in choices if str(choice or "").strip()
     }

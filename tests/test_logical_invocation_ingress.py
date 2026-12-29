@@ -382,6 +382,7 @@ def test_packaged_provider_reads_the_admitted_folder(logical_executor, tmp_path)
 @pytest.mark.parametrize("world", ["file_mount_consent", "file_mount", "file_mount_optional"], indirect=True)
 def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_path, monkeypatch):
     from adaos.services.applications.access_management import ApplicationAccessManagementService
+    from adaos.services.pending_action_inventory import validate_legacy_publication
 
     fixture = logical_executor
     management = ApplicationAccessManagementService(fixture.access.applications)
@@ -403,6 +404,10 @@ def test_folder_consent_applies_to_one_protected_intent(logical_executor, tmp_pa
     pending = {}
 
     async def publish(**kwargs):
+        validate_legacy_publication(
+            kind=kwargs["kind"], response_topic=kwargs["response_route"]["topic"],
+            choices=[choice["id"] for choice in kwargs["allowed_actions"]], domain_ref=kwargs["domain_ref"],
+        )
         action = {"id": kwargs["action_id"], "status": "pending", "domain_ref": kwargs["domain_ref"]}
         pending[action["id"]] = action
         return action
