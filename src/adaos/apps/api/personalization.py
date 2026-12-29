@@ -25,7 +25,7 @@ from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.node_config import NodeConfig, load_config
 from adaos.services.personalization_access import PersonalizationAccessError
 from adaos.services.zone_hosts import (
-    DEFAULT_PUBLIC_APP_BASE_URL, DEFAULT_PUBLIC_ROOT_BASE_URL, RU_PUBLIC_HOST,
+    DEFAULT_PUBLIC_ROOT_BASE_URL, RU_PUBLIC_HOST,
     canonical_zone_id, default_zone_for_server, zone_public_base_url,
 )
 
@@ -391,7 +391,7 @@ def desktop_invite_url(invite_id: str, webspace_id: str, target: Mapping[str, st
         "zone": target["zone"],
         "try_local_hub": "0",
     })
-    return f"{DEFAULT_PUBLIC_APP_BASE_URL}/?{query}"
+    return f"{sdk_navigation.public_app_base()}/?{query}"
 
 
 def _desktop_browser_invite(invite: Mapping[str, Any], ctx: AgentContext) -> dict[str, Any]:
@@ -400,8 +400,8 @@ def _desktop_browser_invite(invite: Mapping[str, Any], ctx: AgentContext) -> dic
     return {**invite, **desktop_invite_target(load_config(ctx=ctx)), "kind": "guest_join_link"}
 
 
-def _base_join_url(request: Request, ctx: AgentContext, invite_id: str) -> str:
-    app_base = _setting_text(ctx, "app_base", str(request.base_url)).rstrip("/") or str(request.base_url).rstrip("/")
+def _base_join_url(ctx: AgentContext, invite_id: str) -> str:
+    app_base = _setting_text(ctx, "app_base").rstrip("/") or sdk_navigation.public_app_base()
     subnet_id = personalization_runtime.current_subnet_id(ctx)
     params: dict[str, str] = {"adaos_invite": invite_id}
     if subnet_id:
@@ -433,7 +433,6 @@ def _current_zone_id(ctx: AgentContext) -> str:
 
 def _register_root_invite_session(
     invite: Mapping[str, Any],
-    request: Request,
     ctx: AgentContext,
     fallback_claim_url: str,
 ) -> str | None:
@@ -447,7 +446,7 @@ def _register_root_invite_session(
     api_base = _setting_text(ctx, "api_base", "").rstrip("/")
     if not api_base:
         return None
-    app_base = _setting_text(ctx, "app_base", str(request.base_url)).rstrip("/") or str(request.base_url).rstrip("/")
+    app_base = _setting_text(ctx, "app_base").rstrip("/") or sdk_navigation.public_app_base()
     body = {
         "invite_id": invite_id,
         "subnet_id": subnet_id,
@@ -503,7 +502,7 @@ def _register_root_invite_session(
             and destination.get("user_code")
             and destination.get("zone")
         ):
-            return claim_url
+            return sdk_navigation.client_registration_url(claim_url, base_url=app_base)
     except Exception:
         return None
     return None
@@ -578,11 +577,11 @@ def _public_invite_view(invite: Mapping[str, Any], request: Request, ctx: AgentC
             if _invite_is_publicly_claimable(invite) else ""
         )
         return result
-    fallback_claim_url = _base_join_url(request, ctx, invite_id)
+    fallback_claim_url = _base_join_url(ctx, invite_id)
     if not _invite_is_publicly_claimable(invite):
         result["claim_url"] = ""
         return result
-    claim_url = _register_root_invite_session(result, request, ctx, fallback_claim_url) or fallback_claim_url
+    claim_url = _register_root_invite_session(result, ctx, fallback_claim_url) or fallback_claim_url
     result["claim_url"] = claim_url
     if claim_url == fallback_claim_url:
         result["claim_url_error"] = "root_invite_session_unavailable"

@@ -246,6 +246,7 @@ def test_phase4_personalization_options_and_current_device_status() -> None:
 
 
 def test_phase5_guest_invite_preview_claim_and_revoke_cuts_browser_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    object.__setattr__(get_ctx().settings, "app_base", "https://dev2027.inimatic.com")
     object.__setattr__(get_ctx().settings, "root_token", "root-token")
 
     class _FakeRootResponse:
@@ -274,7 +275,7 @@ def test_phase5_guest_invite_preview_claim_and_revoke_cuts_browser_admission(mon
     invite_id = invite["invite_id"]
     assert invite["kind"] == "guest_join_link"
     assert invite["claim_url"] == (
-        "https://inimatic.com/?intent=connect.register&zone=ru&subnet_id=sn_test&user_code=DF0B-2729"
+        "https://dev2027.inimatic.com/?intent=connect.register&zone=ru&subnet_id=sn_test&user_code=DF0B-2729"
     )
     assert "adaos_invite=" not in invite["claim_url"]
     assert "target_subnet=" not in invite["claim_url"]

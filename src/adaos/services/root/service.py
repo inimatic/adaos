@@ -22,6 +22,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends
 import yaml
 from adaos.services.agent_context import AgentContext, get_ctx
+from adaos.sdk.navigation import client_registration_url
 from adaos.services.eventbus import emit
 from adaos.services.git.safe_commit import check_no_denied, sanitize_message
 
@@ -1507,8 +1508,8 @@ class RootDeveloperService:
         auth = DeviceAuthorization(
             device_code=device_code,
             user_code=user_code,
-            verification_uri=verification_uri,
-            verification_uri_complete=verification_complete if isinstance(verification_complete, str) else None,
+            verification_uri=client_registration_url(verification_uri),
+            verification_uri_complete=client_registration_url(verification_complete) if isinstance(verification_complete, str) else None,
             zone_id=zone_id,
             interval=interval,
             expires_in=expires_in,

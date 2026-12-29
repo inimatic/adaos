@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import re
 from typing import Final
 from urllib.parse import urlsplit
 
+from adaos.services.runtime_environment import normalize_env_type
 from adaos.services.zone_directory import configured_replica
 
 CENTRAL_PUBLIC_HOST: Final[str] = "api.inimatic.com"
@@ -13,6 +15,8 @@ RU_INTEGRATION_INGRESS_HOST: Final[str] = "ru.integrations.inimatic.com"
 DEFAULT_PUBLIC_ZONE_ID: Final[str] = "us"
 DEFAULT_PUBLIC_ROOT_BASE_URL: Final[str] = f"https://{CENTRAL_PUBLIC_HOST}"
 DEFAULT_PUBLIC_APP_BASE_URL: Final[str] = f"https://{PUBLIC_APP_HOST}"
+_CLIENT_BRANCH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_LEGACY_CLIENT_BASES = {"https://app.inimatic.com", "https://inimatic.web.app", "https://inimatic.firebaseapp.com"}
 CANONICAL_ZONE_IDS: Final[tuple[str, ...]] = ("us", "eu", "ru", "in", "ch")
 CENTRAL_ZONE_IDS: Final[tuple[str, ...]] = ("us", "eu", "in", "ch")
 
@@ -40,6 +44,19 @@ ZONE_ALIASES: Final[dict[str, str]] = {
     "cn": "ch",
     "china": "ch",
 }
+
+
+def resolve_public_app_base_url(env_type: str, source_branch: str | None, configured: str = "") -> str:
+    """Return the management client for this environment, independently of the API zone."""
+    base = str(configured or "").strip().rstrip("/")
+    if base and base.lower() not in _LEGACY_CLIENT_BASES:
+        return base
+    if normalize_env_type(env_type) != "dev":
+        return DEFAULT_PUBLIC_APP_BASE_URL
+    branch = (source_branch or "").strip().lower()
+    if branch == "main" or not _CLIENT_BRANCH_LABEL.fullmatch(branch):
+        branch = "dev2027"
+    return f"https://{branch}.{PUBLIC_APP_HOST}"
 
 
 def canonical_zone_id(value: str | None) -> str | None:

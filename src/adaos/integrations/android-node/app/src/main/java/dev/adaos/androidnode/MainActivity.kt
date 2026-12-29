@@ -204,7 +204,7 @@ class MainActivity : Activity() {
         startActivity(
             Intent(
                 Intent.ACTION_VIEW,
-                Uri.parse("https://inimatic.com/?zone=lo&try_local_hub=1"),
+                Uri.parse("${BuildConfig.WEB_CLIENT_ORIGIN}/?zone=lo&try_local_hub=1"),
             )
         )
     }

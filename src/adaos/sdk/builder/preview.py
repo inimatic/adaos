@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from adaos.domain.project_events import BUILDER_CONTEXT_SELECTED, BUILDER_PREVIEW_DESIRED
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL
+from adaos.sdk.navigation import public_app_base
 
 
 def _service():
@@ -1141,17 +1141,6 @@ def deliver_generation_publication(
 def open_workspace(source_webspace_id: str | None = None, *, base_url: str | None = None) -> dict[str, Any]:
     source = canonical_source_webspace_id(source_webspace_id)
     return _plain(_service().open_dev_webspace(source, base_url=base_url))
-
-
-def public_app_base() -> str:
-    """Return the configured public AdaOS application origin for deep links."""
-
-    try:
-        from adaos.services.agent_context import get_ctx
-
-        return str(get_ctx().settings.app_base or DEFAULT_PUBLIC_APP_BASE_URL).strip().rstrip("/")
-    except Exception:
-        return DEFAULT_PUBLIC_APP_BASE_URL
 
 
 def request_prototype_review(scenario_id: str, revision: str, *, source_webspace_id: str) -> dict[str, Any]:

@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL
+from adaos.services.zone_hosts import PUBLIC_APP_HOST
 
 DESTINATION_SCHEMA = "adaos.navigation.destination.v1"
 RESOLUTION_SCHEMA = "adaos.navigation.resolution.v1"
@@ -273,9 +273,35 @@ def drive_view_destination(
     )
 
 
-def build_url(destination: Mapping[str, Any], *, base_url: str = DEFAULT_PUBLIC_APP_BASE_URL) -> str:
+def public_app_base() -> str:
+    """Return the client base selected by the running node or standalone SDK settings."""
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.settings import Settings
+
+    try:
+        configured = getattr(get_ctx().settings, "app_base", None)
+    except RuntimeError:
+        configured = None
+    return (_text(configured) or Settings.from_sources().app_base).rstrip("/")
+
+
+def client_registration_url(url: str, *, base_url: str | None = None) -> str:
+    """Route a shared Root's first-party owner registration link through this client."""
+    parts = urlsplit(url)
+    if (
+        parts.scheme != "https"
+        or parts.netloc not in {PUBLIC_APP_HOST, "inimatic.web.app", "inimatic.firebaseapp.com"}
+        or parts.path not in {"", "/"}
+        or parse_qs(parts.query).get("intent") != [CONNECT_REGISTER]
+    ):
+        return url
+    base = urlsplit((base_url or public_app_base()).rstrip("/"))
+    return urlunsplit((base.scheme, base.netloc, base.path + "/", parts.query, parts.fragment))
+
+
+def build_url(destination: Mapping[str, Any], *, base_url: str | None = None) -> str:
     normalized = validate_destination(destination)
-    base = _text(base_url).rstrip("/") or DEFAULT_PUBLIC_APP_BASE_URL
+    base = _text(base_url).rstrip("/") or public_app_base()
     parts = urlsplit(base)
     if parts.scheme not in {"http", "https"} or not parts.netloc:
         raise ValueError("navigation base_url must be an absolute HTTP(S) URL")
@@ -470,11 +496,13 @@ __all__ = [
     "SPACE_KINDS",
     "WEBSPACE_OPEN",
     "build_url",
+    "client_registration_url",
     "drive_download_destination",
     "drive_view_destination",
     "login_destination",
     "node_connect_destination",
     "parse_url",
+    "public_app_base",
     "registration_destination",
     "resolve_destination",
     "runtime_scope",

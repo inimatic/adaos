@@ -908,14 +908,15 @@ def test_android_yws_fences_stale_store_generations(tmp_path: Path) -> None:
         bootstrap.stop()
 
 
-def test_loopback_sentinel_admits_inimatic_cors_and_private_network(tmp_path: Path) -> None:
+@pytest.mark.parametrize("client_origin", ["https://inimatic.com", "https://dev2027.inimatic.com", "https://rc1.inimatic.com", "http://localhost:8100"])
+def test_loopback_sentinel_admits_inimatic_cors_and_private_network(tmp_path: Path, client_origin: str) -> None:
     bootstrap = _load_bootstrap()
-    runtime = json.loads(bootstrap.start(str(tmp_path), "test", 0))
+    runtime = json.loads(bootstrap.start(str(tmp_path), "test", 0, web_client_origin=client_origin))
     request = urllib.request.Request(
         f"http://127.0.0.1:{runtime['port']}/api/node/status",
         method="OPTIONS",
         headers={
-            "Origin": "https://inimatic.com",
+            "Origin": client_origin,
             "Access-Control-Request-Method": "GET",
             "Access-Control-Request-Private-Network": "true",
             "Access-Control-Request-Headers": "x-adaos-device-id,x-adaos-trace-id",
@@ -924,11 +925,14 @@ def test_loopback_sentinel_admits_inimatic_cors_and_private_network(tmp_path: Pa
     try:
         with urllib.request.urlopen(request, timeout=2) as response:
             assert response.status == 204
-            assert response.headers["Access-Control-Allow-Origin"] == "https://inimatic.com"
+            assert response.headers["Access-Control-Allow-Origin"] == client_origin
             assert response.headers["Access-Control-Allow-Private-Network"] == "true"
             allowed_headers = response.headers["Access-Control-Allow-Headers"].lower()
             assert "x-adaos-device-id" in allowed_headers
             assert "x-adaos-trace-id" in allowed_headers
+        request.add_header("Origin", "https://other.inimatic.com")
+        with urllib.request.urlopen(request, timeout=2) as response:
+            assert response.headers.get("Access-Control-Allow-Origin") is None
     finally:
         bootstrap.stop()
 
@@ -1157,11 +1161,11 @@ def test_native_yws_ystore_completes_diff_sync_and_persists_yjs_state(tmp_path: 
     import y_py as Y
 
     bootstrap = _load_bootstrap()
-    runtime = json.loads(bootstrap.start(str(tmp_path), "test", 0))
+    runtime = json.loads(bootstrap.start(str(tmp_path), "test", 0, web_client_origin="https://dev2027.inimatic.com"))
     uri = f"ws://127.0.0.1:{runtime['port']}/yws/desktop"
     document = Y.YDoc()
     try:
-        with connect(uri, origin="https://inimatic.com", open_timeout=2, close_timeout=2) as websocket:
+        with connect(uri, origin="https://dev2027.inimatic.com", open_timeout=2, close_timeout=2) as websocket:
             server_step_one = websocket.recv(timeout=2)
             message_type, offset = bootstrap._read_var_uint(server_step_one)
             sync_type, offset = bootstrap._read_var_uint(server_step_one, offset)

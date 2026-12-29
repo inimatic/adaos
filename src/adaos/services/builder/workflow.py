@@ -4761,7 +4761,6 @@ class BuilderWorkflowService:
         """Build a topology-aware link from an accepted ProjectPlacement."""
 
         from adaos.sdk import navigation
-        from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL
 
         projection = self.describe(object_type, object_id)
         project = _mapping(projection.get("project"))
@@ -4797,10 +4796,7 @@ class BuilderWorkflowService:
             "schema": "adaos.builder.placement_navigation.v1",
             "placement": copy.deepcopy(placement),
             "destination": destination,
-            "url": navigation.build_url(
-                destination,
-                base_url=str(base_url or DEFAULT_PUBLIC_APP_BASE_URL),
-            ),
+            "url": navigation.build_url(destination, base_url=base_url),
         }
 
     def select_binding_profile(

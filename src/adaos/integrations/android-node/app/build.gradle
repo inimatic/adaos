@@ -7,6 +7,25 @@ def portableRasaPython = layout.buildDirectory.dir("generated/portable-rasa-pyth
 def adaosAndroidAbi = (project.findProperty("adaosAndroidAbi") ?: "arm64-v8a").toString()
 def adaosVoskMirrorBase = (project.findProperty("adaosVoskMirrorBase") ?: "").toString().trim().replaceAll('/+$', '')
 def adaosDefaultRootUrl = (project.findProperty("adaosDefaultRootUrl") ?: "https://ru.api.inimatic.com").toString().trim().replaceAll('/+$', '')
+// Only the selected public origin is embedded in the APK.
+def envFile = rootProject.file(System.getenv("ADAOS_SHARED_DOTENV_PATH") ?: "../../../../.env")
+def clientSettings = [:]
+if (envFile.isFile()) {
+    envFile.eachLine("UTF-8") { line ->
+        def entry = line.trim().split("=", 2)
+        if (entry.size() == 2 && entry[0].trim() in ["ENV_TYPE", "SRC_BRANCH", "ADAOS_APP_BASE"]) {
+            clientSettings[entry[0].trim()] = entry[1].trim().replaceAll(/^['"]|['"]$/, "")
+        }
+    }
+}
+def clientEnv = (System.getenv("ENV_TYPE") ?: clientSettings.ENV_TYPE ?: "prod").trim().toLowerCase(Locale.ROOT)
+def branch = (System.getenv("SRC_BRANCH") ?: clientSettings.SRC_BRANCH ?: "").trim().toLowerCase(Locale.ROOT)
+def clientLabel = branch != "main" && branch ==~ /[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/ ? branch : "dev2027"
+def clientOrigin = clientEnv in ["dev", "development", "local", "debug", "test"] ? "https://${clientLabel}.inimatic.com" : "https://inimatic.com"
+def localClient = (System.getenv("ADAOS_APP_BASE") ?: clientSettings.ADAOS_APP_BASE ?: "").trim().toLowerCase(Locale.ROOT).replaceAll('/+$', '')
+if (localClient in ["http://localhost:8100", "http://127.0.0.1:8100", "https://localhost:8100", "https://127.0.0.1:8100"]) {
+    clientOrigin = localClient
+}
 def buildConfigString = { value ->
     '"' + value.toString().replace("\\", "\\\\").replace("\"", "\\\"") + '"'
 }
@@ -41,6 +60,7 @@ android {
         versionName = "0.1.0-poc26"
         buildConfigField("String", "VOSK_MODEL_MIRROR_BASE", buildConfigString(adaosVoskMirrorBase))
         buildConfigField("String", "DEFAULT_ROOT_URL", buildConfigString(adaosDefaultRootUrl))
+        buildConfigField("String", "WEB_CLIENT_ORIGIN", buildConfigString(clientOrigin))
 
         ndk {
             abiFilters.add(adaosAndroidAbi)

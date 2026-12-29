@@ -5,6 +5,14 @@ import pytest
 from adaos.sdk import navigation
 
 
+def test_shared_root_registration_link_preserves_the_code_and_selected_origin():
+    query = "/?intent=connect.register&zone=ru&subnet_id=example&user_code=1234"
+    local = "http://localhost:8100"
+    assert navigation.client_registration_url("https://inimatic.com" + query, base_url=local) == local + query
+    external = "https://login.example" + query
+    assert navigation.client_registration_url(external, base_url=local) == external
+
+
 def test_trial_link_has_one_webspace_and_preserves_old_bookmarks():
     target = navigation.webspace_destination(zone="ru", subnet_id="sn_test", webspace_id="desktop", space_kind="workspace",
         expected_scenario_id="media_center", trial_review_id="cupdate." + "a" * 26)
@@ -33,7 +41,7 @@ def test_builder_ticket_link_requires_exact_authenticated_builder_destination():
 def test_registration_url_uses_intent_as_the_only_discriminator() -> None:
     destination = navigation.registration_destination("4931-E638", zone="ru")
 
-    url = navigation.build_url(destination)
+    url = navigation.build_url(destination, base_url="https://inimatic.com")
 
     assert url == "https://inimatic.com/?intent=connect.register&zone=ru&user_code=4931-E638"
     assert "mode=" not in url
@@ -67,7 +75,7 @@ def test_node_connect_url_carries_root_join_code_and_local_hint() -> None:
         subnet_id="sn_test",
     )
 
-    url = navigation.build_url(destination)
+    url = navigation.build_url(destination, base_url="https://inimatic.com")
 
     assert url == (
         "https://inimatic.com/?intent=node.connect&zone=ru&subnet_id=sn_test"
@@ -93,7 +101,7 @@ def test_webspace_url_preserves_the_full_expected_context() -> None:
         preview_stage="prototype",
     )
 
-    url = navigation.build_url(destination)
+    url = navigation.build_url(destination, base_url="https://inimatic.com")
 
     assert url == (
         "https://inimatic.com/?intent=webspace.open&zone=ru&subnet_id=sn_6acf0c01"
@@ -106,7 +114,7 @@ def test_webspace_url_preserves_the_full_expected_context() -> None:
 def test_drive_download_url_contains_zone_and_public_token_only() -> None:
     destination = navigation.drive_download_destination("pub_1234567890abcdef", zone="ru")
 
-    url = navigation.build_url(destination)
+    url = navigation.build_url(destination, base_url="https://inimatic.com")
 
     assert url == "https://inimatic.com/?intent=drive.download&zone=ru&public_token=pub_1234567890abcdef"
     assert "subnet_id=" not in url
@@ -118,7 +126,7 @@ def test_drive_download_url_contains_zone_and_public_token_only() -> None:
 def test_drive_view_url_contains_zone_and_public_token_only() -> None:
     destination = navigation.drive_view_destination("pub_1234567890abcdef", zone="ru")
 
-    url = navigation.build_url(destination)
+    url = navigation.build_url(destination, base_url="https://inimatic.com")
 
     assert url == "https://inimatic.com/?intent=drive.view&zone=ru&public_token=pub_1234567890abcdef"
     assert "subnet_id=" not in url

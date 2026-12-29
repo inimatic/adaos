@@ -387,13 +387,10 @@ if ($LASTEXITCODE -ne 0) { throw "AdaOS patched y-py verification failed." }
 
 # 4) .env bootstrap
 if (-not (Test-Path ".env")) {
-  if (Test-Path ".env.example") {
-    Copy-Item ".env.example" ".env"
-    Write-Host ".env created from .env.example"
-  }
-  elseif (Test-Path ".env.prod.sample") {
-    Copy-Item ".env.prod.sample" ".env"
-    Write-Host ".env created from .env.prod.sample"
+  $envTemplate = if ($Dev -or $env:ENV_TYPE -eq "dev") { ".env.example" } else { ".env.prod.sample" }
+  if (Test-Path -LiteralPath $envTemplate) {
+    Copy-Item -LiteralPath $envTemplate -Destination ".env"
+    Write-Host ".env created from $envTemplate"
   }
 }
 if (-not [string]::IsNullOrWhiteSpace($ZoneId)) {
@@ -786,6 +783,7 @@ if ($st) {
 Write-Host ""
 Write-Host "Bootstrap completed."
 Write-Host ""
+$clientBase = (& .\.venv\Scripts\python.exe -c "from adaos.services.settings import Settings; print(Settings.from_sources().app_base.rstrip('/'))")
 Write-Host "Next steps:"
 if ($deepLink) {
   Write-Host "  1) Telegram: open and confirm pairing:"
@@ -807,14 +805,14 @@ if ($ownerAuth -and $ownerAuth.verification_uri_complete) {
   Show-QrIfAvailable -Text $ownerAuth.verification_uri
 } else {
   Write-Host "     .\\.venv\\Scripts\\python.exe -m adaos dev root login"
-  Write-Host "     Then open https://inimatic.com/?mode=registration and enter the code."
+  Write-Host "     Then open ${clientBase}/?intent=connect.register and enter the code."
 }
 Write-Host "  3) Start/stop/restart AdaOS API:"
 Write-Host ("     Start (foreground): .\\.venv\\Scripts\\python.exe -m adaos start --foreground --host {0} --port {1}" -f $ServeHost, $ServePort)
 Write-Host "     Stop:              .\\.venv\\Scripts\\python.exe -m adaos api stop"
 Write-Host "     Restart:           .\\.venv\\Scripts\\python.exe -m adaos api restart"
 Write-Host "  4) Web UI:"
-Write-Host "     Open https://inimatic.web.app/ or https://inimatic.com/ and connect to your local node (ports 8777/8778)."
+Write-Host "     Open ${clientBase}/ and connect to your local node (ports 8777/8778)."
 if ($st -and $st.role -eq "member") {
   Write-Host "  5) Member → hub connectivity:"
   Write-Host ("     connected_to_hub={0}" -f $st.connected_to_hub)

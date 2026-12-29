@@ -63,8 +63,15 @@ def test_desktop_access_inventory_and_revoke_stay_within_target_scope(desktop_ap
     assert policy.access.store.get_invite(invite['invite_id'])['status']=='revoked'
 
 
-@pytest.mark.parametrize(('role', 'session_seconds'), [('guest', 900), ('member', 14400)])
-def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_duration(desktop_api, role, session_seconds):
+@pytest.mark.parametrize(('role', 'session_seconds', 'client_host'), [
+    ('guest', 900, 'dev2027.inimatic.com'), ('member', 14400, 'inimatic.com'),
+])
+def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_duration(desktop_api, monkeypatch, role, session_seconds, client_host):
+    from dataclasses import replace
+    from adaos.services.agent_context import get_ctx
+
+    ctx = get_ctx()
+    monkeypatch.setattr(ctx, 'settings', replace(ctx.settings, app_base=f'https://{client_host}'))
     client, policy, owner, _ = desktop_api
     settings_path = '/api/node/yjs/webspaces/b/access/invites'
     response = client.post(
@@ -76,7 +83,7 @@ def test_desktop_invite_routes_through_subnet_and_applies_role_and_session_durat
     invite = response.json()['invite']
     assert invite['kind'] == 'desktop_join_link'
     url = urlsplit(invite['claim_url'])
-    assert (url.scheme, url.netloc, url.path) == ('https', 'inimatic.com', '/')
+    assert (url.scheme, url.netloc, url.path) == ('https', client_host, '/')
     assert parse_qs(url.query) == {
         'adaos_invite': [invite['invite_id']], 'adaos_hub_base': ['https://ru.api.inimatic.com/hubs/sn_test'],
         'subnet_id': ['sn_test'], 'webspace_id': ['b'], 'zone': ['ru'], 'try_local_hub': ['0'],

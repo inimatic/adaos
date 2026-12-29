@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
 from adaos.services.runtime_environment import normalize_env_type, runtime_environment_payload
@@ -29,6 +30,60 @@ def test_settings_from_sources_preserves_env_type_from_dotenv(tmp_path, monkeypa
     settings = Settings.from_sources(str(env_file))
 
     assert settings.env_type == "dev"
+
+
+@pytest.mark.parametrize(("env_type", "branch", "host"), [
+    ("dev", "", "dev2027.inimatic.com"),
+    ("dev", "main", "dev2027.inimatic.com"),
+    ("dev", "RC1-review", "rc1-review.inimatic.com"),
+    ("dev", "feature/one", "dev2027.inimatic.com"),
+    ("dev", "other.example", "dev2027.inimatic.com"),
+    ("dev", "x" * 64, "dev2027.inimatic.com"),
+    ("prod", "rc1-review", "inimatic.com"),
+    ("", "dev2027", "inimatic.com"),
+])
+def test_client_from_shared_dotenv_reaches_navigation_builder_and_drive(tmp_path, monkeypatch, env_type, branch, host):
+    from urllib.parse import urlsplit
+    from adaos.apps.api.root_endpoints import _drive_public_app_url
+    from adaos.sdk import navigation
+    from adaos.sdk.builder import preview
+    from adaos.services.agent_context import use_ctx
+
+    for key in ("ENV_TYPE", "SRC_BRANCH", "ADAOS_APP_BASE", "ADAOS_PUBLIC_APP_URL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("ENV_TYPE=dev\nSRC_BRANCH=another\n", encoding="utf-8")
+    shared = tmp_path / "hub.env"
+    shared.write_text(f"ENV_TYPE={env_type}\nSRC_BRANCH={branch}\n", encoding="utf-8")
+    monkeypatch.setenv("ADAOS_SHARED_DOTENV_PATH", str(shared))
+
+    settings = Settings.from_sources()
+    with use_ctx(SimpleNamespace(settings=settings)):
+        assert settings.app_base == preview.public_app_base() == f"https://{host}"
+        assert urlsplit(navigation.build_url(navigation.login_destination(zone="ru"))).hostname == host
+        assert urlsplit(_drive_public_app_url("example", "ru")).hostname == host
+
+
+def test_client_overrides_survive_dev_selection(tmp_path, monkeypatch):
+    from adaos.sdk import navigation
+    from adaos.services.agent_context import use_ctx
+
+    monkeypatch.setenv("ENV_TYPE", "dev")
+    monkeypatch.setenv("ADAOS_BASE_DIR", str(tmp_path))
+    monkeypatch.delenv("ADAOS_APP_BASE", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("SRC_BRANCH=review\n", encoding="utf-8")
+    monkeypatch.setenv("SRC_BRANCH", "qa")
+    assert Settings.from_sources(str(env_file)).app_base == "https://qa.inimatic.com"
+    monkeypatch.setenv("ADAOS_APP_BASE", "https://inimatic.web.app/")
+    assert Settings.from_sources(str(env_file)).app_base == "https://qa.inimatic.com"
+    monkeypatch.delenv("ADAOS_APP_BASE")
+    (tmp_path / "node.yaml").write_text("root:\n  app_base: https://node.example\n", encoding="utf-8")
+    assert Settings.from_sources(str(env_file)).app_base == "https://node.example"
+    monkeypatch.setenv("ADAOS_APP_BASE", "http://localhost:8100")
+    with use_ctx(SimpleNamespace(settings=Settings.from_sources(str(env_file)))):
+        assert navigation.public_app_base() == "http://localhost:8100"
+        assert navigation.build_url(navigation.login_destination(), base_url="https://explicit.example").startswith("https://explicit.example/")
 
 
 def test_settings_from_sources_uses_node_root_base_url(tmp_path, monkeypatch):
