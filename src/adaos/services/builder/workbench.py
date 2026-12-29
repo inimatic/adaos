@@ -1348,22 +1348,19 @@ class BuilderWorkbenchService:
         if not isinstance(target, Mapping):
             return None
         effective = dict(target)
-        if not bool(effective.get("follow_active")):
-            return effective
         scenario_id = str(
             effective.get("scenario_id") or effective.get("object_id") or ""
         ).strip()
         if not scenario_id:
             return effective
-        metadata = _read_json(
-            Path(self.state_dir or current_state_dir())
-            / "builder"
-            / "workflow_snapshots"
-            / "scenario"
-            / _safe_path_token(scenario_id)
-            / "automation"
-            / "snapshot.json"
-        )
+        from .automation_snapshot import automation_snapshot_root, read_automation_application
+
+        root = automation_snapshot_root(Path(self.state_dir or current_state_dir()), scenario_id)
+        if not bool(effective.get("follow_active")):
+            if effective.get("stage") == "automation" and effective.get("revision") and "application" not in effective:
+                effective["application"] = read_automation_application(root, scenario_id, effective["revision"])
+            return effective
+        metadata = _read_json(root / "snapshot.json")
         retained_revision = str(metadata.get("task_id") or "").strip()
         if (
             metadata.get("object_type") != "scenario"
@@ -1415,8 +1412,13 @@ class BuilderWorkbenchService:
             effective["resolved_follow_active_stage"] = True
         if str(effective.get("revision") or "").strip() != retained_revision:
             effective["revision"] = retained_revision
-            effective["label"] = f"active: {scenario_id} @ {retained_revision}"
+            effective.pop("application", None)
             effective["resolved_follow_active"] = True
+        if "application" not in effective:
+            effective["application"] = read_automation_application(root, scenario_id, retained_revision)
+        if effective.get("resolved_follow_active"):
+            version = (effective["application"] or {}).get("version") or retained_revision
+            effective["label"] = f"active: {scenario_id} · {version}"
         return effective
 
     def get_workspace_binding(self, source_webspace_id: str | None = None) -> dict[str, Any]:

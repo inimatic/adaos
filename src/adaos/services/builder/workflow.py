@@ -9945,6 +9945,8 @@ class BuilderWorkflowService:
         project_id = _project_id(object_id)
         root = self.project_root(kind, project_id)
         snapshot_root = self.automation_snapshot_root(kind, project_id)
+        from .automation_snapshot import automation_revision_path, snapshot_application
+
         temporary = snapshot_root.with_name(f".{snapshot_root.name}.tmp")
         if temporary.exists():
             shutil.rmtree(temporary)
@@ -9971,6 +9973,7 @@ class BuilderWorkflowService:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
                 copied.append(name)
+            application = None
             project_token = str(project_ref or "").strip()
             if project_token.startswith("project:"):
                 project_manifest_id = _project_id(project_token.split(":", 1)[1])
@@ -9986,6 +9989,7 @@ class BuilderWorkflowService:
                 project_target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(project_source, project_target)
                 copied.append("project/project.yaml")
+                application = snapshot_application(temporary, project_token)
 
             for component_ref in dict.fromkeys(
                 str(item or "").strip() for item in component_refs
@@ -10026,6 +10030,7 @@ class BuilderWorkflowService:
                 "object_type": kind,
                 "object_id": project_id,
                 "project_ref": project_token or None,
+                "application": application,
                 "components": components,
                 "task_id": str(task_id or "").strip() or None,
                 "version": self._project_version(kind, project_id),
@@ -10042,13 +10047,34 @@ class BuilderWorkflowService:
             )
             snapshot_root.parent.mkdir(parents=True, exist_ok=True)
             previous = snapshot_root.with_name(f".{snapshot_root.name}.previous")
+            if previous.exists() and not snapshot_root.exists():
+                _replace_path(previous, snapshot_root)
             if previous.exists():
                 shutil.rmtree(previous)
             if snapshot_root.exists():
                 _replace_path(snapshot_root, previous)
-            _replace_path(temporary, snapshot_root)
+            try:
+                _replace_path(temporary, snapshot_root)
+            except OSError:
+                if previous.exists():
+                    _replace_path(previous, snapshot_root)
+                raise
             if previous.exists():
-                shutil.rmtree(previous)
+                try:
+                    prior = json.loads((previous / "snapshot.json").read_text(encoding="utf-8-sig"))
+                    prior_task = str(prior.get("task_id") or "")
+                    archive = (
+                        automation_revision_path(snapshot_root, prior_task)
+                        if kind == "scenario" and prior.get("project_ref")
+                        and prior_task and prior_task != metadata["task_id"] else None
+                    )
+                except (OSError, ValueError, AttributeError):
+                    archive = None
+                if archive is not None and not archive.exists():
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_path(previous, archive)
+                else:
+                    shutil.rmtree(previous)
         except Exception:
             if temporary.exists():
                 shutil.rmtree(temporary)

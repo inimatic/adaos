@@ -532,8 +532,11 @@ class WebspaceResolutionService:
         icons = trial_launcher_icon_resources(runtime.ctx, launchers)
         from adaos.services.applications.runtime_selection import presentation_metadata
 
-        application = presentation_metadata(runtime.ctx, webspace_id, "scenario", scenario_id,
-                                             source_mode=source_mode)
+        preview = effective_identity.get("preview")
+        application = (
+            preview.get("application") if isinstance(preview, Mapping)
+            else presentation_metadata(runtime.ctx, webspace_id, "scenario", scenario_id, source_mode=source_mode)
+        )
         source_timings["launcher_icons"] = round((time.perf_counter() - stage_started) * 1000, 3)
         return effective_decls, effective_fingerprint, {
             "prepared": True,
@@ -700,7 +703,10 @@ class WebspaceResolutionService:
             metadata["trial_apps"] = trial_launcher_entries(runtime.ctx, webspace_id)
             metadata["trial_icon_resources"] = trial_launcher_icon_resources(runtime.ctx, metadata["trial_apps"])
         metadata["legacy_scenario_fallback"] = legacy_fallback
-        if external_inputs is not None:
+        preview = (materialization_identity or {}).get("preview")
+        if isinstance(preview, Mapping):
+            metadata["application"] = preview.get("application")
+        elif external_inputs is not None:
             metadata["application"] = external_inputs.get("application")
         else:
             from adaos.services.applications.runtime_selection import presentation_metadata

@@ -371,6 +371,7 @@ def canonical_materialization_identity(
     dependencies_fingerprint: str | None = None,
     application_id: str | None = None,
     application_release_digest: str | None = None,
+    preview: Mapping[str, Any] | None = None,
     runtime_authority_digest: str | None = None,
     data_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -432,6 +433,8 @@ def canonical_materialization_identity(
             f"{application_token}:{application_release_token}".encode("utf-8")
         ).hexdigest()[:12]
         key = f"{key}:application-{application_hash}"
+    if preview is not None:
+        key = f"{key}:preview-{_fingerprint_json_like(preview)[:16]}"
     if authority_token:
         key = f"{key}:runtime-{authority_token[7:23]}"
     if binding_fingerprint:
@@ -473,6 +476,7 @@ def canonical_materialization_identity(
             if application_token
             else {}
         ),
+        **({"preview": dict(preview)} if preview is not None else {}),
         **({"runtime_authority_digest": authority_token} if authority_token else {}),
     }
 

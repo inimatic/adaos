@@ -829,6 +829,7 @@ def select_target(
     automation_state = _plain(workflow.get("automation"))
     target_revision = str(revision or "").strip()
     display_revision = ""
+    application = None
     if stage_token == "prototype" and not target_revision:
         target_revision = str(prototype.get("head_revision") or "").strip()
         display_revision = f"UI {target_revision}" if target_revision else "current"
@@ -844,10 +845,19 @@ def select_target(
             for value in (current_automation, current_automation_version)
             if value
         }
-        if target_revision and target_revision not in accepted_automation_revisions:
-            raise ValueError("only the current Automation result can be shown in Preview")
-        target_revision = current_automation
-        display_revision = current_automation_version or "current"
+        requested_history = target_revision and target_revision not in accepted_automation_revisions
+        if requested_history:
+            from adaos.services.builder.automation_snapshot import automation_snapshot_root, read_automation_application
+            from adaos.services.runtime_paths import current_state_dir
+
+            application = read_automation_application(
+                automation_snapshot_root(current_state_dir(), scenario_id), scenario_id, target_revision,
+            )
+        else:
+            target_revision = current_automation
+        display_revision = (application or {}).get("version") or (
+            target_revision if requested_history else current_automation_version or "current"
+        )
     if navigation is not None and not target_revision:
         raise ValueError("Preview navigation requires an exact revision")
     delivery_timings["resolve_identity"] = round((time.perf_counter() - delivery_started) * 1000, 3)
@@ -923,6 +933,9 @@ def select_target(
     ):
         return {"ok": False, "reason": "preview_operation_unconfirmed",
                 "materialization": materialized, "preview_webspace_id": preview_id}
+    applied_preview = _plain(_plain(materialized.get("materialization_identity")).get("preview"))
+    if applied_preview.get("stage") == stage_token:
+        application = applied_preview.get("application")
     target = {
         "schema": "adaos.builder.preview_target.v1",
         "object_type": kind,
@@ -932,6 +945,7 @@ def select_target(
         "revision": target_revision or None,
         "label": label,
         "follow_active": bool(follow_active),
+        **({"application": application} if applied_preview or application else {}),
     }
     stage_started = time.perf_counter()
     binding = _plain(_service().set_preview_target(source_webspace_id=source, target=target))

@@ -4627,6 +4627,35 @@ def test_automation_snapshot_uses_project_owned_skill_ui_when_scenario_has_none(
     ).is_file()
 
 
+def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_path: Path) -> None:
+    from adaos.services.builder.automation_snapshot import read_automation_application, read_automation_ui
+
+    scenarios = tmp_path / "scenarios"
+    projects = tmp_path / "projects"
+    scenario = scenarios / "drive_view"
+    project = projects / "drive"
+    scenario.mkdir(parents=True)
+    project.mkdir(parents=True)
+    (scenario / "scenario.yaml").write_text("id: drive_view\nversion: 0.1.18\n", encoding="utf-8")
+    service = BuilderWorkflowService(
+        dev_skills_root=tmp_path / "skills", dev_scenarios_root=scenarios,
+        dev_projects_root=projects, state_dir=tmp_path / "state",
+    )
+    snapshots = {"task.old": "0.1.24", "task.new": "0.1.25"}
+    for task, version in snapshots.items():
+        (project / "project.yaml").write_text(f"id: drive\nversion: {version}\n", encoding="utf-8")
+        (scenario / "webui.json").write_text(json.dumps({"ui": {"application": {"title": task}}}), encoding="utf-8")
+        captured = service.snapshot_current_automation("scenario", "drive_view", task_id=task, project_ref="project:drive")
+        assert captured["application"] == {"id": "drive", "version": version, "stage": "alpha"}
+        assert captured["version"] == "0.1.18"
+
+    (project / "project.yaml").write_text("id: drive\nversion: 0.1.26\n", encoding="utf-8")
+    root = service.automation_snapshot_root("scenario", "drive_view")
+    for task, version in snapshots.items():
+        assert read_automation_application(root, "drive_view", task)["version"] == version
+        assert read_automation_ui(root, "drive_view", task)["ui"]["application"]["title"] == task
+
+
 def test_automation_snapshot_rejects_descriptorless_scenario_without_owned_ui(
     tmp_path: Path,
 ) -> None:

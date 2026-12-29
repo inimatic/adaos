@@ -4813,6 +4813,65 @@ def test_room_bootstrap_reuses_matching_persisted_effective_state(monkeypatch) -
     assert gateway_module._room_effective_branches_ready(ydoc) is True
 
 
+@pytest.mark.parametrize("applied_version", ["0.1.24", "0.1.25", "0.1.18"])
+def test_room_bootstrap_uses_the_selected_alpha_version(monkeypatch, applied_version) -> None:
+    import y_py as Y
+
+    from adaos.services.builder.workbench import BuilderWorkbenchService
+    from adaos.services.scenario import webspace_runtime as runtime
+
+    webspace = f"selected-alpha-{applied_version}-dev"
+    scenario = "drive_view"
+    application = {"id": "drive", "version": "0.1.24", "stage": "alpha"}
+    preview = {"stage": "automation", "application": application}
+    selected = {"scenario_id": scenario, "revision": "task.old", **preview}
+    monkeypatch.setattr(BuilderWorkbenchService, "from_context", lambda: SimpleNamespace(
+        existing_preview_target=lambda _: selected,
+    ))
+    identity = runtime.canonical_materialization_identity(
+        webspace_id=webspace, scenario_id=scenario, revision=selected["revision"], preview=preview,
+    )
+    older_revision_is_applied = applied_version != "0.1.25"
+    persisted_identity = identity if older_revision_is_applied else {**identity, "revision": "task.new"}
+    page = {"id": scenario, "widgets": [], "_adaos": {"application": {**application, "version": applied_version}}}
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        doc.get_map("ui").set(txn, "current_scenario", scenario)
+        doc.get_map("ui").set(txn, "application", {"desktop": {"pageSchema": page}})
+        doc.get_map("runtime").set(txn, "materialization", {
+            "scenario_id": scenario, "complete": True, "generation": "cached", "payload_hash": "cached-hash",
+            "identity": persisted_identity,
+        })
+
+    resolved = []
+
+    async def resolve(self, *_args, **_kwargs):
+        resolved.append(True)
+        output = runtime.WebspaceResolverOutputs(
+            webspace_id=webspace, scenario_id=scenario, source_mode="dev",
+            application={"desktop": {"pageSchema": {**page, "_adaos": {"application": application}}},
+                         "modals": {"apps_catalog": {}, "widgets_catalog": {}}},
+            catalog={"apps": [], "widgets": []}, registry={"modals": [], "widgets": []},
+            installed={"apps": [], "widgets": []}, desktop={}, webio={}, routing={}, skill_decls=[],
+        )
+        self._last_materialized_payload = runtime._resolved_outputs_to_materialized_payload(output) | {
+            "metadata": {"materialization": {"identity": identity}, "application": application},
+        }
+
+    async def write_update(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(runtime.WebspaceScenarioRuntime, "resolve_materialized_payload_async", resolve)
+    seed = {"scenario_id": scenario, "space": "dev", "mode": "persisted_effective_state",
+            "persisted_effective_state_ready": True}
+    changed = asyncio.run(gateway_module._ensure_room_effective_materialized(
+        webspace, SimpleNamespace(write_update=write_update), SimpleNamespace(ydoc=doc), seed_result=seed,
+    ))
+    assert changed is (applied_version != "0.1.24")
+    assert bool(resolved) is changed
+    assert gateway_module._applied_application(doc)["version"] == "0.1.24"
+
+
 def test_detached_materialization_commit_persists_cold_room_ready_marker() -> None:
     import y_py as Y
 

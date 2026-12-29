@@ -7907,6 +7907,26 @@ def _room_materialized_scenario(ydoc: Any) -> str | None:
         return None
 
 
+def _applied_application(ydoc: Any) -> Any:
+    desktop = _room_branch_get(effective_branch(ydoc, "ui", "application"), "desktop")
+    page = _room_branch_get(desktop, "pageSchema")
+    return _room_branch_get(_room_branch_get(page, "_adaos"), "application")
+
+
+def _preview_selection_matches(identity: Any, application: Any, selected: Mapping[str, Any]) -> bool:
+    preview = _room_branch_get(identity, "preview")
+    expected_app = selected.get("application")
+    return (
+        _room_branch_get(identity, "revision") == selected.get("revision")
+        and _room_branch_get(preview, "stage") == selected.get("stage")
+        and all(
+            _room_branch_get(observed, key) == _room_branch_get(expected_app, key)
+            for observed in (_room_branch_get(preview, "application"), application)
+            for key in ("id", "version", "stage")
+        )
+    )
+
+
 def _room_materialization_mismatch(ydoc: Any) -> bool:
     current = _room_current_scenario(ydoc)
     materialized = _room_materialized_scenario(ydoc)
@@ -9961,12 +9981,31 @@ async def _ensure_room_effective_materialized(
         )
     checkpoint_identity = _room_branch_get(projection_contract, "identity")
     checkpoint_application = _room_branch_get(checkpoint_identity, "application_id")
+    selected_preview = None
+    if space == "dev":
+        from adaos.services.builder.workbench import BuilderWorkbenchService
+        from adaos.services.runtime_executor import run_runtime_interactive
+
+        def read_selected_preview():
+            return BuilderWorkbenchService.from_context().existing_preview_target(webspace_id)
+
+        try:
+            target = await run_runtime_interactive(read_selected_preview)
+        except (OSError, ValueError) as exc:
+            raise BrowserControlBusy("preview_selection_unavailable") from exc
+        if (target and target.get("stage") in {"prototype", "automation"} and target.get("revision")
+                and (target.get("scenario_id") or target.get("object_id")) == expected_scenario):
+            selected_preview = target
     projection_generation_ready = bool(
         _room_branch_get(projection_contract, "generation")
         and _room_branch_get(projection_contract, "payload_hash")
         and _room_branch_get(projection_contract, "complete") is True
         and _room_branch_get(projection_contract, "scenario_id") == expected_scenario
     )
+    if projection_generation_ready and selected_preview is not None:
+        projection_generation_ready = _preview_selection_matches(
+            checkpoint_identity, _applied_application(ydoc), selected_preview,
+        )
     persisted_checkpoint_ready = (
         str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
         and projection_generation_ready
@@ -10076,7 +10115,7 @@ async def _ensure_room_effective_materialized(
             # projection. Resolve it as an owner observation without an Open.
             workspace_selection = _WorkspaceSelectionProjection(manifest_revision, None, basis)
     cached_payload = None
-    if not retain_application and workspace_selection is None:
+    if not retain_application and workspace_selection is None and selected_preview is None:
         try:
             from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
                 get_webspace_rebuild_materialized_payload,
@@ -10210,6 +10249,12 @@ async def _ensure_room_effective_materialized(
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
         if identity is not None and (payload.get("navigation_id") or not materialized_payload_release_matches(identity, payload)):
             raise ApplicationReleaseChanged()
+        if selected_preview is not None:
+            metadata = payload.get("metadata") or {}
+            resolved_identity = _room_branch_get(metadata.get("materialization"), "identity")
+            if (not _preview_selection_matches(resolved_identity, metadata.get("application"), selected_preview)
+                    or await run_runtime_interactive(read_selected_preview) != selected_preview):
+                raise BrowserControlBusy("preview_selection_changed")
         apply_options: dict[str, Any] = {}
         if identity is not None:
             apply_options["materialization_identity"] = identity
@@ -10297,6 +10342,8 @@ async def _ensure_room_effective_materialized(
         )
         if workspace_selection is not None:
             raise BrowserControlBusy("workspace_selection_projection_pending") from exc
+        if selected_preview is not None:
+            raise BrowserControlBusy("preview_selection_projection_pending") from exc
         return False
 
 

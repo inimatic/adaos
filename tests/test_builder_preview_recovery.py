@@ -23,7 +23,7 @@ def test_preview_recovery_keeps_project_primary_scenario_and_revision(monkeypatc
 
     def read(scenario_id, **kwargs):
         calls.append((scenario_id, kwargs))
-        return content, "dev"
+        return content, "dev", None
 
     monkeypatch.setattr(service, "preview_content_override", read)
     result = service.selected_preview_inputs("desktop-dev", scenario_id="primary", operations=SimpleNamespace(
@@ -53,7 +53,7 @@ async def test_scenario_reopen_keeps_a_matching_exact_dev_preview(monkeypatch, m
     monkeypatch.setattr(BuilderWorkbenchService, "from_context", staticmethod(
         lambda: SimpleNamespace(existing_preview_target=lambda _webspace: target)))
     monkeypatch.setattr("adaos.services.builder.dev_dependencies.selected_data_binding", lambda *a, **k: {})
-    monkeypatch.setattr(WebspaceBuilderPublicationService, "preview_content_override", lambda *a, **k: (content, "dev"))
+    monkeypatch.setattr(WebspaceBuilderPublicationService, "preview_content_override", lambda *a, **k: (content, "dev", None))
     captured = {}
 
     async def rebuild(*args, **kwargs):
