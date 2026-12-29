@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from functools import partial
+from inspect import iscoroutinefunction
 from typing import Any, Callable
 
 import anyio
@@ -59,7 +60,11 @@ class _WorkerGZipResponder(GZipResponder):
             await super().send_with_compression(message)
             return
 
-        compressed = await run_response_work(self.apply_compression, body, more_body=more)
+        compress = self.apply_compression
+        if iscoroutinefunction(compress):
+            compressed = await compress(body, more_body=more)
+        else:
+            compressed = await run_response_work(compress, body, more_body=more)
         if not self.started:
             self.started = True
             headers = MutableHeaders(raw=self.initial_message["headers"])

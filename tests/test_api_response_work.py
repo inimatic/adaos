@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import threading
 import time
 
@@ -91,6 +92,32 @@ async def test_gzip_worker_preserves_nonstream_and_stream_contract(monkeypatch):
         assert "Content-Encoding" not in (await http.get("/small")).headers
         assert "Content-Encoding" not in (await http.get("/events")).headers
     assert len(calls) >= 4
+
+
+@pytest.mark.asyncio
+async def test_gzip_worker_accepts_async_starlette_compression(monkeypatch):
+    owner = threading.get_ident()
+    payload = b"member snapshot" * 2000
+
+    async def compress(self, body, *, more_body):
+        assert threading.get_ident() == owner
+        assert not more_body
+        return gzip.compress(body, mtime=0)
+
+    monkeypatch.setattr(response_work._WorkerGZipResponder, "apply_compression", compress)
+    app = FastAPI()
+    app.add_middleware(response_work.WorkerGZipMiddleware, minimum_size=1024)
+
+    @app.get("/snapshot")
+    async def snapshot():
+        return Response(payload)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                 headers={"Accept-Encoding": "gzip"}) as http:
+        result = await http.get("/snapshot")
+    assert result.content == payload
+    assert result.headers["Content-Encoding"] == "gzip"
+    assert int(result.headers["Content-Length"]) == len(gzip.compress(payload, mtime=0))
 
 
 @pytest.mark.asyncio
