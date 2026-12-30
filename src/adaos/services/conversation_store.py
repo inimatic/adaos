@@ -3820,6 +3820,35 @@ def list_interaction_dispatches(
     return [_json_load(row["payload_json"], {}) for row in rows]
 
 
+def pending_prototype_launch_notifications(*, before: str, now: str) -> list[dict[str, Any]]:
+    """Find current signed web Prototype decisions whose first dispatch has not begun."""
+    if not ensure_schema():
+        return []
+    with _sql().connect(read_only=True) as con:
+        rows = con.execute(
+            """
+            SELECT d.interaction_id, d.response_id
+              FROM conversation_interaction_dispatches d
+              JOIN conversation_interactions i USING(interaction_id)
+              JOIN conversation_interaction_responses r USING(response_id, interaction_id)
+             WHERE d.status='pending' AND d.attempt_count=0 AND d.updated_at <= ?
+               AND i.owner='skill:builder_skill' AND i.status='answered' AND i.expires_at > ?
+               AND i.generation=r.interaction_generation+1 AND r.status='answered'
+               AND json_extract(i.payload_json, '$.metadata.latest_response_id')=r.response_id
+               AND json_type(i.payload_json, '$.metadata.proposal_digest')='text'
+               AND json_extract(r.payload_json, '$.metadata.io_type')='web'
+               AND json_extract(r.payload_json, '$.assurance_receipt.admitted')=1
+               AND json_extract(d.payload_json, '$.command.command')='builder.prototype.edit'
+             ORDER BY d.updated_at, d.dispatch_id LIMIT 20
+            """,
+            (before, now),
+        ).fetchall()
+    return [
+        {"interaction": {"interaction_id": interaction_id}, "response": {"response_id": response_id}}
+        for interaction_id, response_id in rows
+    ]
+
+
 def claim_interaction_dispatch(
     response_id: str,
     *,

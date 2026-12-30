@@ -1,0 +1,16 @@
+{
+  "en": {
+    "briefPlaceholder": "Enter the launch brief",
+    "briefSaved": "Brief saved. The rehearsal will prepare a translation prototype and a sales page. The marketing video is optional.",
+    "launch": "Approve brief and start rehearsal",
+    "retryLaunch": "The brief is approved. Retry requesting the rehearsal tasks.",
+    "requested": "Rehearsal requested. Follow the independent Builder and Site Studio tasks."
+  },
+  "ru": {
+    "briefPlaceholder": "Введите бриф запуска",
+    "briefSaved": "Бриф сохранён. На репетиции подготовим прототип перевода и страницу продажи. Ролик необязателен.",
+    "launch": "Согласовать бриф и начать репетицию",
+    "retryLaunch": "Бриф согласован. Повторите отправку репетиционных задач.",
+    "requested": "Репетиция запрошена. Следите за независимыми задачами Builder и Site Studio."
+  }
+}

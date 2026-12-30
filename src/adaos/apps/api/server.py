@@ -2390,6 +2390,7 @@ async def _runtime_context(app: FastAPI):
         eventbus=app.state.bus,
         base_dir=app.state.ctx.paths.base_dir(),
         hub_restarted=bool(app.state.restart_marker),
+        runtime_ready=lambda: is_ready() and not is_draining(),
     )
     app.state.router_service = router_service
     from adaos.services.conversation_delivery import DeliveryWorker

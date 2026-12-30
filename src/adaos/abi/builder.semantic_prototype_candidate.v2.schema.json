@@ -10,7 +10,11 @@
     {"required": ["preserve_baseline"], "propertyNames": {"enum": ["schema", "preserve_baseline"]}}
   ],
   "if": {"required": ["layout"], "properties": {"layout": {"type": "object", "required": ["activity"]}}},
-  "else": {"properties": {"capability_surfaces": {"maxItems": 8}}},
+  "else": {
+    "if": {"required": ["layout"], "properties": {"layout": {"type": "object", "required": ["workspace"]}}},
+    "then": {"properties": {"capability_surfaces": {"maxItems": 16}}},
+    "else": {"properties": {"capability_surfaces": {"maxItems": 8}}}
+  },
   "properties": {
     "schema": { "type": "string", "const": "adaos.builder.semantic_prototype_candidate.v2" },
     "preserve_baseline": {"type": "object", "additionalProperties": false, "required": ["baseline_digest"], "properties": {"baseline_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}},
@@ -965,7 +969,7 @@
       "properties": {
         "ref": {
           "type": "string",
-          "pattern": "^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$"
+          "pattern": "^(view|surface|group):[A-Za-z][A-Za-z0-9_.-]*$"
         },
         "slot": {
           "enum": [
@@ -1070,6 +1074,11 @@
         {
           "$ref": "#/$defs/workspaceMetricSurface"
         },
+        {
+          "$ref": "#/$defs/workspaceChartSurface"
+        },
+        {"$ref": "#/$defs/workspaceResultSurface"},
+        {"$ref": "#/$defs/workspaceDecisionSurface"},
         {
           "$ref": "#/$defs/workspacePreviewSurface"
         }
@@ -2129,6 +2138,118 @@
         "fulfills": {
           "$ref": "#/$defs/fulfills"
         }
+      }
+    },
+    "workspaceChartPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": {"type": "string", "minLength": 1, "maxLength": 80},
+        "y": {"type": ["number", "null"], "minimum": -1000000000000000, "maximum": 1000000000000000,
+              "description": "Use null for a missing observation at this position."}
+      }
+    },
+    "workspaceChartFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "points"],
+      "properties": {
+        "label": {"$ref": "#/$defs/surfaceText"},
+        "points": {"type": "array", "maxItems": 32,
+                   "items": {"$ref": "#/$defs/workspaceChartPoint"}}
+      }
+    },
+    "workspaceChartProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "point_count", "observed_count"],
+      "properties": {
+        "kind": {"type": "string", "const": "metric_series"},
+        "point_count": {"type": "integer", "minimum": 0, "maximum": 32},
+        "observed_count": {"type": "integer", "minimum": 0, "maximum": 32}
+      }
+    },
+    "workspaceChartSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "visual.metricChart"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.workspace_chart_fixture.v1"},
+        "fixture": {"$ref": "#/$defs/workspaceChartFixture"},
+        "proof": {"$ref": "#/$defs/workspaceChartProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
+      }
+    },
+    "workspaceResultItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "revision", "status", "current", "eligible", "result_ref", "decision_ref"],
+      "properties": {
+        "id": {"$ref": "#/$defs/surfaceRecordId"},
+        "title": {"$ref": "#/$defs/surfaceText"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 120},
+        "status": {"$ref": "#/$defs/surfaceText"},
+        "current": {"type": "boolean"},
+        "eligible": {"type": "boolean"},
+        "result_ref": {"type": ["string", "null"], "pattern": "^surface:[A-Za-z][A-Za-z0-9_.-]*$"},
+        "decision_ref": {"type": ["string", "null"], "pattern": "^surface:[A-Za-z][A-Za-z0-9_.-]*$"}
+      }
+    },
+    "workspaceResultFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initial_selection_ref", "items"],
+      "properties": {
+        "initial_selection_ref": {"anyOf": [{"$ref": "#/$defs/surfaceRecordId"}, {"type": "null"}]},
+        "items": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/workspaceResultItem"}}
+      }
+    },
+    "workspaceResultSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "presentation", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "visual.resultViewer"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.workspace_results_fixture.v1"},
+        "presentation": {"type": "string", "enum": ["list", "cards"]},
+        "fixture": {"$ref": "#/$defs/workspaceResultFixture"},
+        "proof": {"$ref": "#/$defs/workspaceInspectionProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
+      }
+    },
+    "workspaceDecisionFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "question"],
+      "properties": {
+        "status": {"type": "string", "enum": ["unknown", "input_required", "completed"]},
+        "question": {"anyOf": [{"$ref": "#/$defs/surfaceText"}, {"type": "null"}]}
+      }
+    },
+    "workspaceDecisionSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "feedback.nextDecision"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.task_progress.v1"},
+        "fixture": {"$ref": "#/$defs/workspaceDecisionFixture"},
+        "proof": {"$ref": "#/$defs/workspaceOperationProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
       }
     },
     "sitePreviewSurface": {

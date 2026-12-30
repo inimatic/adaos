@@ -7,9 +7,14 @@ import pytest
 from adaos.apps.api import attachment_playback
 
 
-def test_range_requires_bound_cookie_and_current_access(tmp_path):
-    audio = tmp_path / "sample.mp3"
-    audio.write_bytes(bytes(range(128)))
+@pytest.mark.parametrize(("extension", "media_type"), [
+    (".mp3", "audio/mpeg"),
+    (".mp4", "video/mp4"),
+    (".webm", "video/webm"),
+])
+def test_range_requires_bound_cookie_and_current_access(tmp_path, extension, media_type):
+    media = tmp_path / ("sample" + extension)
+    media.write_bytes(bytes(range(128)))
     revoked = False
 
     def verify_access():
@@ -21,7 +26,7 @@ def test_range_requires_bound_cookie_and_current_access(tmp_path):
 
     @app.get("/grant")
     def grant(request: Request):
-        return attachment_playback.issue_playback(request, audio, verify_access)
+        return attachment_playback.issue_playback(request, media, verify_access)
 
     with TestClient(app, base_url="http://localhost:8777") as browser:
         assert browser.get("/grant", headers={"Origin": "http://other.example"}).status_code == 403
@@ -33,7 +38,7 @@ def test_range_requires_bound_cookie_and_current_access(tmp_path):
         assert TestClient(app).get(url).status_code == 404
         response = browser.get(url, headers={"Range": "bytes=50-59"})
         assert response.status_code == 206 and response.headers["content-range"] == "bytes 50-59/128"
-        assert response.headers["content-type"] == "audio/mpeg"
+        assert response.headers["content-type"] == media_type
         assert response.content == bytes(range(50, 60))
         assert browser.get(url, headers={"Range": "bytes=128-129"}).status_code == 416
         assert browser.get(url, headers={"Origin": "http://other.example"}).status_code == 404

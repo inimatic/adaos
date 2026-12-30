@@ -56,7 +56,7 @@
         "kind": {"const": "surface.inspection.selection.set"}, "ref": {"type": "string", "pattern": "^surface:[A-Za-z0-9_.-]+$", "maxLength": 250},
         "expected": {"$ref": "#/$defs/fixtureSelection"}, "value": {"$ref": "#/$defs/fixtureSelection"}}},
     "groupMembers": {"type": "array", "minItems": 2, "maxItems": 16, "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$", "maxLength": 250}},
+      "items": {"type": "string", "pattern": "^(view|surface|group):[A-Za-z][A-Za-z0-9_.-]*$", "maxLength": 250}},
     "groupOrderOp": {"type": "object", "additionalProperties": false,
       "required": ["seq", "kind", "ref", "expected", "member_refs"],
       "properties": {"seq": {"type": "integer", "minimum": 1, "maximum": 16},

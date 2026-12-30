@@ -656,6 +656,11 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             dependency=True,
             path="$.capability_ref",
         )
+        if capability_ref == "visual.resultViewer":
+            for index, item in enumerate(surface["fixture"]["items"]):
+                for field in ("result_ref", "decision_ref"):
+                    if ref := item[field]:
+                        add_known_dependency(source_ref, "result_viewer." + field, ref, f"$.fixture.items[{index}].{field}", index)
         region_role = str(surface.get("region_role") or "")
         if region_role in region_nodes:
             add_known_dependency(source_ref, "surface.region", region_nodes[region_role], "$.region_role")

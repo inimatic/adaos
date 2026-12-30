@@ -522,13 +522,24 @@ def _webio_stream_admit(*args: Any, **kwargs: Any) -> Any:
 
 
 class RouterService:
-    def __init__(self, eventbus: LocalEventBus, base_dir: Path, *, hub_restarted: bool = False) -> None:
+    def __init__(
+        self,
+        eventbus: LocalEventBus,
+        base_dir: Path,
+        *,
+        hub_restarted: bool = False,
+        runtime_ready: Callable[[], bool] | None = None,
+    ) -> None:
         self.bus = eventbus
         self.base_dir = base_dir
         self._hub_restarted = hub_restarted
         self._started = False
         self._conversation_store_active = False
+        self._runtime_ready = runtime_ready
         self._conversation_registry_task: asyncio.Task[None] | None = None
+        self._prototype_launch_listener = None
+        self._prototype_launch_recheck_task: asyncio.Task[None] | None = None
+        self._prototype_launch_in_flight: set[str] = set()
         self._stop_watch: Callable[[], None] | None = None
         self._rules: list[dict[str, Any]] = []
         self._subscribed = False
@@ -4995,6 +5006,13 @@ class RouterService:
             from adaos.services.builder.prototype_chat_feedback import is_web_prototype_launch
 
             prototype_launch = is_web_prototype_launch(interaction, response)
+            if ev.source == "router.prototype_launch_recheck" and not prototype_launch:
+                return
+            response_id = response["response_id"]
+            if prototype_launch:
+                if response_id in self._prototype_launch_in_flight:
+                    return
+                self._prototype_launch_in_flight.add(response_id)
             try:
                 from adaos.services.policy.invocation import verified_invocation
 
@@ -5031,6 +5049,8 @@ class RouterService:
                             "Builder Prototype launch feedback refresh failed response_id=%s",
                             response.get("response_id"), exc_info=True,
                         )
+                if prototype_launch:
+                    self._prototype_launch_in_flight.discard(response_id)
 
         def _chat_append_matches_dialog_action(
             payload: Mapping[str, Any],
@@ -7486,8 +7506,44 @@ class RouterService:
         if not self._subscribed:
             for event_type, handler in self._compose_handlers():
                 self.bus.subscribe(event_type, handler)
+                if event_type == "conversation.interaction.responded":
+                    self._prototype_launch_listener = handler
             self._subscribed = True
+        if self._prototype_launch_listener is not None:
+            self._prototype_launch_recheck_task = asyncio.create_task(
+                self._recheck_prototype_launches(self._prototype_launch_listener),
+                name="builder-prototype-launch-recheck",
+            )
         self._start_rules_watch()
+
+    async def _recheck_prototype_launches(self, listener) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        while self._started:
+            await asyncio.sleep(10)
+            if not self._conversation_store_active or not runtime_shared_state_write_authorized():
+                continue
+            if self._runtime_ready is not None and not self._runtime_ready():
+                continue
+            now = datetime.now(timezone.utc)
+            try:
+                pending = await asyncio.to_thread(
+                    conversation_store.pending_prototype_launch_notifications,
+                    before=(now - timedelta(seconds=20)).isoformat(),
+                    now=now.isoformat(),
+                )
+                for payload in pending:
+                    if not runtime_shared_state_write_authorized():
+                        break
+                    if payload["response"]["response_id"] not in self._prototype_launch_in_flight:
+                        await listener(Event(
+                            type="conversation.interaction.responded",
+                            payload=payload,
+                            source="router.prototype_launch_recheck",
+                            ts=time.time(),
+                        ))
+            except Exception:
+                _log.warning("Pending Builder Prototype launch reconciliation deferred", exc_info=True)
 
     async def activate_after_promotion(self, *, background_registry: bool = False) -> None:
         if self._conversation_store_active:
@@ -7517,6 +7573,11 @@ class RouterService:
 
     async def stop(self) -> None:
         self._started = False
+        recheck_task = self._prototype_launch_recheck_task
+        self._prototype_launch_recheck_task = None
+        if recheck_task is not None:
+            recheck_task.cancel()
+            await asyncio.gather(recheck_task, return_exceptions=True)
         registry_task = self._conversation_registry_task
         self._conversation_registry_task = None
         if registry_task is not None and not registry_task.done():

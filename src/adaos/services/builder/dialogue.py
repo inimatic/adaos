@@ -218,8 +218,13 @@ A recorded local acceptance alone gives no evidence of
 public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
 The receiving application reads input_text as the reviewed brief. Carry the
-requested title, purpose, acceptance details and explicit exclusions into it. If the user
-has not supplied a detail required to perform a change, ask for that detail in the chat.
+requested title, purpose, acceptance details and explicit exclusions into it.
+Instructions addressed to Builder itself belong in the reply and the proposed action's
+scope. Examples include retrying with a repaired provider contract, preserving an earlier
+attempt for diagnosis, or targeting the same project and revision. Keep these out of the
+product brief and its acceptance checks. Keep diagnostics that the user requests as a
+feature of the resulting application.
+If the user has not supplied a detail required to perform a change, ask for it in the chat.
 For builder.project.create put the display name to review in project_title, preserving the
 author's spelling and punctuation. If the user invites you to name it, propose a name for
 review. Use the author's own wording for the initial project brief. A title alone does not establish

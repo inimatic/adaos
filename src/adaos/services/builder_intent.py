@@ -984,14 +984,15 @@ def _validated_interface_context(value: Mapping[str, Any]) -> dict[str, Any]:
     if "functional_surface_refs" in context:
         from adaos.services.ui_component_contracts import load_workspace_component_contract,workspace_profile_version
         declared = set(context["functional_surface_refs"])
-        version=workspace_profile_version(declared,activity=context["layout"].get("activity") or False)
+        version=workspace_profile_version(declared,activity=context["layout"].get("activity") or False,
+                                          composition=context["layout"].get("workspace"))
         if not declared <= set(context["capability_refs"]) & set(load_workspace_component_contract(version)["surface_mappings"]):
             raise ValueError("Prototype functional surfaces require explicitly admitted capability contracts")
     if context.get("functional_only"):
         if not context.get("functional_surface_refs") or context.get("initial_selection") is not None:
             raise ValueError("Functional-only workspaces require explicit surface refs and no resource selection")
         composition = context["layout"].get("workspace") or {}
-        if any(not member["ref"].startswith("surface:") for group in composition.get("groups") or []
+        if any(not member["ref"].startswith(("surface:", "group:")) for group in composition.get("groups") or []
                for member in group["members"]):
             raise ValueError("Functional-only workspace groups cannot reference resource views")
     regions = context["layout"]["regions"]

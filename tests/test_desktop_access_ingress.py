@@ -1006,6 +1006,11 @@ def test_exact_decision_observation_route_rechecks_desktop_and_interaction_autho
         assert observed.json()["next_action"]["address"]==address
         owner_session={"X-AdaOS-Desktop-Credential":credential(authority,owner)}
         assert client.get(path,params=params,headers=owner_session).json()==observed.json()
+        question_params = {**params, "include_question": "true"}
+        described = client.get(path, params=question_params, headers=owner_session).json()
+        assert described["task"]["message"] == "Owner review?"
+        assert described["next_action"] == observed.json()["next_action"]
+        assert client.get(path, params=question_params, headers=guest_headers).status_code == 404
         assert client.get(path,params=params,headers=guest_headers).status_code==404
         assert client.get(path,params=params).status_code==401
         assert client.get(path,params={**params,"node_id":"wrong"},headers=owner_headers).status_code==404

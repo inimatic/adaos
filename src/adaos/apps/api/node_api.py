@@ -6530,7 +6530,7 @@ def _exact_observation_address(value: str) -> dict[str, Any]:
 
 @router.get("/yjs/webspaces/{webspace_id}/conversation/decision-observation", dependencies=[Depends(require_desktop_caller)])
 def exact_decision_observation(webspace_id: str, node_id: str = Query(min_length=1, max_length=128),
-                               address: str = Query(min_length=1, max_length=4096)):
+                               address: str = Query(min_length=1, max_length=4096), include_question: bool = False):
     from adaos.services.pending_action_projection import observe_exact_pending_decision
 
     principal = current_desktop_principal()
@@ -6540,7 +6540,8 @@ def exact_decision_observation(webspace_id: str, node_id: str = Query(min_length
         raise HTTPException(status_code=404, detail="exact_decision_unavailable")
     try:
         observed = observe_exact_pending_decision(_exact_observation_address(address),
-            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()}, webspace_id=webspace_id)
+            principal={"kind": actor.kind, "id": actor.id, "actor_id": actor.ref()}, webspace_id=webspace_id,
+            include_question=include_question)
     except (ValueError, TypeError, RecursionError) as exc:
         raise HTTPException(status_code=404, detail="exact_decision_unavailable") from exc
     return JSONResponse(observed, headers={"Cache-Control": "private, no-store"})

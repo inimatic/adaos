@@ -31,6 +31,7 @@ from adaos.services.applications.invocation_attempt import LocalInvocationAttemp
 from adaos.services.applications.invocation_authority import ApplicationInvocationAuthority
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import NativeTrialRuntime
+from adaos.services.node_config import load_node
 from adaos.services.personalization_runtime import personalization_access_service
 from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 from adaos.services.policy.invocation import (
@@ -427,6 +428,35 @@ def test_reviewed_local_write_keeps_exact_capability_and_unclassified_effect_gat
             with authoring.development_context("unclassified-bridge"):
                 pytest.fail("writer acquired a mixed-effect operation")
     assert case.fixture_file.read_text(encoding="utf-8") == "id: fixture-updated"
+
+
+def test_legacy_builder_create_project_scaffolds_in_owner_workspace(authoring_case):
+    case = authoring_case(effect="local_write", primary="workspace.write")
+    case.owner.paths.subnet_id = load_node(case.owner).subnet_id
+    with accepted(case):
+        result = compositions.create_with_primary_component(
+            "video_marketing", kind="scenario", template="scenario_default", title="Video Marketing",
+        )
+        assert get_ctx() is case.trial
+
+    assert result["project"]["id"] == "video_marketing"
+    assert (case.owner.paths.dev_projects_dir() / "video_marketing" / "project.yaml").is_file()
+    assert (case.owner.paths.dev_scenarios_dir() / "video_marketing" / "scenario.yaml").is_file()
+
+
+@pytest.mark.parametrize(("effect", "primary", "has_develop", "reason"), [
+    ("none", "workspace.read", True, "effect_ceiling"),
+    ("local_write", "workspace.write", False, "access_denied"),
+])
+def test_create_project_requires_write_effect_and_development_grant(
+    authoring_case, effect, primary, has_develop, reason,
+):
+    case = authoring_case(effect=effect, primary=primary, capability_in_grant=has_develop)
+    with accepted(case), pytest.raises(CallerAccessDenied, match=reason):
+        compositions.create_with_primary_component("denied", kind="scenario", title="Denied")
+
+    assert not (case.owner.paths.dev_projects_dir() / "denied").exists()
+    assert not (case.owner.paths.dev_scenarios_dir() / "denied").exists()
 
 
 def test_explicit_primary_authoring_still_has_a_separate_effect_boundary(authoring_case):

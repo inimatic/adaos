@@ -200,6 +200,34 @@ def _score(item: Mapping[str, Any], query: str) -> int:
     return score
 
 
+def _attach_catalog_component_contract(component: dict[str, Any], unit: Mapping[str, Any] | None,
+                                       workspace: Mapping[str, Any]) -> None:
+    if unit is not None:
+        component["component_contract"] = copy.deepcopy(unit)
+        if unit["content"].get("registration") != "verified_existing":
+            component["events"] = copy.deepcopy(unit["content"]["events"])
+    surface = workspace.get("semantic_surfaces", {}).get(component["id"])
+    if surface is not None:
+        mapping = next(item for item in workspace["mappings"] if item["id"] == surface["mapping_id"])
+        component["semantic_surface_contract"] = {**copy.deepcopy(surface),
+            "provenance": copy.deepcopy(workspace["provenance"]), "required_realizations": list(mapping["required"]),
+            "obligations": list(mapping["obligations"]), "native_support": "fixture_profile_only"}
+
+
+def catalog_item_for_workspace_source(item: Mapping[str, Any], source_digest: str) -> dict[str, Any] | None:
+    from adaos.services.ui_component_contracts import workspace_component_projection_for_source
+
+    workspace = workspace_component_projection_for_source(source_digest)
+    if workspace is None:
+        return None
+    unit = next((unit for unit in workspace["retrieval_units"] if unit["id"] == item["id"]), None)
+    if unit is None and item["id"] not in workspace["semantic_surfaces"]:
+        return None
+    selected = {key: value for key, value in item.items() if key not in {"component_contract", "semantic_surface_contract"}}
+    _attach_catalog_component_contract(selected, unit, workspace)
+    return selected
+
+
 @lru_cache(maxsize=1)
 def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, Any]:
     schema = _read_json(_CATALOG_SCHEMA_PATH)
@@ -253,16 +281,7 @@ def _generic_ui_capability_catalog(source_fingerprint: str = "") -> dict[str, An
             component["manifest"]["next_action_schema"] = _read_json(_ABI_ROOT / "ui.task_next_action.v1.schema.json")
         if component["id"] == "visual.workspacePreview":
             component["manifest"]["observation_schema"] = _read_json(_ABI_ROOT / "ui.workspace_preview.v1.schema.json")
-        if component["id"] in contract_units:
-            component["component_contract"] = copy.deepcopy(contract_units[component["id"]])
-            if contract_units[component["id"]]["content"].get("registration") != "verified_existing":
-                component["events"] = copy.deepcopy(contract_units[component["id"]]["content"]["events"])
-        surface = workspace.get("semantic_surfaces", {}).get(component["id"])
-        if surface is not None:
-            mapping = next(item for item in workspace["mappings"] if item["id"] == surface["mapping_id"])
-            component["semantic_surface_contract"] = {**copy.deepcopy(surface),
-                "provenance": copy.deepcopy(workspace["provenance"]), "required_realizations": list(mapping["required"]),
-                "obligations": list(mapping["obligations"]), "native_support": "fixture_profile_only"}
+        _attach_catalog_component_contract(component, contract_units.get(component["id"]), workspace)
     result["component_contracts"] = [projection["provenance"] for projection in contract_projections]
     result["discovery_policy"] = contract_projection["discovery_policy"]
     result["coverage"] = {

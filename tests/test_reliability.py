@@ -1221,6 +1221,38 @@ def test_hub_member_connection_state_keeps_old_linkless_member_as_dormant_invent
     assert snapshot["availability_policy"]["dormant_after_s"] == 604_800.0
 
 
+def test_hub_member_connection_state_uses_controller_power_for_exact_member(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from adaos.services.registry import dedicated_member_power
+
+    node = {"subnet_id": "sn_exact", "roles": ["member"], "node_label": "Cloud GPU Small", "online": False,
+            "last_seen": 1_699_990_000.0}
+    directory = SimpleNamespace(list_known_nodes=lambda: [
+        {**node, "node_id": "cloud-current"}, {**node, "node_id": "cloud-other"},
+    ])
+    monkeypatch.setattr("adaos.services.registry.subnet_directory.get_directory", lambda: directory)
+    monkeypatch.setattr("adaos.services.subnet.link_manager.hub_link_manager_snapshot", lambda: {"members": []})
+    monkeypatch.setattr("adaos.services.device_inventory.list_devices", lambda **kwargs: [])
+    monkeypatch.setattr("adaos.services.reliability.time.time", lambda: 1_700_000_000.0)
+    observation = dedicated_member_power._project_status("sn_exact", {"node": {
+        "member_id": "cloud-current", "phase": "stopped", "profile_saved": True,
+        "stop_releases_vm": True, "billing_state": "released",
+    }})
+    monkeypatch.setattr(dedicated_member_power, "_observation", observation)
+
+    snapshot = hub_member_connection_state_snapshot(
+        role="hub", route_mode="hub", connected_to_hub=None, node_id="hub-1",
+    )
+
+    sleeping, other = snapshot["known_members"]
+    assert sleeping["state"] == sleeping["availability_scope"] == "sleeping"
+    assert sleeping["availability_reason"] == "dedicated_cloud_stopped"
+    assert other["state"] == "offline"
+    assert other["availability_scope"] == "active"
+    assert other["availability_reason"] == "recently_offline"
+
+
 def test_hub_member_connection_state_ignores_detached_linkless_members(monkeypatch) -> None:
     class _FakeDirectory:
         def list_known_nodes(self):

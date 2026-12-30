@@ -131,6 +131,19 @@ class WorkspaceSkillPrototypeExecution(LegacyDevSkillPrototypeExecution):
         return execute("builder_skill", tool, dict(payload), timeout=timeout_seconds)
 
     def submit_turn(self, payload: Mapping[str, Any], *, timeout_seconds: float) -> Mapping[str, Any]:
+        from adaos.services.builder.semantic_request_scope import current_target
+
+        metadata = payload.get("_meta") or {}
+        target = current_target()
+        if (target and target.startswith("scenario:") and metadata.get("reviewed_native_edit") is True
+                and metadata.get("builder_semantic_edit_mode") in (None, "full_candidate")):
+            # A signed Prototype edit has its own ingress and scope. The chat
+            # tool would try to admit this as a second author turn.
+            arguments = dict(payload)
+            arguments["instruction"] = arguments.pop("text")
+            arguments["scenario_id"] = target.removeprefix("scenario:")
+            arguments["_meta"] = {**metadata, "builder_chat_owns_result_emit": True}
+            return self._invoke("update_current_scenario", arguments, timeout_seconds=timeout_seconds)
         return self._invoke(_PROTOTYPE_ENTRIES, payload, timeout_seconds=timeout_seconds)
 
     def get_session(self, session_id: str, *, webspace_id: str, timeout_seconds: float) -> Mapping[str, Any]:

@@ -8,6 +8,7 @@ from jsonschema import ValidationError
 
 from adaos.sdk.builder import prototype as prototype_sdk
 from adaos.sdk.developer import prototypes as developer_prototypes
+from adaos.services.builder.interface_locales import INTERFACE_LOCALES
 from adaos.services.builder.semantic_prototype import (
     SemanticPrototypeValidationError,
     compile_semantic_prototype_candidate,
@@ -493,9 +494,11 @@ def test_generation_guidance_exposes_nested_authoring_bounds() -> None:
     }
     for pointer, bounds in constraints.items():
         if pointer == "#/properties/capability_surfaces":
-            # The shared authoring kernel keeps the original eight-surface
-            # budget. The reviewed activity family has its own larger bound.
-            assert bounds["maxItems"] == contract["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            # The shared authoring kernel and the two composed layouts have
+            # distinct surface budgets.
+            non_activity = contract["else"]
+            assert bounds["maxItems"] == non_activity["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            assert non_activity["then"]["properties"]["capability_surfaces"]["maxItems"] == 16
             assert contract["properties"]["capability_surfaces"]["maxItems"] == 24
             continue
         node = contract
@@ -1399,18 +1402,24 @@ def _multi_resource_candidate(semantic: dict) -> dict:
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
-def test_provider_references_have_no_sibling_keywords(version) -> None:
+def test_provider_references_are_resolvable_and_have_no_sibling_keywords(version) -> None:
+    contract = semantic_prototype_provider_contract(version=version)
+
     def visit(node):
         if isinstance(node, dict):
             if "$ref" in node:
                 assert set(node) == {"$ref"}
+                assert node["$ref"].removeprefix("#/$defs/") in contract["$defs"]
             for value in node.values():
                 visit(value)
         elif isinstance(node, list):
             for value in node:
                 visit(value)
-    visit(semantic_prototype_provider_contract(version=version))
+    visit(contract)
     if version == "v2":
+        assert {"workspaceChartSurface", "workspaceResultSurface", "workspaceDecisionSurface"}.isdisjoint(
+            contract["$defs"]
+        )
         assert semantic_prototype_generation_guidance()["relationships"]
         assert "order_field_ref" in semantic_prototype_provider_contract(
             version="v2"
@@ -1611,7 +1620,8 @@ def test_semantic_model_contract_is_strict_and_bounded(version) -> None:
     ]
     assert "brief_ref" not in contract["properties"]
     assert "brief_digest" not in contract["properties"]
-    assert set(contract["$defs"]["localizedText"]["properties"]) == {"en", "ru"}
+    assert set(contract["$defs"]["localizedText"]["properties"]) == set(INTERFACE_LOCALES)
+    assert set(provider_contract["$defs"]["localizedText"]["properties"]) == {"en", "ru"}
     assert set(contract["$defs"]["record"]["properties"]) == {"id", "values"}
     assert contract["$defs"]["id"]["pattern"]
 

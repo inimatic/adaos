@@ -462,10 +462,33 @@ def activity_layout_findings(
                 if (surface.get("capability_ref") != "visual.workspacePreview" or type(surface.get("min_height_px")) is not int
                         or not 280 <= surface["min_height_px"] < 960):
                     report("geometry_viewport_invalid", f".geometry.viewport_refs[{index}]", "Only an existing exact Preview with a non-fixed admitted height can be adjusted", ref)
-    group_owners = {f"group:{row['id']}": {"region_role": row["region_ref"]} for row in workspace.get("groups") or []}
     groups_by_ref = {f"group:{row['id']}": row for row in workspace.get("groups") or []}
-    grouped = {member["ref"] for row in workspace.get("groups") or [] for member in row["members"]}
-    top_owners = {**{key: row for key, row in (owners or {}).items() if key not in grouped}, **group_owners}
+    group_owners = {ref: {"region_role": group["region_ref"]} for ref, group in groups_by_ref.items()}
+    grouped = {member["ref"] for group in groups_by_ref.values() for member in group["members"]}
+    from .semantic_result_viewer import result_child_refs, result_items
+
+    viewer_children = {
+        ref: children for ref, row in (owners or {}).items()
+        if (children := [child for item in result_items(row) for child in result_child_refs(item)])
+    }
+    grouped.update(child for children in viewer_children.values() for child in children)
+    top_owners = {ref: row for ref, row in {**(owners or {}), **group_owners}.items() if ref not in grouped}
+
+    def leaf_members(ref):
+        pending = [ref]
+        visited = set()
+        while pending:
+            member = pending.pop()
+            if member in visited:
+                continue
+            visited.add(member)
+            if member in groups_by_ref:
+                pending.extend(entry["ref"] for entry in groups_by_ref[member]["members"])
+            elif member in viewer_children:
+                pending.extend(viewer_children[member])
+            else:
+                yield member
+
     companion = activity["companion_ref"]
     if companion is not None:
         if not companion.startswith("surface:"):
@@ -537,9 +560,8 @@ def activity_layout_findings(
                 # ambiguous historical realization rather than hiding buttons
                 # after compilation or guessing the command attachment.
                 if owners is not None and observation and moment["id"] != observation["current_ref"] and slot != "decision.surface_refs":
-                    members = [entry["ref"] for entry in groups_by_ref[ref]["members"]] if ref in groups_by_ref else [ref]
                     if any(member.startswith("view:") and owners.get(member, {}).get("resource_ref") in mutable_resources
-                           for member in members):
+                           or owners.get(member, {}).get("capability_ref") == "feedback.nextDecision" for member in leaf_members(ref)):
                         report("historical_mutation_ambiguous", path, "Historical moment content must not expose a mutable resource realization", moment_ref, ref)
     if owners is not None:
         remaining = {ref for ref, owner in top_owners.items()
@@ -581,6 +603,7 @@ def compile_activity_experience(
         return prefix + ".widgets.@" + identifier
 
     from adaos.services.ui_widget_inputs import flatten_widgets
+    from .semantic_workspace import workspace_member_widget_id
     reserved = {widget["id"] for widget in flatten_widgets(widgets)}
 
     def reserve(identifier):
@@ -604,11 +627,10 @@ def compile_activity_experience(
     def take_members(refs):
         children = []
         for ref in refs:
-            kind, _, identity = ref.partition(":")
-            identifier = "workspace-group-" + identity if kind == "group" else identity
+            identifier = workspace_member_widget_id(ref)
             owned = {identifier}
-            if kind == "view":
-                owned.update({"queries-" + identity, "open-" + identity})
+            if ref.startswith("view:"):
+                owned.update({"queries-" + identifier, "open-" + identifier})
             found = [widget for widget in widgets if widget["id"] in owned]
             if not any(widget["id"] == identifier for widget in found):
                 raise BuilderWorkflowError(f"Activity member {ref!r} has no inline realization")

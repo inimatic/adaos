@@ -908,7 +908,7 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _workspace_candidate_nested: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -970,7 +970,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         elif _strict_objects:
             contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
         workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate,
-                                   candidate_untitled_groups=_workspace_candidate_untitled, strict=_strict_objects)
+                                   candidate_untitled_groups=_workspace_candidate_untitled,
+                                   candidate_nested_groups=_workspace_candidate_nested, strict=_strict_objects)
         activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
         surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
         # Bounded repair uses the unpartitioned view grammar, but still sends
@@ -1139,6 +1140,9 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                     node.pop(keyword, None)
                 if set(node) != {"$ref"}:
                     _fail("provider schema reference has unsupported assertion siblings")
+                ref = node["$ref"]
+                if ref.startswith("#/$defs/") and ref.removeprefix("#/$defs/") not in contract["$defs"]:
+                    _fail(f"provider schema has an unresolved definition: {ref}")
             # A JSON Schema enum/const can imply its type, but the strict
             # provider dialect requires an explicit type at each such leaf.
             # Preserve the exact admitted values; do not widen a literal or
@@ -3271,14 +3275,15 @@ def _canonicalize_semantic_prototype_candidate_v2(
                     }
                 )
     from .semantic_details import uses_detail_choices
-    from .semantic_workspace import has_untitled_workspace_groups
+    from .semantic_workspace import has_nested_workspace_groups, has_untitled_workspace_groups
     candidate_layout = candidate.get("layout")
+    candidate_workspace = candidate_layout.get("workspace") if isinstance(candidate_layout, Mapping) else None
     try:
         Draft202012Validator(
             semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False,
                 _workspace_candidate=isinstance(candidate_layout, Mapping) and "workspace" in candidate_layout,
-                _workspace_candidate_untitled=isinstance(candidate_layout, Mapping) and
-                    has_untitled_workspace_groups(candidate_layout.get("workspace")),
+                _workspace_candidate_untitled=has_untitled_workspace_groups(candidate_workspace),
+                _workspace_candidate_nested=has_nested_workspace_groups(candidate_workspace),
                 _activity_candidate=candidate_layout.get("activity") if isinstance(candidate_layout, Mapping) else None,
                 related_record_preconditions=any("related_record_precondition" in row
                                                  for row in candidate.get("commands") or []),
@@ -3577,6 +3582,9 @@ def _canonicalize_semantic_prototype_candidate_v2(
             }
         )
 
+    from .semantic_result_viewer import normalize_result_refs
+
+    normalize_result_refs(normalized_surfaces, surface_ids)
     assigned_view_ids = {
         str(item.get("id") or "")
         for resource in resources
@@ -5777,13 +5785,18 @@ def _compile_semantic_prototype_v2(
     )
     from .semantic_sections import compile_sections
     compile_sections(document, webui, source_map, dictionaries, localize=_localized)
-    from .semantic_workspace import compile_workspace_layout, has_untitled_workspace_groups, STRUCTURAL_GROUP_PROFILE
+    from .semantic_workspace import (
+        NESTED_WORKSPACE_PROFILE, STRUCTURAL_GROUP_PROFILE,
+        compile_workspace_layout, has_nested_workspace_groups, has_untitled_workspace_groups,
+    )
     compile_workspace_layout(document, webui, source_map, dictionaries, localize=_localized)
     from .semantic_activity import compile_activity_experience
     compile_activity_experience(document, webui, source_map, dictionaries, localize=_localized)
     if (document["layout"].get("workspace") or document["layout"].get("activity")) and "workspace_component_contract" not in page_schema["meta"]["builder"]:
         from adaos.services.ui_component_contracts import project_workspace_component_contract
-        if has_untitled_workspace_groups(document["layout"].get("workspace")):
+        if has_nested_workspace_groups(document["layout"].get("workspace")):
+            version = NESTED_WORKSPACE_PROFILE
+        elif has_untitled_workspace_groups(document["layout"].get("workspace")):
             version = STRUCTURAL_GROUP_PROFILE
         else:
             version = "1.3.0" if document["layout"].get("activity") else "1.1.0"

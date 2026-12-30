@@ -24,6 +24,9 @@ BROWSING_DEFINITIONS = (
 )
 STRUCTURAL_GROUP_LAYOUTS = ("stack", "row", "grid")
 STRUCTURAL_GROUP_PROFILE = "1.10.0"
+NESTED_WORKSPACE_PROFILE = "1.11.0"
+MAX_WORKSPACE_GROUP_DEPTH = 6
+_FLAT_MEMBER_PATTERN = r"^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$"
 
 
 def has_untitled_workspace_groups(workspace: Any) -> bool:
@@ -31,6 +34,22 @@ def has_untitled_workspace_groups(workspace: Any) -> bool:
     return isinstance(groups, list) and any(
         isinstance(group, Mapping) and "title" in group and group["title"] is None for group in groups
     )
+
+
+def has_nested_workspace_groups(workspace: Any) -> bool:
+    groups = workspace.get("groups") if isinstance(workspace, Mapping) else None
+    return isinstance(groups, list) and any(
+        str(member.get("ref") or "").startswith("group:")
+        for group in groups if isinstance(group, Mapping) and isinstance(group.get("members"), list)
+        for member in group["members"] if isinstance(member, Mapping)
+    )
+
+
+def workspace_member_definition(definitions: Mapping[str, Any], *, nested: bool) -> dict[str, Any]:
+    member = copy.deepcopy(definitions["workspaceMember"])
+    if not nested:
+        member["properties"]["ref"]["pattern"] = _FLAT_MEMBER_PATTERN
+    return member
 
 
 def workspace_group_definition(definitions: Mapping[str, Any], *, untitled: bool) -> dict[str, Any]:
@@ -42,16 +61,17 @@ def workspace_group_definition(definitions: Mapping[str, Any], *, untitled: bool
     return group
 
 
-def retained_workspace_definitions(definitions: Mapping[str, Any], *, untitled: bool) -> dict[str, Any]:
+def retained_workspace_definitions(definitions: Mapping[str, Any], *, untitled: bool, nested: bool = False) -> dict[str, Any]:
     shapes = {key: copy.deepcopy(definitions[key]) for key in WORKSPACE_DEFINITIONS}
     shapes["workspaceComposition"]["properties"].pop("browsing", None)
     shapes["workspaceGroup"] = workspace_group_definition(definitions, untitled=untitled)
+    shapes["workspaceMember"] = workspace_member_definition(definitions, nested=nested)
     return shapes
 
 
 def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any] | None, locales: list[str],
                                *, candidate_workspace: bool = False, candidate_untitled_groups: bool = False,
-                               strict: bool = True) -> None:
+                               candidate_nested_groups: bool = False, strict: bool = True) -> None:
     """Expose this additive grammar only for an accepted workspace design.
 
     Existing provider requests retain their exact smaller layout vocabulary.
@@ -78,6 +98,8 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
     # model to translate or discard exact accepted labels to satisfy its wire
     # grammar. Specialize their closed shapes from those reviewed slots.
     composition = layout.get("workspace") or {}
+    nested = candidate_nested_groups or has_nested_workspace_groups(composition)
+    contract["$defs"]["workspaceMember"] = workspace_member_definition(contract["$defs"], nested=nested)
     if strict:
         workspace_schema = contract["$defs"]["workspaceComposition"]
         if composition.get("browsing"):
@@ -105,6 +127,11 @@ def workspace_provider_profile(contract: dict[str, Any], brief: Mapping[str, Any
         "Put a single self-contained view in body, including a banner or readiness card. "
         "Header and footer slots frame actual body content."
     )
+    if nested:
+        group["description"] += (
+            " Use group:<id> for another declared group in this region. A child has one parent, "
+            f"and a branch has at most {MAX_WORKSPACE_GROUP_DEPTH} groups."
+        )
     contract["$defs"]["workspaceGroup"] = group
     if candidate_untitled_groups or has_untitled_workspace_groups(composition):
         structural = copy.deepcopy(group)
@@ -144,8 +171,9 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
         # A reviewed workspace already has a pinned closed layout shape.
         return ordinary
 
+    nested = retained_workspace is None or has_nested_workspace_groups(retained_workspace)
     contract = semantic_prototype_provider_contract(
-        **options, _workspace_candidate=True, _workspace_candidate_untitled=True,
+        **options, _workspace_candidate=True, _workspace_candidate_untitled=True, _workspace_candidate_nested=nested,
     )
     definitions = contract["$defs"]
     workspace_layout = definitions["layout"]
@@ -159,9 +187,12 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
     canonical = semantic_prototype_candidate_contract(version="v2")["$defs"]
     definitions["workspaceId"].update(canonical["workspaceId"])
     member_ref = definitions["workspaceMember"]["properties"]["ref"]
-    member_ref.update(canonical["workspaceMember"]["properties"]["ref"])
-    member_ref["description"] = ("Use the owning namespace and ID, for example view:review or surface:criteria. "
-                                 "Reference an inline member declared in this group's exact region.")
+    member_ref.update(workspace_member_definition(canonical, nested=nested)["properties"]["ref"])
+    member_ref["description"] = (
+        "Use the owning namespace and ID, for example view:review or surface:criteria. "
+        "Reference an inline member declared in this group's exact region."
+        + (" A child group is addressed as group:<id>." if nested else "")
+    )
 
     groups = []
     for group in definitions["workspaceGroup"]["anyOf"]:
@@ -203,6 +234,42 @@ def workspace_exploration_provider_contract(*, brief, locales, requirement_mode=
         variants.append(browsing)
     definitions["workspaceComposition"] = variants[0] if retains_browser else {"anyOf": variants}
     return contract
+
+
+class WorkspaceGroupTopologyError(BuilderWorkflowError):
+    def __init__(self, code: str, ref: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.ref = ref
+
+
+def _workspace_group_order(groups: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Return children before parents while keeping the order of flat groups."""
+    by_ref = {f"group:{group['id']}": group for group in groups}
+    visiting: set[str] = set()
+    depths: dict[str, int] = {}
+    ordered: list[Mapping[str, Any]] = []
+
+    def visit(ref: str) -> int:
+        if ref in visiting:
+            raise WorkspaceGroupTopologyError("group_cycle", ref, "Workspace groups cannot contain a cycle")
+        if ref in depths:
+            return depths[ref]
+        visiting.add(ref)
+        group = by_ref[ref]
+        depth = 1 + max((visit(member["ref"]) for member in group["members"] if member["ref"] in by_ref), default=0)
+        visiting.remove(ref)
+        if depth > MAX_WORKSPACE_GROUP_DEPTH:
+            raise WorkspaceGroupTopologyError(
+                "group_depth", ref, f"A workspace branch can contain at most {MAX_WORKSPACE_GROUP_DEPTH} groups"
+            )
+        depths[ref] = depth
+        ordered.append(group)
+        return depth
+
+    for ref in by_ref:
+        visit(ref)
+    return ordered
 
 
 def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -250,6 +317,7 @@ def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Ma
         if set(regions) - covered:
             report("region_never_reachable", ".mode_switcher.modes", f"Regions never reachable: {sorted(set(regions) - covered)}")
     group_ids: set[str] = set()
+    group_regions = {f"group:{group['id']}": group["region_ref"] for group in groups}
     grouped: set[str] = set()
     for index, group in enumerate(groups):
         at = f".groups[{index}]"
@@ -275,12 +343,20 @@ def workspace_layout_findings(layout: Mapping[str, Any], owners: Mapping[str, Ma
             if member_ref in grouped:
                 report("member_duplicate", member_path, "A realization belongs to at most one group", [ref, member_ref])
             grouped.add(member_ref)
-            if owners is not None:
+            if member_ref.startswith("group:"):
+                if group_regions.get(member_ref) != group["region_ref"]:
+                    report("member_unresolved", member_path, "Child group must be declared in the same region", [ref, member_ref])
+            elif owners is not None:
                 owner = owners.get(member_ref)
                 if owner is None or owner.get("region_role") != group["region_ref"]:
                     report("member_unresolved", member_path, "Group member must resolve to a surface/view in the same region", [ref, member_ref])
                 elif member_ref.startswith("view:") and (owner.get("surface") not in {None, "inline"} or owner.get("section")):
                     report("member_composition_conflict", member_path, "Modal/section view ownership cannot be moved into a workspace group", [ref, member_ref])
+    if has_nested_workspace_groups(workspace):
+        try:
+            _workspace_group_order(groups)
+        except WorkspaceGroupTopologyError as exc:
+            report(exc.code, ".groups", str(exc), [exc.ref])
     if peers:
         members = [member["region_ref"] for member in peers["members"]]
         default = peers["default_region_ref"]
@@ -323,8 +399,15 @@ def normalize_workspace_members(layout: Any, view_ids: Mapping[str, str], surfac
     for group in (layout.get("workspace") or {}).get("groups") or []:
         for member in group["members"]:
             kind, _, identity = member["ref"].partition(":")
+            if kind == "group":
+                continue
             identifiers = view_ids if kind == "view" else surface_ids
             member["ref"] = kind + ":" + identifiers.get(identity, identity)
+
+
+def workspace_member_widget_id(ref: str) -> str:
+    kind, _, identity = ref.partition(":")
+    return "workspace-group-" + identity if kind == "group" else identity
 
 
 def compile_workspace_layout(document: Mapping[str, Any], webui: dict[str, Any], source_map: dict[str, list[str]],
@@ -358,7 +441,7 @@ def compile_workspace_page(document: Mapping[str, Any], page: dict[str, Any], so
     def all_ids(items):
         return {identifier for item in items for identifier in [item["id"], *all_ids(item.get("children") or [])]}
 
-    for group in workspace["groups"]:
+    for group in _workspace_group_order(workspace["groups"]):
         group_id = "workspace-group-" + group["id"]
         if group_id in all_ids(widgets):
             raise BuilderWorkflowError(f"Workspace group collides with widget {group_id!r}")
@@ -366,10 +449,12 @@ def compile_workspace_page(document: Mapping[str, Any], page: dict[str, Any], so
         child_ids: list[str] = []
         children: list[dict[str, Any]] = []
         for member in group["members"]:
-            kind, _, identity = member["ref"].partition(":")
+            identity = workspace_member_widget_id(member["ref"])
             # A view can have an owned toolbar or explicit open command. Keep
             # those realizations with their view, rather than dropping them.
-            owned = {identity} if kind == "surface" else {identity, "queries-" + identity, "open-" + identity}
+            owned = {identity}
+            if member["ref"].startswith("view:"):
+                owned.update({"queries-" + identity, "open-" + identity})
             if identity not in by_id:
                 raise BuilderWorkflowError(f"Workspace member {member['ref']!r} has no inline realization")
             for widget in widgets:

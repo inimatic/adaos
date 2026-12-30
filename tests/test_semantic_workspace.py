@@ -105,6 +105,65 @@ def test_workspace_graph_is_lossless_and_owns_explicit_membership_dependencies()
     assert ("peer:work-area", "peer.default_region", "region:primary") in relations
 
 
+def nested_workspace_document():
+    document = workspace_document()
+    groups = document["layout"]["workspace"]["groups"]
+    groups.insert(0, {**groups[0], "id": "records-frame", "title": None, "layout": "stack",
+                      "members": [{"ref": "group:records", "slot": "body"}]})
+    return document
+
+
+def test_nested_group_keeps_resource_ownership_and_the_full_source_path():
+    document = validate_semantic_prototype(nested_workspace_document())
+    graph = semantic_document_to_graph(document)
+    assert semantic_graph_to_document(graph) == document
+    assert any(edge["source"] == "group:records-frame" and edge["relation"] == "group.member"
+               and edge["target"] == "group:records" and edge["dependency"] for edge in graph["edges"])
+
+    compiled = compile_semantic_prototype(document, project_ref="project:workspace-test")
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    assert page["meta"]["builder"]["workspace_component_contract"]["version"] == "1.11.0"
+    outer = next(widget for widget in page["widgets"] if widget["id"] == "workspace-group-records-frame")
+    (inner,) = outer["children"]
+    assert inner["id"] == "workspace-group-records" and inner["slot"] == "body"
+    toolbar, collection = inner["children"]
+    assert toolbar["id"] == "queries-records-list"
+    assert collection["dataSource"]["query"]["filters"]["team_id"] == "team-1"
+    assert any(action["on"].startswith("click:") for action in collection["actions"])
+    assert any(ref.endswith(".widgets.@workspace-group-records-frame.children.@workspace-group-records.children.@records-list")
+               for ref in compiled["source_map"]["view:records-list"])
+
+
+@pytest.mark.parametrize("fault,code", [
+    ("self", "group_cycle"), ("cycle", "group_cycle"), ("cross_region", "member_unresolved"),
+    ("missing", "member_unresolved"), ("two_parents", "member_duplicate"), ("too_deep", "group_depth"),
+])
+def test_nested_groups_require_one_acyclic_parent_in_the_same_region(fault, code):
+    document = nested_workspace_document()
+    groups = document["layout"]["workspace"]["groups"]
+    parent, child = groups
+    if fault == "self":
+        parent["members"] = [{"ref": "group:records-frame", "slot": "body"}]
+    elif fault == "cycle":
+        child["members"].append({"ref": "group:records-frame", "slot": "body"})
+    elif fault == "cross_region":
+        parent["region_ref"] = "supporting"
+    elif fault == "missing":
+        parent["members"][0]["ref"] = "group:unknown"
+    elif fault == "two_parents":
+        groups.append({**parent, "id": "another-frame"})
+    elif fault == "too_deep":
+        from adaos.services.builder.semantic_workspace import MAX_WORKSPACE_GROUP_DEPTH
+
+        for depth in range(MAX_WORKSPACE_GROUP_DEPTH - 1):
+            outer = {**parent, "id": f"frame-{depth}", "members": [{"ref": f"group:{parent['id']}", "slot": "body"}]}
+            groups.insert(0, outer)
+            parent = outer
+    with pytest.raises(SemanticPrototypeValidationError) as exc:
+        validate_semantic_prototype(document)
+    assert any(row["code"] == "semantic.workspace_" + code for row in exc.value.findings)
+
+
 def test_multiple_selection_lowers_to_view_local_table_state():
     document = workspace_document()
     view = next(item for item in document["views"] if item["id"] == "records-list")
@@ -162,6 +221,9 @@ def test_workspace_provider_profile_is_opt_in_and_the_three_wire_shapes_match():
                     "shell_reserved_px": 0, "page_gutter_px": 16, "usable_width_px": 1408, "region_gap_px": 8}],
                 "layout": document["layout"], "initial_selection": None, "capability_refs": ["visual.sitePreview"], "acceptance": []}
     assert _validated_interface_context(accepted) == accepted
+    localized = copy.deepcopy(accepted)
+    localized["layout"]["workspace"]["groups"][0]["title"] = {"fr": "Dossiers"}
+    assert _validated_interface_context(localized) == localized
     provider = semantic_prototype_provider_contract(version="v2", brief={"interface_context": accepted})
     assert "workspace" in provider["$defs"]["layout"]["required"]
     assert provider["$defs"]["workspaceText"]["required"] == ["en", "ru"]
@@ -191,6 +253,9 @@ def test_exploration_accepts_an_ordinary_layout_or_a_real_workspace():
     workspace = layout["workspace"]
     assert validator.is_valid("flow")
     assert validator.is_valid(layout)
+    nested = nested_workspace_document()["layout"]
+    nested["regions"] = layout["regions"]
+    assert validator.is_valid(nested)
     assert validator.is_valid({key: value for key, value in layout.items() if key != "workspace"})
     assert not validator.is_valid({**layout, "pattern": "flow"})
     assert not validator.is_valid({**layout, "workspace": {"groups": [], "mode_switcher": None, "compact_peers": None}})
@@ -287,11 +352,11 @@ def test_surface_profile_prunes_unadmitted_families_and_keeps_fixture_text_liter
     assert widget['dataSource']['value']['messages'][0]['text'] == '$state.unrelated'
 
 
-def test_workspace_family_receipt_rejects_mismatched_projection_provenance():
+def test_workspace_family_receipt_rejects_mismatched_component_source():
     candidate, brief = reference('pm')
     result = compile_semantic_prototype_candidate(candidate, brief=brief)
     page = result['webui']['ui']['application']['desktop']['pageSchema']
-    page['meta']['builder']['workspace_component_contract']['semantic_surface_grammar_digest'] = 'sha256:' + '0' * 64
+    page['meta']['builder']['workspace_component_contract']['source_digest'] = 'sha256:' + '0' * 64
     assert 'component.workspace_snapshot_incompatible' in {row['code'] for row in component_contract_findings(result['webui'])}
 
 
@@ -321,6 +386,73 @@ def test_exact_preview_fixture_surface_lowers_through_selected_family_without_ow
     assert semantic_graph_to_document(graph,brief=brief)==document
     assert compile_semantic_prototype(document,brief=brief,project_ref=f"fixture:preview-{name}")["webui"]==compiled["webui"]
     assert not component_contract_findings(compiled["webui"])
+
+
+def test_native_builder_composes_a_typed_chart_alongside_nested_owner_surfaces(tmp_path):
+    from adaos.e2e.composable_workspace_conformance import (
+        native_reference_candidate, native_workspace_generation_inputs, workspace_analytics_reference, workspace_preview_reference,
+    )
+    from adaos.services.root_mcp.descriptor_search import get_descriptor_item
+    from adaos.services.ui_component_contracts import component_context_for_workspace
+
+    source, brief = reference("pm")
+    source, brief = workspace_analytics_reference(*workspace_preview_reference(source, brief, "pm"))
+    prepared, _, wire, submissions = native_workspace_generation_inputs(brief, journal_dir=tmp_path)
+    assert submissions == 1 and prepared["interpretation_receipt"]["provider_calls"] == 0
+    assert prepared["prototype_brief"]["interface_context"] == brief["interface_context"]
+    Draft202012Validator.check_schema(wire["format"]["schema"])
+    context = component_context_for_workspace(prepared["prototype_brief"])
+    assert context["pin"]["family_sources"][1]["version"] == "1.11.0"
+    assert "visual.metricChart" in context["required_ids"]
+    unit = next(unit for unit in context["snapshot"]["retrieval_units"] if unit["id"] == "visual.metricChart")
+    assert get_descriptor_item(**unit["locator"])["item"]["component_contract"] == unit
+    stale_locator = {**unit["locator"], "expected_source_digest": "sha256:" + "0" * 64}
+    with pytest.raises(ValueError, match="descriptor.contract_snapshot_incompatible"):
+        get_descriptor_item(**stale_locator)
+
+    candidate = native_reference_candidate(source, prepared)
+    result = compile_semantic_prototype_candidate(candidate, brief=prepared["prototype_brief"])
+    page = result["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    chart = next(widget for widget in flatten_widgets(page["widgets"]) if widget["id"] == "example-trend")
+    assert chart["type"] == "visual.metricChart" and chart["inputs"]["connectGaps"] is False
+    data = chart["dataSource"]
+    assert data["kind"] == "static" and data["literal"] is True
+    series = data["value"]
+    assert series["points"] == [{"x": "01", "y": 8}, {"x": "02", "y": None}, {"x": "03", "y": 12}]
+    assert series["title"] == "Measurements"
+    assert result["locale_dictionaries"]["ru"][series["title_i18n"]["key"]] == "Измерения"
+    assert "fixture" in chart["title"] and "actions" not in chart
+    proofs = {check["surface_ref"]: check for check in result["representative_surface_checks"]}
+    assert len(proofs) == 9
+    assert proofs["example-trend"]["observable_runtime_refs"][0].endswith(
+        "@workspace-group-results.children.@workspace-group-analytics.children.@example-trend")
+    assert proofs["pm-preview-slot"]["observable_runtime_refs"][0].endswith(
+        "@workspace-group-results.children.@workspace-group-owner-work.children.@pm-preview-slot")
+    assert any(row["mapping_id"] == "workspace.metric_series" for row in result["contract_lowering"]["workspace_family"]["relations"])
+    assert not component_contract_findings(result["webui"])
+
+
+@pytest.mark.parametrize("fault", ["live_binding", "duplicate_slot", "blank_slot", "false_proof", "renderer_only"])
+def test_chart_requires_an_explicit_typed_fixture_and_consistent_observations(fault):
+    from adaos.e2e.composable_workspace_conformance import workspace_analytics_reference
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+
+    candidate, brief = workspace_analytics_reference(*reference("pm"))
+    chart = candidate["capability_surfaces"][-1]
+    if fault == "live_binding":
+        chart["binding_mode"] = "live"
+    elif fault == "duplicate_slot":
+        chart["fixture"]["points"][1]["x"] = " 01 "
+    elif fault == "blank_slot":
+        chart["fixture"]["points"][1]["x"] = " "
+    elif fault == "false_proof":
+        chart["proof"]["observed_count"] = 3
+    elif fault == "renderer_only":
+        interface = brief["interface_context"]
+        interface["functional_surface_refs"].remove("visual.metricChart")
+        brief = compile_prototype_brief(capture_intent(brief["problem"]["value"]), interface_context=interface)
+    with pytest.raises(BuilderWorkflowError):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
 
 
 @pytest.mark.parametrize("name", ["builder", "pm"])

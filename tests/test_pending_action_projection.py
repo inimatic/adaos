@@ -507,13 +507,16 @@ def test_exact_decision_observes_only_current_presented_owner_and_retains_settle
     interaction, presentation, address = _exact_review()
     identity = interaction["interaction_id"]
     principal = {"kind":"user","id":"owner","actor_id":"user:owner"}
-    def read(target=address, who=principal, webspace="desktop"):
-        return observe_exact_pending_decision(target, principal=who, webspace_id=webspace)
+    def read(target=address, who=principal, webspace="desktop", include_question=False):
+        return observe_exact_pending_decision(target, principal=who, webspace_id=webspace, include_question=include_question)
     initial = read()
     assert initial == {"task":{"id":identity,"revision":0,"status":"input_required","can_cancel":False},
                        "next_action":{"type":"review_pending_action","address":address}}
     assert "token" not in json.dumps(initial) and "command" not in json.dumps(initial)
-    assert read(who={"kind":"user","id":"reader"})["next_action"] is None
+    with_question = read(include_question=True)
+    assert with_question == {**initial, "task": {**initial["task"], "message": presentation["prompt"]}}
+    reader = read(who={"kind":"user","id":"reader"}, include_question=True)
+    assert reader["next_action"] is None and "message" not in reader["task"]
     with pytest.raises(PendingActionProjectionError):
         read(who={"kind":"user","id":"stranger"})
     with pytest.raises(PendingActionProjectionError):
@@ -522,7 +525,7 @@ def test_exact_decision_observes_only_current_presented_owner_and_retains_settle
         read(who={"kind":"transport","id":"owner","actor_id":"user:owner"})
     for field in ("plan_digest","subject_digest"):
         altered = {**address,field:"sha256:"+"0"*64}
-        assert read(altered) == {"task":{"id":identity,"status":"unknown","can_cancel":False},"next_action":None}
+        assert read(altered, include_question=True) == {"task":{"id":identity,"status":"unknown","can_cancel":False},"next_action":None}
     altered = copy.deepcopy(address)
     altered["interaction_ref"]["presentation_id"] += "-different"
     assert read(altered)["task"]["status"] == "unknown"
@@ -544,7 +547,7 @@ def test_exact_decision_observes_only_current_presented_owner_and_retains_settle
     terminal = read()
     assert terminal["task"]["status"] == "completed" and terminal["next_action"] is None
     assert terminal["task"]["revision"] >= 1
-    assert read() == terminal
+    assert read(include_question=True) == terminal
 
 
 def test_exact_decision_stale_cancelled_expired_unknown_are_not_reopened(monkeypatch):

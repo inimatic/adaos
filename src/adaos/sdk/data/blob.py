@@ -53,7 +53,8 @@ def put_upload(name: str = "attachments") -> dict:
     ``readTarget`` names. Core invokes these tools and turns the receipt into an
     authenticated same-origin ``/api/tools/.../attachments/...`` reference.
 
-    A read tool can also return ``playback: true`` for an owned MP3 or WAV.
+    A read tool can also return ``playback: true`` for an owned MP3, WAV, MP4
+    or WebM.
     Use its exact attachment reference with ``playback=range`` in a media
     preview. The Client exchanges the admitted read for a short-lived URL
     and uses HTTP byte ranges. For a window over the same file, the audio

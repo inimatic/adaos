@@ -160,6 +160,54 @@ def test_confirmed_chat_prototype_keeps_the_author_turn_as_its_source():
     assert meta["message_id"] == "response.signed-decision"
 
 
+def test_workspace_adapter_sends_the_confirmed_edit_to_the_prototype_owner(monkeypatch):
+    from adaos.adapters.builder.legacy_dev_skill import WorkspaceSkillPrototypeExecution
+    from adaos.services.builder.semantic_request_scope import confirmed_decision
+
+    text = "Make the dispatcher status visible in the prototype."
+    choice = {
+        "operation": "builder.prototype.edit", "input_text": text, "project_ref": "scenario:harbor",
+        "change_ref": "change:edit", "prototype_revision": "002", "webspace_id": "desktop",
+        "source_message_id": "m.author", "response_id": "response.reviewed",
+        "conversation_id": "conversation", "thread_id": "prompt-project:scenario:harbor",
+    }
+    metadata = {
+        "builder_selected_target": {"object_type": "scenario", "object_id": "harbor"},
+        "builder_change_ref": choice["change_ref"], "message_id": choice["response_id"],
+        "source_message_id": choice["source_message_id"], "conversation_id": choice["conversation_id"],
+        "thread_id": choice["thread_id"], "builder_llm_model": "gpt-4.1",
+    }
+    port = WorkspaceSkillPrototypeExecution()
+    calls = []
+
+    def invoke(tool, payload, *, timeout_seconds):
+        calls.append((tool, payload))
+        return {"ok": True, "scenario_id": "harbor", "status": "llm_pending",
+                "llm_job": {"status": "queued", "job_id": "job-1"}}
+
+    monkeypatch.setattr(port, "_invoke", invoke)
+    context = {key: choice[key] for key in ("thread_id", "conversation_id")}
+    with confirmed_decision(choice):
+        result = submit_request(port, text, webspace_id="desktop", locale="en", source_kind="chat",
+                                expected_ui_revision="002", conversation_context=context, metadata=metadata)
+    tool, payload = calls.pop()
+    assert tool == "update_current_scenario"
+    assert payload["scenario_id"] == "harbor"
+    assert payload["instruction"] == text and "text" not in payload
+    assert payload["expected_ui_revision"] == "002"
+    assert payload["conversation_context"] == context
+    assert payload["_meta"]["source_message_id"] == "m.author"
+    assert payload["_meta"]["message_id"] == "response.reviewed"
+    assert result["sdk"]["decision_outcome"] == {"status": "dispatched", "attempt_id": "job-1"}
+
+    submit_request(port, text, webspace_id="desktop", locale="en", source_kind="chat",
+                   expected_ui_revision="002", conversation_context=context,
+                   metadata={**metadata, "reviewed_native_edit": True})
+    tool, payload = calls.pop()
+    assert tool == ("prototype_execute", "chat")
+    assert "reviewed_native_edit" not in payload["_meta"]
+
+
 def test_confirmed_implementation_conflict_becomes_a_specific_chat_question():
     from adaos.services.builder.errors import SemanticBaselineDrift
     from adaos.services.builder.semantic_request_scope import confirmed_decision

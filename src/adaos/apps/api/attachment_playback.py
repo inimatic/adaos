@@ -20,7 +20,12 @@ from adaos.domain.invocation import InvocationAdmissionError
 router = APIRouter()
 PLAYBACK_PATH = "/api/tools/attachment-playback/"
 PLAYBACK_QUERY = "range"
-MEDIA_TYPES = {".mp3": "audio/mpeg", ".wav": "audio/wav"}
+MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+}
 _COOKIE = "adaos_attachment_playback"
 _TTL_SECONDS = 900
 _MAX_PLAYBACKS = 256

@@ -30,6 +30,8 @@ SURFACE_DEFINITIONS = (
     "workspaceFieldStackValue", "workspaceFieldStackItem", "workspaceFieldStackFixture", "workspaceFieldStackProof",
     "workspaceFieldStackSurface", "workspaceReadOnlySummaryItem", "workspaceReadOnlySummaryFixture",
     "workspaceReadOnlySummaryProof", "workspaceReadOnlySummarySurface",
+    "workspaceChartPoint", "workspaceChartFixture", "workspaceChartProof", "workspaceChartSurface",
+    "workspaceResultItem", "workspaceResultFixture", "workspaceResultSurface", "workspaceDecisionFixture", "workspaceDecisionSurface",
 )
 
 
@@ -124,15 +126,18 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
             if proof["message_count"] != len(messages):
                 report("state_proof_mismatch", "History proof does not match the retained fixture")
         elif kind == "operation_observation":
-            progress = fixture["progress"]
+            progress = fixture.get("progress")
             if progress and (not math.isfinite(progress["completed"]) or not math.isfinite(progress["total"])
                              or progress["completed"] > progress["total"]):
                 report("progress_invalid", "Completed units must not exceed a finite positive total")
-            ids = [stage["id"] for stage in fixture["stages"]]
+            ids = [stage["id"] for stage in fixture.get("stages", [])]
             if len(ids) != len(set(ids)):
                 report("stage_identity_invalid", "Operation observation stage identities must be unique")
             if proof["status"] != fixture["status"]:
                 report("state_proof_mismatch", "Operation proof must name the retained fixture status")
+            if (surface["capability_ref"] == "feedback.nextDecision" and fixture["status"] == "input_required"
+                    and not any(text.strip() for text in (fixture["question"] or {}).values())):
+                report("decision_question_required", "An example of required input needs a visible question")
         elif kind == "inspection_selection":
             ids = [item["id"] for item in fixture["items"]]
             selected = fixture["initial_selection_ref"]
@@ -148,6 +153,16 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
         elif kind == "metric_value":
             if not math.isfinite(fixture["value"]) or proof["value"] != fixture["value"]:
                 report("state_proof_mismatch", "Metric proof requires the exact finite fixture value")
+        elif kind == "metric_series":
+            points = fixture["points"]
+            labels = [point["x"].strip() for point in points]
+            observed = [point["y"] for point in points if point["y"] is not None]
+            if not all(labels) or len(set(labels)) != len(labels):
+                report("series_axis_invalid", "Chart slots need distinct nonempty axis labels")
+            if any(not math.isfinite(value) for value in observed):
+                report("series_value_invalid", "Chart observations must be finite numbers or null")
+            if proof["point_count"] != len(points) or proof["observed_count"] != len(observed):
+                report("state_proof_mismatch", "Chart proof must match its exact observed and missing slots")
         elif kind in {"field_stack","summary_items"}:
             rows=fixture["fields"] if kind=="field_stack" else fixture["items"]
             count=proof["field_count"] if kind=="field_stack" else proof["item_count"]
@@ -155,7 +170,9 @@ def surface_fixture_findings(document: Mapping[str, Any]) -> list[dict[str, Any]
                 report("state_proof_mismatch","Read-only observation needs distinct stable item identities and its exact count")
             if kind=="field_stack" and any(type(row["value"]) in {int,float} and not math.isfinite(row["value"]) for row in rows):
                 report("value_invalid","Read-only observation numbers must be finite")
-    return findings
+    from .semantic_result_viewer import result_viewer_findings
+
+    return findings + result_viewer_findings(document)
 
 
 def functional_only_profile(brief: Mapping[str, Any] | None) -> bool:
@@ -228,7 +245,9 @@ def _render_fixture(surface, page, document_id, dictionaries, localize, *, activ
     identity = surface["id"]
     fixture = surface["fixture"]
     capability = surface["capability_ref"]
-    activity_text = activity_text or capability in WORKSPACE_INFORMATION_SURFACES
+    activity_text = activity_text or capability in WORKSPACE_INFORMATION_SURFACES or capability in {
+        "visual.metricChart", "visual.resultViewer", "feedback.nextDecision",
+    }
     title, title_i18n = localize(_fixture_heading(surface["title"]), dictionaries)
     base = {"id": identity, "area": surface["region_role"], "title": title, "title_i18n": title_i18n}
     key_prefix = f"surface.{identity}.fixture"
@@ -266,6 +285,34 @@ def _render_fixture(surface, page, document_id, dictionaries, localize, *, activ
         if fixture["stages"]:
             task["stages"] = [{"id": stage["id"], "status": stage["status"], "label": localized(stage["label"], "stage." + stage["id"])} for stage in fixture["stages"]]
         return {**base, "type": capability, "dataSource": literal(task), "inputs": {}}, []
+    if capability == "feedback.nextDecision":
+        task = {"id": identity, "status": fixture["status"], "can_cancel": False}
+        if fixture["status"] == "input_required":
+            task["message"] = localized(fixture["question"], "question")
+        return {**base, "type": "feedback.taskProgress", "dataSource": literal({"task": task}),
+                "inputs": {"taskKey": "task"}}, []
+    if capability == "visual.resultViewer":
+        cursor = _local_token(document_id, identity, "result")
+        if cursor in page["initialState"]:
+            raise BuilderWorkflowError("Result selection cursor collides with existing page state")
+        page["initialState"][cursor] = fixture["initial_selection_ref"]
+        rows = [{"id": item["id"], "revision": item["revision"], "current": item["current"],
+                 "disabled": not item["eligible"],
+                 **display(item["title"], f"result.{item['id']}.title", "title"),
+                 **display(item["status"], f"result.{item['id']}.status", "status")} for item in fixture["items"]]
+        list_id, empty_id = identity + "-collection", identity + "-empty"
+        collection = {"id": list_id, "type": "ui.list", "area": surface["region_role"], "slot": "header",
+            "inputs": {"variant": surface["presentation"], "itemIdKey": "id", "titleKey": "title", "currentKey": "current",
+                "disabledKey": "disabled", "selectedStateKey": cursor, "hideTitle": True,
+                "revisionKey": "revision",
+                "meta": [{"key": "status", "kind": "badge", **display({"en": "Status", "ru": "Статус"}, "status", "label")}]},
+            "dataSource": literal(rows), "actions": [{"on": "select", "type": "updateState", "params": {cursor: "$event.id"}}]}
+        empty = {"id": empty_id, "type": "static.markdown", "area": surface["region_role"], "slot": "body",
+            "visibleIf": " && ".join(f"$state.{cursor} !== '{row['id']}'" for row in rows if not row["disabled"]) or "true",
+            "dataSource": {"kind": "static", "literal": True,
+                **display({"en": "Select a result to inspect.", "ru": "Выберите результат для просмотра."}, "empty", "value")}}
+        return {**base, "type": "layout.group", "inputs": {"layout": "section", "gap": "sm"},
+                "children": [collection, empty]}, [list_id, empty_id]
     if capability == "ui.list":
         state_key = _local_token(document_id, identity, "inspection")
         if state_key in page["initialState"]:
@@ -334,6 +381,10 @@ def _render_fixture(surface, page, document_id, dictionaries, localize, *, activ
             label += " · " + localized(fixture["unit"], "unit")
         return {**base, "type": capability, "dataSource": literal({"value": fixture["value"], "label": label,
             "description": caption("Demonstration data, not an owner receipt", "Демонстрационные данные, не результат владельца", "metric-disclosure")})}, []
+    if capability == "visual.metricChart":
+        return {**base, "type": capability, "inputs": {"connectGaps": False}, "dataSource": literal({
+            **display(fixture["label"], "chart-label", "title"), "points": copy.deepcopy(fixture["points"]),
+        })}, []
     raise BuilderWorkflowError(f"Unsupported fixture capability surface {capability!r}")
 
 
@@ -406,6 +457,9 @@ def compile_capability_surfaces(
             f"ui.application.desktop.pageSchema.widgets.@{surface_id}"
         ]
 
+    from .semantic_result_viewer import compile_result_viewers
+
+    compile_result_viewers(document, widgets, source_map)
     if legacy_surfaces:
         page["meta"]["builder"]["capability_surfaces"] = copy.deepcopy(
             legacy_surfaces

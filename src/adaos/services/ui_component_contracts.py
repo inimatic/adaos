@@ -32,19 +32,29 @@ _RETAINED_WORKSPACE_CONTRACTS = {
     "1.8.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.8.0.json"),
     "1.9.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.9.0.json"),
     "1.10.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.10.0.json"),
+    "1.11.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.11.0.json"),
+    "1.12.0": CONTRACT_PATH.with_name("ui.workspace_observation.contract.v1.12.0.json"),
 }
-_WORKSPACE_GRAMMAR_LEVEL = {f"1.{level}.0": level for level in range(1, 11)}
+_WORKSPACE_GRAMMAR_LEVEL = {f"1.{level}.0": level for level in range(1, 13)}
 WORKSPACE_INFORMATION_SURFACES = frozenset({"item.details", "ui.list.summary"})
+WORKSPACE_REVIEW_SURFACES = frozenset({"visual.resultViewer", "feedback.nextDecision"})
+WORKSPACE_EXPLICIT_SURFACES = WORKSPACE_INFORMATION_SURFACES | WORKSPACE_REVIEW_SURFACES | {"visual.metricChart"}
 
 
 def workspace_profile_version(surface_refs, *, activity: bool | Mapping[str, Any] = False,
                               composition: Mapping[str, Any] | None = None) -> str:
     """Use the original exact qualified profile unless a reviewed new port needs more."""
-    if composition:
-        from .builder.semantic_workspace import has_untitled_workspace_groups, STRUCTURAL_GROUP_PROFILE
-        if has_untitled_workspace_groups(composition):
-            return STRUCTURAL_GROUP_PROFILE
+    from .builder.semantic_workspace import (
+        NESTED_WORKSPACE_PROFILE, STRUCTURAL_GROUP_PROFILE, has_nested_workspace_groups, has_untitled_workspace_groups,
+    )
+
     surface_refs = set(surface_refs)
+    if surface_refs & WORKSPACE_REVIEW_SURFACES:
+        return "1.12.0"
+    if "visual.metricChart" in surface_refs or has_nested_workspace_groups(composition):
+        return NESTED_WORKSPACE_PROFILE
+    if has_untitled_workspace_groups(composition):
+        return STRUCTURAL_GROUP_PROFILE
     if isinstance(activity, Mapping):
         from .builder.semantic_activity import activity_uses_field_values, activity_uses_advice
         if activity_uses_advice(activity):
@@ -246,13 +256,13 @@ def validate_component_contract(value: Mapping[str, Any]) -> dict[str, Any]:
 def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str | None = None,
                         typed_copy: bool = False, geometry: bool = False, information: bool = False,
                         deferred_content: bool = False, field_values: bool = False, advice: bool = False,
-                        untitled: bool = False) -> str:
+                        untitled: bool = False, nested: bool = False) -> str:
     # Retain all three typed forms of the accepted composition contract.
     shapes = {}
     for name, text in (("semantic", canonical), ("candidate", candidate), ("brief", brief)):
         definitions = json.loads(text)["$defs"]
         from .builder.semantic_workspace import retained_workspace_definitions
-        shapes[name] = retained_workspace_definitions(definitions, untitled=untitled)
+        shapes[name] = retained_workspace_definitions(definitions, untitled=untitled, nested=nested)
         if runtime is not None:
             from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
             shapes[name].update(activity_definition_shapes(definitions, geometry=geometry,deferred_content=deferred_content,
@@ -288,12 +298,12 @@ def _composition_digest(canonical: str, candidate: str, brief: str, runtime: str
 
 def _workspace_composition_grammar_digest(*, activity: bool = False, typed_copy: bool = False, geometry: bool = False,
                                           information: bool = False,deferred_content: bool = False,field_values: bool = False,
-                                          advice: bool = False, untitled: bool = False) -> str:
+                                          advice: bool = False, untitled: bool = False, nested: bool = False) -> str:
     return _composition_digest(*(CONTRACT_PATH.with_name(name).read_text(encoding="utf-8") for name in (
         "webui.semantic.v2.schema.json", "builder.semantic_prototype_candidate.v2.schema.json",
         "builder.prototype_brief.v1.schema.json")), runtime=CONTRACT_PATH.with_name("webui.v1.schema.json").read_text(encoding="utf-8") if activity else None,
         typed_copy=typed_copy, geometry=geometry, information=information,deferred_content=deferred_content,
-        field_values=field_values,advice=advice,untitled=untitled)
+        field_values=field_values,advice=advice,untitled=untitled,nested=nested)
 
 
 def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -311,7 +321,7 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
             provenance["workspace_composition_grammar_digest"] = _workspace_composition_grammar_digest(
                 activity=workspace_level >= 3, typed_copy=workspace_level >= 4, geometry=workspace_level >= 5,
                 information=workspace_level >= 6, deferred_content=workspace_level >= 7, field_values=workspace_level >= 8,
-                advice=workspace_level >= 9, untitled=workspace_level >= 10)
+                advice=workspace_level >= 9, untitled=workspace_level >= 10, nested=workspace_level >= 11)
     units = []
     for component in contract["components"]:
         identity = component["id"]
@@ -330,12 +340,15 @@ def project_component_contract(value: Mapping[str, Any] | None = None) -> dict[s
             if component.get("context_mapping_refs"):
                 from .builder.semantic_schema_bounds import provider_schema_bounds
                 from .builder.semantic_workspace import retained_workspace_definitions
-                definitions = json.loads(CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json")
-                                         .read_text(encoding="utf-8"))["$defs"]
-                composition = retained_workspace_definitions(definitions, untitled=workspace_level >= 10)
-                content["composition_authoring_bounds"] = provider_schema_bounds({
-                    "$defs": composition
-                })
+                candidate_schema = json.loads(CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json")
+                                              .read_text(encoding="utf-8"))
+                definitions = candidate_schema["$defs"]
+                composition = retained_workspace_definitions(definitions, untitled=workspace_level >= 10,
+                                                             nested=workspace_level >= 11)
+                bounds_schema = {"$defs": composition}
+                if workspace_level >= 11:
+                    bounds_schema.update(candidate_schema["else"]["then"])
+                content["composition_authoring_bounds"] = provider_schema_bounds(bounds_schema)
                 if workspace_level >= 3:
                     from .builder.semantic_activity import activity_definition_shapes, legacy_activity_text_shape
                     shapes = activity_definition_shapes(definitions, geometry=workspace_level >= 5,
@@ -364,6 +377,14 @@ def project_workspace_component_contract(version: str | None = None) -> dict[str
              CONTRACT_PATH.with_name("webui.semantic.v2.schema.json"), CONTRACT_PATH.with_name("builder.semantic_prototype_candidate.v2.schema.json"),
              CONTRACT_PATH.with_name("builder.prototype_brief.v1.schema.json"), CONTRACT_PATH.with_name("webui.v1.schema.json"))
     return copy.deepcopy(_workspace_projection_cached(*(path.read_text(encoding="utf-8") for path in paths)))
+
+
+def workspace_component_projection_for_source(source_digest: str) -> dict[str, Any] | None:
+    for version, path in _RETAINED_WORKSPACE_CONTRACTS.items():
+        declaration = json.loads(path.read_text(encoding="utf-8"))
+        if canonical_payload_digest(declaration) == source_digest:
+            return project_workspace_component_contract(version)
+    return None
 
 
 @lru_cache(maxsize=8)
@@ -431,7 +452,7 @@ def admitted_workspace_surface_refs(brief: Mapping[str, Any] | None) -> set[str]
         selected = set(interface["functional_surface_refs"])
     elif isinstance(layout, Mapping) and (isinstance(layout.get("workspace"), Mapping) or isinstance(layout.get("activity"), Mapping)):
         # The reviewed composition is itself an opt-in workspace profile.
-        selected = set(interface.get("capability_refs") or []) - WORKSPACE_INFORMATION_SURFACES
+        selected = set(interface.get("capability_refs") or []) - WORKSPACE_EXPLICIT_SURFACES
     else:
         return set()
     version=workspace_profile_version(selected,activity=layout.get("activity") or False, composition=layout.get("workspace"))
@@ -874,6 +895,8 @@ def lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any]) -> d
 
 
 def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]]) -> dict[str, Any] | None:
+    from .builder.semantic_result_viewer import result_child_refs, result_items, result_selected
+
     surfaces = [surface for surface in document.get("capability_surfaces") or [] if surface.get("capability_ref") != "visual.sitePreview"]
     composition = (document.get("layout") or {}).get("workspace")
     activity = (document.get("layout") or {}).get("activity")
@@ -922,8 +945,24 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
                     or any(key in inputs for key in ("selectedStateKey","currentKey","disabledKey","buttons","reorder"))):
                 raise ValueError("component.workspace_summary_authority_changed:"+identity)
             realized=[summary]
+        elif capability == "visual.resultViewer":
+            list_id = identity + "-collection"
+            members = [widget_member(identity, "layout.group"), widget_member(list_id, "ui.list"), {"ref": "client.local_state"}]
+            collection = by_id[list_id]
+            cursor = collection.get("inputs", {}).get("selectedStateKey")
+            children = {row["id"]: row for row in by_id[identity]["children"]}
+            if (not cursor or by_id[identity].get("actions") or collection.get("actions") != [
+                    {"on": "select", "type": "updateState", "params": {cursor: "$event.id"}}]):
+                raise ValueError("component.workspace_result_selection_changed:" + identity)
+            for item in result_items(surface):
+                for ref in result_child_refs(item):
+                    child = children.get(ref.removeprefix("surface:")) or {}
+                    if child.get("visibleIf") != result_selected(cursor, item):
+                        raise ValueError("component.workspace_result_association_changed:" + identity)
+            realized = [collection]
         else:
-            members = [widget_member(identity, capability)]
+            kind = "feedback.taskProgress" if capability == "feedback.nextDecision" else capability
+            members = [widget_member(identity, kind)]
             realized = [by_id[identity]]
             if realized[0].get("actions"):
                 raise ValueError("component.workspace_fixture_effect_not_admitted:" + identity)
@@ -937,11 +976,16 @@ def _workspace_lowering_receipt(document: Mapping[str, Any], webui: Mapping[str,
         record(contract["mapping_id"], ["surface:" + identity], members)
 
     if composition:
+        from .builder.semantic_workspace import workspace_member_widget_id
+
         for group in composition["groups"]:
             identifier = "workspace-group-" + group["id"]
             parent = widget_member(identifier, "layout.group")
-            children = {widget["id"] for widget in by_id[identifier].get("children") or []}
-            if not {item["ref"].partition(":")[2] for item in group["members"]} <= children:
+            expected = [(workspace_member_widget_id(item["ref"]), item["slot"]) for item in group["members"]]
+            direct_ids = {child_id for child_id, _ in expected}
+            actual = [(widget["id"], widget.get("slot")) for widget in by_id[identifier].get("children") or []
+                      if widget["id"] in direct_ids]
+            if actual != expected:
                 raise ValueError("component.workspace_group_membership_changed:" + group["id"])
             record("workspace.group", ["group:" + group["id"], *[item["ref"] for item in group["members"]]], [parent])
         if composition["mode_switcher"]:

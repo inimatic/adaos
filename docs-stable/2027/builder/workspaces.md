@@ -119,6 +119,41 @@ Widget IDs must be unique across the complete surface. Groups support at most
 Disclosure bodies are unmounted when closed. Normal browser-memory drafts
 survive a remount; durable storage still requires an application command.
 
+### Builder semantic workspaces
+
+In a Builder workspace, declare named groups under `layout.workspace.groups`.
+Each member names an existing `view:<id>`, `surface:<id>` or `group:<id>` and its
+`header`, `body` or `footer` slot. A child group must share its parent's region
+and have a single parent. Each branch can contain up to six groups. Builder
+preserves the underlying views, data sources and commands when it compiles the
+workspace. The mode switcher changes which regions are visible.
+
+A reviewed Prototype Brief can admit `visual.metricChart` as a functional
+surface. Its fixture uses an ordered series of `x` labels and numeric `y`
+values, with `null` for a missing observation. Builder shows the sample data
+label and renders gaps in the series. Production data and commands require
+separate implementation bindings.
+
+### Reviewing results and decisions
+
+The `visual.resultViewer` semantic surface shows a revision index and the
+result for the selected row. Each row has its own stable ID, revision label,
+status and eligibility. Use a same-region surface for the result, such as a
+text summary, read-only details or an interactive Workspace Preview. A
+result surface belongs to one viewer row. Selecting a revision changes only
+the inspection cursor.
+
+Attach `feedback.nextDecision` to the row that needs review. After a
+reviewed Automation binding, its card shows the question from the currently
+reviewable Pending Action. Opening that card leads to canonical review.
+The decision and its outcome remain with the owner. A Prototype can display
+an example question. Its revision index is fixture data.
+
+For ordinary `ui.list` rows or cards, set `inputs.revisionKey` to the
+field path that holds the revision label. Keep `itemIdKey` pointed at the
+stable item identity. An explicit metadata entry for the same field can
+provide a different caption.
+
 ## Native image annotation layers
 
 `visual.imageCompare` accepts a provider-owned `pair.annotations` document using

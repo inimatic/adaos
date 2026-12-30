@@ -141,6 +141,26 @@ def test_workspace_topology_replay_is_reversible_and_requires_a_reviewed_design_
     assert compiled["semantic_document"]["capability_surfaces"] == before["capability_surfaces"]
 
 
+def test_nested_group_reorder_preserves_slots_and_is_reversible():
+    from adaos.e2e.composable_workspace_conformance import workspace_analytics_reference
+
+    candidate, brief = workspace_analytics_reference(fixture("candidate", "pm"), fixture("brief", "pm"))
+    before = compile_semantic_prototype_candidate(candidate, brief=brief)["semantic_document"]
+    group = before["layout"]["workspace"]["groups"][0]
+    group["members"][1]["slot"] = "footer"
+    ref = f"group:{group['id']}"
+    members = [member["ref"] for member in group["members"]]
+    op = {"seq": 1, "kind": "workspace.group.members.reorder", "ref": ref,
+          "expected": members, "member_refs": members[::-1]}
+    refs = [ref]
+    result = sdk.replay(before, [op], write_refs=refs)
+    after = result["semantic_document"]
+    assert result["graph_diff"]["write_refs"] == refs
+    assert after["layout"]["workspace"]["groups"][0]["members"] == group["members"][::-1]
+    assert after["capability_surfaces"] == before["capability_surfaces"]
+    assert sdk.replay(after, result["inverse_ops"], write_refs=refs)["semantic_document"] == before
+
+
 @pytest.mark.parametrize("fault,error", [
     ("member_invention", "preserve exactly"),
     ("mode_toolbar", "toolbar"),
