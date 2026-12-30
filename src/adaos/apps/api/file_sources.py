@@ -56,6 +56,7 @@ def _sources() -> FileSources:
     topology = hub_member_connection_state_snapshot(
         node_id=config.node_id, role=config.role, node_names=list(config.node_names or []),
         route_mode=None, connected_to_hub=None,
+        include_device_inventory=False,
     )
     members = [*topology.get("known_members", ()), *topology.get("members", ())]
     labels = {}
