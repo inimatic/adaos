@@ -2183,24 +2183,23 @@ class BuilderWorkbenchService:
         }
 
     def _catalog_alpha_target(self, scenario_id: str, expected_version: str) -> dict[str, Any]:
-        from .automation_snapshot import automation_snapshot_root, read_application_checkpoint, read_automation_application
+        from .automation_snapshot import automation_snapshot_root, read_accepted_application
         from adaos.services.applications.runtime_integrity import observe_development_alpha
         from adaos.services.agent_context import get_ctx
 
         scenario = str(scenario_id).strip()
         root = automation_snapshot_root(Path(self.state_dir or current_state_dir()), scenario)
-        snapshot = _read_json(root / "snapshot.json")
-        revision = str(snapshot.get("task_id") or "")
+        checkpoint = read_accepted_application(root, scenario)
+        revision = str(checkpoint.get("task_id") or "")
         if not revision:
             raise ValueError("The selected Alpha has no retained Automation result")
-        application = read_automation_application(root, scenario, revision)
+        application = checkpoint.get("application")
         if (not application or application.get("version") != expected_version
                 or not application.get("id")):
             raise ValueError("The selected Alpha version has no matching Preview source")
         alpha = observe_development_alpha(get_ctx(), application["id"]) or {}
         if alpha.get("version") != expected_version or alpha.get("primary_ref") != f"scenario:{scenario}":
             raise ValueError("The selected Alpha changed. Refresh the application catalog")
-        checkpoint = read_application_checkpoint(root, scenario, revision)
         if checkpoint.get("manifest_digest"):
             from adaos.sdk.developer import compositions
 

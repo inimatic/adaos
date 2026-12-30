@@ -4629,7 +4629,7 @@ def test_automation_snapshot_uses_project_owned_skill_ui_when_scenario_has_none(
 
 def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_path: Path) -> None:
     from adaos.services.builder.automation_snapshot import (
-        bind_application_checkpoint, read_automation_application, read_automation_ui,
+        bind_application_checkpoint, read_accepted_application, read_automation_application, read_automation_ui,
     )
 
     scenarios = tmp_path / "scenarios"
@@ -4672,6 +4672,10 @@ def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_
     assert (root / "snapshot.json").read_bytes() == frozen_metadata
     assert read_automation_application(root, "drive_view", "task.old")["version"] == "0.1.24"
     assert read_automation_application(root, "drive_view", "task.new")["version"] == "0.1.26"
+    assert read_automation_ui(root, "drive_view", "task.new")["ui"]["application"]["title"] == "task.new"
+    (scenario / "webui.json").write_text(json.dumps({"ui": {"application": {"title": "candidate"}}}), encoding="utf-8")
+    service.snapshot_current_automation("scenario", "drive_view", task_id="task.candidate", project_ref="project:drive")
+    assert read_accepted_application(root, "drive_view")["task_id"] == "task.new"
     assert read_automation_ui(root, "drive_view", "task.new")["ui"]["application"]["title"] == "task.new"
 
 

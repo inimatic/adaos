@@ -7,6 +7,8 @@ import json
 import re
 from pathlib import Path
 
+from packaging.version import Version
+
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.yaml_documents import load_safe_yaml
 
@@ -84,10 +86,25 @@ def _application_checkpoint(root: Path, metadata: dict) -> dict:
     return record
 
 
-def read_application_checkpoint(root: Path, scenario_id: str, task_id: str) -> dict:
+def _accepted_application_path(root: Path) -> Path:
+    return root.parent / "accepted_application.json"
+
+
+def read_accepted_application(root: Path, scenario_id: str) -> dict:
+    """Resolve the accepted task independently of the newest candidate snapshot."""
     with mutation_lock(snapshot_lock_path(root)):
-        _, metadata = _read_snapshot(root, scenario_id, task_id)
-        return _application_checkpoint(root, metadata)
+        path = _accepted_application_path(root)
+        if path.is_file():
+            saved = json.loads(path.read_bytes())
+            _, metadata = _read_snapshot(root, scenario_id, saved["task_id"])
+            if _application_checkpoint(root, metadata) != saved:
+                raise ValueError("The accepted Application pointer does not match its task checkpoint")
+            return saved
+        _, metadata = _read_snapshot(root, scenario_id, None)
+        saved = _application_checkpoint(root, metadata)
+        if saved:
+            atomic_write_json(path, saved)
+        return saved
 
 
 def bind_application_checkpoint(root: Path, scenario_id: str, task_id: str, checkpoint: dict) -> dict:
@@ -109,8 +126,14 @@ def bind_application_checkpoint(root: Path, scenario_id: str, task_id: str, chec
         # Keep the frozen source readable by exact-digest continuations.
         record = {key: checkpoint[key] for key in ("project_ref", "task_id", "version", "manifest_digest")}
         record.update(application=accepted, file_digests=metadata.get("file_digests"))
+        pointer = _accepted_application_path(root)
+        current = json.loads(pointer.read_bytes()) if pointer.is_file() else {}
+        if current.get("version") == version and current.get("task_id") != task_id:
+            raise ValueError("Another Automation task already owns this Application version")
         if _application_checkpoint(root, metadata) != record:
             atomic_write_json(_application_checkpoint_path(root, metadata), record)
+        if not current or Version(version) >= Version(current["version"]):
+            atomic_write_json(pointer, record)
         return accepted
 
 
