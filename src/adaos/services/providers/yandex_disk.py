@@ -30,7 +30,6 @@ _DISK_METADATA_URL = "https://cloud-api.yandex.net/v1/disk"
 _SCOPES = ("cloud_api:disk.read", "cloud_api:disk.info")
 _ACCOUNT_ID = re.compile(r"[a-f0-9]{32}")
 _PURPOSE = "node_file_sources"
-_LOGIN_TTL_SECONDS = 600
 
 
 class YandexDiskOAuthError(RuntimeError):
@@ -123,20 +122,17 @@ class YandexDiskOAuth:
     def begin_file_source_login(self, login_id: str) -> str:
         client_id, _ = self._client()
         key = self._key("login", login_id)
-        self._write(key, {"status": "waiting", "expires_at": self.clock() + _LOGIN_TTL_SECONDS})
-        try:
-            authorization = self.ingress.begin_authorization(
-                provider_connection_ref=f"provider-connection:yandex-disk:{login_id}",
-                binding_instance_ref="binding-instance:yandex-disk-file-source",
-                application_ref="application:adaos_file_sources",
-                subject_ref=self.owner_ref,
-                return_intent="connect-file-source",
-                correlation={"purpose": _PURPOSE, "owner_ref": self.owner_ref, "login_id": login_id,
-                             "client_id": client_id},
-            )
-        except Exception:
-            self.vault.delete(key)
-            raise
+        authorization = self.ingress.begin_authorization(
+            provider_connection_ref=f"provider-connection:yandex-disk:{login_id}",
+            binding_instance_ref="binding-instance:yandex-disk-file-source",
+            application_ref="application:adaos_file_sources",
+            subject_ref=self.owner_ref,
+            return_intent="connect-file-source",
+            correlation={"purpose": _PURPOSE, "owner_ref": self.owner_ref, "login_id": login_id,
+                         "client_id": client_id},
+        )
+        expires_at = datetime.fromisoformat(authorization["attempt"]["expires_at"]).timestamp()
+        self._write(key, {"status": "waiting", "expires_at": expires_at})
         query = urlencode({
             "response_type": "code", "client_id": client_id, "redirect_uri": authorization["redirect_uri"],
             "scope": " ".join(_SCOPES), "force_confirm": "yes", "state": authorization["state"],

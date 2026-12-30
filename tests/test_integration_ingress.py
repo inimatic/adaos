@@ -186,14 +186,17 @@ def test_public_attempt_registers_only_hashed_rendezvous_and_decrypts_envelope(
     profile_ref, issuer_ref, callback_uri,
 ) -> None:
     captured: list[dict] = []
+    now = 2_000_000_000.0
 
     class Registrar:
         def register_attempt(self, projection):
+            root_now = now - 45
+            expiry = datetime.fromisoformat(projection["expires_at"]).timestamp()
+            assert 1 <= expiry - root_now <= 600
             captured.append(dict(projection))
             return {"ok": True}
 
     vault = Vault()
-    now = 2_000_000_000.0
     broker = IntegrationIngressBroker(
         vault=vault,
         profile_ref=profile_ref,
@@ -430,6 +433,10 @@ def test_yandex_root_login_keeps_legacy_mounts_and_accounts_separate(tmp_path, m
         oauth.complete_authorization(state=query["state"][0], code="cancelled", error="",
                                      expected_attempt_ref=attempt_ref)
     assert connections.status("yandex", login_id) == {"status": "cancelled"}
+
+    login_id, _query, _attempt_ref = begin()
+    now[0] = datetime.fromisoformat(captured[-1]["expires_at"]).timestamp()
+    assert connections.status("yandex", login_id) == {"status": "failed", "reason": "oauth_attempt_expired"}
 
 
 def test_root_routed_tool_call_selects_zonal_public_materialization() -> None:

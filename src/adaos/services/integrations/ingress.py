@@ -71,6 +71,7 @@ _ATTEMPT_SCHEMA = "adaos.integration.oauth_attempt_authority.v1"
 _CONSUMED_SCHEMA = "adaos.integration.oauth_attempt_consumed.v1"
 _KEY_SCHEMA = "adaos.integration.delivery_key.v1"
 _TTL_SECONDS = 10 * 60
+_ROUTED_ATTEMPT_TTL_SECONDS = _TTL_SECONDS - 60
 _DELIVERY_KEY_LOCK = Lock()
 
 
@@ -448,6 +449,9 @@ class IntegrationIngressBroker:
         profile = self.profile
         endpoint = self.endpoint
         now = float(self.clock())
+        routed = self.environment_profile_ref == PUBLIC_CONNECTED_ENVIRONMENT_REF
+        # Root enforces a ten-minute maximum against its own clock.
+        expires_at = now + (_ROUTED_ATTEMPT_TTL_SECONDS if routed else _TTL_SECONDS)
         state = secrets.token_urlsafe(32)
         state_hash = _state_hash(state)
         verifier = secrets.token_urlsafe(64)[:96]
@@ -469,7 +473,7 @@ class IntegrationIngressBroker:
             return_intent=return_intent,
             state_hash=state_hash,
             issued_at=_iso(now),
-            expires_at=_iso(now + _TTL_SECONDS),
+            expires_at=_iso(expires_at),
             max_deliveries=1,
             status="pending",
         )
@@ -479,10 +483,10 @@ class IntegrationIngressBroker:
             "endpoint": endpoint.to_dict(),
             "correlation": dict(correlation),
             "code_verifier": verifier,
-            "expires_at_epoch": now + _TTL_SECONDS,
+            "expires_at_epoch": expires_at,
         }
         self._put_json(self._pending_key(state_hash), authority)
-        if self.environment_profile_ref == PUBLIC_CONNECTED_ENVIRONMENT_REF:
+        if routed:
             if self.public_registrar is None:
                 self._delete(self._pending_key(state_hash))
                 raise IntegrationIngressError("public_ingress_not_configured")
