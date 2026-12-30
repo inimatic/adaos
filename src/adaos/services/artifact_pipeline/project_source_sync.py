@@ -43,6 +43,7 @@ _SKIP = {'.git', '.venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_
          *WORKER_CONTEXT_ATTACHMENT_DIRS}
 _EPHEMERAL = {'.DS_Store', '.mutation.lock', *LOCAL_AUTHORING_STATE_FILES}
 _SOURCE_WRITER_RELEASED_STATES = {'remote_confirmed', 'rejected', 'deferred'}
+SOURCE_STORAGE_RESERVE_REQUIRED = 'source_storage_reserve_required'
 
 
 def _is_ephemeral_source(relative: Path) -> bool:
@@ -358,7 +359,7 @@ class ProjectSourceSync:
                     code = getattr(exc, 'error_code', None)
                     if getattr(exc, 'status_code', None) != 409:
                         raise
-                    if code == 'source_storage_reserve_required':
+                    if code == SOURCE_STORAGE_RESERVE_REQUIRED:
                         intent = {**intent, 'state': 'deferred', 'defer_code': code}
                     elif code in {
                         'source_base_revision_changed', 'source_remote_diverged',

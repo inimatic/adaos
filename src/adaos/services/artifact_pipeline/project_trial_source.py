@@ -7,7 +7,10 @@ import yaml
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.development_source_admission import source_write_admission
-from .project_source_sync import capture_project, project_component_source, SourceSyncError
+from adaos.services.root.client import RootHttpError
+from .project_source_sync import (
+    SOURCE_STORAGE_RESERVE_REQUIRED, SourceSyncError, capture_project, project_component_source,
+)
 from .source_snapshots import SourceSnapshot, SourceSnapshotError
 from .storage import atomic_write_json, mutation_lock
 
@@ -172,7 +175,24 @@ def prepare_checkpointed_trial(owner, project_id, *, source_kind, source_name,
         if not requested_basis and request_path != basis_path:
             atomic_write_json(request_path, basis)
         # The source writer owns durable capture, CAS, lost-reply and proof reads.
-        sync.checkpoint_frozen(project_id, change_id, operation_id=operation_id, snapshot=frozen)
+        try:
+            sync.checkpoint_frozen(project_id, change_id, operation_id=operation_id, snapshot=frozen)
+        except RootHttpError as exc:
+            if exc.status_code != 409 or exc.error_code != SOURCE_STORAGE_RESERVE_REQUIRED:
+                raise
+            retained = sync._read_json(intent_path)
+            if (retained.get('state'), retained.get('defer_code')) != ('deferred', SOURCE_STORAGE_RESERVE_REQUIRED):
+                raise
+            return {
+                "ok": False,
+                "status": "blocked",
+                "error": SOURCE_STORAGE_RESERVE_REQUIRED,
+                "human_message": (
+                    "The AdaOS release server needs more disk space to prepare Beta. Your changes are saved. "
+                    "Ask your AdaOS administrator to free space, then prepare Beta again."
+                ),
+                "human_message_i18n": {"key": "actions.skill.error.source_storage_reserve_required"},
+            }
         if not binding:
             atomic_write_json(binding_path, {"operation_id": operation_id})
     evidence = {**dict(validation_evidence or {}), "status": "passed",

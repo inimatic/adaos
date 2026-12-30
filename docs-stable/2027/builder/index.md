@@ -209,6 +209,10 @@ Checking an existing job keeps its original provider identity. The previous
 Beta data remains available for recovery; preparing an upgrade does not publish
 the application.
 
+If the AdaOS release server needs more disk space, Builder keeps the saved
+changes available for another attempt. Ask your AdaOS administrator to free
+space, then prepare Beta again from the same project.
+
 The selected application's operational runtime is observed through Core, not
 Builder's mutable authoring history. **Manage runtime and Trials** opens the same
 reviewed controls used by Applications and Management. Candidate acceptance,

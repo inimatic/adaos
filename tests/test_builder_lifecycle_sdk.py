@@ -40,6 +40,19 @@ def test_trial_start_queues_known_missing_checkpoint_recovery(monkeypatch, signe
     assert receipt == {"status": "dispatched", "attempt_id": "task.validated"}
 
 
+@pytest.mark.parametrize("operation", [{}, {"development_operation": {"status": "failed"}}])
+def test_trial_storage_block_has_a_definitive_decision_receipt(operation):
+    from adaos.sdk.builder.workflow import _decision_receipt
+
+    receipt = _decision_receipt({
+        **operation, "ok": False, "status": "blocked", "error": "source_storage_reserve_required",
+        "invocation": {"command": {"command_id": "start_trial"},
+                       "invocation_id": "invocation:1", "response_ref": {"id": "response:1"}},
+    })
+
+    assert receipt == {"status": "rejected", "reason_code": "source_storage_reserve_required"}
+
+
 @pytest.fixture(autouse=True)
 def production_host(monkeypatch):
     from adaos.services.workspaces.relations import WebspaceRelationshipRegistry

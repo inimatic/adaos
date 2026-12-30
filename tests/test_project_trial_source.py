@@ -12,6 +12,7 @@ from adaos.services.artifact_pipeline.project_source_sync import capture_project
 from adaos.services.artifact_pipeline.project_trial_source import _retained_trial_operation
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot
 from adaos.services.artifact_pipeline import source_validation
+from adaos.services.root.client import RootHttpError
 from adaos.services.root.service import RootDeveloperService, RootServiceError
 from test_project_source_sync import source
 
@@ -116,6 +117,32 @@ def test_normal_trial_automatically_retains_restores_and_tests_the_whole_project
     assert evidence['source_validation']['status'] == 'passed'
     assert result['source_validation']['reused'] is False
     assert len(evidence['source_validation']['packages']) == 1
+    assert remote.writes == 1
+
+
+def test_trial_storage_refusal_explains_safe_retry_with_the_saved_source(trial, monkeypatch):
+    owner, args, remote, live, calls, publication = trial
+    original_write = remote.write
+
+    def refuse_write(_request):
+        raise RootHttpError('errors.source_storage_reserve_required', status_code=409,
+                            error_code='source_storage_reserve_required')
+
+    monkeypatch.setattr(remote, 'write', refuse_write)
+    blocked = owner.prepare_project_candidate('demo', **args)
+    assert blocked['ok'] is False
+    assert blocked['status'] == 'blocked'
+    assert blocked['error'] == 'source_storage_reserve_required'
+    assert blocked['human_message_i18n']['key'] == 'actions.skill.error.source_storage_reserve_required'
+    assert remote.writes == 0
+    assert not any(call[0] == 'prepare' for call in calls)
+
+    live.write_text('def test_worker():\n    assert False\n', encoding='utf-8')
+    monkeypatch.setattr(publication, 'load_pushed_source', lambda *_: pytest.fail('Trial recaptured newer source'))
+    monkeypatch.setattr(remote, 'write', original_write)
+    retried = owner.prepare_project_candidate('demo', **{**args, 'idempotency_key': 'trial-after-storage-recovery'})
+    assert retried['candidate']['candidate_id'] == 'frozen'
+    assert retried['source_checkpoint']['state'] == 'remote_confirmed'
     assert remote.writes == 1
 
 
