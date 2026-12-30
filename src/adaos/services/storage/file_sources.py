@@ -306,8 +306,10 @@ class FileSources:
                         membership = self.store.get_lease(instance.lease_id)
                         node = nodes.get(instance.node_id)
                         now = self.runtime.clock()
+                        refresh_due = any(datetime.fromisoformat(lease.renew_by) <= now for lease in (membership, authority))
+                        recovering = partition.status == "moving" and _active(authority, now)
                         if (node is None or not node.online or instance.status not in {"ready", "expired"}
-                                or not any(datetime.fromisoformat(lease.renew_by) <= now for lease in (membership, authority))):
+                                or not (refresh_due or recovering)):
                             continue
                         if instance.instance_id not in observed:
                             group = self.store.get_group(instance.group_id)
@@ -316,6 +318,8 @@ class FileSources:
                             observed[instance.instance_id] = self._membership(instance)
                             self.runtime.renew_authority_leases_for_instance(instance.instance_id, principal=_PRINCIPAL)
                         self._restore_partition(partition, observed[instance.instance_id])
+                except FileMountError as exc:
+                    _LOG.debug("File source reconciliation deferred for %s (%s)", partition.partition_id, exc)
                 except (OSError, ValueError, RuntimeError) as exc:
                     _LOG.debug("File source reconciliation deferred for %s (%s)", partition.partition_id, type(exc).__name__)
             if cursor is None:

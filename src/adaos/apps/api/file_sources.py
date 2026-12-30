@@ -84,9 +84,12 @@ def _connections() -> CloudConnections:
 def _conflict(exc: Exception, fallback: str) -> HTTPException:
     detail = str(exc)
     if isinstance(exc, GoogleGmailProviderError):
-        return HTTPException(409, "file_source_google_client_unavailable" if exc.code in {
-            "google_oauth_not_configured", "public_ingress_not_configured", "credential_vault_unavailable",
-        } else fallback)
+        code = {
+            "google_oauth_not_configured": "file_source_google_configuration_missing",
+            "public_ingress_not_configured": "file_source_google_callback_unavailable",
+            "credential_vault_unavailable": "file_source_google_client_unavailable",
+        }.get(exc.code, fallback)
+        return HTTPException(409, code)
     if not isinstance(exc, FileMountError) or not detail.startswith(("file_source_", "file_mount_")):
         detail = fallback
     return HTTPException(409, detail)

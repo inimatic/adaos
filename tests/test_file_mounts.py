@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timezone
 from io import BytesIO
 import json
 import os
@@ -200,6 +201,39 @@ def test_source_caption_never_uses_a_node_identifier():
     assert source_display_name("010fd2f4-7337-4978-91fa-bce7c243b2ec") == ""
     assert source_display_name("member-node", "member-node") == ""
     assert source_display_name("stipot3", "member-node") == "stipot3"
+
+
+def test_file_source_recovers_moving_partition_before_renewal_is_due(monkeypatch):
+    from adaos.services.storage.file_sources import FileSources
+
+    clock = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    partition = SimpleNamespace(partition_id="files-a", authority_lease_id="authority", status="moving")
+    instance = SimpleNamespace(instance_id="provider", group_id="files", activation_id="service", node_id="member",
+                               lease_id="membership", status="ready")
+    lease = SimpleNamespace(owner_instance_id="provider", status="active", renew_by="2026-12-30T00:01:00+00:00",
+                            valid_until="2026-12-30T00:02:00+00:00")
+    node = SimpleNamespace(node_id="member", online=True, trust_state="trusted")
+    group, activation = object(), object()
+    store = SimpleNamespace(get_partition=lambda *_: partition, get_lease=lambda *_: lease,
+                            get_instance=lambda *_: instance, get_group=lambda *_: group)
+    runtime = SimpleNamespace(store=store, local_node_id="hub", clock=lambda: clock,
+                              inventory=SimpleNamespace(list_nodes=lambda *_: [node]),
+                              deployment_store=SimpleNamespace(get_activation=lambda *_: activation),
+                              renew_authority_leases_for_instance=lambda *_, **__: ())
+    sources = FileSources(runtime, subnet_id="subnet")
+    watched = []
+    restored = []
+    monkeypatch.setattr("adaos.services.storage.file_sources._mounts", lambda *_, **__: ([partition], None))
+    monkeypatch.setattr(sources, "_observe_provider", lambda *args: watched.append(args))
+    monkeypatch.setattr(sources, "_membership", lambda item: item)
+    monkeypatch.setattr(sources, "_restore_partition", lambda *args: restored.append(args))
+
+    sources.reconcile()
+    assert watched == [(group, activation)]
+    assert restored == [(partition, instance)]
+    partition.status = "ready"
+    sources.reconcile()
+    assert len(restored) == 1
 
 
 @pytest.mark.parametrize("provider", ["drive", "webdav"])
