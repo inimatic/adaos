@@ -12,6 +12,7 @@ from adaos.sdk.builder import automation
 from adaos.sdk.core.exporter import export
 from adaos.sdk.developer import compositions, projects
 from adaos.domain.application import Application, SelectedRuntimeEdition
+from adaos.domain.application_access import ApplicationPermissionProfile, PermissionDeclaration
 from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
 from adaos.services.applications import (
     ApplicationDevelopmentCoordinator,
@@ -1627,11 +1628,13 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
         assignable_to=("owner",),
         default_for={"owner": "coordinator"},
     )
-    profile = SimpleNamespace(
-        flat_permissions=("workspace.read", "workspace.write"),
-        digest="sha256:" + "a" * 64,
+    read = PermissionDeclaration("workspace.read", "Read the roster")
+    write = PermissionDeclaration("workspace.write", "Update the roster")
+    release = SimpleNamespace(
+        application_roles=(role,),
+        permission_profile=ApplicationPermissionProfile(required=(read, write)),
+        accepted_candidate_id="candidate.roster",
     )
-    release = SimpleNamespace(application_roles=(role,), permission_profile=profile)
     grants = []
 
     def make_grant(**values):
@@ -1642,7 +1645,8 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
             permission_ceiling=tuple(values["permission_ceiling"]),
             explicit_denies=tuple(values.get("explicit_denies") or ()),
             constraints=dict(values["constraints"]),
-            reviewed_permission_profile_digest=profile.digest,
+            runtime_root_ref=values["constraints"]["runtime_root_ref"],
+            reviewed_permission_profile_digest=release.permission_profile.digest,
             expires_at=values.get("expires_at"),
             revision=(grants[0].revision + 1 if grants else 1),
         )
@@ -1680,22 +1684,28 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
     )
     assert first["subject_ref"] == "user:owner"
     assert first["application_roles"] == ["coordinator"]
+    assert first["runtime_root_ref"] == "workspace"
+    assert grants[0].permission_ceiling == ("workspace.read", "workspace.write")
     assert first["revision"] == 1
 
-    profile.digest = "sha256:" + "b" * 64
+    role.grants = ("workspace.read",)
+    release.permission_profile = ApplicationPermissionProfile(required=(read,))
     second = applications._ensure_publisher_owner_access(
         "roster", release_digest="sha256:" + "2" * 64
     )
-    assert second["permission_profile_digest"] == profile.digest
+    assert second["permission_profile_digest"] == release.permission_profile.digest
+    assert grants[0].permission_ceiling == ("workspace.read",)
     assert second["revision"] == 2
 
 
 def test_builder_provisions_roleless_publisher_permission_grant(monkeypatch) -> None:
-    profile = SimpleNamespace(
-        flat_permissions=("workspace.read", "workspace.write"),
-        digest="sha256:" + "c" * 64,
+    profile = ApplicationPermissionProfile(
+        required=(PermissionDeclaration("workspace.read", "Browse files"),),
+        optional=(PermissionDeclaration("workspace.write", "Modify files", approval_policy="ask_in_context"),),
     )
-    release = SimpleNamespace(application_roles=(), permission_profile=profile)
+    release = SimpleNamespace(
+        application_roles=(), permission_profile=profile, accepted_candidate_id="candidate.adaos_drive"
+    )
     grants = []
 
     class Access:
@@ -1739,7 +1749,7 @@ def test_builder_provisions_roleless_publisher_permission_grant(monkeypatch) -> 
     assert result["application_roles"] == []
     assert result["role_resolution"] == "permission_profile_only"
     assert result["permission_profile_digest"] == profile.digest
-    assert grants[0].permission_ceiling == profile.flat_permissions
+    assert grants[0].permission_ceiling == ("workspace.read",)
 
 
 

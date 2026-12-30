@@ -2743,8 +2743,12 @@ def test_workspace_project_access_surface_is_read_only(monkeypatch) -> None:
 
 
 def test_sdk_exposes_development_report_status_without_internal_store_access() -> None:
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.policy.caller import verified_caller
+
     class Reports:
-        def list_reports(self):
+        def reporter_reviews(self, principal_ref):
+            assert principal_ref == "user:owner"
             return [{"report_id": "report.1"}]
 
         def get_report(self, report_id):
@@ -2761,7 +2765,8 @@ def test_sdk_exposes_development_report_status_without_internal_store_access() -
 
     register_development_report_service(Reports())
     try:
-        assert applications.list_development_reports()[0]["report_id"] == "report.1"
+        with verified_caller(SubjectRef("user", "owner")):
+            assert applications.list_development_reports()[0]["report_id"] == "report.1"
         assert (
             applications.get_development_report_status("report.1")["status"]
             == "accepted"

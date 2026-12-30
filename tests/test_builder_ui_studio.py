@@ -519,7 +519,7 @@ def test_studio_compiles_scores_and_stages_without_advancing_current(
         "from_context",
         classmethod(lambda cls: service),
     )
-    rendered, source_space = WebspaceBuilderPublicationService().preview_content_override(
+    rendered, source_space, application = WebspaceBuilderPublicationService().preview_content_override(
         "towns",
         stage="prototype",
         revision=staged["revision"],
@@ -534,6 +534,7 @@ def test_studio_compiles_scores_and_stages_without_advancing_current(
         ),
     )
     assert source_space == "dev"
+    assert application == admitted.get("application")
     assert _widgets(rendered)["overview-map"]["sizing"] == "fill"
 
 

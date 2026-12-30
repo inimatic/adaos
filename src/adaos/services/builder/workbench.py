@@ -1425,8 +1425,11 @@ class BuilderWorkbenchService:
             effective["application"] = application
             effective["resolved_follow_active"] = True
         if effective.get("resolved_follow_active"):
-            version = (effective["application"] or {}).get("version") or retained_revision
-            effective["label"] = f"active: {scenario_id} · {version}"
+            version = (application or {}).get("version")
+            effective["label"] = (
+                f"active: {scenario_id} · {version}"
+                if version else f"active: {scenario_id} @ {retained_revision}"
+            )
         return effective
 
     def get_workspace_binding(self, source_webspace_id: str | None = None) -> dict[str, Any]:
