@@ -13003,6 +13003,9 @@ Read indexed `public-sdk-contracts.json`: authoritative signatures/response_cont
 For a declared read-only WebUI capability, use `webui_actions.callCapability` for the
 action shape, operation results and Core authorization. SDK provider methods and
 topology inspection have their own roles in the operation contract.
+Use `development_validation.ui_patch.contract.action_availability` for subnet
+actions. The runtime applies route availability and recovery feedback by default.
+Declare additional data freshness and operation-specific waiting only as needed.
 For an incompatible editable interaction projection, use the admitted identity and
 policy in `development_validation.ui_patch.contract.interaction` and revalidate.
 Core is absent in isolation; origin validates. Parse selected entries, never print/search all.

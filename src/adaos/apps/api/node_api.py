@@ -2400,6 +2400,8 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
         "directCandidatesReady": 0,
         "directCandidatesTotal": 0,
         "blockingMembers": [],
+        "unavailableMembers": [],
+        "onlineMembers": [],
     }
     if not payload:
         return result
@@ -2412,11 +2414,17 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
         result["knownTotal"] = int(payload.get("known_total") or len(members) or result["connectedTotal"])
         result["linklessTotal"] = int(payload.get("linkless_total") or 0)
         assessed_total = 0
+
+        def remember_unavailable(node_id: str, state: str) -> None:
+            if node_id and len(result["unavailableMembers"]) < 128:
+                result["unavailableMembers"].append({"nodeId": node_id, "state": state})
+
         for item in members:
             if not isinstance(item, dict):
                 result["unknown"] += 1
                 assessed_total += 1
                 continue
+            node_id = str(item.get("node_id") or "").strip()
             managed_state = str(item.get("managed_state") or item.get("policy_state") or "").strip().lower()
             revoked = bool(item.get("revoked"))
             expired = bool(item.get("expired"))
@@ -2426,6 +2434,7 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
             scope = str(item.get("availability_scope") or "").strip().lower()
             if scope == "dormant":
                 result["dormant"] += 1
+                remember_unavailable(node_id, "disconnected")
                 continue
             assessed_total += 1
             media_capable = bool(item.get("media_capable"))
@@ -2434,13 +2443,13 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
                 result["directCandidatesTotal"] += 1
             if scope in {"sleeping", "waking"}:
                 result[scope] += 1
+                remember_unavailable(node_id, scope)
                 continue
             connected = bool(item.get("connected"))
             online = bool(item.get("online"))
             snapshot_state = str(item.get("snapshot_state") or "").strip().lower()
             rollout_state = str(item.get("rollout_state") or "").strip().lower()
             label = str(item.get("label") or item.get("node_label") or item.get("node_id") or "").strip()
-            node_id = str(item.get("node_id") or "").strip()
             if media_capable:
                 result["mediaCapableReady"] += 1
                 result["directCandidatesReady"] += 1
@@ -2457,7 +2466,12 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
             else:
                 state = "offline"
             result[state] += 1
-            if state in {"stale", "offline", "updating"} and len(result["blockingMembers"]) < 8:
+            if state == "online" and node_id and len(result["onlineMembers"]) < 128:
+                result["onlineMembers"].append(node_id)
+            if state not in {"stale", "offline", "updating"}:
+                continue
+            remember_unavailable(node_id, state)
+            if len(result["blockingMembers"]) < 8:
                 result["blockingMembers"].append(
                     {
                         "nodeId": node_id or None,

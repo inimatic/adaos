@@ -49,6 +49,9 @@ def test_compact_member_availability_excludes_revoked_and_dormant_members() -> N
     assert result["excluded"] == 1
     assert result["dormant"] == 1
     assert [item["nodeId"] for item in result["blockingMembers"]] == ["member-offline"]
+    assert {item["nodeId"]: item["state"] for item in result["unavailableMembers"]} == {
+        "member-dormant": "disconnected", "member-offline": "offline",
+    }
 
 
 @pytest.mark.parametrize("power_state", ["sleeping", "waking"])
@@ -69,4 +72,8 @@ def test_managed_power_does_not_count_as_stale_or_media_ready(power_state) -> No
     assert (result["online"], result["total"], result[power_state], result["dormant"]) == (1, 2, 1, 1)
     assert result["stale"] == result["offline"] == 0
     assert result["blockingMembers"] == []
+    assert result["unavailableMembers"] == [
+        {"nodeId": "cloud", "state": power_state},
+        {"nodeId": "old", "state": "disconnected"},
+    ]
     assert (result["mediaCapableReady"], result["mediaCapableTotal"]) == (1, 2)

@@ -47,6 +47,29 @@ The review lists incoming files and conflicting paths. A ready review can be app
 plan digest. Independent edits remain in DEV and the resulting inventory receives a Forge
 checkpoint. The checkpoint and its integration into the target Git branch have separate receipts.
 
+### Actions during a connection interruption
+
+Use the standard WebUI actions for requests to the subnet. Built-in action
+buttons use the route the request needs. A short interruption leaves the
+buttons visually stable. A click during the interruption gets feedback
+immediately. A sustained interruption affects the controls that use that route.
+For example, an HTTP read can keep working while document synchronization is
+recovering.
+
+Existing applications get this behavior automatically. In Builder, keep
+`enabledIf` for application rules. Add `availability.requireFresh` when an
+action needs current synchronized state (`state_sync`) or the widget's
+current data source (`widget_source`). An action addressed to a member uses
+its regular `target_node_id` binding. The member's managed sleep affects
+that action while a wake operation can still use its own route.
+
+A read can wait briefly for recovery. The user can cancel before submission.
+To allow a versioned `resourceOperation` to wait, set `availability.recovery`
+to `wait` and supply the exact `record_id` and its `expected_revision`. Set
+`recovery: "reject"` to require immediate availability. If a submitted
+operation loses its confirmation, check the operation's receipt before
+repeating it.
+
 ### Long-running work
 
 Use the existing Core operation for publication, Beta acceptance and automatic

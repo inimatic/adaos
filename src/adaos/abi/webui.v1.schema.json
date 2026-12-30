@@ -37,6 +37,28 @@
       "updateState": "local"
     }
   },
+  "x-adaos-action-availability": {
+    "version": 1,
+    "routes": {
+      "callCapability": "live_reads",
+      "callHost": "accept_commands",
+      "callMcp": "mcp_intent",
+      "callSkill": "accept_mutations",
+      "resourceOperation": "accept_mutations"
+    },
+    "presentation": {
+      "min_grace_ms": 750,
+      "max_grace_ms": 2000
+    },
+    "recovery": {
+      "wait_ms": 10000,
+      "defaults": {
+        "live_reads": "wait",
+        "accept_commands": "reject",
+        "accept_mutations": "reject"
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -4104,6 +4126,21 @@
       ]
     },
 
+    "actionAvailability": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "requireFresh": {
+          "enum": ["state_sync", "widget_source"],
+          "description": "Require fresh synchronized state or a ready value from the widget's own data source in addition to the action's inferred route."
+        },
+        "recovery": {
+          "enum": ["reject", "wait"],
+          "description": "Override the pre-dispatch recovery default. Waiting is bounded and cancellable. Writes may wait only for a resourceOperation on an exact record with expected_revision. Execution after dispatch follows the operation's receipt contract."
+        }
+      }
+    },
     "action": {
       "type": "object",
       "additionalProperties": true,
@@ -4208,10 +4245,13 @@
           "description": "Rebase app-navigation URLs returned by a skill result to the current browser app origin."
         },
         "result_prefer_current_origin": { "type": "boolean" },
+        "availability": {
+          "$ref": "#/$defs/actionAvailability"
+        },
         "allowOffline": {
           "type": "boolean",
           "default": false,
-          "description": "Allow this action to run when the target or client transport is offline. Remote actions are blocked by default; local UI actions are unaffected."
+          "description": "Allow an existing action with its own offline fallback to attempt execution. This does not bypass explicit freshness requirements, server admission, or authorize queuing or replay."
         },
         "feedback": { "$ref": "#/$defs/actionFeedback" },
         "recordAvailabilityKey": {

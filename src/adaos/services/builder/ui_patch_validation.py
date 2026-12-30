@@ -7,7 +7,11 @@ from __future__ import annotations
 import copy
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
-from adaos.services.webui_interaction import webui_interaction_identity, webui_interaction_policy
+from adaos.services.webui_interaction import (
+    webui_action_availability_contract,
+    webui_interaction_identity,
+    webui_interaction_policy,
+)
 from .expression_contract import expression_contract, expression_findings
 from .semantic_ui import _schema, _widget_candidates
 from .traceability import digest
@@ -16,7 +20,8 @@ from .traceability import digest
 def patch_contract():
     schema = _schema('webui.v1.schema.json')
     return {'schema':'adaos.builder.ui_patch_contract.v1', 'operations':['set'], 'max_operations':8,
-            'selectors':['widget:<id>','button:<widget_id>:<button_id>','field:<widget_id>:<field_id>'],
+            'selectors':['widget:<id>','button:<widget_id>:<button_id>','field:<widget_id>:<field_id>',
+                         'action:<widget_id>:<action_id>'],
             'property_path':'1..8 existing dictionary parents and a final property name; id is immutable',
             'source_precondition':'expected_digest must equal the canonical JSON digest of the complete input',
             'webui_schema':{'ref':'abi:webui.v1.schema.json','digest':digest(schema)},
@@ -27,6 +32,7 @@ def patch_contract():
                 'policy': copy.deepcopy(webui_interaction_policy()),
                 'validation': 'Check the editable projection against this policy and the WebUI schema before updating its identity. Retain the immutable editions.',
             },
+            'action_availability': copy.deepcopy(webui_action_availability_contract()),
             'expressions':expression_contract(), 'effects':'none; preview never writes or admits a change',
             'target_inspection':'adaos.sdk.builder.semantic_ui.describe_patch_target; inspect the exact target/property with expected_digest before proposing input edits',
             'command_graph':{
@@ -39,19 +45,23 @@ def patch_contract():
 
 def _target(document, selector):
     parts = str(selector).split(':')
-    if len(parts) not in (2,3) or parts[0] not in {'widget','button','field'}:
-        raise ValueError('Use widget:<id>, button:<widget_id>:<button_id>, or field:<widget_id>:<field_id>')
+    if len(parts) not in (2,3) or parts[0] not in {'widget','button','field','action'}:
+        raise ValueError('Use a widget selector or an exact button, field, or action selector')
     widgets = _widget_candidates(document,parts[1])
     if len(widgets)!=1:
         raise ValueError(f'Widget {parts[1]!r} must resolve exactly once; found {len(widgets)}')
     widget = widgets[0]
-    if parts[0]=='widget' and len(parts)==2:
-        return widget
+    if parts[0] == 'widget':
+        if len(parts) == 2:
+            return widget
+        raise ValueError('A widget selector requires its widget identity')
     if len(parts)!=3:
         raise ValueError('Nested targets require their containing widget and child identity')
-    collection = 'buttons' if parts[0]=='button' else 'fields'
-    inputs=widget.get('inputs',{})
-    collections = [inputs.get(collection,[]) if isinstance(inputs,dict) else [], widget.get(collection,[])]
+    collection = {'button': 'buttons', 'field': 'fields', 'action': 'actions'}[parts[0]]
+    inputs = widget.get('inputs', {})
+    collections = [widget.get(collection, [])]
+    if collection != 'actions' and isinstance(inputs, dict):
+        collections.append(inputs.get(collection, []))
     rows = [row for values in collections if isinstance(values,list) for row in values if isinstance(row,dict)]
     matched = [row for row in rows if str(row.get('id'))==parts[2]]
     if len(matched)!=1:
@@ -111,13 +121,16 @@ def describe_patch_target(document, target_ref, property_path, *, expected_diges
         parts = str(target_ref).split(':')
         widget = _widget_candidates(document, parts[1])[0]
         root = _schema('webui.v1.schema.json')
-        node = _input_schema(root, widget['type'])
         path = list(property_path)
-        if parts[0] == 'widget':
+        if parts[0] == 'action':
+            node = root['$defs']['action']
+        elif parts[0] == 'widget':
+            node = _input_schema(root, widget['type'])
             if path.pop(0) != 'inputs':
                 raise ValueError('Target inspection supports declared widget inputs')
         else:
             collection = 'buttons' if parts[0] == 'button' else 'fields'
+            node = _input_schema(root, widget['type'])
             node = _resolve_schema(root, node['properties'][collection])['items']
         for key in path:
             node = _resolve_schema(root, node)
