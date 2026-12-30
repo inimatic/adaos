@@ -4281,6 +4281,13 @@
           }
         },
         {
+          "if": {
+            "required": ["type", "params"],
+            "properties": { "type": { "const": "callCapability" }, "params": { "required": ["locationPreference"] } }
+          },
+          "then": { "properties": { "target": { "const": "capability:workspace.files.read" } } }
+        },
+        {
           "if": { "properties": { "type": { "const": "callMcp" } } },
           "then": {
             "required": ["target"],
@@ -4313,7 +4320,35 @@
           "type": "string",
           "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}|\\$(?:state|event)\\.[A-Za-z0-9_.-]+)$"
         },
-        "arguments": { "type": "object" }
+        "arguments": { "type": "object" },
+        "locationPreference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["panel"],
+          "description": "Browser-owned location preference for a file panel. After a successful directory.list the host remembers the directory and adds the resolved location fields to the action result. The host consumes the preference before sending the capability call to Core.",
+          "properties": {
+            "panel": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+            "restore": { "type": "boolean", "default": false, "description": "Use the last directory for this source and panel when one is saved." }
+          }
+        }
+      },
+      "allOf": [{
+        "if": { "required": ["locationPreference"] },
+        "then": {
+          "required": ["partition_id", "arguments"],
+          "properties": { "operation_id": { "const": "directory.list" }, "arguments": { "required": ["resource_ref"] } }
+        }
+      }]
+    },
+
+    "fileSourceDirectoryResultLocation": {
+      "type": "object",
+      "description": "Location fields added by the WebUI host to a successful directory.list result when locationPreference is supplied.",
+      "required": ["relative", "partition_id", "resource_ref"],
+      "properties": {
+        "relative": { "type": "string", "maxLength": 1024 },
+        "partition_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$" },
+        "resource_ref": { "type": "string", "pattern": "^partition:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$" }
       }
     },
 

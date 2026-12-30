@@ -21,8 +21,8 @@ from adaos.services.providers.google_gmail import GoogleGmailProviderError
 from adaos.services.reliability import hub_member_connection_state_snapshot
 from adaos.services.storage.cloud_connections import CloudConnections
 from adaos.services.storage.file_mounts import FileMountError, MAX_RELATIVE_PATH
-from adaos.services.storage.file_source_providers import CLOUD_PROVIDERS, file_source_owner_ref
-from adaos.services.storage.file_sources import FileSources, source_display_name
+from adaos.services.storage.file_source_providers import CLOUD_PROVIDERS, file_source_owner_ref, source_display_name
+from adaos.services.storage.file_sources import FileSources
 
 
 router = APIRouter(prefix="/file-sources", dependencies=[Depends(require_desktop_caller)])

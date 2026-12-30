@@ -75,6 +75,7 @@ def list_sources(
 ) -> FileSourcePage:
     """Discover published file sources in this subnet before requesting access to a folder."""
     from adaos.services.distributed_runtime.store import DistributedRuntimeStore, DistributedStoreError
+    from adaos.services.storage.file_source_providers import CLOUD_PROVIDERS, source_display_name
 
     ctx = require_ctx("sdk.providers.file_mounts.list_sources")
     access.require("workspace.read")
@@ -108,11 +109,13 @@ def list_sources(
                 )
         except DistributedStoreError:
             pass
-        backend = partition.selector.get("provider")
+        provider_id = partition.selector.get("provider")
+        provider = CLOUD_PROVIDERS.get(provider_id) if isinstance(provider_id, str) else None
+        label = source_display_name(partition.selector.get("label"), node_id)
         sources.append({
             "partition_id": partition.partition_id, "resource_ref": f"partition:{partition.partition_id}",
-            "label": str(partition.selector.get("label") or partition.partition_id)[:128],
-            "provider": backend if backend in ("drive", "yandex") else "folder",
+            "label": label or (provider.title if provider else "Folder on a node"),
+            "provider": provider.id if provider else "folder",
             "node_id": node_id, "available": available,
         })
     return {"items": sources, "next_cursor": next_cursor}

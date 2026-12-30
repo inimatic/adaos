@@ -719,7 +719,17 @@ def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) 
     for function in functions.values():
         operation = function.get("webui_operation")
         if operation is not None:
-            operations.setdefault(operation["target"], {})[operation["operation_id"]] = operation
+            operations.setdefault(operation["target"], {})[operation["operation_id"]] = dict(operation)
+    directory = operations.get(FILES_CAPABILITY, {}).get("directory.list")
+    if directory is not None:
+        provider_result = directory["output_schema"]
+        location = schema["$defs"]["fileSourceDirectoryResultLocation"]
+        directory["host_result_schema"] = {
+            **provider_result,
+            "description": "Successful WebUI action result when params.locationPreference is present.",
+            "properties": {**provider_result["properties"], **location["properties"]},
+            "required": [*provider_result["required"], *location["required"]],
+        }
     return {
         "authority": "abi:webui.v1.schema.json#/$defs/callCapabilityActionParams",
         "type": "callCapability",
@@ -738,13 +748,16 @@ def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) 
             "resource reference 'partition:studio'. Core requires resource_ref to equal 'partition:' followed by the "
             "exact partition_id. If the picker returns a resource reference, surface both values explicitly in UI data. "
             "Provider SDK methods run inside the admitted provider. Their argument schema covers the operation payload "
-            "and the WebUI adds the resource_ref used for Core admission. Bind result, pending and error state to the originating panel."
+            "and the WebUI adds the resource_ref used for Core admission. Bind result, pending and error state to the originating panel. "
+            "For directory.list with locationPreference, use host_result_schema for the bound Browser result and output_schema "
+            "for the provider response. Browser appends the confirmed location after admission and a successful provider operation."
         ),
         "example": {
             "on": "select", "type": "callCapability", "target": FILES_CAPABILITY,
             "params": {
                 "operation_id": "directory.list", "partition_id": "$state.mount.partition_id",
                 "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$state.folder.relative"},
+                "locationPreference": {"panel": "left", "restore": True},
             },
             "resultStateKey": "directoryPage", "pendingStateKey": "directoryLoading", "errorStateKey": "directoryError",
         },

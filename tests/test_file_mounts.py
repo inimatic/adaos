@@ -195,14 +195,15 @@ def test_yandex_reconnect_keeps_mounts_and_other_accounts_separate(tmp_path, mon
 
 
 def test_source_caption_never_uses_a_node_identifier():
-    from adaos.services.storage.file_sources import source_display_name
+    from adaos.services.storage.file_source_providers import source_display_name
 
     assert source_display_name("010fd2f4-7337-4978-91fa-bce7c243b2ec") == ""
     assert source_display_name("member-node", "member-node") == ""
     assert source_display_name("stipot3", "member-node") == "stipot3"
 
 
-def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["drive", "webdav"])
+def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch, provider):
     from adaos.sdk.providers import file_mounts as sdk
     from adaos.services.distributed_runtime import store
 
@@ -210,7 +211,7 @@ def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch
     future = "2100-01-01T00:00:00Z"
     partition = SimpleNamespace(
         partition_id="archive", dataset_id="files", status="ready", authority_lease_id="authority",
-        selector={"kind": "mounted_root", "provider": "drive", "label": "Archive", "private_path": "/credentials"},
+        selector={"kind": "mounted_root", "provider": provider, "label": "Archive", "private_path": "/credentials"},
     )
     instance = SimpleNamespace(lease_id="membership", node_id="member", status="ready", readiness=True)
     filesystem = SimpleNamespace(
@@ -229,7 +230,7 @@ def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch
     monkeypatch.setattr(sdk.access, "require", permissions.append)
     assert sdk.list_sources() == {
         "items": [{"partition_id": "archive", "resource_ref": "partition:archive", "label": "Archive",
-                   "provider": "drive", "node_id": "member", "available": False}],
+                   "provider": provider, "node_id": "member", "available": False}],
         "next_cursor": "cursor",
     }
     assert permissions == ["workspace.read"]

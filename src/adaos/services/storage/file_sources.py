@@ -10,7 +10,6 @@ import hashlib
 import logging
 from threading import RLock
 from types import SimpleNamespace
-from uuid import UUID
 
 from adaos.domain.distributed_runtime import Partition, Replica, ServiceInstance
 from adaos.services.distributed_runtime.authorization import DistributedPrincipal
@@ -21,7 +20,7 @@ from adaos.services.distributed_runtime.runtime import DistributedRuntime, get_d
 from .cloud_file_mounts import connect_cloud_mount
 from .cloud_connections import CloudConnections
 from .file_mounts import FILES_CAPABILITY, FileMountError
-from .file_source_providers import CLOUD_PROVIDERS
+from .file_source_providers import CLOUD_PROVIDERS, source_display_name
 
 
 _LOCK = RLock()
@@ -46,19 +45,6 @@ def _pages(list_page, **kwargs) -> Iterator:
 
 def _active(lease, now: datetime) -> bool:
     return lease.status == "active" and datetime.fromisoformat(lease.valid_until) > now
-
-
-def source_display_name(value: object, *identities: str | None) -> str:
-    if not isinstance(value, str):
-        return ""
-    name = value.strip()[:128]
-    if not name or any(isinstance(identity, str) and name.casefold() == identity.casefold() for identity in identities):
-        return ""
-    try:
-        UUID(name)
-    except ValueError:
-        return name
-    return ""
 
 
 def _mounts(runtime, *, cursor: str | None = None):
@@ -120,7 +106,7 @@ class FileSources:
         provider = partition.selector.get("provider")
         backend = CLOUD_PROVIDERS.get(provider) if isinstance(provider, str) else None
         node_label = self.node_labels.get(node_id)
-        label = source_display_name(partition.selector.get("label"), node_id, partition.partition_id)
+        label = source_display_name(partition.selector.get("label"), node_id)
         label = label or node_label or (backend.title if backend else "")
         return {"partition_id": partition.partition_id, "resource_ref": f"partition:{partition.partition_id}",
                 "label": label, "provider": backend.id if backend else "folder", "node_id": node_id,
@@ -138,7 +124,7 @@ class FileSources:
     def rename(self, partition_id: str, label: str) -> dict:
         with _LOCK:
             partition = self._active_source(partition_id)
-            name = source_display_name(label, partition.partition_id, partition.selector.get("node_id"))
+            name = source_display_name(label, partition.selector.get("node_id"))
             if not name:
                 raise FileMountError("file_source_label_required")
             updated = self.runtime.put_partition(replace(partition, revision=partition.revision + 1,

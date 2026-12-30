@@ -47,14 +47,34 @@ def test_builder_file_mount_contract_projects_an_admitted_webui_action():
         "params": {
             "operation_id": runtime["operation_id"], "partition_id": "$state.mount.partition_id",
             "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$event.relative"},
+            "locationPreference": {"panel": "left", "restore": True},
         },
         "resultStateKey": "directory",
     }
     validator.validate(action)
     assert webui_interaction_policy()["actions"][action["type"]] == "request"
     assert not validator.is_valid({**action, "target": "adaos_drive_file_provider.list_directory"})
+    assert not validator.is_valid({**action, "target": "capability:unrelated"})
     assert not validator.is_valid({**action, "params": {**action["params"], "target_node_id": "some-node"}})
     assert not validator.is_valid({**action, "params": {**action["params"], "intent": "mutation"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "operation_id": "file.read"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "locationPreference": {"panel": "../left"}}})
+
+
+def test_builder_describes_the_browser_file_location_separately_from_the_provider():
+    from adaos.services.skill_factory_worker import _exported_implementation_functions, _webui_capability_call_contract
+
+    contract = _webui_capability_call_contract(_exported_implementation_functions())
+    operation = contract["operations"]["capability:workspace.files.read"]["directory.list"]
+    Draft202012Validator(contract["params_schema"]).validate(contract["example"]["params"])
+    provider_page = {"items": [], "next_after": None}
+    browser_page = {**provider_page, "relative": "Archive", "partition_id": "studio", "resource_ref": "partition:studio"}
+    provider = Draft202012Validator(operation["output_schema"])
+    browser = Draft202012Validator(operation["host_result_schema"])
+    provider.validate(provider_page)
+    browser.validate(browser_page)
+    assert not provider.is_valid(browser_page)
+    assert not browser.is_valid(provider_page)
 
 
 def _local_modal_application(params):
