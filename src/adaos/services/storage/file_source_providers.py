@@ -17,7 +17,7 @@ CLOUD_PROVIDERS = {
     provider.id: provider
     for provider in (
         FileSourceProvider("drive", "Google Drive", "web_oauth"),
-        FileSourceProvider("yandex", "Yandex Disk", "local_oauth"),
+        FileSourceProvider("yandex", "Yandex Disk", "web_oauth"),
         FileSourceProvider("webdav", "WebDAV", "credentials"),
     )
 }

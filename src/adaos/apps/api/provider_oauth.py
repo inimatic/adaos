@@ -15,10 +15,11 @@ from adaos.services.providers.google_gmail import (
     GoogleGmailProvider,
     GoogleGmailProviderError,
 )
+from adaos.services.providers.yandex_disk import YandexDiskOAuth, YandexDiskOAuthError
 from adaos.services.integrations.ingress import (
-    GOOGLE_OAUTH_INGRESS_PROFILE_REF,
     LOCAL_DEVELOPMENT_ENVIRONMENT_REF,
     PUBLIC_CONNECTED_ENVIRONMENT_REF,
+    YANDEX_OAUTH_INGRESS_PROFILE_REF,
     IntegrationIngressError,
     broker_from_context,
 )
@@ -38,6 +39,13 @@ def _delivery_store(ctx: AgentContext) -> OAuthIngressDeliveryStore:
     return OAuthIngressDeliveryStore(getattr(ctx, "credential_vault", None))
 
 
+def _routed_broker(ctx: AgentContext, envelope: dict):
+    return broker_from_context(
+        ctx, profile_ref=str(envelope.get("profile_ref") or ""),
+        environment_profile_ref=PUBLIC_CONNECTED_ENVIRONMENT_REF,
+    )
+
+
 def _complete_oauth_delivery(ctx: AgentContext, delivery_key: str) -> None:
     try:
         store = _delivery_store(ctx)
@@ -48,14 +56,14 @@ def _complete_oauth_delivery(ctx: AgentContext, delivery_key: str) -> None:
         if not isinstance(envelope, dict):
             store.fail(delivery_key, "oauth_delivery_envelope_missing")
             return
-        broker = broker_from_context(
-            ctx,
-            environment_profile_ref=PUBLIC_CONNECTED_ENVIRONMENT_REF,
-        )
+        broker = _routed_broker(ctx, envelope)
         payload = broker.decrypt_routed_envelope(envelope)
-        if str(payload.get("profile_ref") or "") != GOOGLE_OAUTH_INGRESS_PROFILE_REF:
+        if payload.get("profile_ref") != broker.profile_ref:
             raise IntegrationIngressError("oauth_profile_mismatch")
-        provider = GoogleGmailProvider.from_context(ctx, ingress_broker=broker)
+        if broker.profile_ref == YANDEX_OAUTH_INGRESS_PROFILE_REF:
+            provider = YandexDiskOAuth.from_context(ctx, ingress=broker)
+        else:
+            provider = GoogleGmailProvider.from_context(ctx, ingress_broker=broker)
         result = provider.complete_authorization(
             state=str(payload.get("state") or ""),
             code=str(payload.get("code") or ""),
@@ -67,7 +75,7 @@ def _complete_oauth_delivery(ctx: AgentContext, delivery_key: str) -> None:
             "routed OAuth delivery completed attempt_ref=%s",
             str(record.get("attempt_ref") or ""),
         )
-    except (IntegrationIngressError, GoogleGmailProviderError, OAuthIngressDeliveryError) as exc:
+    except (IntegrationIngressError, GoogleGmailProviderError, YandexDiskOAuthError, OAuthIngressDeliveryError) as exc:
         code = str(getattr(exc, "code", "") or str(exc) or "oauth_delivery_failed")
         try:
             _delivery_store(ctx).fail(delivery_key, code)
@@ -189,12 +197,9 @@ async def deliver_oauth_ingress(
     """Accept one encrypted Root envelope at the selected Core authority."""
 
     try:
-        broker = broker_from_context(
-            ctx,
-            environment_profile_ref=PUBLIC_CONNECTED_ENVIRONMENT_REF,
-        )
+        broker = _routed_broker(ctx, envelope)
         payload = await asyncio.to_thread(broker.decrypt_routed_envelope, envelope)
-        if str(payload.get("profile_ref") or "") != GOOGLE_OAUTH_INGRESS_PROFILE_REF:
+        if payload.get("profile_ref") != broker.profile_ref:
             raise IntegrationIngressError("oauth_profile_mismatch")
         record = await asyncio.to_thread(_delivery_store(ctx).accept, envelope)
     except (IntegrationIngressError, GoogleGmailProviderError, OAuthIngressDeliveryError) as exc:

@@ -1,6 +1,5 @@
 import base64
 from datetime import datetime, timezone
-from io import BytesIO
 import json
 import os
 import subprocess
@@ -143,56 +142,6 @@ def test_existing_cloud_login_keeps_only_the_selected_provider_credentials(tmp_p
     assert source.remote == "adaos" and source.root == ()
     assert "hard_delete" not in source.config.read_text(encoding="utf-8")
     assert connections.status("yandex", identifier) == {"status": "connected"}
-
-
-def test_yandex_sign_in_requests_account_selection(tmp_path, monkeypatch):
-    from adaos.services.storage import cloud_connections
-
-    connections = cloud_connections.CloudConnections(tmp_path / "state")
-    launches = []
-
-    def launch(args, **options):
-        launches.append((args, options["env"]))
-        return SimpleNamespace()
-
-    monkeypatch.setattr(cloud_connections, "_client_path", lambda: tmp_path / "rclone")
-    monkeypatch.setattr(cloud_connections, "_logins", {})
-    monkeypatch.setattr(cloud_connections.subprocess, "Popen", launch)
-    monkeypatch.setattr(cloud_connections, "Thread", lambda **_: SimpleNamespace(start=lambda: None))
-
-    identifier = connections.start("yandex")["connection_id"]
-    args, environment = launches.pop()
-    assert args[1:4] == ["authorize", "yandex", "--auth-no-open-browser"]
-    assert environment["RCLONE_YANDEX_AUTH_URL"].endswith("force_confirm=yes")
-    assert connections.status("yandex", identifier) == {"status": "waiting", "url": None, "reason": None}
-
-
-def test_yandex_reconnect_keeps_mounts_and_other_accounts_separate(tmp_path, monkeypatch):
-    from adaos.services.storage import cloud_connections
-
-    connections = cloud_connections.CloudConnections(tmp_path / "state")
-    identities = {"old": ("user-1", "work"), "fresh": ("user-1", "work"), "other": ("user-2", "personal")}
-    monkeypatch.setattr(cloud_connections, "_yandex_identity", lambda token: identities[token["access_token"]])
-    legacy = '[disk]\ntype = yandex\ntoken = {"access_token":"old"}\n'
-    previous, duplicate = sorted((connections.adopt("yandex", legacy), connections.adopt("yandex", legacy)))
-    assert connections.accounts("yandex") == [{"id": previous, "label": "work"}]
-
-    def authorize(token: str):
-        stdout = BytesIO(b"Paste the following into your remote machine --->\n"
-                         + json.dumps({"access_token": token}).encode() + b"\n")
-        process = SimpleNamespace(stdout=stdout, wait=lambda: 0, poll=lambda: 0, kill=lambda: None)
-        login = cloud_connections._Login(process, connections._path("yandex", "a" * 32))
-        cloud_connections._complete_login(login)
-        assert login.status == "connected"
-        return login.account["connection_id"]
-
-    assert authorize("fresh") == previous
-    other = authorize("other")
-    assert other != previous
-    assert connections.accounts("yandex") == [{"id": other, "label": "personal"}, {"id": previous, "label": "work"}]
-    for existing in (previous, duplicate):
-        config = cloud_connections._read_connection(connections._path("yandex", existing))
-        assert json.loads(config["token"])["access_token"] == "fresh"
 
 
 def test_source_caption_never_uses_a_node_identifier():

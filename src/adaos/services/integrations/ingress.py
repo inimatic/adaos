@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import secrets
+from threading import Lock
 import time
 from typing import Any, Callable, Mapping, Protocol
 
@@ -44,20 +45,23 @@ GOOGLE_OAUTH_INGRESS_PROFILE_REF = (
     "ingress-profile:oauth.authorization-code.google@1"
 )
 GOOGLE_ISSUER_REF = "issuer:google"
+YANDEX_OAUTH_INGRESS_PROFILE_REF = "ingress-profile:oauth.authorization-code.yandex@1"
+YANDEX_ISSUER_REF = "issuer:yandex"
 LOCAL_DEVELOPMENT_ENVIRONMENT_REF = "environment-profile:local-development@1"
 PUBLIC_CONNECTED_ENVIRONMENT_REF = "environment-profile:public-connected@1"
 GOOGLE_OAUTH_CALLBACK_PROFILE_ID = "cbp_google_oauth_primary"
+YANDEX_OAUTH_CALLBACK_PROFILE_ID = "cbp_yandex_oauth_primary"
 LOCAL_GOOGLE_OAUTH_CALLBACK_URI = (
     "http://127.0.0.1:8777/api/providers/google/gmail/oauth/callback"
 )
 
 
+def _public_callback_uri(zone_id: str | None, callback_profile_id: str) -> str:
+    return f"{zone_integration_ingress_base_url(zone_id)}/v1/oauth/callback/{callback_profile_id}"
+
+
 def public_google_oauth_callback_uri(zone_id: str | None) -> str:
-    return (
-        zone_integration_ingress_base_url(zone_id)
-        + "/v1/oauth/callback/"
-        + GOOGLE_OAUTH_CALLBACK_PROFILE_ID
-    )
+    return _public_callback_uri(zone_id, GOOGLE_OAUTH_CALLBACK_PROFILE_ID)
 
 
 PUBLIC_GOOGLE_OAUTH_CALLBACK_URI = public_google_oauth_callback_uri(
@@ -67,6 +71,25 @@ _ATTEMPT_SCHEMA = "adaos.integration.oauth_attempt_authority.v1"
 _CONSUMED_SCHEMA = "adaos.integration.oauth_attempt_consumed.v1"
 _KEY_SCHEMA = "adaos.integration.delivery_key.v1"
 _TTL_SECONDS = 10 * 60
+_DELIVERY_KEY_LOCK = Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class _OAuthIssuer:
+    name: str
+    issuer_ref: str
+    callback_profile_id: str
+    loopback_uri: str | None = None
+
+
+_OAUTH_ISSUERS = {
+    GOOGLE_OAUTH_INGRESS_PROFILE_REF: _OAuthIssuer(
+        "google", GOOGLE_ISSUER_REF, GOOGLE_OAUTH_CALLBACK_PROFILE_ID, LOCAL_GOOGLE_OAUTH_CALLBACK_URI
+    ),
+    YANDEX_OAUTH_INGRESS_PROFILE_REF: _OAuthIssuer(
+        "yandex", YANDEX_ISSUER_REF, YANDEX_OAUTH_CALLBACK_PROFILE_ID
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,12 +185,19 @@ def _b64url_decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
 
 
-def google_oauth_ingress_profile() -> IngressProfile:
+def _oauth_issuer(profile_ref: str) -> _OAuthIssuer:
+    try:
+        return _OAUTH_ISSUERS[profile_ref]
+    except KeyError as exc:
+        raise IntegrationIngressError("oauth_profile_mismatch") from exc
+
+
+def _oauth_ingress_profile(profile_ref: str) -> IngressProfile:
     return IngressProfile.create(
-        profile_ref=GOOGLE_OAUTH_INGRESS_PROFILE_REF,
+        profile_ref=profile_ref,
         ingress_class="oauth.authorization_response",
         protocol="oauth2.authorization_code",
-        issuer_ref=GOOGLE_ISSUER_REF,
+        issuer_ref=_oauth_issuer(profile_ref).issuer_ref,
         request_schema_ref="schema:oauth.authorization-response@1",
         verification={"state": "required", "pkce": "S256", "issuer_binding": "required"},
         delivery={"mode": "immediate_single_use", "acknowledgement": "local_acceptance"},
@@ -177,41 +207,49 @@ def google_oauth_ingress_profile() -> IngressProfile:
     )
 
 
-def materialize_google_oauth_endpoint(
+def google_oauth_ingress_profile() -> IngressProfile:
+    return _oauth_ingress_profile(GOOGLE_OAUTH_INGRESS_PROFILE_REF)
+
+
+def _materialize_oauth_endpoint(
+    profile_ref: str,
     environment_profile_ref: str,
     *,
     zone_id: str | None = None,
 ) -> IngressEndpointRevision:
-    profile = google_oauth_ingress_profile()
+    issuer = _oauth_issuer(profile_ref)
+    profile = _oauth_ingress_profile(profile_ref)
     public = environment_profile_ref == PUBLIC_CONNECTED_ENVIRONMENT_REF
     if environment_profile_ref not in {
         LOCAL_DEVELOPMENT_ENVIRONMENT_REF,
         PUBLIC_CONNECTED_ENVIRONMENT_REF,
     }:
         raise IntegrationIngressError("ingress_environment_not_supported")
+    if not public and not issuer.loopback_uri:
+        raise IntegrationIngressError("public_ingress_required")
     materialized_zone = (
         (canonical_zone_id(zone_id) or DEFAULT_PUBLIC_ZONE_ID) if public else "local"
     )
     suffix = f"public-{materialized_zone}" if public else "loopback"
     return IngressEndpointRevision.create(
-        endpoint_ref=f"ingress-endpoint:google-oauth-{suffix}",
+        endpoint_ref=f"ingress-endpoint:{issuer.name}-oauth-{suffix}",
         revision=1,
         profile_ref=profile.profile_ref,
         profile_digest=profile.digest,
         environment_profile_ref=environment_profile_ref,
         zone_id=materialized_zone,
         callback_uri=(
-            public_google_oauth_callback_uri(materialized_zone)
+            _public_callback_uri(materialized_zone, issuer.callback_profile_id)
             if public
-            else LOCAL_GOOGLE_OAUTH_CALLBACK_URI
+            else issuer.loopback_uri
         ),
-        callback_profile_id=GOOGLE_OAUTH_CALLBACK_PROFILE_ID,
+        callback_profile_id=issuer.callback_profile_id,
         provider_registration_ref=(
-            f"provider-registration:google-oauth-primary-{materialized_zone}"
+            f"provider-registration:{issuer.name}-oauth-primary-{materialized_zone}"
             if public
-            else "provider-registration:google-oauth-primary-loopback"
+            else f"provider-registration:{issuer.name}-oauth-primary-loopback"
         ),
-        route_binding_ref=f"ingress-route:google-oauth-{suffix}",
+        route_binding_ref=f"ingress-route:{issuer.name}-oauth-{suffix}",
         credential_authority_ref="credential-authority:core-local",
         generation=1,
         status="active",
@@ -220,6 +258,16 @@ def materialize_google_oauth_endpoint(
             "local_acceptance": True,
             "encrypted_delivery": public,
         },
+    )
+
+
+def materialize_google_oauth_endpoint(
+    environment_profile_ref: str,
+    *,
+    zone_id: str | None = None,
+) -> IngressEndpointRevision:
+    return _materialize_oauth_endpoint(
+        GOOGLE_OAUTH_INGRESS_PROFILE_REF, environment_profile_ref, zone_id=zone_id
     )
 
 
@@ -270,12 +318,15 @@ class IntegrationIngressBroker:
         self,
         *,
         vault: Any,
+        profile_ref: str = GOOGLE_OAUTH_INGRESS_PROFILE_REF,
         environment_profile_ref: str = LOCAL_DEVELOPMENT_ENVIRONMENT_REF,
         zone_id: str | None = None,
         clock: Callable[[], float] = time.time,
         public_registrar: PublicAttemptRegistrar | None = None,
     ) -> None:
         self.vault = vault
+        self.profile_ref = profile_ref
+        self.issuer_ref = _oauth_issuer(profile_ref).issuer_ref
         self.environment_profile_ref = _text(environment_profile_ref)
         self.zone_id = canonical_zone_id(zone_id) or DEFAULT_PUBLIC_ZONE_ID
         self.clock = clock
@@ -283,11 +334,12 @@ class IntegrationIngressBroker:
 
     @property
     def profile(self) -> IngressProfile:
-        return google_oauth_ingress_profile()
+        return _oauth_ingress_profile(self.profile_ref)
 
     @property
     def endpoint(self) -> IngressEndpointRevision:
-        return materialize_google_oauth_endpoint(
+        return _materialize_oauth_endpoint(
+            self.profile_ref,
             self.environment_profile_ref,
             zone_id=self.zone_id,
         )
@@ -361,26 +413,27 @@ class IntegrationIngressBroker:
         return evidence
 
     def _ensure_delivery_key(self) -> tuple[str, str]:
-        stored = self._get_json(self._delivery_key())
-        if stored is not None:
-            if stored.get("schema") != _KEY_SCHEMA:
-                raise IntegrationIngressError("ingress_delivery_key_invalid")
-            return str(stored["private_key_pem"]), str(stored["public_key_pem"])
-        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        private_pem = private_key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ).decode("ascii")
-        public_pem = private_key.public_key().public_bytes(
-            serialization.Encoding.PEM,
-            serialization.PublicFormat.SubjectPublicKeyInfo,
-        ).decode("ascii")
-        self._put_json(
-            self._delivery_key(),
-            {"schema": _KEY_SCHEMA, "private_key_pem": private_pem, "public_key_pem": public_pem},
-        )
-        return private_pem, public_pem
+        with _DELIVERY_KEY_LOCK:
+            stored = self._get_json(self._delivery_key())
+            if stored is not None:
+                if stored.get("schema") != _KEY_SCHEMA:
+                    raise IntegrationIngressError("ingress_delivery_key_invalid")
+                return str(stored["private_key_pem"]), str(stored["public_key_pem"])
+            private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            private_pem = private_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ).decode("ascii")
+            public_pem = private_key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            ).decode("ascii")
+            self._put_json(
+                self._delivery_key(),
+                {"schema": _KEY_SCHEMA, "private_key_pem": private_pem, "public_key_pem": public_pem},
+            )
+            return private_pem, public_pem
 
     def begin_authorization(
         self,
@@ -407,7 +460,7 @@ class IntegrationIngressBroker:
             endpoint_revision=int(endpoint.to_dict()["revision"]),
             endpoint_revision_digest=endpoint.digest,
             profile_ref=profile.profile_ref,
-            issuer_ref=GOOGLE_ISSUER_REF,
+            issuer_ref=self.issuer_ref,
             zone_id=endpoint.to_dict()["zone_id"],
             provider_connection_ref=provider_connection_ref,
             binding_instance_ref=binding_instance_ref,
@@ -438,7 +491,7 @@ class IntegrationIngressBroker:
                 "schema": "adaos.integration.root_oauth_attempt_projection.v1",
                 "callback_profile_id": endpoint.to_dict()["callback_profile_id"],
                 "profile_ref": profile.profile_ref,
-                "issuer_ref": GOOGLE_ISSUER_REF,
+                "issuer_ref": self.issuer_ref,
                 "zone_id": endpoint.to_dict()["zone_id"],
                 "endpoint_ref": endpoint.endpoint_ref,
                 "endpoint_revision": endpoint.to_dict()["revision"],
@@ -596,6 +649,7 @@ def broker_from_context(
     ctx: Any,
     *,
     clock: Callable[[], float] = time.time,
+    profile_ref: str = GOOGLE_OAUTH_INGRESS_PROFILE_REF,
     environment_profile_ref: str | None = None,
     zone_id: str | None = None,
 ) -> IntegrationIngressBroker:
@@ -659,6 +713,7 @@ def broker_from_context(
         )
     return IntegrationIngressBroker(
         vault=vault,
+        profile_ref=profile_ref,
         environment_profile_ref=selected_environment_profile_ref,
         zone_id=zone_id,
         clock=clock,
@@ -674,6 +729,9 @@ __all__ = [
     "LOCAL_GOOGLE_OAUTH_CALLBACK_URI",
     "PUBLIC_CONNECTED_ENVIRONMENT_REF",
     "PUBLIC_GOOGLE_OAUTH_CALLBACK_URI",
+    "YANDEX_ISSUER_REF",
+    "YANDEX_OAUTH_CALLBACK_PROFILE_ID",
+    "YANDEX_OAUTH_INGRESS_PROFILE_REF",
     "IngressMaterializationContext",
     "IntegrationIngressBroker",
     "IntegrationIngressError",

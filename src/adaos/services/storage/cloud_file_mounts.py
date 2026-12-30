@@ -91,7 +91,7 @@ class CloudFileMount:
             account_id, owner_ref = record.get("account_id"), record.get("owner_ref")
             if (record.get("schema") != _SCHEMA or not executable.is_absolute() or not config.is_absolute()
                     or not _REMOTE.fullmatch(remote) or backend not in CLOUD_PROVIDERS
-                    or account_id is not None and (backend != "drive" or not isinstance(account_id, str)
+                    or account_id is not None and (backend not in {"drive", "yandex"} or not isinstance(account_id, str)
                         or not re.fullmatch(r"[a-f0-9]{32}", account_id) or not isinstance(owner_ref, str)
                         or not owner_ref.startswith("service:file-sources:"))
                     or root_id is not None and (backend != "drive" or not isinstance(root_id, str)
@@ -114,18 +114,34 @@ class CloudFileMount:
         return drive_args
 
     def _run(self, args: list[str], maximum: int) -> bytes:
-        if self.account_id is None:
+        account_id, owner_ref = self.account_id, self.owner_ref
+        if self.backend == "yandex" and account_id is None:
+            # Existing mount records retain their original config locator after a Root OAuth reconnection.
+            from adaos.services.providers.yandex_disk import yandex_account_record
+
+            account = yandex_account_record(self.config.with_suffix(".account.json"))
+            if account.get("authority") == "adaos":
+                account_id, owner_ref = account.get("canonical_id"), account.get("owner_ref")
+                if not isinstance(account_id, str) or not re.fullmatch(r"[a-f0-9]{32}", account_id):
+                    raise FileMountError("file_mount_cloud_connection_unavailable")
+        if account_id is None:
             return _rclone(self.executable, self.config, args, maximum)
         from adaos.services.agent_context import get_ctx
         from adaos.services.providers.google_drive import GoogleDriveProvider
         from adaos.services.providers.google_gmail import GoogleGmailProviderError
+        from adaos.services.providers.yandex_disk import YandexDiskOAuth, YandexDiskOAuthError
 
         ctx = get_ctx()
         owner = getattr(ctx, "authority_context", None) or ctx
-        if self.owner_ref != file_source_owner_ref(owner.config.node_id):
+        if owner_ref != file_source_owner_ref(owner.config.node_id):
             raise FileMountError("file_mount_cloud_connection_unavailable")
         try:
-            token = GoogleDriveProvider.from_context(owner).file_source_token(self.account_id, owner_ref=self.owner_ref)
+            if self.backend == "yandex":
+                token = YandexDiskOAuth.from_context(owner).file_source_token(account_id)
+            else:
+                token = GoogleDriveProvider.from_context(owner).file_source_token(account_id, owner_ref=owner_ref)
+        except YandexDiskOAuthError as exc:
+            raise FileMountError("file_source_yandex_reconnect_required") from exc
         except GoogleGmailProviderError as exc:
             raise FileMountError("file_source_google_reconnect_required") from exc
         return _rclone(self.executable, self.config, args, maximum,

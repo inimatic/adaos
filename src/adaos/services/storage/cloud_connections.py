@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import configparser
-from dataclasses import dataclass, field
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
-from threading import RLock, Thread, Timer
+from threading import RLock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import requests
-
 from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.integrations.ingress import IntegrationIngressError
 from adaos.services.providers.google_drive import GoogleDriveProvider
+from adaos.services.providers.yandex_disk import YandexDiskOAuth, YandexDiskOAuthError, yandex_disk_identity, yandex_ingress
 
 from .cloud_file_mounts import CloudFileMount, rclone_environment
 from .file_mounts import FileMountError, MAX_DIRECTORY_PAGE
@@ -26,24 +24,9 @@ from .file_source_providers import CLOUD_PROVIDERS
 
 
 REMOTE = "adaos"
-_AUTH_LINK = re.compile(rb"http://127\.0\.0\.1:53682/auth\?state=[a-zA-Z0-9_-]{16,512}(?![a-zA-Z0-9_-])")
 _ID = re.compile(r"[a-f0-9]{32}")
 _CLIENT_FIELD = re.compile(r"[a-zA-Z0-9._-]{1,256}")
 _LOCK = RLock()
-_MAX_LOGIN_SECONDS = 300
-
-
-@dataclass(slots=True)
-class _Login:
-    process: subprocess.Popen
-    path: Path
-    status: str = "waiting"
-    url: str | None = field(default=None, repr=False)
-    reason: str | None = None
-    account: dict[str, str] | None = None
-
-
-_logins: dict[str, _Login] = {}
 
 
 def _client_path() -> Path:
@@ -72,20 +55,13 @@ def _read_connection(path: Path) -> configparser.SectionProxy:
     return section
 
 
-def _save_remote(path: Path, provider: str, options: dict[str, str], *, replace: bool = False) -> None:
+def _save_remote(path: Path, provider: str, options: dict[str, str]) -> None:
     parser = configparser.ConfigParser(interpolation=None)
     parser[REMOTE] = {"type": provider, **options}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    dest = path.with_suffix(f".{uuid4().hex}.pending") if replace else path
-    try:
-        descriptor = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as target:
-            parser.write(target)
-        if replace:
-            os.replace(dest, path)
-    finally:
-        if replace:
-            dest.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+        parser.write(target)
 
 
 def _account_path(root: Path, connection: str) -> Path:
@@ -102,23 +78,6 @@ def _account_details(path: Path) -> dict | None:
     return None
 
 
-def _yandex_identity(token: dict) -> tuple[str, str]:
-    try:
-        with requests.get("https://cloud-api.yandex.net/v1/disk", params={"fields": "user"},
-                          headers={"Authorization": f"OAuth {token['access_token']}"},
-                          timeout=(4, 8), allow_redirects=False) as response:
-            if response.status_code != 200 or len(response.content) > 256 * 1024:
-                raise ValueError("Account information unavailable")
-            user = response.json().get("user") or {}
-            label = str(user.get("login") or "").strip()
-            identity = str(user.get("uid") or label.casefold()).strip()
-            if not label or not identity or len(identity) > 256 or len(label) > 128:
-                raise ValueError("Account identity unavailable")
-            return identity, label
-    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
-        raise FileMountError("file_source_account_unavailable") from exc
-
-
 class CloudConnections:
     def __init__(self, state_dir: Path, *, owner_ref: str = ""):
         self.root = state_dir / "storage" / "cloud_connections"
@@ -128,6 +87,13 @@ class CloudConnections:
         from adaos.services.agent_context import get_ctx
 
         return GoogleDriveProvider.from_context(get_ctx())
+
+    def _yandex(self, *, authorization: bool = False) -> YandexDiskOAuth:
+        from adaos.services.agent_context import get_ctx
+
+        ctx = get_ctx()
+        ingress = yandex_ingress(ctx) if authorization else None
+        return YandexDiskOAuth.from_context(ctx, ingress=ingress)
 
     def _path(self, provider: str, connection_id: str) -> Path:
         if not _ID.fullmatch(connection_id):
@@ -145,6 +111,15 @@ class CloudConnections:
                     accounts.append({"id": connection_id, "label": account["label"]})
             return sorted(accounts, key=lambda item: item["label"].casefold())
         identities: set[str] = set()
+        if provider == "yandex":
+            for path in sorted(root.glob("*.account.json"))[:100]:
+                account = _account_details(path)
+                connection_id = path.name.removesuffix(".account.json")
+                if (account and account.get("authority") == "adaos" and account.get("canonical_id") == connection_id
+                        and account.get("owner_ref") == self.owner_ref
+                        and _ID.fullmatch(connection_id)):
+                    identities.add(str(account.get("identity") or connection_id))
+                    accounts.append({"id": connection_id, "label": account["label"]})
         for path in sorted(root.glob("*.conf"))[:100]:
             if not _ID.fullmatch(path.stem):
                 continue
@@ -152,10 +127,10 @@ class CloudConnections:
             account = _account_details(meta_path)
             if account is None and provider == "yandex":
                 try:
-                    identity, label = _yandex_identity(json.loads(_read_connection(path)["token"]))
+                    identity, label = yandex_disk_identity(json.loads(_read_connection(path)["token"])["access_token"])
                     account = {"identity": identity, "label": label}
                     atomic_write_json(meta_path, account)
-                except (OSError, ValueError, KeyError, configparser.Error):
+                except (OSError, ValueError, KeyError, configparser.Error, YandexDiskOAuthError):
                     continue
             if not account or account.get("owner_ref", self.owner_ref) != self.owner_ref:
                 continue
@@ -196,73 +171,54 @@ class CloudConnections:
         return connection_id
 
     def start(self, provider: str) -> dict[str, str]:
-        executable = _client_path()
+        _client_path()
         login_id = uuid4().hex
         if provider == "drive":
             result = self._google().begin_file_source_login(login_id, owner_ref=self.owner_ref)
             return {"connection_id": login_id, "url": result["authorization_url"]}
         if provider != "yandex":
             raise FileMountError("file_source_provider_invalid")
-        path = self._path(provider, login_id)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        environment = rclone_environment()
-        environment["RCLONE_YANDEX_AUTH_URL"] = "https://oauth.yandex.com/authorize?force_confirm=yes"
-        with _LOCK:
-            if any(login.status == "waiting" for login in _logins.values()):
-                raise FileMountError("file_source_authorization_in_progress")
-            try:
-                process = subprocess.Popen(
-                    [str(executable), "authorize", provider, "--auth-no-open-browser", "--config", str(path)],
-                    cwd=path.parent, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-            except OSError as exc:
-                raise FileMountError("file_mount_cloud_client_unavailable") from exc
-            _logins.clear()
-            login = _Login(process=process, path=path)
-            _logins[login_id] = login
-            Thread(target=_complete_login, args=(login,), daemon=True, name="file-source-oauth").start()
-        return {"connection_id": login_id}
+        try:
+            url = self._yandex(authorization=True).begin_file_source_login(login_id)
+        except IntegrationIngressError as exc:
+            raise FileMountError("file_source_yandex_callback_unavailable") from exc
+        return {"connection_id": login_id, "url": url}
 
     def status(self, provider: str, connection_id: str) -> dict:
         path = self._path(provider, connection_id)
         if provider == "drive" and not path.is_file():
             return self._google().file_source_login_status(connection_id, owner_ref=self.owner_ref)
-        with _LOCK:
-            login = _logins.get(connection_id)
-            if login is not None and login.path == path:
-                return {"status": login.status, "url": login.url, "reason": login.reason, **(login.account or {})}
+        if provider == "yandex" and not path.is_file():
+            return self._yandex().file_source_login_status(connection_id)
         if path.is_file():
             return {"status": "connected"}
         raise FileMountError("file_source_connection_unavailable")
 
     def cancel(self, provider: str, connection_id: str) -> None:
-        path = self._path(provider, connection_id)
+        self._path(provider, connection_id)
         if provider == "drive":
             self._google().cancel_file_source_login(connection_id, owner_ref=self.owner_ref)
             return
-        with _LOCK:
-            login = _logins.get(connection_id)
-            if login is not None and login.path == path and login.status == "waiting":
-                login.status = "cancelled"
-                login.url = None
-                login.process.kill()
+        if provider == "yandex":
+            self._yandex().cancel_file_source_login(connection_id)
 
-    def _google_remote(self, connection_id: str) -> Path:
-        config = self._path("drive", connection_id)
-        account = _account_details(_account_path(config.parent, connection_id))
-        if account is None or account.get("owner_ref") != self.owner_ref:
-            raise FileMountError("file_source_connection_unavailable")
+    def _managed_mount(self, provider: str, config: Path, connection_id: str) -> CloudFileMount:
         with _LOCK:
             if not config.is_file():
-                _save_remote(config, "drive", {"scope": "drive.readonly"})
-        return config
+                _save_remote(config, provider, {"scope": "drive.readonly"} if provider == "drive" else {})
+        return CloudFileMount(_client_path(), config, REMOTE, provider, (),
+                              account_id=connection_id, owner_ref=self.owner_ref)
 
     def mount(self, provider: str, connection_id: str) -> CloudFileMount:
         config = self._path(provider, connection_id)
-        if provider == "drive" and _account_path(config.parent, connection_id).is_file():
-            return CloudFileMount(_client_path(), self._google_remote(connection_id), REMOTE, provider, (),
-                                  account_id=connection_id, owner_ref=self.owner_ref)
+        account_path = _account_path(config.parent, connection_id)
+        account = _account_details(account_path)
+        managed = (provider == "drive" and account_path.is_file()
+                   or provider == "yandex" and account and account.get("authority") == "adaos")
+        if managed:
+            if not account or account.get("owner_ref") != self.owner_ref:
+                raise FileMountError("file_source_connection_unavailable")
+            return self._managed_mount(provider, config, str(account.get("canonical_id", connection_id)))
         try:
             _read_connection(config)
         except (OSError, configparser.Error, KeyError, TypeError, ValueError) as exc:
@@ -306,59 +262,3 @@ class CloudConnections:
             path.unlink(missing_ok=True)
             raise
         return {"id": connection_id, "label": label}
-
-
-def _complete_login(login: _Login) -> None:
-    process = login.process
-    deadline = Timer(_MAX_LOGIN_SECONDS, process.kill)
-    deadline.daemon = True
-    deadline.start()
-    token = None
-    try:
-        with process.stdout as stream:
-            for _ in range(256):
-                line = stream.readline(16_384)
-                if not line:
-                    break
-                if match := _AUTH_LINK.search(line):
-                    with _LOCK:
-                        if login.status == "waiting":
-                            login.url = match.group().decode("ascii")
-                if line.strip() == b"Paste the following into your remote machine --->":
-                    token = json.loads(stream.readline(16_384))
-                    if not isinstance(token, dict) or not isinstance(token.get("access_token"), str) or not token["access_token"]:
-                        raise ValueError("Missing OAuth token")
-            else:
-                raise ValueError("OAuth output limit reached")
-        if process.wait() or token is None:
-            raise ValueError("OAuth did not complete")
-        identity, label = _yandex_identity(token)
-        root = login.path.parent
-        with _LOCK:
-            if login.status == "waiting":
-                existing_ids = []
-                for path in sorted(root.glob("*.account.json")):
-                    details = _account_details(path)
-                    connection_id = path.name.removesuffix(".account.json")
-                    if details and details.get("identity") == identity and _ID.fullmatch(connection_id):
-                        existing_ids.append(connection_id)
-                connection_ids = existing_ids or [hashlib.sha256(f"yandex\0{identity}".encode()).hexdigest()[:32]]
-                # Previously published folders can refer to any legacy connection for this account.
-                for connection_id in connection_ids:
-                    config = root / f"{connection_id}.conf"
-                    _save_remote(config, "yandex", {"token": json.dumps(token)}, replace=config.is_file())
-                    atomic_write_json(_account_path(root, connection_id), {"identity": identity, "label": label})
-                login.account = {"connection_id": connection_ids[0], "label": label}
-                login.status = "connected"
-    except (OSError, TypeError, ValueError):
-        with _LOCK:
-            if login.status == "waiting":
-                login.status = "failed"
-                login.reason = "file_source_authorization_failed"
-    finally:
-        deadline.cancel()
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-        with _LOCK:
-            login.url = None

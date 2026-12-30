@@ -18,6 +18,7 @@ from adaos.services.integrations.ingress import (
 )
 from adaos.services.policy.caller import CallerAccessDenied
 from adaos.services.providers.google_gmail import GoogleGmailProviderError
+from adaos.services.providers.yandex_disk import YandexDiskOAuthError
 from adaos.services.reliability import hub_member_connection_state_snapshot
 from adaos.services.storage.cloud_connections import CloudConnections
 from adaos.services.storage.file_mounts import FileMountError, MAX_RELATIVE_PATH
@@ -90,7 +91,7 @@ def _conflict(exc: Exception, fallback: str) -> HTTPException:
             "credential_vault_unavailable": "file_source_google_client_unavailable",
         }.get(exc.code, fallback)
         return HTTPException(409, code)
-    if not isinstance(exc, FileMountError) or not detail.startswith(("file_source_", "file_mount_")):
+    if not isinstance(exc, (FileMountError, YandexDiskOAuthError)) or not detail.startswith(("file_source_", "file_mount_")):
         detail = fallback
     return HTTPException(409, detail)
 
