@@ -2390,6 +2390,8 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
         "unknown": 0,
         "excluded": 0,
         "dormant": 0,
+        "sleeping": 0,
+        "waking": 0,
         "connectedTotal": 0,
         "knownTotal": 0,
         "linklessTotal": 0,
@@ -2409,11 +2411,11 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
         result["connectedTotal"] = int(payload.get("connected_total") or len(connected_members) or 0)
         result["knownTotal"] = int(payload.get("known_total") or len(members) or result["connectedTotal"])
         result["linklessTotal"] = int(payload.get("linkless_total") or 0)
-        active_total = 0
+        assessed_total = 0
         for item in members:
             if not isinstance(item, dict):
                 result["unknown"] += 1
-                active_total += 1
+                assessed_total += 1
                 continue
             managed_state = str(item.get("managed_state") or item.get("policy_state") or "").strip().lower()
             revoked = bool(item.get("revoked"))
@@ -2421,23 +2423,27 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
             if revoked or expired or managed_state in {"revoked", "expired", "disabled", "ignored", "retired", "deleted"}:
                 result["excluded"] += 1
                 continue
-            if str(item.get("availability_scope") or "").strip().lower() == "dormant":
+            scope = str(item.get("availability_scope") or "").strip().lower()
+            if scope == "dormant":
                 result["dormant"] += 1
                 continue
-            active_total += 1
+            assessed_total += 1
+            media_capable = bool(item.get("media_capable"))
+            if item.get("media_capability") is not None or media_capable:
+                result["mediaCapableTotal"] += 1
+                result["directCandidatesTotal"] += 1
+            if scope in {"sleeping", "waking"}:
+                result[scope] += 1
+                continue
             connected = bool(item.get("connected"))
             online = bool(item.get("online"))
             snapshot_state = str(item.get("snapshot_state") or "").strip().lower()
             rollout_state = str(item.get("rollout_state") or "").strip().lower()
             label = str(item.get("label") or item.get("node_label") or item.get("node_id") or "").strip()
             node_id = str(item.get("node_id") or "").strip()
-            media_capable = bool(item.get("media_capable"))
             if media_capable:
                 result["mediaCapableReady"] += 1
                 result["directCandidatesReady"] += 1
-            if item.get("media_capability") is not None or media_capable:
-                result["mediaCapableTotal"] += 1
-                result["directCandidatesTotal"] += 1
             if rollout_state in {"in_progress", "transitioning"}:
                 state = "updating"
             elif rollout_state in {"failed"}:
@@ -2460,7 +2466,7 @@ def _compact_member_availability(value: Any) -> dict[str, Any]:
                         "reason": rollout_state or snapshot_state or ("link_missing" if not connected else None),
                     }
                 )
-        result["total"] = max(active_total, result["connectedTotal"] - result["excluded"], 0)
+        result["total"] = max(assessed_total, result["connectedTotal"] - result["excluded"], 0)
         return result
 
     connected = bool(payload.get("connected_to_hub")) or bool(payload.get("connected_to_subnet"))

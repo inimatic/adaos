@@ -1,3 +1,5 @@
+import pytest
+
 from adaos.apps.api import node_api
 
 
@@ -47,3 +49,24 @@ def test_compact_member_availability_excludes_revoked_and_dormant_members() -> N
     assert result["excluded"] == 1
     assert result["dormant"] == 1
     assert [item["nodeId"] for item in result["blockingMembers"]] == ["member-offline"]
+
+
+@pytest.mark.parametrize("power_state", ["sleeping", "waking"])
+def test_managed_power_does_not_count_as_stale_or_media_ready(power_state) -> None:
+    payload = {
+        "role": "hub",
+        "connected_total": 1,
+        "known_members": [
+            {"node_id": "online", "connected": True, "media_capable": True},
+            {"node_id": "cloud", "connected": False, "snapshot_state": "stale",
+             "availability_scope": power_state, "media_capable": True},
+            {"node_id": "old", "connected": False, "availability_scope": "dormant"},
+        ],
+    }
+
+    result = node_api._compact_member_availability(payload)
+
+    assert (result["online"], result["total"], result[power_state], result["dormant"]) == (1, 2, 1, 1)
+    assert result["stale"] == result["offline"] == 0
+    assert result["blockingMembers"] == []
+    assert (result["mediaCapableReady"], result["mediaCapableTotal"]) == (1, 2)

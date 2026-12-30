@@ -27,6 +27,7 @@ from adaos.services.incident_registry import (
     record_yjs_thread_affinity_fault,
 )
 from adaos.services.node_display import node_display_from_config, node_display_payload
+from adaos.services.registry.dedicated_member_power import dedicated_member_power_state
 from adaos.services.registry.subnet_member_availability import (
     subnet_member_availability_policy,
     subnet_member_availability_scope,
@@ -4580,8 +4581,10 @@ def hub_member_connection_state_snapshot(
                 connected=False,
                 online=online,
                 last_seen_at=last_seen,
+                dedicated_power_state=dedicated_member_power_state(str(node.get("subnet_id") or ""), known_id),
                 now=now,
             )
+            planned_power = availability["scope"] if availability["scope"] in {"sleeping", "waking"} else None
             label = str(inventory_overlay.get("effective_name") or "").strip() or label
             known_members.append(
                 {
@@ -4597,7 +4600,7 @@ def hub_member_connection_state_snapshot(
                     "node_index": node.get("node_index"),
                     "node_color": node.get("node_color"),
                     "role": "member",
-                    "state": "heartbeat" if online else "offline",
+                    "state": planned_power or ("heartbeat" if online else "offline"),
                     "connected": False,
                     "online": online,
                     "observed_via": "subnet_directory",
@@ -4606,7 +4609,7 @@ def hub_member_connection_state_snapshot(
                     "availability_reason": availability.get("reason"),
                     "runtime_projection_freshness": projection_freshness,
                     "snapshot_state": snapshot_state,
-                    "rollout_state": rollout_state,
+                    "rollout_state": planned_power or rollout_state,
                     "snapshot_ready": bool(runtime_projection.get("ready")),
                     "snapshot_node_state": (
                         str(runtime_projection.get("node_state") or "")
