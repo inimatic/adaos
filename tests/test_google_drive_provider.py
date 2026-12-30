@@ -93,3 +93,38 @@ def test_no_mail_or_write_operations_are_exposed_by_drive(tmp_path):
     for operation in ('send_message','delete_file','list_messages'):
         with pytest.raises(GoogleGmailProviderError,match='not_supported'): drive.execute(operation,**context)
     assert len(transport.calls)==count
+
+
+def test_file_sources_use_the_google_callback_and_keep_distinct_accounts(tmp_path):
+    applications = ApplicationService(ApplicationStore(tmp_path / "applications"))
+    transport = FakeTransport([])
+    options = dict(vault=FakeVault(), applications=applications, transport=transport,
+                   client_id="client", client_secret="secret", clock=lambda: 2_000_000_000.0,
+                   redirect_uri="http://127.0.0.1:8777/api/providers/google/gmail/oauth/callback")
+    drive = GoogleDriveProvider(**options)
+    gmail_callback = GoogleGmailProvider(**options)
+    owner = "service:file-sources:test-node"
+
+    def authorize(attempt, email, permission_id):
+        transport.responses.extend([
+            FakeResponse(200, {"access_token": "secret-access", "refresh_token": "secret-refresh", "scope": DRIVE_READONLY_SCOPE}),
+            FakeResponse(200, {"user": {"emailAddress": email, "permissionId": permission_id}}),
+        ])
+        start = drive.begin_file_source_login(attempt, owner_ref=owner)
+        query = parse_qs(urlparse(start["authorization_url"]).query)
+        assert query["scope"] == [DRIVE_READONLY_SCOPE]
+        assert query["prompt"] == ["consent select_account"]
+        assert query["include_granted_scopes"] == ["false"]
+        result = gmail_callback.complete_authorization(state=query["state"][0], code="grant")
+        status = drive.file_source_login_status(attempt, owner_ref=owner)
+        assert status == {"status": "connected", "label": email, "connection_id": result["connection_id"]}
+        assert "secret-access" not in json.dumps(status)
+        return result["connection_id"]
+
+    first = authorize("a" * 32, "first@example.test", "stable-account-a")
+    second = authorize("b" * 32, "second@example.test", "stable-account-b")
+    assert first != second
+    assert authorize("c" * 32, "first@example.test", "stable-account-a") == first
+    assert "secret-refresh" not in drive.file_source_token(first, owner_ref=owner)
+    with pytest.raises(GoogleGmailProviderError, match="drive_reconnect_required"):
+        drive.file_source_token(first, owner_ref="service:file-sources:other-node")

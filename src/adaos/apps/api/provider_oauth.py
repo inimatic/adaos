@@ -172,7 +172,7 @@ async def google_gmail_oauth_callback(
         )
     except (IntegrationIngressError, GoogleGmailProviderError) as exc:
         return _page(
-            "Gmail connection was not completed",
+            "Google connection was not completed",
             exc.code.replace("_", " "),
             ok=False,
         )

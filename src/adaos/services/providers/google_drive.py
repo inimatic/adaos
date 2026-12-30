@@ -6,11 +6,16 @@ applications cannot supply destinations, HTTP verbs, queries or OAuth scopes.
 from __future__ import annotations
 
 import re
+import hashlib
+import json
+from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import quote, urlsplit
 
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.providers.google_gmail import (
-    GoogleGmailProvider, GoogleGmailProviderError, _safe_json, _text,
+    GoogleGmailProvider, GoogleGmailProviderError, _credential_refresh_lock,
+    _safe_json, _text, _utc_iso,
 )
 
 GOOGLE_DRIVE_PROVIDER_ID = "google.drive"
@@ -19,6 +24,8 @@ DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 DRIVE_API_ORIGIN = "https://www.googleapis.com"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_FILE_ACCOUNT = re.compile(r"[a-f0-9]{32}")
+_FILE_PURPOSE = "node_file_sources"
 _FIELDS = "id,name,mimeType,size,modifiedTime,parents,thumbnailLink,imageMediaMetadata(width,height),capabilities(canDownload)"
 
 
@@ -31,12 +38,121 @@ class GoogleDriveProvider(GoogleGmailProvider):
     credential_schema = "adaos.provider.google.drive.credential.v1"
     binding_instance_ref = "binding-instance:google-drive-provider"
 
-    def _fetch_profile_email(self, access_token: str) -> str:
+    def _drive_user(self, access_token: str) -> Mapping[str, Any]:
         response = self._transport_request("GET", DRIVE_API_ORIGIN + "/drive/v3/about",
-            params={"fields": "user(emailAddress)"}, headers={"Authorization": "Bearer " + access_token},
+            params={"fields": "user(emailAddress,permissionId)"}, headers={"Authorization": "Bearer " + access_token},
             timeout=(5.0, 15.0), allow_redirects=False)
         self._check(response)
-        return _text(_safe_json(response, error_code="drive_profile_invalid").get("user", {}).get("emailAddress"))
+        value = _safe_json(response, error_code="drive_profile_invalid").get("user")
+        if not isinstance(value, Mapping):
+            raise GoogleGmailProviderError("drive_profile_invalid")
+        return value
+
+    def _fetch_profile_email(self, access_token: str) -> str:
+        return _text(self._drive_user(access_token).get("emailAddress"))
+
+    @property
+    def _file_account_dir(self) -> Path:
+        return Path(self.applications.store.state_dir) / "storage" / "cloud_connections" / "drive"
+
+    @staticmethod
+    def _file_login_key(login_id: str) -> str:
+        if not _FILE_ACCOUNT.fullmatch(login_id):
+            raise GoogleGmailProviderError("drive_file_login_invalid")
+        return f"provider:google.drive:file-source-login:{login_id}"
+
+    def begin_file_source_login(self, login_id: str, *, owner_ref: str) -> dict[str, Any]:
+        key = self._file_login_key(login_id)
+        pending = {"provider_id": self.provider_id, "purpose": _FILE_PURPOSE,
+                   "application_id": "adaos_file_sources", "subject_ref": owner_ref,
+                   "account_id": login_id, "scopes": [self.oauth_scope], "expires_at": float(self.clock()) + 600}
+        self._vault_put_json(key, {"status": "waiting", "owner_ref": owner_ref, "expires_at": pending["expires_at"]})
+        try:
+            return self._begin_google_authorization(pending, login_id, reuse_granted_scopes=False)
+        except Exception:
+            self._vault_delete(key)
+            raise
+
+    def file_source_login_status(self, login_id: str, *, owner_ref: str) -> dict[str, Any]:
+        existing = self._vault_get_json(self._file_login_key(login_id))
+        if existing is None or existing.get("owner_ref") != owner_ref:
+            raise GoogleGmailProviderError("drive_file_login_unknown")
+        if existing["status"] == "waiting" and float(self.clock()) >= existing["expires_at"]:
+            return {"status": "failed", "reason": "oauth_attempt_expired"}
+        return {key: existing[key] for key in ("status", "connection_id", "label", "reason") if key in existing}
+
+    def cancel_file_source_login(self, login_id: str, *, owner_ref: str) -> None:
+        key = self._file_login_key(login_id)
+        with _credential_refresh_lock(key):
+            if self.file_source_login_status(login_id, owner_ref=owner_ref)["status"] == "waiting":
+                self._vault_put_json(key, {"status": "cancelled", "owner_ref": owner_ref})
+
+    def _finish_authorization(self, authorization: Mapping[str, Any], *, code: str, error: str) -> dict[str, Any]:
+        pending = authorization.get("correlation") or {}
+        if pending.get("purpose") != _FILE_PURPOSE:
+            return super()._finish_authorization(authorization, code=code, error=error)
+        if pending.get("provider_id") != self.provider_id or pending.get("scopes") != [self.oauth_scope]:
+            raise GoogleGmailProviderError("oauth_provider_mismatch")
+        login_id, owner_ref = str(pending["account_id"]), str(pending["subject_ref"])
+        key = self._file_login_key(login_id)
+        with _credential_refresh_lock(key):
+            if self.file_source_login_status(login_id, owner_ref=owner_ref)["status"] != "waiting":
+                raise GoogleGmailProviderError("drive_file_login_closed")
+            try:
+                if error:
+                    self.ingress.record_outcome(authorization["attempt"], "denied")
+                    raise GoogleGmailProviderError("oauth_authorization_denied")
+                token = self._exchange_google_code(authorization, code)
+                result = self._install_file_account(token, owner_ref=owner_ref)
+            except GoogleGmailProviderError as exc:
+                self._vault_put_json(key, {"status": "failed", "reason": exc.code, "owner_ref": owner_ref})
+                raise
+            self._vault_put_json(key, {"status": "connected", "owner_ref": owner_ref, **result})
+            self.ingress.record_outcome(authorization["attempt"], "accepted")
+            return {"ok": True, "provider_id": self.provider_id, "status": "connected",
+                    "email_address": result["label"], **result}
+
+    def _install_file_account(self, token: dict, *, owner_ref: str) -> dict[str, str]:
+        scopes = _text(token.get("scope")).split() or [self.oauth_scope]
+        if self.oauth_scope not in scopes:
+            raise GoogleGmailProviderError("oauth_required_scope_missing")
+        user = self._drive_user(str(token["access_token"]))
+        label = _text(user.get("emailAddress"))
+        identity = _text(user.get("permissionId")) or label.casefold()
+        if not label or not identity:
+            raise GoogleGmailProviderError("drive_profile_invalid")
+        connection_id = hashlib.sha256(f"{owner_ref}\0{identity}".encode()).hexdigest()[:32]
+        key = self._account_key(owner_ref, connection_id)
+        expires_at = float(self.clock()) + max(1, int(token.get("expires_in") or 3600))
+        with _credential_refresh_lock(key):
+            previous = self._vault_get_json(key) or {}
+            refresh = _text(token.get("refresh_token")) or _text(previous.get("refresh_token"))
+            if not refresh:
+                raise GoogleGmailProviderError("oauth_refresh_token_missing")
+            self._vault_put_json(key, {"schema": self.credential_schema, "provider_id": self.provider_id,
+                "subject_ref": owner_ref, "account_id": connection_id, "email_address": label,
+                "access_token": token["access_token"], "token_type": "Bearer", "refresh_token": refresh,
+                "scopes": scopes, "expires_at": expires_at, "updated_at": float(self.clock())})
+            path = self._file_account_dir / f"{connection_id}.account.json"
+            with mutation_lock(path.with_suffix(".lock"), timeout_s=10):
+                atomic_write_json(path, {"id": connection_id, "label": label, "owner_ref": owner_ref})
+        return {"connection_id": connection_id, "label": label}
+
+    def file_source_token(self, connection_id: str, *, owner_ref: str) -> str:
+        """The node's read adapter receives only a short-lived access token."""
+        if not _FILE_ACCOUNT.fullmatch(connection_id):
+            raise GoogleGmailProviderError("drive_file_account_invalid")
+        key = self._account_key(owner_ref, connection_id)
+        with _credential_refresh_lock(key):
+            credential = self._vault_get_json(key)
+            if (not credential or credential.get("subject_ref") != owner_ref or credential.get("account_id") != connection_id
+                    or credential.get("provider_id") != self.provider_id or self.oauth_scope not in credential.get("scopes", ())):
+                raise GoogleGmailProviderError("drive_reconnect_required")
+            if float(credential.get("expires_at") or 0) <= float(self.clock()) + 60:
+                credential = self._refresh(credential)
+                self._vault_put_json(key, credential)
+            return json.dumps({"access_token": credential["access_token"], "token_type": "Bearer",
+                               "expiry": _utc_iso(float(credential["expires_at"])).replace("+00:00", "Z")})
 
     @staticmethod
     def _id(value: Any) -> str:

@@ -1,4 +1,5 @@
 import base64
+from io import BytesIO
 import json
 import os
 import subprocess
@@ -67,7 +68,7 @@ def test_local_mount_refuses_linked_entries(tmp_path):
         mount.list("link", limit=5, after=None)
 
 
-@pytest.mark.parametrize("backend", ["drive", "yandex"])
+@pytest.mark.parametrize("backend", ["drive", "yandex", "webdav"])
 def test_cloud_mount_reuses_the_scoped_file_contract(tmp_path, monkeypatch, backend):
     config = tmp_path / "rclone.conf"
     config.write_text(f"[account]\ntype = {backend}\n", encoding="utf-8")
@@ -136,31 +137,17 @@ def test_existing_cloud_login_keeps_only_the_selected_provider_credentials(tmp_p
     with pytest.raises(FileMountError, match="file_source_existing_config_invalid"):
         connections.adopt("drive", authorized)
     identifier = connections.adopt("yandex", authorized)
-    assert connections.list() == {"drive": [], "yandex": [identifier]}
+    assert connections.accounts("drive") == []
     source = connections.mount("yandex", identifier)
     assert source.remote == "adaos" and source.root == ()
     assert "hard_delete" not in source.config.read_text(encoding="utf-8")
     assert connections.status("yandex", identifier) == {"status": "connected"}
 
 
-def test_google_sign_in_can_use_a_node_client_without_uploading_credentials(tmp_path, monkeypatch):
+def test_yandex_sign_in_requests_account_selection(tmp_path, monkeypatch):
     from adaos.services.storage import cloud_connections
 
-    client_file = tmp_path / "desktop-client.json"
-    monkeypatch.setenv("ADAOS_GOOGLE_DRIVE_OAUTH_CLIENT_FILE", str(client_file))
     connections = cloud_connections.CloudConnections(tmp_path / "state")
-    assert not connections.google_client_configured()
-    with pytest.raises(FileMountError, match="file_source_google_client_required"):
-        connections.start("drive", client_id=None, client_secret=None)
-
-    client = {"client_id": "test.apps.googleusercontent.com", "client_secret": "test-secret"}
-    client_file.write_text(json.dumps({"web": client}), encoding="utf-8")
-    assert not connections.google_client_configured()
-    client_file.write_text(json.dumps({"installed": client}), encoding="utf-8")
-    assert connections.google_client_configured()
-    with pytest.raises(FileMountError, match="file_source_google_client_required"):
-        connections.start("drive", client_id=client["client_id"], client_secret=None)
-
     launches = []
 
     def launch(args, **options):
@@ -172,15 +159,47 @@ def test_google_sign_in_can_use_a_node_client_without_uploading_credentials(tmp_
     monkeypatch.setattr(cloud_connections.subprocess, "Popen", launch)
     monkeypatch.setattr(cloud_connections, "Thread", lambda **_: SimpleNamespace(start=lambda: None))
 
-    identifier = connections.start("drive", client_id=None, client_secret=None)
+    identifier = connections.start("yandex")["connection_id"]
     args, environment = launches.pop()
-    assert args[1:4] == ["authorize", "drive", "--auth-no-open-browser"]
-    assert client["client_secret"] not in args
-    assert environment["RCLONE_DRIVE_CLIENT_ID"] == client["client_id"]
-    assert environment["RCLONE_DRIVE_CLIENT_SECRET"] == client["client_secret"]
-    assert environment["RCLONE_DRIVE_SCOPE"] == "drive.readonly"
-    assert "ADAOS_GOOGLE_DRIVE_OAUTH_CLIENT_FILE" not in environment
-    assert connections.status("drive", identifier) == {"status": "waiting", "url": None, "reason": None}
+    assert args[1:4] == ["authorize", "yandex", "--auth-no-open-browser"]
+    assert environment["RCLONE_YANDEX_AUTH_URL"].endswith("force_confirm=yes")
+    assert connections.status("yandex", identifier) == {"status": "waiting", "url": None, "reason": None}
+
+
+def test_yandex_reconnect_keeps_mounts_and_other_accounts_separate(tmp_path, monkeypatch):
+    from adaos.services.storage import cloud_connections
+
+    connections = cloud_connections.CloudConnections(tmp_path / "state")
+    identities = {"old": ("user-1", "work"), "fresh": ("user-1", "work"), "other": ("user-2", "personal")}
+    monkeypatch.setattr(cloud_connections, "_yandex_identity", lambda token: identities[token["access_token"]])
+    legacy = '[disk]\ntype = yandex\ntoken = {"access_token":"old"}\n'
+    previous, duplicate = sorted((connections.adopt("yandex", legacy), connections.adopt("yandex", legacy)))
+    assert connections.accounts("yandex") == [{"id": previous, "label": "work"}]
+
+    def authorize(token: str):
+        stdout = BytesIO(b"Paste the following into your remote machine --->\n"
+                         + json.dumps({"access_token": token}).encode() + b"\n")
+        process = SimpleNamespace(stdout=stdout, wait=lambda: 0, poll=lambda: 0, kill=lambda: None)
+        login = cloud_connections._Login(process, connections._path("yandex", "a" * 32))
+        cloud_connections._complete_login(login)
+        assert login.status == "connected"
+        return login.account["connection_id"]
+
+    assert authorize("fresh") == previous
+    other = authorize("other")
+    assert other != previous
+    assert connections.accounts("yandex") == [{"id": other, "label": "personal"}, {"id": previous, "label": "work"}]
+    for existing in (previous, duplicate):
+        config = cloud_connections._read_connection(connections._path("yandex", existing))
+        assert json.loads(config["token"])["access_token"] == "fresh"
+
+
+def test_source_caption_never_uses_a_node_identifier():
+    from adaos.services.storage.file_sources import source_display_name
+
+    assert source_display_name("010fd2f4-7337-4978-91fa-bce7c243b2ec") == ""
+    assert source_display_name("member-node", "member-node") == ""
+    assert source_display_name("stipot3", "member-node") == "stipot3"
 
 
 def test_source_picker_projects_only_published_file_mounts(tmp_path, monkeypatch):

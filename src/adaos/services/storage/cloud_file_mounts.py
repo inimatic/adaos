@@ -18,17 +18,27 @@ from .file_mounts import (
     MAX_DEPTH, MAX_DIRECTORY_PAGE, MAX_DIRECTORY_SCAN, MAX_READ_BYTES, MAX_RELATIVE_PATH,
     FileMountError, _parts, _valid_name, save_file_mount,
 )
+from .file_source_providers import CLOUD_PROVIDERS, file_source_owner_ref
 
 
 _SCHEMA = "adaos.storage.cloud_file_mount.v1"
 _REMOTE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
-_BACKENDS = {"drive", "yandex"}
 _METADATA_BYTES = 8 * 1024 * 1024
 _OPERATION_SECONDS = 20
+_PROCESS_ENV_KEYS = {
+    "APPDATA", "HOME", "LANG", "LC_ALL", "LOCALAPPDATA", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "TMP",
+    "USERPROFILE", "WINDIR", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "XDG_CACHE_HOME",
+}
 
 
-def _rclone(executable: Path, config: Path, args: list[str], maximum: int) -> bytes:
-    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("RCLONE_")}
+def rclone_environment() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items() if key.upper() in _PROCESS_ENV_KEYS}
+
+
+def _rclone(executable: Path, config: Path, args: list[str], maximum: int, *,
+            credential_environment: dict[str, str] | None = None) -> bytes:
+    environment = rclone_environment()
+    environment.update(credential_environment or {})
     try:
         process = subprocess.Popen(
             [str(executable), "--config", str(config), "--retries", "1", "--low-level-retries", "1",
@@ -60,14 +70,6 @@ def _rclone(executable: Path, config: Path, args: list[str], maximum: int) -> by
             process.wait()
 
 
-def _json(executable: Path, config: Path, args: list[str]):
-    data = _rclone(executable, config, args, _METADATA_BYTES)
-    try:
-        return json.loads(data)
-    except (UnicodeError, ValueError) as exc:
-        raise FileMountError("file_mount_cloud_result_invalid") from exc
-
-
 @dataclass(frozen=True, slots=True)
 class CloudFileMount:
     executable: Path
@@ -76,6 +78,8 @@ class CloudFileMount:
     backend: str
     root: tuple[str, ...]
     root_id: str | None = None
+    account_id: str | None = None
+    owner_ref: str | None = None
 
     @classmethod
     def from_record(cls, record: dict) -> CloudFileMount:
@@ -84,12 +88,16 @@ class CloudFileMount:
             config = Path(record["config"])
             remote, backend = record["remote"], record["backend"]
             root_id = record.get("root_id")
+            account_id, owner_ref = record.get("account_id"), record.get("owner_ref")
             if (record.get("schema") != _SCHEMA or not executable.is_absolute() or not config.is_absolute()
-                    or not _REMOTE.fullmatch(remote) or backend not in _BACKENDS
+                    or not _REMOTE.fullmatch(remote) or backend not in CLOUD_PROVIDERS
+                    or account_id is not None and (backend != "drive" or not isinstance(account_id, str)
+                        or not re.fullmatch(r"[a-f0-9]{32}", account_id) or not isinstance(owner_ref, str)
+                        or not owner_ref.startswith("service:file-sources:"))
                     or root_id is not None and (backend != "drive" or not isinstance(root_id, str)
                                                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", root_id))):
                 raise ValueError("invalid cloud mount")
-            return cls(executable, config, remote, backend, _parts(record["root"]), root_id)
+            return cls(executable, config, remote, backend, _parts(record["root"]), root_id, account_id, owner_ref)
         except (KeyError, TypeError, ValueError) as exc:
             raise FileMountError("file_mount_unavailable") from exc
 
@@ -105,8 +113,32 @@ class CloudFileMount:
             drive_args.extend(("--drive-root-folder-id", self.root_id))
         return drive_args
 
+    def _run(self, args: list[str], maximum: int) -> bytes:
+        if self.account_id is None:
+            return _rclone(self.executable, self.config, args, maximum)
+        from adaos.services.agent_context import get_ctx
+        from adaos.services.providers.google_drive import GoogleDriveProvider
+        from adaos.services.providers.google_gmail import GoogleGmailProviderError
+
+        ctx = get_ctx()
+        owner = getattr(ctx, "authority_context", None) or ctx
+        if self.owner_ref != file_source_owner_ref(owner.config.node_id):
+            raise FileMountError("file_mount_cloud_connection_unavailable")
+        try:
+            token = GoogleDriveProvider.from_context(owner).file_source_token(self.account_id, owner_ref=self.owner_ref)
+        except GoogleGmailProviderError as exc:
+            raise FileMountError("file_source_google_reconnect_required") from exc
+        return _rclone(self.executable, self.config, args, maximum,
+                       credential_environment={f"RCLONE_CONFIG_{self.remote.upper()}_TOKEN": token})
+
+    def _json(self, args: list[str]):
+        try:
+            return json.loads(self._run(args, _METADATA_BYTES))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise FileMountError("file_mount_cloud_result_invalid") from exc
+
     def _stat(self, parts: tuple[str, ...]) -> dict:
-        row = _json(self.executable, self.config, [
+        row = self._json([
             *self._scope(["lsjson", "--stat", "--no-mimetype"]), "--", self._address(parts),
         ])
         if not isinstance(row, dict):
@@ -128,7 +160,7 @@ class CloudFileMount:
         args = ["lsjson", "--max-depth", "1", "--no-mimetype"]
         if folders_only:
             args.append("--dirs-only")
-        rows = _json(self.executable, self.config, [*self._scope(args), "--", self._address(parts)])
+        rows = self._json([*self._scope(args), "--", self._address(parts)])
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise FileMountError("file_mount_cloud_result_invalid")
         if len(rows) > MAX_DIRECTORY_SCAN:
@@ -158,7 +190,7 @@ class CloudFileMount:
             raise FileMountError("file_mount_regular_file_required")
         data = b""
         if offset < size:
-            data = _rclone(self.executable, self.config, [
+            data = self._run([
                 *self._scope(["cat", "--offset", str(offset), "--count", str(limit)]), "--", self._address(parts),
             ], limit)
             after = self._stat(parts)
@@ -182,7 +214,7 @@ def _entry(row: dict, parts: tuple[str, ...]) -> dict:
 
 def connect_cloud_mount(
     state_dir: Path, partition_id: str, *, config: Path, remote: str, backend: str, root: str,
-    node_id: str, subnet_id: str,
+    node_id: str, subnet_id: str, account_id: str | None = None,
 ) -> dict[str, str]:
     """Verify an operator-selected cloud folder before recording its private locator."""
     executable = shutil.which("rclone")
@@ -190,8 +222,10 @@ def connect_cloud_mount(
         raise FileMountError("file_mount_cloud_client_unavailable")
     record = {"schema": _SCHEMA, "config": str(config.resolve(strict=True)), "remote": remote,
               "backend": backend, "root": root, "executable": str(Path(executable).resolve(strict=True))}
+    if account_id is not None:
+        record.update(account_id=account_id, owner_ref=file_source_owner_ref(node_id))
     mount = CloudFileMount.from_record(record)
-    remotes = _json(mount.executable, mount.config, ["listremotes", "--json", "--exact", "--name", mount.remote])
+    remotes = mount._json(["listremotes", "--json", "--exact", "--name", mount.remote])
     if (not isinstance(remotes, list) or len(remotes) != 1 or not isinstance(remotes[0], dict)
             or remotes[0].get("type") != backend or remotes[0].get("source") != "file"):
         raise FileMountError("file_mount_cloud_connection_unavailable")

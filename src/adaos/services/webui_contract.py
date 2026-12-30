@@ -18,7 +18,9 @@ _DYNAMIC_TOKEN_RE = re.compile(r"^\$")
 _NLU_CONTEXT_TOKEN_RE = re.compile(r"\$ctx(?:\.|$)")
 _FORM_CONTEXT_TOKEN_RE = re.compile(r"\$form(?:\.|$)")
 _SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-_SYSTEM_SELECTION_MODALS = {"adaos-drive-project-import", "adaos-drive-project-export", "adaos-file-sources"}
+_SYSTEM_SELECTION_MODALS = {
+    "adaos-drive-project-import", "adaos-drive-project-export", "adaos-file-sources", "adaos-file-source-settings",
+}
 _LOG_DEDUP_TTL_S = 300.0
 _LOG_DEDUP: dict[str, float] = {}
 _DIAGNOSTIC_CATALOG: dict[str, dict[str, str]] = {

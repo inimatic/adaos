@@ -627,12 +627,20 @@ class GoogleGmailProvider:
                 "utf-8"
             )
         ).hexdigest()[:32]
+        return self._begin_google_authorization(pending, connection_identity)
+
+    def _begin_google_authorization(
+        self, pending: Mapping[str, Any], connection_identity: str, *, reuse_granted_scopes: bool = True,
+    ) -> dict[str, Any]:
+        self._ensure_oauth_configuration()
+        if not self.client_id or not self.redirect_uri:
+            raise GoogleGmailProviderError("google_oauth_not_configured")
         try:
             authorization = self.ingress.begin_authorization(
                 provider_connection_ref=f"provider-connection:{connection_identity}",
                 binding_instance_ref=self.binding_instance_ref,
-                application_ref=f"application:{application_id}",
-                subject_ref=subject,
+                application_ref=f"application:{pending['application_id']}",
+                subject_ref=str(pending["subject_ref"]),
                 return_intent="application.connection.refresh",
                 correlation=pending,
             )
@@ -648,7 +656,7 @@ class GoogleGmailProvider:
                 "response_type": "code",
                 "scope": self.oauth_scope,
                 "access_type": "offline",
-                "include_granted_scopes": "true",
+                "include_granted_scopes": "true" if reuse_granted_scopes else "false",
                 "prompt": "consent select_account",
                 "state": state,
                 "code_challenge": challenge,
@@ -658,7 +666,7 @@ class GoogleGmailProvider:
         return {
             "ok": True,
             "provider_id": self.provider_id,
-            "account_id": declared_account_id,
+            "account_id": pending["account_id"],
             "authorization_url": authorization_url,
             "expires_at": _utc_iso(pending["expires_at"]),
         }
@@ -932,34 +940,8 @@ class GoogleGmailProvider:
             self._mark_denied(pending)
             self.ingress.record_outcome(attempt, "denied")
             raise GoogleGmailProviderError("oauth_authorization_denied")
-        authorization_code = _text(code)
-        if not authorization_code:
-            raise GoogleGmailProviderError("oauth_code_missing")
-        self._ensure_oauth_configuration()
-        if not self.client_id:
-            raise GoogleGmailProviderError("google_oauth_not_configured")
-        token_form = {
-            "client_id": self.client_id,
-            "code": authorization_code,
-            "code_verifier": str(authorization["code_verifier"]),
-            "grant_type": "authorization_code",
-            "redirect_uri": str(authorization["endpoint"]["callback_uri"]),
-        }
-        if self.client_secret:
-            token_form["client_secret"] = self.client_secret
-        response = self._transport_request(
-            "POST",
-            GOOGLE_TOKEN_ENDPOINT,
-            data=token_form,
-            timeout=(5.0, 15.0),
-        )
-        if int(getattr(response, "status_code", 0) or 0) != 200:
-            self.ingress.record_outcome(attempt, "provider_failed")
-            raise GoogleGmailProviderError("oauth_token_exchange_failed")
-        token = _safe_json(response, error_code="oauth_token_response_invalid")
+        token = self._exchange_google_code(authorization, code)
         access_token = _text(token.get("access_token"))
-        if not access_token:
-            raise GoogleGmailProviderError("oauth_access_token_missing")
         subject_ref = str(pending["subject_ref"])
         account_id = str(pending["account_id"])
         account_key = self._account_key(subject_ref, account_id)
@@ -1028,6 +1010,36 @@ class GoogleGmailProvider:
             "email_address": email_address,
             "scopes": list(pending["scopes"]),
         }
+
+    def _exchange_google_code(self, authorization: Mapping[str, Any], code: str) -> dict[str, Any]:
+        authorization_code = _text(code)
+        if not authorization_code:
+            raise GoogleGmailProviderError("oauth_code_missing")
+        self._ensure_oauth_configuration()
+        if not self.client_id:
+            raise GoogleGmailProviderError("google_oauth_not_configured")
+        token_form = {
+            "client_id": self.client_id,
+            "code": authorization_code,
+            "code_verifier": str(authorization["code_verifier"]),
+            "grant_type": "authorization_code",
+            "redirect_uri": str(authorization["endpoint"]["callback_uri"]),
+        }
+        if self.client_secret:
+            token_form["client_secret"] = self.client_secret
+        response = self._transport_request(
+            "POST",
+            GOOGLE_TOKEN_ENDPOINT,
+            data=token_form,
+            timeout=(5.0, 15.0),
+        )
+        if int(getattr(response, "status_code", 0) or 0) != 200:
+            self.ingress.record_outcome(authorization["attempt"], "provider_failed")
+            raise GoogleGmailProviderError("oauth_token_exchange_failed")
+        token = _safe_json(response, error_code="oauth_token_response_invalid")
+        if not _text(token.get("access_token")):
+            raise GoogleGmailProviderError("oauth_access_token_missing")
+        return token
 
     def _fetch_profile_email(self, access_token: str) -> str:
         profile_response = self._transport_request(

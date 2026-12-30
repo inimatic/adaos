@@ -2,26 +2,34 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from dataclasses import asdict
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr
 
 from adaos.apps.api.desktop_access import require_desktop_caller
+from adaos.domain.distributed_runtime import PARTITION_READ_ID_PATTERN
 from adaos.services.agent_context import get_ctx
 from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
 from adaos.services.distributed_runtime.runtime import get_distributed_runtime
+from adaos.services.integrations.ingress import (
+    PUBLIC_CONNECTED_ENVIRONMENT_REF, bind_ingress_materialization, ingress_environment_for_http_route,
+)
 from adaos.services.policy.caller import CallerAccessDenied
+from adaos.services.providers.google_gmail import GoogleGmailProviderError
 from adaos.services.reliability import hub_member_connection_state_snapshot
 from adaos.services.storage.cloud_connections import CloudConnections
 from adaos.services.storage.file_mounts import FileMountError, MAX_RELATIVE_PATH
-from adaos.services.storage.file_sources import FileSources
+from adaos.services.storage.file_source_providers import CLOUD_PROVIDERS, file_source_owner_ref
+from adaos.services.storage.file_sources import FileSources, source_display_name
 
 
 router = APIRouter(prefix="/file-sources", dependencies=[Depends(require_desktop_caller)])
-Provider = Literal["drive", "yandex"]
+Provider = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 Connection = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 Relative = Annotated[str, Field(max_length=MAX_RELATIVE_PATH)]
+PartitionId = Annotated[str, Field(pattern=PARTITION_READ_ID_PATTERN)]
 
 
 def _scope(request: Request, webspace_id: str, scenario_id: str, *, manage: bool = False) -> bool:
@@ -48,16 +56,19 @@ def _sources() -> FileSources:
         node_id=config.node_id, role=config.role, node_names=list(config.node_names or []),
         route_mode=None, connected_to_hub=None,
     )
-    members = [row for row in topology.get("known_members", ()) if row.get("node_id")]
+    members = [*topology.get("known_members", ()), *topology.get("members", ())]
     labels = {}
+    connections = {}
     for row in members:
-        node_id = row["node_id"]
-        choices = [row.get("label"), row.get("node_compact_label")]
-        label = next((name.strip() for name in choices if isinstance(name, str) and name.strip()
-                      and name.strip().casefold() != node_id.casefold()), None)
+        node_id = row.get("node_id")
+        if not node_id:
+            continue
+        choices = [row.get("effective_name"), row.get("primary_name"), *(row.get("node_names") or ()),
+                   row.get("label"), labels.get(node_id), row.get("hostname"), row.get("node_compact_label")]
+        label = next((name for choice in choices if (name := source_display_name(choice, node_id))), None)
         if label:
             labels[node_id] = label
-    connections = {row["node_id"]: row.get("connected") is True for row in members}
+        connections[node_id] = connections.get(node_id, False) or row.get("connected") is True
     connections[config.node_id] = True
     if config.node_names:
         labels[config.node_id] = config.node_names[0]
@@ -66,11 +77,16 @@ def _sources() -> FileSources:
 
 
 def _connections() -> CloudConnections:
-    return CloudConnections(get_ctx().paths.state_dir())
+    ctx = get_ctx()
+    return CloudConnections(ctx.paths.state_dir(), owner_ref=file_source_owner_ref(ctx.config.node_id))
 
 
 def _conflict(exc: Exception, fallback: str) -> HTTPException:
     detail = str(exc)
+    if isinstance(exc, GoogleGmailProviderError):
+        return HTTPException(409, "file_source_google_client_unavailable" if exc.code in {
+            "google_oauth_not_configured", "public_ingress_not_configured", "credential_vault_unavailable",
+        } else fallback)
     if not isinstance(exc, FileMountError) or not detail.startswith(("file_source_", "file_mount_")):
         detail = fallback
     return HTTPException(409, detail)
@@ -81,12 +97,8 @@ def browse(request: Request, webspace_id: str, scenario_id: str,
            cursor: Annotated[str | None, Query(max_length=512)] = None):
     manage = _scope(request, webspace_id, scenario_id)
     try:
-        catalog = {**_sources().catalog(cursor=cursor), "manage": manage,
-                   "connections": {}, "google_client_configured": False}
-        if manage and cursor is None:
-            connections = _connections()
-            catalog.update(connections=connections.list(), google_client_configured=connections.google_client_configured())
-        return catalog
+        return {**_sources().catalog(cursor=cursor), "manage": manage,
+                "providers": [asdict(provider) for provider in CLOUD_PROVIDERS.values()] if manage else []}
     except (OSError, ValueError, RuntimeError) as exc:
         raise _conflict(exc, "file_source_catalog_unavailable") from exc
 
@@ -96,19 +108,63 @@ class Address(BaseModel):
     scenario_id: str = Field(min_length=1, max_length=128)
 
 
-class Authorization(Address):
-    client_id: str | None = Field(default=None, max_length=256)
-    client_secret: SecretStr | None = None
+class SourceName(Address):
+    label: str = Field(min_length=1, max_length=128)
+
+
+@router.patch("/{partition_id}")
+def rename(request: Request, partition_id: PartitionId, body: SourceName):
+    _scope(request, body.webspace_id, body.scenario_id, manage=True)
+    try:
+        return {"source": _sources().rename(partition_id, body.label)}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _conflict(exc, "file_source_partition_unavailable") from exc
+
+
+@router.post("/{partition_id}/disconnect")
+def disconnect(request: Request, partition_id: PartitionId, body: Address):
+    _scope(request, body.webspace_id, body.scenario_id, manage=True)
+    try:
+        _sources().disconnect(partition_id)
+        return {"ok": True}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _conflict(exc, "file_source_partition_unavailable") from exc
+
+
+class WebdavConnection(Address):
+    url: str = Field(max_length=2048)
+    username: str = Field(default="", max_length=255)
+    password: SecretStr = Field(default=SecretStr(""), max_length=4096)
+
+
+@router.get("/cloud/{provider}/accounts")
+def accounts(request: Request, provider: Provider, webspace_id: str, scenario_id: str):
+    _scope(request, webspace_id, scenario_id, manage=True)
+    try:
+        return {"items": _connections().accounts(provider)}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _conflict(exc, "file_source_account_unavailable") from exc
+
+
+@router.post("/cloud/webdav/connect")
+def connect_webdav(request: Request, body: WebdavConnection):
+    _scope(request, body.webspace_id, body.scenario_id, manage=True)
+    try:
+        return {"account": _connections().connect_webdav(url=body.url, username=body.username,
+                                                         password=body.password.get_secret_value())}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _conflict(exc, "file_source_webdav_connection_failed") from exc
 
 
 @router.post("/cloud/{provider}/authorize")
-def start(request: Request, provider: Provider, body: Authorization):
+def start(request: Request, provider: Provider, body: Address):
     _scope(request, body.webspace_id, body.scenario_id, manage=True)
     try:
-        connection = _connections().start(provider, client_id=body.client_id,
-                                          client_secret=body.client_secret.get_secret_value() if body.client_secret else None)
-        return {"connection_id": connection}
-    except (OSError, FileMountError) as exc:
+        environment = ingress_environment_for_http_route(request.headers)
+        zone_id = getattr(get_ctx().config, "zone_id", None) if environment == PUBLIC_CONNECTED_ENVIRONMENT_REF else None
+        with bind_ingress_materialization(environment, zone_id=zone_id):
+            return _connections().start(provider)
+    except (OSError, ValueError, RuntimeError) as exc:
         raise _conflict(exc, "file_source_authorization_failed") from exc
 
 
@@ -131,15 +187,18 @@ def status(request: Request, provider: Provider, connection_id: Connection, webs
     _scope(request, webspace_id, scenario_id, manage=True)
     try:
         return _connections().status(provider, connection_id)
-    except FileMountError as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         raise _conflict(exc, "file_source_connection_unavailable") from exc
 
 
 @router.post("/cloud/{provider}/{connection_id}/cancel")
 def cancel(request: Request, provider: Provider, connection_id: Connection, body: Address):
     _scope(request, body.webspace_id, body.scenario_id, manage=True)
-    _connections().cancel(provider, connection_id)
-    return {"ok": True}
+    try:
+        _connections().cancel(provider, connection_id)
+        return {"ok": True}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise _conflict(exc, "file_source_connection_unavailable") from exc
 
 
 @router.get("/cloud/{provider}/{connection_id}/folders")

@@ -10,6 +10,7 @@ import hashlib
 import logging
 from threading import RLock
 from types import SimpleNamespace
+from uuid import UUID
 
 from adaos.domain.distributed_runtime import Partition, Replica, ServiceInstance
 from adaos.services.distributed_runtime.authorization import DistributedPrincipal
@@ -20,6 +21,7 @@ from adaos.services.distributed_runtime.runtime import DistributedRuntime, get_d
 from .cloud_file_mounts import connect_cloud_mount
 from .cloud_connections import CloudConnections
 from .file_mounts import FILES_CAPABILITY, FileMountError
+from .file_source_providers import CLOUD_PROVIDERS
 
 
 _LOCK = RLock()
@@ -44,6 +46,19 @@ def _pages(list_page, **kwargs) -> Iterator:
 
 def _active(lease, now: datetime) -> bool:
     return lease.status == "active" and datetime.fromisoformat(lease.valid_until) > now
+
+
+def source_display_name(value: object, *identities: str | None) -> str:
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()[:128]
+    if not name or any(isinstance(identity, str) and name.casefold() == identity.casefold() for identity in identities):
+        return ""
+    try:
+        UUID(name)
+    except ValueError:
+        return name
+    return ""
 
 
 def _mounts(runtime, *, cursor: str | None = None):
@@ -103,11 +118,38 @@ class FileSources:
                 pass
         node_id = instance.node_id if instance is not None else partition.selector.get("node_id")
         provider = partition.selector.get("provider")
+        backend = CLOUD_PROVIDERS.get(provider) if isinstance(provider, str) else None
+        node_label = self.node_labels.get(node_id)
+        label = source_display_name(partition.selector.get("label"), node_id, partition.partition_id)
+        label = label or node_label or (backend.title if backend else "")
         return {"partition_id": partition.partition_id, "resource_ref": f"partition:{partition.partition_id}",
-                "label": str(partition.selector.get("label") or "")[:128],
-                "provider": provider if provider in {"drive", "yandex"} else "folder", "node_id": node_id,
-                "node_label": self.node_labels.get(node_id), "status": status,
-                "available": status == "ready"}
+                "label": label, "provider": backend.id if backend else "folder", "node_id": node_id,
+                "node_label": node_label, "status": status,
+                "available": status == "ready", "disabled": status != "ready"}
+
+    def _active_source(self, partition_id: str) -> Partition:
+        partition = self.store.get_partition(partition_id)
+        dataset = self.store.get_dataset(partition.dataset_id)
+        if (partition.status == "removed" or partition.selector.get("kind") != "mounted_root"
+                or dataset.contract != FILES_CAPABILITY):
+            raise FileMountError("file_source_partition_unavailable")
+        return partition
+
+    def rename(self, partition_id: str, label: str) -> dict:
+        with _LOCK:
+            partition = self._active_source(partition_id)
+            name = source_display_name(label, partition.partition_id, partition.selector.get("node_id"))
+            if not name:
+                raise FileMountError("file_source_label_required")
+            updated = self.runtime.put_partition(replace(partition, revision=partition.revision + 1,
+                selector={**partition.selector, "label": name}), expected_revision=partition.revision, principal=_PRINCIPAL)
+            return self._summary(updated, self._nodes())
+
+    def disconnect(self, partition_id: str) -> None:
+        with _LOCK:
+            partition = self._active_source(partition_id)
+            self.runtime.put_partition(replace(partition, revision=partition.revision + 1, status="removed"),
+                                       expected_revision=partition.revision, principal=_PRINCIPAL)
 
     def _observe_provider(self, group, activation) -> None:
         service = group.logical_binding
@@ -196,12 +238,23 @@ class FileSources:
         partition_id = f"files-{token}"
         with _LOCK:
             group, dataset, instance = self._local_provider()
+            while True:
+                try:
+                    partition = self.store.get_partition(partition_id)
+                except FileNotFoundError:
+                    partition = None
+                    break
+                if partition.status != "removed":
+                    break
+                token = hashlib.sha256(partition_id.encode()).hexdigest()[:32]
+                partition_id = f"files-{token}"
             connect_cloud_mount(self.store.state_dir, partition_id, config=cloud.config, remote=cloud.remote,
-                                backend=provider, root=relative, node_id=self.node_id, subnet_id=self.subnet_id)
-            try:
-                partition = self.store.get_partition(partition_id)
-            except FileNotFoundError:
-                selected_label = label.strip() or relative.rsplit("/", 1)[-1]
+                                backend=provider, root=relative, node_id=self.node_id, subnet_id=self.subnet_id,
+                                account_id=cloud.account_id)
+            if partition is None:
+                account = connections.account_label(provider, connection_id)
+                default_name = relative.rsplit("/", 1)[-1] or " · ".join(filter(None, (CLOUD_PROVIDERS[provider].title, account)))
+                selected_label = source_display_name(label) or default_name
                 partition = self.runtime.put_partition(Partition(
                     partition_id=partition_id, dataset_id=dataset.dataset_id, desired_replicas=1,
                     selector={"kind": "mounted_root", "label": selected_label, "provider": provider, "node_id": self.node_id},

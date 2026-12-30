@@ -2900,6 +2900,10 @@
           "description": "Runtime data source used to populate a menu-style action without materializing options in the page descriptor."
         },
         "fixedOptions": {"type": "array", "items": {"type": "object", "additionalProperties": true}, "description": "Authored options prepended to dynamic menu options; authored identities take precedence."},
+        "trailingOptions": {
+          "type": "array", "items": { "type": "object", "additionalProperties": true },
+          "description": "Authored options appended after dynamic choices. Set menuAction and separatorBefore on a command such as Settings. Authored identities take precedence."
+        },
         "optionLabelPath": { "$ref": "#/$defs/fieldPath" },
         "optionValuePath": { "$ref": "#/$defs/fieldPath" },
         "optionIconPath": { "$ref": "#/$defs/fieldPath" },
