@@ -1072,21 +1072,28 @@ def existing_workspace_ids(workspace_ids: Iterable[str]) -> set[str]:
     if not targets:
         return set()
     ids = tuple(dict.fromkeys(targets.values()))
-    found: set[str] = set()
-    with get_ctx().sql.connect(read_only=True) as con:
-        try:
-            for offset in range(0, len(ids), 128):
-                chunk = ids[offset:offset + 128]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = con.execute(
-                    f"SELECT workspace_id FROM y_workspaces WHERE workspace_id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                found.update(row[0] for row in rows)
-        except sqlite3.OperationalError as exc:
-            if "no such table: y_workspaces" not in str(exc).lower():
-                raise
-            return set()
+    sql = get_ctx().sql
+    read = getattr(sql, "fetch_readonly", None)
+    chunk_size = 128
+
+    def select_ids(fetch, chunk: tuple[str, ...]) -> set[str]:
+        placeholders = ",".join("?" for _ in chunk)
+        statement = f"SELECT workspace_id FROM y_workspaces WHERE workspace_id IN ({placeholders})"
+        return {row[0] for row in fetch(statement, chunk)}
+
+    try:
+        if callable(read) and len(ids) <= chunk_size:
+            found = select_ids(read, ids)
+        else:
+            # Keep larger observations on one database handle across chunks.
+            found = set()
+            with sql.connect(read_only=True) as con:
+                for offset in range(0, len(ids), chunk_size):
+                    found.update(select_ids(con.execute, ids[offset:offset + chunk_size]))
+    except sqlite3.OperationalError as exc:
+        if "no such table: y_workspaces" not in str(exc).lower():
+            raise
+        return set()
     return {original for original, normalized in targets.items() if normalized in found}
 
 
