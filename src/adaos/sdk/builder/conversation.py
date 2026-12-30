@@ -98,6 +98,9 @@ def respond(text: str, *, frame, request_id: str, project=None, projects=(), rev
     effort = profile.get("reasoning_effort")
     messages = [{"role": "user", "content": text}]
     try:
+        from adaos.services.conversation_images import with_turn_images
+
+        messages = with_turn_images(messages, source_id=request_id)
         if transport == "personal":
             from adaos.sdk import ai
             output = "".join(ai.stream(model=model, inputs=messages, instructions=dialogue.INSTRUCTIONS,

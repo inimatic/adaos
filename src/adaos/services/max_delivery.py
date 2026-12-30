@@ -260,10 +260,37 @@ def reconcile_local() -> None:
         complete(json.loads(row[0]))
 
 
+def _resolve_input_images(client: Any, key: str, ingress_key: str, payload: dict) -> list[dict] | None:
+    from httpx import TransportError
+    from adaos.services.conversation_images import MAX_IMAGES, decode_transport_image, retain_image
+    from adaos.services.root.client import RootHttpError
+
+    slots, sent_at = payload.get('images'), payload.get('sent_at_ms')
+    if not isinstance(slots, list) or not 1 <= len(slots) <= MAX_IMAGES:
+        raise ValueError('MAX invalid image slots')
+    attachments = []
+    for slot in slots:
+        index = slot.get('index') if isinstance(slot, dict) else None
+        if type(index) is not int or not 0 <= index < 32 or slot.get('type') not in ('image', 'file'):
+            raise ValueError('MAX invalid image slot')
+        try:
+            response = client.request('POST', BASE + 'input/image', json={'key': key, 'index': index}, timeout=30)
+            data, mime = decode_transport_image(response)
+        except (RootHttpError, TransportError):
+            if type(sent_at) is int and -60 <= time.time() - sent_at / 1000 < 300:
+                # Leave the authenticated item pending. Text and callbacks use
+                # their own mailbox lane while the image can be retried.
+                return None
+            data, mime = None, ''
+        attachments.append(retain_image(ingress_key, index, data, mime))
+    return attachments
+
+
 def poll_inputs(client: Any, bus: Any) -> int:
     from adaos.domain import Event
+    from adaos.services import conversation_store
     ctx = get_ctx()
-    response = client.request('POST', BASE + 'input/poll', json={}, timeout=5)
+    response = client.request('POST', BASE + 'input/poll', json={'receive_images': True}, timeout=5)
     if response.get('ok') is not True or not isinstance(response.get('events'), list) or len(response['events']) > 10:
         raise ValueError('MAX invalid mailbox response')
     acknowledged = 0
@@ -272,12 +299,20 @@ def poll_inputs(client: Any, bus: Any) -> int:
         p = env.get('payload', {})
         if p.get('source') != 'max' or str(p.get('hub_id')) != str(ctx.config.subnet_id):
             raise PermissionError('MAX input Hub identity mismatch')
-        bus.publish(Event(type=f'max.input.{ctx.config.subnet_id}', payload=env, source='max.root.mailbox', ts=time.time()))
+        ingress_key = 'transport:' + str(env.get('dedup_key'))
+        previous = conversation_store.get_transport_ingress(ingress_key) if p.get('type') == 'photo' else None
+        if p.get('type') == 'photo' and previous is None:
+            attachments = _resolve_input_images(client, item['key'], ingress_key, p['payload'])
+            if attachments is None:
+                continue
+            env = {**env, 'payload': {**p, 'payload': {**p['payload'], 'attachments': attachments}}}
+        if previous is None:
+            bus.publish(Event(type=f'max.input.{ctx.config.subnet_id}', payload=env, source='max.root.mailbox', ts=time.time()))
         # The synchronous bridge owns its claim and action admission. An event
         # left claimed by a crash is retained for review, never blindly replayed.
         with ctx.sql.connect() as con:
             row = con.execute('SELECT status FROM conversation_transport_ingress WHERE idempotency_key=?',
-                              ('transport:' + str(env.get('dedup_key')),)).fetchone()
+                              (ingress_key,)).fetchone()
         if row and row[0] == 'dispatched':
             client.request('POST', BASE + 'input/ack', json={'key': item['key']}, timeout=5)
             acknowledged += 1

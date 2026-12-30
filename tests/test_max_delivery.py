@@ -1,6 +1,8 @@
 from __future__ import annotations
 import asyncio
+import base64
 from copy import deepcopy
+from io import BytesIO
 import json
 import threading
 from types import SimpleNamespace
@@ -161,6 +163,139 @@ def test_max_capabilities_admit_buttons_without_claiming_media_or_miniapps():
     assert profile['capabilities']['buttons']
     assert not profile['capabilities']['file_upload']
     assert not profile['capabilities']['miniapp']
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("channel", "skill", "tool", "caption"), [
+    ("builder", "builder_skill", "chat", ""),
+    ("conversational", "conversation_companions", "talk", "Inspect this screenshot"),
+])
+async def test_max_image_reaches_the_addressed_dialog_model(monkeypatch, tmp_path, channel, skill, tool, caption):
+    from PIL import Image
+    from adaos.domain import Event
+    from adaos.sdk import ai
+    from adaos.sdk.builder import conversation
+    from adaos.sdk.llm import llm_client
+    from adaos.services import dialog_runtime
+    from adaos.services.ai.service import _validate_builder_image_input
+    from adaos.services.router import service as router_module
+
+    ctx = get_ctx()
+    ctx.config.node_id = "hub-node"
+    router_bus = LocalEventBus()
+    register_chat_nlu_bridge(router_bus)
+    photo = envelope("photo")
+    photo["payload"]["route"] = {"webspace_id": "desktop"}
+    photo["payload"]["payload"].update(text=caption, images=[{"index": 0, "type": "image"}])
+    _, _, scope = _extract_text_io_input(envelope())
+    dialog_runtime.activate_channel(webspace_id="desktop", channel_id=channel, owner=f"skill:{skill}",
+                                    default_skill=skill, default_tool=tool, scope_meta=scope)
+    pixels = BytesIO()
+    Image.new("RGB", (32, 16), (173, 25, 82)).save(pixels, "JPEG")
+
+    calls = []
+    model_requests = []
+    ingressed = []
+    router_bus.subscribe("dialog.user_message", lambda event: ingressed.append(event.payload))
+    monkeypatch.setattr(router_module, "load_rules", lambda *_a, **_kw: [])
+    monkeypatch.setattr(router_module, "watch_rules", lambda *_a, **_kw: lambda: None)
+    monkeypatch.setattr(router_module, "_seed_conversation_registry", lambda: None)
+    monkeypatch.setattr(router_module, "SqliteSkillRegistry", lambda _sql: None)
+    monkeypatch.setattr(conversation, "_dialog_model", lambda _project: (
+        "vision", {"resource_ref": ai.RESOURCE_REF, "binding_ref": "test-binding"}, "project",
+    ))
+    monkeypatch.setattr(llm_client, "_legacy_http_enabled", lambda: True)
+    monkeypatch.setattr(llm_client, "_auth_headers", lambda: {})
+
+    def personal_model(**kwargs):
+        if isinstance(kwargs["inputs"][-1]["content"], list):
+            _validate_builder_image_input(kwargs["inputs"])
+        model_requests.append(kwargs["inputs"])
+        return iter(['{"reply":"Checked the screenshot","proposals":[]}'])
+
+    def root_model(_url, *, json, **_kwargs):
+        model_requests.append(json["input"])
+        return SimpleNamespace(raise_for_status=lambda: None, text="ok", json=lambda: {"output_text": "Checked"})
+
+    def run_tool(skill_id, tool_id, payload, **_kwargs):
+        calls.append((skill_id, tool_id, payload))
+        if skill_id == "builder_skill":
+            # The concrete personal endpoint is stubbed. The SDK still builds
+            # the real Builder input in the Router's verified turn context.
+            return conversation.respond.__wrapped__(
+                payload["text"], frame={}, request_id=payload["_meta"]["source_message_id"],
+                conversation_id=payload["conversation_id"], thread_id=payload.get("thread_id"),
+                conversation_context=payload["conversation_context"],
+            )
+        return llm_client.send_response([{"role": "user", "content": payload["text"]}], model="vision")
+
+    monkeypatch.setattr(ai, "stream", personal_model)
+    monkeypatch.setattr(llm_client.requests, "post", root_model)
+    monkeypatch.setattr(router_module, "SkillManager", lambda **_kwargs: SimpleNamespace(run_tool=run_tool))
+
+    class Client:
+        def __init__(self):
+            self.fetches = 0
+            self.events = [{"key": "queue:photo", "envelope": photo}]
+
+        def request(self, _method, path, *, json, **_kwargs):
+            if path.endswith("/input/poll"):
+                assert json["receive_images"]
+                return {"ok": True, "events": self.events}
+            if path.endswith("/input/image"):
+                self.fetches += 1
+                assert json == {"key": "queue:photo", "index": 0}
+                return {"status": "ready", "media_type": "image/jpeg",
+                        "data_base64": base64.b64encode(pixels.getvalue()).decode()}
+            assert path.endswith("/input/ack")
+            return {"ok": True}
+
+    router = router_module.RouterService(eventbus=router_bus, base_dir=tmp_path)
+    await router.start()
+    router_bus.publish(Event(type="test.owner_loop", payload={}, source="test", ts=0))
+    client = Client()
+    try:
+        assert await asyncio.to_thread(max_delivery.poll_inputs, client, router_bus) == 1
+        await router_bus.wait_for_idle(timeout=10)
+        assert calls[0][:2] == (skill, tool)
+        source_id = calls[0][2]["_meta"]["source_message_id"]
+        row = conversation_store.get_message(source_id)
+        assert row["text"] == (caption or "[Image attached]")
+        assert row["attachments"][0]["status"] == "ready"
+        assert "data:image" not in repr(row)
+        content = model_requests[0][-1]["content"]
+        image, = (part["image_url"] for part in content if part["type"] == "input_image")
+        with Image.open(BytesIO(base64.b64decode(image.split(",", 1)[1]))) as retained:
+            assert retained.size == (32, 16)
+            assert all(abs(actual - wanted) < 8 for actual, wanted in zip(retained.getpixel((12, 9)), (173, 25, 82)))
+        # A mailbox retry does not fetch again or create a second user message.
+        assert await asyncio.to_thread(max_delivery.poll_inputs, client, router_bus) == 1
+        await router_bus.wait_for_idle(timeout=10)
+        assert client.fetches == len(ingressed) == 1
+        # The next turn can refer to the screenshot in the same discussion.
+        followup = envelope()
+        followup.update(dedup_key="max:followup", event_id="event:followup")
+        followup["payload"].update(route={"webspace_id": "desktop"}, update_id="next")
+        followup["payload"]["payload"]["text"] = "What does the earlier screenshot show?"
+        client.events = [{"key": "queue:followup", "envelope": followup}]
+        assert await asyncio.to_thread(max_delivery.poll_inputs, client, router_bus) == 1
+        await router_bus.wait_for_idle(timeout=10)
+        assert model_requests[-1][-1]["content"][-1]["image_url"] == image
+
+        other = deepcopy(followup)
+        other.update(dedup_key="max:other-sender", event_id="event:other-sender")
+        other["payload"].update(user_id="8", update_id="other")
+        other["payload"]["payload"]["meta"]["binding_id"] = "binding:other"
+        _, _, other_scope = _extract_text_io_input(other)
+        dialog_runtime.activate_channel(webspace_id="desktop", channel_id=channel, owner=f"skill:{skill}",
+                                        default_skill=skill, default_tool=tool, scope_meta=other_scope)
+        client.events = [{"key": "queue:other", "envelope": other}]
+        assert await asyncio.to_thread(max_delivery.poll_inputs, client, router_bus) == 1
+        await router_bus.wait_for_idle(timeout=10)
+        assert len(model_requests) == 3
+        assert "input_image" not in repr(model_requests[-1])
+    finally:
+        await router.stop()
 
 
 @pytest.mark.anyio

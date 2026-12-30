@@ -14,7 +14,7 @@ from adaos.services.conversation_action_semantics import validate_effect_asserti
 from adaos.services import conversation_interaction_updates as interaction_updates
 
 
-_CONVERSATION_SCHEMA_VERSION = 8
+_CONVERSATION_SCHEMA_VERSION = 9
 
 
 def _publish_interaction_projection_invalidation(kind: str) -> None:
@@ -204,6 +204,13 @@ _SCHEMA = (
         claimed_at REAL NOT NULL,
         dispatched_at REAL,
         meta_json TEXT NOT NULL DEFAULT '{}'
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS conversation_images (
+        ref TEXT PRIMARY KEY,
+        content BLOB NOT NULL,
+        expires_at REAL NOT NULL
     );
     """,
     """
@@ -5054,6 +5061,68 @@ def get_message(message_id: str) -> dict[str, Any] | None:
             (token,),
         ).fetchone()
     return _row_to_message(row) if row is not None else None
+
+
+def store_input_image(ref: str, content: bytes, *, now: float, retention: float, capacity: int) -> bool:
+    """Keep immutable model-sized image bytes outside message payloads and transport logs."""
+    if not ensure_schema():
+        return False
+    with _sql().connect() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM conversation_images WHERE expires_at<=?", (now,))
+        previous = con.execute("SELECT content FROM conversation_images WHERE ref=?", (ref,)).fetchone()
+        if previous is not None:
+            con.commit()
+            return bytes(previous[0]) == content
+        used = con.execute("SELECT COALESCE(SUM(length(content)),0) FROM conversation_images").fetchone()[0]
+        if used + len(content) > capacity:
+            con.commit()
+            return False
+        con.execute("INSERT INTO conversation_images VALUES (?,?,?)", (ref, content, now + retention))
+        con.commit()
+        return True
+
+
+def input_image_context(source_id: str, *, webspace_id: str, conversation_id: str, now: float,
+                        message_limit: int, image_limit: int, author_matches) -> list:
+    """Read retained image bindings only from the addressed, active conversation and topic."""
+    from adaos.services.conversation_images import ingress_attachments
+
+    if not ensure_schema():
+        return []
+    with _sql().connect() as con:
+        con.row_factory = sqlite3.Row
+        source = con.execute(
+            """SELECT meta_json, thread_id, owner, channel_id, seq FROM conversation_messages
+               WHERE message_id=? AND webspace_id=? AND conversation_id=?
+                 AND role='user' AND redaction_state='active'""",
+            (source_id, webspace_id, conversation_id),
+        ).fetchone()
+        if source is None or not author_matches(_json_load(source["meta_json"], {})):
+            return []
+        rows = con.execute(
+            """SELECT message_id, meta_json, idempotency_key, json_extract(payload_json,'$.attachments') AS attachments
+               FROM conversation_messages WHERE conversation_id=? AND webspace_id=? AND thread_id IS ?
+                 AND owner IS ? AND channel_id IS ? AND seq<=? AND seq>? AND role='user'
+                 AND redaction_state='active' AND json_type(payload_json,'$.attachments')='array'
+               ORDER BY seq DESC""",
+            (conversation_id, webspace_id, source["thread_id"], source["owner"], source["channel_id"],
+             source["seq"], source["seq"] - message_limit),
+        ).fetchall()
+        items = []
+        for row in rows:
+            if not author_matches(_json_load(row["meta_json"], {})):
+                continue
+            values = ingress_attachments(_json_load(row["attachments"], []), row["idempotency_key"])
+            for value in values:
+                stored = con.execute(
+                    "SELECT content FROM conversation_images WHERE ref=? AND expires_at>?",
+                    (value.get("ref"), now),
+                ).fetchone() if value["status"] == "ready" else None
+                items.append((row["message_id"], stored[0] if stored else None))
+                if len(items) == image_limit:
+                    return items
+        return items
 
 
 def owned_user_turn(message_id: str, *, webspace_id: str, channel_id: str, owner: str,

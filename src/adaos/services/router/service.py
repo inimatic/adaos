@@ -3354,18 +3354,16 @@ class RouterService:
                     ts=float(local_msg.get("ts") or time.time()),
                 )
 
-            if (wait_for_ledger and not ledger_materialized and channel_id == BUILDER_DIALOG_CHANNEL_ID
-                    and owner == conversation_links.BUILDER_OWNER and worker_msg.get("from") == "user"):
-                # Admission waits for one durable ingress row, not the shared
-                # browser projection lock, history paging, or an earlier
-                # message's slow UI refresh. Builder reads this same row.
+            if wait_for_ledger and not ledger_materialized and worker_msg.get("from") == "user":
+                # The agent reads this committed turn. Browser projection and
+                # history paging can finish independently.
                 await asyncio.to_thread(_persist_dialog_message_sync, worker_msg, worker_meta,
                                         turn_trace_id, project_channel=False)
                 committed = await asyncio.to_thread(conversation_store.confirm_message, str(worker_msg.get("id") or ""),
                     conversation_id=conversation_id, thread_id=topic_id, webspace_id=worker_webspace_id,
                     channel_id=channel_id, owner=owner, role="user", text=str(worker_msg.get("text") or ""))
                 if not committed:
-                    raise RuntimeError("Builder durable ingress was not observed")
+                    raise RuntimeError("Durable dialog ingress was not observed")
                 ledger_materialized = True
                 wait_for_ledger = False
 
@@ -5321,6 +5319,12 @@ class RouterService:
             tool_started = time.perf_counter()
             tool_meta = dict(action_meta)
             tool_meta["_router_tool_scheduled_at"] = tool_started
+            from adaos.services.policy.invocation import dialog_source_message_id
+
+            source_id = dialog_source_message_id(webspace_id)
+            user_text = action_payload.get("text")
+            if source_id and action_meta.get("source_message_id") == source_id and isinstance(user_text, str):
+                tool_meta["_dialog_input_digest"] = hashlib.sha256(user_text.encode()).hexdigest()
 
             try:
                 result = await asyncio.to_thread(
@@ -6605,10 +6609,27 @@ class RouterService:
                     pass
                 _log_voice_phase("general_channel_requested")
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
+            from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
+
+            transport_ingress_id = None
+            attachments = []
+            if event_kind == DIALOG_USER_MESSAGE_EVENT and ev.source == "chat_io.max":
+                invocation = current_invocation() or {}
+                if invocation.get("conversation_actor_id") == f"transport:max:{meta.get('user_id')}":
+                    transport_ingress_id = dialog_source_message_id(ws)
+                    if transport_ingress_id and payload.get("attachments"):
+                        from adaos.services.conversation_images import ingress_attachments
+
+                        attachments = ingress_attachments(payload["attachments"], invocation.get("idempotency_key") or "")
+            channel_activated = False
+            if (transport_ingress_id and requested_dialog_channel_id
+                    and requested_dialog_channel_id not in {GENERAL_DIALOG_CHANNEL_ID, BUILDER_DIALOG_CHANNEL_ID}):
+                # Resolve the selected channel before recording an image the
+                # agent must read from the same conversation as its turn.
+                channel_activated = await _activate_requested_dialog_channel(ws, requested_dialog_channel_id, meta)
             ingress_id = None
             ingress_thread = None
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
-                from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
                 # Do not trust a client-supplied historical author marker.
                 # The invocation identifies the user who actually owns this
                 # admitted Router turn; future draft recovery can use it.
@@ -6635,12 +6656,14 @@ class RouterService:
                     meta["conversation_topic_id"] = ingress_thread
                     meta["topic_id"] = ingress_thread
             msg = {
-                "id": ingress_id or _make_id("m"),
+                "id": ingress_id or transport_ingress_id or _make_id("m"),
                 "from": "user",
                 "text": text,
                 "ts": time.time(),
                 "_meta": dict(meta),
             }
+            if attachments:
+                msg["attachments"] = attachments
             # Bind downstream skill changes to the actual durable user turn.
             # Keep message_id free for assistant/output identities; it is not
             # interchangeable with the source message's provenance.
@@ -6658,13 +6681,14 @@ class RouterService:
             msg["_meta"] = dict(meta)
             try:
                 await _append_voice_chat_message(ws, msg, target_node_id, stored_thread_id=ingress_thread,
-                                                 wait_for_ledger=bool(ingress_id))
+                                                 wait_for_ledger=bool(ingress_id or transport_ingress_id))
             except Exception:
-                if ingress_id:
+                if ingress_id or transport_ingress_id:
                     logging.getLogger("adaos.router.dialog").warning(
-                        "Builder ingress was not committed; no model or workflow action dispatched", exc_info=True)
-                    await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
-                                                     error_class="BuilderIngressUncommitted")
+                        "Dialog ingress was not committed; no model or workflow action dispatched", exc_info=True)
+                    await _append_dialog_tool_failed(ws, requested_dialog_channel_id or GENERAL_DIALOG_CHANNEL_ID,
+                                                     meta, target_node_id, error_class=("BuilderIngressUncommitted"
+                                                                                       if ingress_id else "DialogIngressUncommitted"))
                     return
             _log_voice_phase("append_user_message")
             try:
@@ -6678,6 +6702,7 @@ class RouterService:
                             "from": msg["from"],
                             "text": msg["text"],
                             "ts": msg["ts"],
+                            **({"attachments": attachments} if attachments else {}),
                             "_meta": {**meta, "route_id": turn_route_id, "skip_voice_chat": True},
                           },
                       )
@@ -6702,7 +6727,7 @@ class RouterService:
                         if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
                         else ""
                     )
-                    if requested_non_general_channel:
+                    if requested_non_general_channel and not channel_activated:
                         await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
                         _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
                     if requested_non_general_channel == BUILDER_DIALOG_CHANNEL_ID and ingress_id:

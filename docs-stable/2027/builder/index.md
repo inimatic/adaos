@@ -268,6 +268,19 @@ When you choose **Allow for this Trial** or decline in Telegram or MAX, the mess
 
 Choose **Needs changes** in Recent Changes, or **Plan changes** in the Pending Action, to open the application's work plan. Record a finding against the Trial and add it to the development draft. Review the outcomes and budget before queuing the iteration. For a queued successor, **Request Trial changes** shows its tickets and whether Builder will start automatically. Confirming records the verdict for the displayed candidate and links the work to that iteration. **Return to draft** edits the scope of unstarted queued work. The Trial stays available for review while you edit the plan.
 
+## Send a screenshot in MAX
+
+On a Hub with MAX image input available, open the bot chat paired with your
+desktop, select Builder or another conversational agent, and send a screenshot
+with or without a caption. The selected agent receives the image along with
+your message. You can refer to the screenshot in a follow-up in the same
+conversation and topic.
+
+MAX image input accepts up to three PNG, JPEG, or WebP images per message,
+each up to 5 MiB. AdaOS prepares a bounded image for the selected model and
+keeps it available for up to seven days. If an attachment cannot be read,
+send it again in the same conversation.
+
 ## Token limits for autonomous repairs
 
 Passing an explicit positive `execution_budget.max_billable_tokens` when starting an autonomous Dev Ticket repair sets its authorization limit. Builder counts input, including cached input, and output across the task's model attempts. A validation-only continuation skips model execution. An automatically selected work profile still has an advisory target and a separate safety threshold.
