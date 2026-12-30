@@ -824,6 +824,8 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                     "local_settings": "With modalId adaos-file-source-settings, localSourcesModalId can name an existing modal in the same Application. Core offers that modal as a local-folder option and keeps the originating Application and scope.",
                     "parent_row": {"inputs": {"leadingActionRow": {"id": "parent", "label": "..", "ariaLabel": "Parent folder", "icon": "arrow-up-outline", "visibleIf": "$state.path !== ''"}},
                                    "on": "click:parent", "description": "This ui.table row precedes records independently of sorting and selection."},
+                    "root_crumb": {"id": ".", "label": "Source root", "icon": "home-outline", "showLabel": False,
+                                   "description": "navigation.breadcrumbs accepts icon, showLabel and localized ariaLabel on its items, including values supplied by the data source."},
                     "location": "Pass locationPreference with a distinct panel and restore:true when selecting a source. On explicit folder navigation, pass the same panel and omit restore. The successful directory.list result includes relative, partition_id and resource_ref. Use each panel's own result for its next action.",
                 },
                 "use": "Pass source.partition_id as callCapability.params.partition_id and source.resource_ref as params.arguments.resource_ref for capability:workspace.files.read. The original Application, edition and current permission question are enforced when the capability is invoked.",
