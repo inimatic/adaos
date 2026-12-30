@@ -74,6 +74,29 @@ def _hub_context():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("handler", "body"), [
+    (subnet_api.register, subnet_api.RegisterRequest(node_id="member-1", subnet_id="sn-test")),
+    (subnet_api.heartbeat, subnet_api.HeartbeatRequest(node_id="member-1")),
+])
+async def test_member_link_lookup_keeps_loop_responsive_and_denial_precedes_presence(monkeypatch, handler, body):
+    loop = asyncio.get_running_loop()
+    tick = threading.Event()
+
+    def deny(kind, node_id):
+        assert (kind, node_id) == ("member", "member-1")
+        loop.call_soon_threadsafe(tick.set)
+        assert tick.wait(2), "the request loop stalled during the member link lookup"
+        return False, "revoked"
+
+    monkeypatch.setattr(subnet_api, "get_ctx", _hub_context)
+    monkeypatch.setattr(subnet_api, "authorize_link", deny)
+    monkeypatch.setattr(subnet_api, "get_directory", lambda: pytest.fail("denied member reached presence"))
+    with pytest.raises(HTTPException) as error:
+        await handler(body)
+    assert (error.value.status_code, error.value.detail) == (403, "device_revoked")
+
+
+@pytest.mark.asyncio
 async def test_register_accepts_before_durable_io_and_emits_node_up_only_on_edge(monkeypatch) -> None:
     directory = _FakeDirectory()
     directory.registration_release.clear()

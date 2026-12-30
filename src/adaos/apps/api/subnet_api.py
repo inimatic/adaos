@@ -39,6 +39,12 @@ def _schedule_node_up(node_id: str) -> None:
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
+async def _require_member_link(node_id: str) -> None:
+    allowed, reason = await asyncio.to_thread(authorize_link, "member", node_id)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=f"device_{reason}")
+
+
 def _register_directory_node(node_info: Dict[str, Any]) -> bool:
     """Accept registration and schedule its durable projection."""
     directory = get_directory()
@@ -125,9 +131,7 @@ async def register(body: RegisterRequest):
 
     if body.subnet_id != conf.subnet_id:
         raise HTTPException(status_code=400, detail="subnet mismatch")
-    allowed, reason = authorize_link("member", body.node_id)
-    if not allowed:
-        raise HTTPException(status_code=403, detail=f"device_{reason}")
+    await _require_member_link(body.node_id)
 
     # Добавляем/обновляем запись в persistent directory
     became_online = _register_directory_node(
@@ -156,9 +160,7 @@ async def heartbeat(body: HeartbeatRequest):
     conf = get_ctx().config
     if conf.role != "hub":
         raise HTTPException(status_code=403, detail="only hub node accepts heartbeats")
-    allowed, reason = authorize_link("member", body.node_id)
-    if not allowed:
-        raise HTTPException(status_code=403, detail=f"device_{reason}")
+    await _require_member_link(body.node_id)
 
     known = _heartbeat_directory_node(
         body.node_id,
