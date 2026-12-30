@@ -371,6 +371,7 @@ def canonical_materialization_identity(
     dependencies_fingerprint: str | None = None,
     application_id: str | None = None,
     application_release_digest: str | None = None,
+    preview: Mapping[str, Any] | None = None,
     runtime_authority_digest: str | None = None,
     data_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -432,6 +433,8 @@ def canonical_materialization_identity(
             f"{application_token}:{application_release_token}".encode("utf-8")
         ).hexdigest()[:12]
         key = f"{key}:application-{application_hash}"
+    if preview is not None:
+        key = f"{key}:preview-{_fingerprint_json_like(preview)[:16]}"
     if authority_token:
         key = f"{key}:runtime-{authority_token[7:23]}"
     if binding_fingerprint:
@@ -473,6 +476,7 @@ def canonical_materialization_identity(
             if application_token
             else {}
         ),
+        **({"preview": dict(preview)} if preview is not None else {}),
         **({"runtime_authority_digest": authority_token} if authority_token else {}),
     }
 
@@ -3237,10 +3241,6 @@ def _materialized_webspace_disk_cache_limit() -> int:
     return _RUNTIME.disk_cache.limit()
 
 
-def _materialized_webspace_cache_dir() -> Path | None:
-    return _RUNTIME.disk_cache.root()
-
-
 def _materialized_webspace_cache_key(
     identity: Mapping[str, Any] | None,
     *,
@@ -3264,10 +3264,6 @@ def _materialized_webspace_cache_key(
     return hashlib.sha1(
         f"shared-ui-authority-v1:builder-stage-authority-v1:scenario-defaults-v1:{mode}:{base_key}".encode("utf-8", errors="replace")
     ).hexdigest()[:16]
-
-
-def _materialized_webspace_disk_cache_path(cache_key: str) -> Path | None:
-    return _RUNTIME.disk_cache.path_for(cache_key)
 
 
 def _encode_cache_bytes(value: bytes) -> str:
@@ -3416,10 +3412,6 @@ def _load_materialized_worker_result_from_disk(
         return None
     _remember_materialized_worker_result_in_memory(cache_key, value)
     return cloned
-
-
-def _prune_materialized_disk_cache(root: Path) -> None:
-    _RUNTIME.disk_cache.prune(root)
 
 
 def _remember_materialized_worker_result_on_disk(
@@ -3753,9 +3745,13 @@ def _apply_webspace_overlay_to_resolved(
         if key in overlay:
             raw = overlay.get(key)
             application_desktop[key] = normalizer(raw or [])
+    if "iconOrder" in overlay:
+        application_desktop.pop("iconOrderPositions", None)
     application["desktop"] = application_desktop
 
     desktop = _coerce_dict(_clone_json_like(core.desktop))
+    if "iconOrder" in overlay:
+        desktop.pop("iconOrderPositions", None)
     desktop["installed"] = _clone_json_like(installed)
     for key in (
         "topbar",
@@ -3769,12 +3765,28 @@ def _apply_webspace_overlay_to_resolved(
     ):
         desktop[key] = _clone_json_like(application_desktop.get(key))
 
+    catalog = _coerce_dict(_clone_json_like(core.catalog))
+    if core.source_mode == "workspace":
+        from adaos.services.applications.presentation import (
+            shared_workspace_application_layout,
+            shared_workspace_desktop_layout,
+            shared_workspace_installed_layout,
+            shared_workspace_launcher_catalog,
+            shared_workspace_launcher_ids,
+        )
+
+        catalog = shared_workspace_launcher_catalog(catalog)
+        launchers = shared_workspace_launcher_ids(catalog)
+        application = shared_workspace_application_layout(application, launchers)
+        desktop = shared_workspace_desktop_layout(desktop, launchers)
+        installed = shared_workspace_installed_layout(installed, launchers)
+
     return WebspaceResolverOutputs(
         webspace_id=inputs.webspace_id,
         scenario_id=core.scenario_id,
         source_mode=core.source_mode,
         application=application,
-        catalog=_coerce_dict(_clone_json_like(core.catalog)),
+        catalog=catalog,
         registry=_coerce_dict(_clone_json_like(core.registry)),
         installed=installed,
         desktop=desktop,
@@ -3825,6 +3837,7 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
     if bound_trial is not None or (webspace_id and workspace_is_dev is not True):
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
         from adaos.services.applications.runtime_selection import (
+            addressed_scenario_release_observation,
             selected_application,
             selected_trial,
             verify_bound_trial_scenario_source,
@@ -3832,21 +3845,27 @@ def _scenario_exists_in_webspace(scenario_id: str, *, space: str, webspace_id: s
 
         try:
             ctx = get_ctx()
-            trial_selection = bound_trial.authority if bound_trial is not None else None
-            if bound_trial is None:
-                classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
-                application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
-                if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
-                    return True
-            else:
-                if webspace_id is None or not isinstance(trial_selection, RuntimeSelection) or workspace_is_dev is True:
+            if bound_trial is not None:
+                if webspace_id is None or not isinstance(bound_trial.authority, RuntimeSelection) or workspace_is_dev is True:
                     raise TrialRuntimeUnavailable("Trial selection does not belong to this Workspace")
                 if verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, bound_trial):
                     return True
+                # Another owner commit can advance the projection cut while
+                # the original Workspace placement stays valid. Reobserve its
+                # addressed authority before opening the same Trial source.
+                current = addressed_scenario_release_observation(
+                    ctx, webspace_id, scenario_id, workspace_is_dev=workspace_is_dev, open_destination=False,
+                )
+                if (current is None or current.digest != bound_trial.digest
+                        or not verify_bound_trial_scenario_source(ctx, webspace_id, scenario_id, current)):
+                    raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
+                return True
+
+            classification = {"workspace_is_dev": workspace_is_dev} if workspace_is_dev is not None else {}
+            application = selected_application(ctx, webspace_id, "scenario", scenario_id, **classification)
+            if str(getattr(application, "runtime_root_ref", "") or "").strip() == "workspace":
+                return True
             selected = selected_trial(ctx, webspace_id, "scenario", scenario_id)
-            if trial_selection is not None and (selected is None or selected.release_digest != trial_selection.release_digest
-                    or f"trial:{selected.candidate_id}" != trial_selection.runtime_root_ref):
-                raise TrialRuntimeUnavailable("Trial selection changed before scenario source verification")
             if selected is not None:
                 selected.verified_source(selected.component("scenario", scenario_id))
                 return True
@@ -4011,13 +4030,24 @@ def _skill_sources_fingerprint_for_materialization(
 ) -> str:
     started = time.perf_counter()
     mode = _scenario_loader_space(source_mode)
-    cache_key = mode
-    now = time.monotonic()
-    cached = _RUNTIME.cache.get_skill_source_fingerprint(cache_key)
-    if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
-        if timing_sink is not None:
-            timing_sink["cache_hit"] = _elapsed_ms(started)
-        return str(cached[1] or "")
+    cache = _RUNTIME.cache
+    for _ in range(2):
+        generation = cache.skill_declarations_generation()
+        now = time.monotonic()
+        cached = cache.get_skill_source_fingerprint(mode, expected_generation=generation)
+        if cached is not None and now - float(cached[0]) <= _skill_source_fingerprint_cache_ttl_s():
+            if timing_sink is not None:
+                timing_sink["cache_hit"] = _elapsed_ms(started)
+            return str(cached[1] or "")
+        fingerprint = _observe_skill_source_fingerprint(mode, timing_sink=timing_sink)
+        if not fingerprint or cache.put_skill_source_fingerprint(mode, now, fingerprint, expected_generation=generation):
+            return fingerprint
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    raise NavigationProjectionUnavailable("skill_source_generation_changed")
+
+
+def _observe_skill_source_fingerprint(mode: str, *, timing_sink: dict[str, float] | None = None) -> str:
     try:
         paths = get_ctx().paths
     except Exception:
@@ -4089,7 +4119,6 @@ def _skill_sources_fingerprint_for_materialization(
             "stamps": stamps,
         }
     )
-    _RUNTIME.cache.put_skill_source_fingerprint(cache_key, now, fingerprint)
     if timing_sink is not None:
         timing_sink["fingerprint"] = _elapsed_ms(phase_started)
     return fingerprint
@@ -4122,6 +4151,7 @@ class ScenarioSwitchIdentityBasis:
     skill_fingerprint: str
     desktop_scenarios: tuple[tuple[str, ...], ...]
     desktop_overlay: dict[str, Any]
+    skill_source_generation: int
 
     @property
     def registry_generation(self) -> int:
@@ -4196,6 +4226,7 @@ def prepare_scenario_switch_identity_basis(
         return None
     phase_started = time.perf_counter()
     skill_timings: dict[str, float] = {}
+    skill_source_generation = _RUNTIME.cache.skill_declarations_generation()
     skill_fingerprint = _skill_sources_fingerprint_for_materialization(source_mode, timing_sink=skill_timings)
     timings["shared_basis.skill_sources"] = _elapsed_ms(phase_started)
     timings.update({f"shared_basis.skill_sources.{key}": value for key, value in skill_timings.items()})
@@ -4211,10 +4242,10 @@ def prepare_scenario_switch_identity_basis(
     phase_started = time.perf_counter()
     overlay = _observe_current_identity_desktop_overlay(webspace_id, workspace_row=workspace_row)
     timings["shared_basis.overlay"] = _elapsed_ms(phase_started)
-    if overlay is None:
+    if overlay is None or skill_source_generation != _RUNTIME.cache.skill_declarations_generation():
         return None
     return ScenarioSwitchIdentityBasis(
-        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay,
+        webspace_id, source_mode, registry_cut, skill_fingerprint, tuple(rows), overlay, skill_source_generation,
     )
 
 
@@ -4248,6 +4279,8 @@ def _scenario_switch_materialization_identity(
                 basis.registry_cut.generation, basis.registry_cut.epoch_id):
             return None
     phase_started = time.perf_counter()
+    skill_source_generation = (basis.skill_source_generation if basis is not None
+                               else _RUNTIME.cache.skill_declarations_generation())
     skill_fingerprint = basis.skill_fingerprint if basis is not None else _skill_sources_fingerprint_for_materialization(source_mode)
     phases_ms["skill_sources"] = _elapsed_ms(phase_started)
     from adaos.services.applications.runtime_selection import (
@@ -4255,7 +4288,6 @@ def _scenario_switch_materialization_identity(
         indexed_trial_resolution,
         observed_scenario_open_authority,
         selected_application,
-        selected_trial,
         selected_trial_exact,
     )
 
@@ -4279,10 +4311,11 @@ def _scenario_switch_materialization_identity(
         application = None
         dependencies_fingerprint = None
     else:
-        from adaos.services.applications.runtime_selection import runtime_authority_fingerprint
         from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
 
+        owner = getattr(ctx, "authority_context", None) or ctx
+        require_addressed = require_addressed or bool(getattr(owner, "application_registry_profile_required", False))
         state_dir = Path(ctx.paths.state_dir())
         navigation = ApplicationRegistryProjection(state_dir).navigation
         # Basis consumers share one relevant owner cut and recheck it before
@@ -4294,12 +4327,13 @@ def _scenario_switch_materialization_identity(
                         navigation.materialization_cut(space=source_mode, include_shared=want_shared,
                                                        webspace_id=target_webspace))
         phases_ms["registry_cut"] = _elapsed_ms(phase_started) if basis is None else 0.0
-        addressed = registry_cut is not None
-        current_generation = registry_cut.generation if addressed else None
-        if require_addressed and not addressed:
+        # A standalone rebuild can still resolve its source without a reusable
+        # materialization identity. Only the prepared cut certifies reuse.
+        if registry_cut is None:
             return None
+        current_generation = registry_cut.generation
         phase_started = time.perf_counter()
-        shared_cut = registry_cut.shared_render_cut if want_shared and addressed else None
+        shared_cut = registry_cut.shared_render_cut if want_shared else None
         desktop_runtime = None
         if basis is not None:
             desktop_scenarios = list(basis.desktop_scenarios)
@@ -4307,8 +4341,7 @@ def _scenario_switch_materialization_identity(
             desktop_runtime = WebspaceScenarioRuntime(ctx)
             desktop_scenarios = desktop_runtime._list_desktop_scenarios(
                 space=source_mode, webspace_id=target_webspace,
-                **({"require_addressed": True} if require_addressed else {}),
-                **({"observed_cut": registry_cut.desktop_cut} if addressed else {}),
+                require_addressed=True, observed_cut=registry_cut.desktop_cut,
             )
         phases_ms["desktop_catalog"] = _elapsed_ms(phase_started)
         phase_started = time.perf_counter()
@@ -4328,13 +4361,13 @@ def _scenario_switch_materialization_identity(
             "scenario",
             target_scenario,
             workspace_is_dev=False,
-            **({"require_addressed": True} if require_addressed else {}),
+            require_addressed=True,
             **({"component_observation": open_observations} if require_addressed and authority_sink is not None else {}),
-            **({"authority_observation": owner_observations} if addressed else {}),
+            authority_observation=owner_observations,
             **({"candidate_observation": candidate_observation} if candidate_observation is not None else {}),
         )
         if open_observations and (open_observations[0].generation, open_observations[0].epoch_id) != (
-                current_generation, registry_cut.epoch_id if addressed else None):
+                current_generation, registry_cut.epoch_id):
             return None
         phases_ms["selected_application"] = _elapsed_ms(phase_started)
         runtime_root_ref = str(
@@ -4342,7 +4375,7 @@ def _scenario_switch_materialization_identity(
         ).strip()
         if application is None or runtime_root_ref != "workspace":
             phase_started = time.perf_counter()
-            if addressed and application is not None:
+            if application is not None:
                 # Once the selected Application/release is known, a shared
                 # provider elsewhere cannot redefine this launch authority.
                 selected = selected_trial_exact(
@@ -4357,13 +4390,10 @@ def _scenario_switch_materialization_identity(
                 indexed_trial = indexed_trial_resolution(
                     ctx, target_webspace, "scenario", target_scenario,
                     authority_observation=owner_observations,
-                ) if addressed else None
-                if indexed_trial is not None:
-                    selected, trial_authority = indexed_trial
-                elif require_addressed:
+                )
+                if indexed_trial is None:
                     return None
-                else:
-                    selected = selected_trial(ctx, target_webspace, "scenario", target_scenario)
+                selected, trial_authority = indexed_trial
             phases_ms["selected_trial"] = _elapsed_ms(phase_started)
         else:
             selected = None
@@ -4372,13 +4402,10 @@ def _scenario_switch_materialization_identity(
             state_dir, application, selected, trial_authority=trial_authority,
             prepared_generation=current_generation,
             observation=owner_observations[0] if owner_observations else None,
-        ) if addressed else None
+        )
         if runtime_authority is None:
-            if require_addressed:
-                return None
-            runtime_authority_source = "compatibility_global_scan"
-            runtime_authority = runtime_authority_fingerprint(state_dir)
-        elif application is None and selected is None:
+            return None
+        if application is None and selected is None:
             runtime_authority_source = "addressed_profile_no_selection"
         else:
             runtime_authority_source = "addressed_owner_witnesses"
@@ -4413,18 +4440,10 @@ def _scenario_switch_materialization_identity(
             phases_ms["shared_projection_context"] = _elapsed_ms(phase_started)
     if selected is not None:
         source_fingerprint = f"trial:{selected.release_digest}"
-        phases_ms["scenario_source"] = 0.0  # immutable release, no Workspace source walk
-        # The selected immutable Trial is itself the exact page authority.  A
-        # RuntimeSelection created before per-Webspace binding may not be found
-        # by ``selected_application`` even though ``selected_trial`` admitted
-        # this package.  Omitting the project id here forces every page data
-        # read to rediscover all installed Applications and makes first paint
-        # both slow and ambiguous.
-        application_id = (
-            trial_authority.application_id if trial_authority is not None else
-            application.application_id if application is not None and application.release_digest == selected.release_digest
-            else selected.project_id
-        )
+        phases_ms["scenario_source"] = 0.0
+        if trial_authority is None:
+            raise TrialRuntimeUnavailable("Selected Trial is missing its Application authority")
+        application_id = trial_authority.application_id
         application_release_digest = selected.release_digest
     else:
         phase_started = time.perf_counter()
@@ -4462,7 +4481,7 @@ def _scenario_switch_materialization_identity(
         open_started = time.perf_counter()
         # The explicit Open owner starts with the selected application, not
         # a global Trial inferred from a component dependency. Keep the same
-        # destination resolution as addressed_scenario_release_authority.
+        # destination resolution as addressed_scenario_release_observation.
         intended_authority = observed_scenario_open_authority(ctx, target_webspace, target_scenario, application,
             indexed_application_ids=open_observations[0].runtime_entrypoint_ids if open_observations else None,
             authority_observation=intended_observations)
@@ -4470,7 +4489,7 @@ def _scenario_switch_materialization_identity(
     cut_started = time.perf_counter()
     if require_addressed and is_dev_source:
         return None
-    if not is_dev_source and basis is None and addressed and (require_addressed or shared_projection_context):
+    if not is_dev_source and basis is None:
         # The final membership/desktop/optional access observation is one
         # read transaction. An access-cut change discards only shared
         # retention; an identity-cut change cannot certify exact Open.
@@ -4481,12 +4500,12 @@ def _scenario_switch_materialization_identity(
         except (OSError, RuntimeError, ValueError):
             current_cut = None
         if current_cut is None or not registry_cut.same_identity(current_cut):
-            if require_addressed:
-                return None
-            shared_projection_context = None
+            return None
         elif shared_projection_context and current_cut.shared_render_cut != shared_cut:
             shared_projection_context = None
     phases_ms["registry_cut_recheck"] = _elapsed_ms(cut_started)
+    if skill_source_generation != _RUNTIME.cache.skill_declarations_generation():
+        return None
     if retention_sink is not None and shared_projection_context:
         # This is a fresh, navigation-local retention witness, not semantic
         # materialization identity. Epoch/access changes must prune retained
@@ -5876,6 +5895,7 @@ def _prepare_current_navigation_release_check(
         navigation_target, require_navigation_release_identity, navigation_runtime_authority_component_cut,
         navigation_request_projected,
     )
+    from adaos.services.applications.read_observation import observe_read
 
     target = navigation_target(webspace_id, request_id)
     if transport_only and not navigation_request_projected(webspace_id, request_id):
@@ -5903,6 +5923,7 @@ def _prepare_current_navigation_release_check(
             options["workspace_is_dev"] = workspace_is_dev
         return options
 
+    @observe_read("navigation.desktop_access", log=False)
     def verify_desktop_access() -> bool | None:
         if desktop_access is None:
             return None
@@ -6026,6 +6047,7 @@ async def commit_materialization_publication(
         finally:
             observed("navigation_selector_receipt", started)
     else:
+        from adaos.services.applications.read_observation import collect_read_timings
         from adaos.services.yjs.projection_convergence import (
             NavigationSuperseded, confirm_navigation_selection, navigation_commit,
         )
@@ -6042,7 +6064,8 @@ async def commit_materialization_publication(
                 try:
                     if cancelled.is_set():
                         raise NavigationSuperseded()
-                    check()
+                    with collect_read_timings(worker_phases, prefix="post_append_release_check"):
+                        check()
                     _raise_if_rebuild_request_superseded(webspace_id, request_id)
                 finally:
                     worker_phases["post_append_release_check"] = round((time.perf_counter() - started) * 1000, 3)
@@ -8702,63 +8725,8 @@ async def _sync_webspace_listing(
     }
 
 
-async def _sync_webspace_listing_target(webspace_id: str) -> dict[str, Any] | None:
-    """Call the targeted catalog projection with legacy test/plugin fallback."""
-    try:
-        return await _sync_webspace_listing([webspace_id])
-    except TypeError as exc:
-        if "positional argument" not in str(exc) and "given" not in str(exc):
-            raise
-        return await _sync_webspace_listing()
-
-
-def _schedule_webspace_listing_sync(
-    *,
-    reason: str,
-    webspace_id: str | None = None,
-) -> dict[str, Any]:
-    task_key = "listing"
-    current = _RUNTIME.tasks.active_task(_RUNTIME.tasks.WEBSPACE_LISTING, task_key)
-    if current is not None:
-        return {
-            "scheduled": True,
-            "coalesced": True,
-            "reason": reason,
-            "task": current.get_name(),
-        }
-
-    async def _runner() -> None:
-        started = time.perf_counter()
-        try:
-            if webspace_id:
-                await _sync_webspace_listing_target(webspace_id)
-            else:
-                await _sync_webspace_listing()
-            _log.info(
-                "post-ready webspace listing sync completed reason=%s duration_ms=%.3f",
-                reason,
-                _elapsed_ms(started),
-            )
-        except Exception:
-            _log.warning("post-ready webspace listing sync failed reason=%s", reason, exc_info=True)
-        finally:
-            _RUNTIME.tasks.pop_task(
-                _RUNTIME.tasks.WEBSPACE_LISTING,
-                task_key,
-                expected=task,
-            )
-
-    task = asyncio.create_task(
-        _runner(),
-        name=f"webspace-listing-sync:{str(reason or 'background')[:40]}",
-    )
-    _RUNTIME.tasks.put_task(_RUNTIME.tasks.WEBSPACE_LISTING, task_key, task)
-    return {
-        "scheduled": True,
-        "coalesced": False,
-        "reason": reason,
-        "task": task.get_name(),
-    }
+async def _sync_webspace_listing_target(webspace_id: str) -> dict[str, Any]:
+    return await _sync_webspace_listing([webspace_id])
 
 
 def _live_room_refresh_stats(webspace_id: str) -> Dict[str, Any]:
@@ -10255,22 +10223,6 @@ async def reload_webspace_from_scenario(
         }
     )
     return result
-
-
-def _builder_preview_content_override(
-    scenario_id: str,
-    *,
-    stage: str,
-    revision: str | None,
-    label: str | None,
-) -> tuple[dict[str, Any] | None, str | None]:
-    return _RUNTIME.builder_publication.preview_content_override(
-        scenario_id,
-        stage=stage,
-        revision=revision,
-        label=label,
-        operations=_builder_publication_operations(),
-    )
 
 
 async def apply_builder_revision_materialization(

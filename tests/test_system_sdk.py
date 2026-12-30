@@ -343,7 +343,7 @@ def test_operational_snapshot_exposes_bounded_progressive_system_sections(monkey
     assert result["technical"]["update"] == {"state": "idle", "phase": "ready"}
 
 
-def test_installed_application_projection_singleflights_repeated_system_cards(monkeypatch) -> None:
+def test_installed_application_projection_refreshes_on_the_next_system_read(monkeypatch) -> None:
     from adaos.sdk import applications, system
 
     calls = 0
@@ -354,7 +354,7 @@ def test_installed_application_projection_singleflights_repeated_system_cards(mo
         return [{
             "application": {
                 "application_id": "notebook",
-                "display": {"title": "Notebook"},
+                "display": {"title": "Notebook" if calls == 1 else "Updated notebook"},
             },
             "installed": True,
         }]
@@ -365,11 +365,12 @@ def test_installed_application_projection_singleflights_repeated_system_cards(mo
         list_system_application_summaries,
     )
     first = system._installed_application_summaries(webspace_id="desktop", limit=40)
+    assert first[0]["title"] == "Notebook"
     first[0]["title"] = "mutated by consumer"
     second = system._installed_application_summaries(webspace_id="desktop", limit=40)
 
-    assert calls == 1
-    assert second[0]["title"] == "Notebook"
+    assert calls == 2
+    assert second[0]["title"] == "Updated notebook"
 
 
 def test_development_delivery_projection_is_single_flight_cached(monkeypatch) -> None:

@@ -34,7 +34,7 @@ def selected_test_blocker(owner, store, application_id, candidate):
     return operation
 
 
-def reconcile_test_followups(operations, *, limit: int) -> list[dict[str, str]]:
+def reconcile_test_followups(operations, *, limit: int, require_addressed: bool = False) -> list[dict[str, str]]:
     """Attach the recovery workflow to retained failures at either side of the effect boundary."""
     from .finalization_recovery import settle_recovered_finalization
     from .lifecycle_operations import PLAN_SCHEMA
@@ -43,6 +43,7 @@ def reconcile_test_followups(operations, *, limit: int) -> list[dict[str, str]]:
     settled = []
     for recorded in operations.store.list_operations(
         statuses={"failed", "unknown"}, actions={"promote_stable"}, latest_only=True,
+        require_addressed=require_addressed,
     ):
         if remaining <= 0:
             break

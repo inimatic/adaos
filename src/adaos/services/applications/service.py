@@ -5,7 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
@@ -38,6 +38,9 @@ from .lifecycle_contract import INSTALL_ACCESS_REVIEW_REASON
 from .store import ApplicationStore, ApplicationStoreError, ReleaseAccessDeclarations
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelSnapshot
 from .read_observation import read_phase
+
+if TYPE_CHECKING:
+    from .registry_catalog import CatalogRuntimeSources
 
 
 class ApplicationServiceError(RuntimeError):
@@ -223,7 +226,7 @@ class ApplicationService:
         )
         install_permissions = {
             item.permission_id
-            for item in declarations
+            for item in release.permission_profile.required
             if item.approval_policy == "grant_on_install"
         }
         reviewed = {
@@ -245,6 +248,16 @@ class ApplicationService:
         human_review = issuer.startswith("user:")
         local_owner = self._local_install_owner(subnet) if not human_review and install_permissions else None
         subject_ref = issuer if human_review else local_owner or f"user:{subnet}"
+        def reusable_install_grants():
+            return tuple(
+                grant for grant in self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+                if grant.runtime_root_ref == "workspace" and not grant.partition_scope and not grant.resource_scope
+                and grant.expires_at is None and not grant.constraints.get("intent_digest")
+                and not grant.constraints.get("session_bound") and not grant.constraints.get("holder_ref")
+                and not grant.constraints.get("webspace_id") and not grant.constraints.get("device_ref")
+                and not grant.constraints.get("session_ref")
+            )
+
         if local_owner is not None:
             # Automation can install opt-in defaults for this node's owner.
             # Its review cannot approve a sensitive permission.
@@ -256,7 +269,7 @@ class ApplicationService:
             # user's already-reviewed authority merely because the update UI
             # only asks about the delta. Carry the prior ceiling forward, but
             # never beyond permissions declared by the target release.
-            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            subject_grants = reusable_install_grants()
             for prior in subject_grants:
                 if prior.status == "active":
                     install_permissions.update(
@@ -280,7 +293,7 @@ class ApplicationService:
         )
         result["application_roles"] = list(owner_roles)
         if not human_review:
-            subject_grants = self.store.list_application_access_grants(application_id, subject_ref=subject_ref)
+            subject_grants = reusable_install_grants()
         profile_digest = release.permission_profile.digest
         if local_owner is not None and subject_grants:
             # Use the same current grant as runtime access. In particular, a
@@ -1608,7 +1621,8 @@ class ApplicationService:
     ) -> dict[str, Any]:
         profile = release.permission_profile
         items = [
-            {**item.to_dict(), "requirement": requirement}
+            {**item.to_dict(), "requirement": requirement,
+             "consent_stage": "on_use" if requirement == "optional" else "install_review"}
             for requirement, declarations in (
                 ("required", profile.required),
                 ("optional", profile.optional),
@@ -1617,8 +1631,9 @@ class ApplicationService:
         ]
         diff = None
         previous = None
-        approval_permissions = list(profile.flat_permissions)
-        approval_required = bool(approval_permissions)
+        required_permissions = {item.permission_id for item in profile.required}
+        approval_permissions = sorted(required_permissions)
+        approval_required = bool(profile.flat_permissions)
         if previous_declarations is not None:
             previous = {
                 "profile_digest": previous_declarations.permission_profile.digest,
@@ -1639,7 +1654,7 @@ class ApplicationService:
                 {
                     *changes.get("added", ()),
                     *changes.get("elevated", ()),
-                }
+                } & required_permissions
             )
             approval_required = access_profile_update_requires_review(diff)
         return {
@@ -2869,13 +2884,13 @@ class ApplicationService:
             "data_outcome": data_policy,
         }
 
-    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None):
+    def _runtime_admission(self, application_id, selected, installation, *, transition_pending=None, channels=None):
         from .lifecycle import observe_effective_runtime_admission
 
         try:
             return observe_effective_runtime_admission(
                 self.store.state_dir, application_id, selected, installation, store=self.store,
-                transition_pending=transition_pending,
+                transition_pending=transition_pending, workspace_channels=channels,
             )
         except (OSError, ValueError, RuntimeError):
             return {"admission": "unavailable", "reason": "InvalidAdmissionMetadata",
@@ -2891,10 +2906,11 @@ class ApplicationService:
         operation: ApplicationOperation | None,
         subscriber_subnet_ref: str | None,
         transition_pending: bool | None = None,
+        channels: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        channels = dict(
-            self.store.get_channels(application.application_id).get("channels") or {}
-        )
+        if channels is None:
+            channels = self.store.get_channels(application.application_id).get("channels") or {}
+        channels = dict(channels)
         runtime_selections = tuple(sorted(runtime_channel.placements, key=lambda item: item.webspace_id))
         edition = runtime_channel.selected_edition
         local_beta = bool(edition and edition.source == "local_trial")
@@ -2903,10 +2919,22 @@ class ApplicationService:
         prerelease_following = bool(
             subscription and subscription.update_track == "prerelease"
         )
-        effective = self.effective_release(
+        effective = self._effective_release_from_state(
             application.application_id,
+            channels=channels,
+            subscription=subscription,
             subscriber_subnet_ref=subscriber_subnet_ref,
+            include_release=False,
         )
+        releases: dict[str, ApplicationRelease] = {}
+
+        def read_release(digest: str) -> ApplicationRelease:
+            if digest not in releases:
+                releases[digest] = self.store.get_release(application.application_id, digest)
+            return releases[digest]
+
+        if effective_digest := effective.get("release_digest"):
+            effective["release"] = read_release(effective_digest).to_dict()
         update_offer = self._update_offer(application.application_id, channels=channels,
             subscription=subscription, installation=installation, subscriber_subnet_ref=subscriber_subnet_ref, effective=effective)
         update_available = update_offer["available"]
@@ -2915,9 +2943,7 @@ class ApplicationService:
             if not digest:
                 return None
             try:
-                return self.store.get_release(
-                    application.application_id, digest
-                ).to_dict()
+                return read_release(digest).to_dict()
             except FileNotFoundError:
                 return None
 
@@ -2952,7 +2978,7 @@ class ApplicationService:
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
             "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
-                                                        transition_pending=transition_pending),
+                                                        transition_pending=transition_pending, channels=channels),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,
@@ -3097,7 +3123,7 @@ class ApplicationService:
             "use_prerelease": local_beta or prerelease_following,
             "local_beta_active": local_beta,
             "runtime_admission": self._runtime_admission(application.application_id, edition, installation,
-                                                        transition_pending=transition_pending),
+                                                        transition_pending=transition_pending, channels=channels),
             "runtime_selections": [item.to_dict() for item in runtime_selections],
             "selected_edition": edition.to_dict() if edition else None,
             "edition_revision": runtime_channel.edition_revision,
@@ -3175,44 +3201,59 @@ class ApplicationService:
         *,
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
-        _operation_summaries: Mapping[str, Any] | None = None,
+        require_addressed: bool = False,
+        _current_operations: Mapping[str, Any] | None = None,
         _release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        _include_relationships: bool = True,
+        _catalog_runtime: tuple[ApplicationInstallation | None, RuntimeChannelSnapshot, bool] | None = None,
     ) -> dict[str, Any]:
         application = self.store.get_application(application_id)
-        try:
-            installation = self.store.get_installation(application_id)
-            if installation.status == "removed":
+        if _catalog_runtime is not None:
+            installation, runtime_channel, transition_pending = _catalog_runtime
+        else:
+            try:
+                installation = self.store.get_installation(application_id)
+                if installation.status == "removed":
+                    installation = None
+            except FileNotFoundError:
                 installation = None
-        except FileNotFoundError:
-            installation = None
+            observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
+            transition_pending = None
+            if callable(observe_channel):
+                profile = {"require_addressed": True} if require_addressed else {}
+                observation = observe_channel(application_id, **profile)
+                runtime_channel = observation.snapshot
+                transition_pending = observation.transition_pending
+            else:
+                # Explicit historical adapter, not the native selected-edition path.
+                read_channel = getattr(self.store, "read_application_runtime_channel", None)
+                if callable(read_channel):
+                    runtime_channel = read_channel(application_id)
+                else:
+                    addressed = getattr(self.store, "list_application_runtime_selections", None)
+                    values = addressed(application_id) if callable(addressed) else [
+                        item for item in self.store.list_runtime_selections() if item.application_id == application_id]
+                    runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
         try:
             subscription = self.store.get_subscription(application_id)
         except FileNotFoundError:
             subscription = None
-        observe_channel = getattr(self.store, "observe_application_runtime_channel", None)
-        transition_pending = None
-        if callable(observe_channel):
-            observation = observe_channel(application_id)
-            runtime_channel = observation.snapshot
-            transition_pending = observation.transition_pending
+        if _current_operations is not None:
+            operation = _current_operations.get(application_id)
         else:
-            # Explicit historical adapter, not the native selected-edition path.
-            read_channel = getattr(self.store, "read_application_runtime_channel", None)
-            if callable(read_channel):
-                runtime_channel = read_channel(application_id)
-            else:
-                addressed = getattr(self.store, "list_application_runtime_selections", None)
-                values = addressed(application_id) if callable(addressed) else [
-                    item for item in self.store.list_runtime_selections() if item.application_id == application_id]
-                runtime_channel = RuntimeChannelSnapshot.from_legacy(application_id, values)
-        if summary and _operation_summaries is not None:
-            operation = _operation_summaries.get(application_id)
-        else:
-            operations = (self.store.latest_operation_summaries(application_id) if summary
-                          else self.store.list_operations(application_id, latest_only=True))
+            operation_profile = {"require_addressed": True} if require_addressed else {}
+            operations = (self.store.latest_operation_summaries(application_id, **operation_profile) if summary
+                          else self.store.list_operations(application_id, latest_only=True, **operation_profile))
             operation = operations[0] if operations else None
         reader = self._read_summary_model if summary else self._read_model
-        reader_options = {"channels": self.store.get_channels(application_id).get("channels", {})} if summary else {}
+        observe_channels = (getattr(self.store, "observe_publisher_channels", None)
+                            if require_addressed and not _include_relationships else None)
+        reader_options = {}
+        if callable(observe_channels):
+            # The prepared page verifies its cut after hydrating the candidates.
+            reader_options["channels"] = observe_channels(application)
+        elif summary:
+            reader_options["channels"] = self.store.get_channels(application_id).get("channels", {})
         if summary and _release_summaries is not None:
             reader_options["prepared_release_summaries"] = _release_summaries
         model = reader(
@@ -3225,7 +3266,7 @@ class ApplicationService:
             transition_pending=transition_pending,
             **reader_options,
         )
-        if summary:
+        if summary or not _include_relationships:
             return model
         if application.kind == "project":
             owner = self.store.get_application(str(application.owner_application_id))
@@ -3252,24 +3293,59 @@ class ApplicationService:
     def list_summary_models_for_ids(
         self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
         release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        include_operations: bool = True, require_addressed: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.list_catalog_models_for_ids(
+            application_ids, subscriber_subnet_ref=subscriber_subnet_ref, release_summaries=release_summaries,
+            summary=True, include_operations=include_operations, require_addressed=require_addressed,
+        )
+
+    def list_catalog_models_for_ids(
+        self, application_ids: Sequence[str], *, subscriber_subnet_ref: str | None = None,
+        release_summaries: Mapping[tuple[str, str], dict[str, Any]] | None = None,
+        summary: bool = True, include_operations: bool = True, require_addressed: bool = False,
+        runtime_sources: CatalogRuntimeSources | None = None,
     ) -> list[dict[str, Any]]:
         """Hydrate only the catalog page selected before model expansion.
 
-        The latest-operation observation is scoped to these identities and
-        read once for this page, never repeated per Application. The startup
-        compatibility profile can still need its explicit historical rebuild.
+        When requested, the latest-operation observation is scoped to these
+        identities and read once for the page. The rich view verifies its
+        exact native records in the same addressed observation.
         """
         if not application_ids:
             return []
-        wanted = frozenset(application_ids)
-        operations = {
-            item["application_id"]: item for item in self.store.latest_operation_summaries(application_ids=wanted)
-        }
+        operations: dict[str, Any] = {}
+        if include_operations:
+            if summary:
+                operations = {item["application_id"]: item for item in self.store.latest_operation_summaries(
+                    application_ids=application_ids, require_addressed=require_addressed,
+                )}
+            else:
+                operations = {item.application_id: item for item in self.store.list_latest_operations_for_ids(
+                    application_ids, require_addressed=require_addressed,
+                )}
+        runtime_by_id = {}
+        if runtime_sources is not None:
+            pending_ids: set[str] = set()
+            installations, snapshots = self.store.observe_catalog_runtime_sources(
+                tuple(application_ids), runtime_sources, pending_application_ids=pending_ids,
+            )
+            installation_by_id = {row.application_id: row for row in installations}
+            channel_by_id = {row.application_id: row for row in snapshots}
+            runtime_by_id = {
+                identity: (
+                    installation_by_id.get(identity),
+                    channel_by_id.get(identity) or RuntimeChannelSnapshot.from_legacy(identity, ()),
+                    identity in pending_ids,
+                )
+                for identity in application_ids
+            }
         return [
             self.get_model(
-                application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=True,
-                _operation_summaries=operations,
-                _release_summaries=release_summaries,
+                application_id, subscriber_subnet_ref=subscriber_subnet_ref, summary=summary,
+                require_addressed=require_addressed,
+                _current_operations=operations, _release_summaries=release_summaries,
+                _include_relationships=False, _catalog_runtime=runtime_by_id.get(application_id),
             )
             for application_id in application_ids
         ]
@@ -3280,49 +3356,72 @@ class ApplicationService:
         installed_only: bool = False,
         subscriber_subnet_ref: str | None = None,
         summary: bool = False,
+        include_operations: bool = True,
+        require_addressed: bool = False,
     ) -> list[dict[str, Any]]:
-        installations = {
-            item.application_id: item
-            for item in self.store.list_installations()
-            if item.status != "removed"
-        }
         subscriptions = {
             item.application_id: item for item in self.store.list_subscriptions()
         }
+        read_installed_catalog = getattr(self.store, "observe_installed_catalog", None)
         read_channels = getattr(self.store, "runtime_channel_catalog_snapshot", None)
         pending_application_ids = (set() if callable(getattr(self.store, "observe_application_runtime_channel", None))
                                    else None)
-        if callable(read_channels):
-            snapshots, _ = read_channels(include_pending=False,
-                **({"pending_application_ids": pending_application_ids} if pending_application_ids is not None else {}))
+        channel_options = ({"pending_application_ids": pending_application_ids}
+                           if pending_application_ids is not None else {})
+        if (installed_only or require_addressed) and callable(read_installed_catalog):
+            if pending_application_ids is None:
+                pending_application_ids = set()
+            channel_scope = {} if installed_only else {"include_all_channels": True}
+            installation_records, snapshots = read_installed_catalog(
+                pending_application_ids=pending_application_ids, require_addressed=require_addressed, **channel_scope,
+            )
             channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
         else:
-            legacy: dict[str, list[RuntimeSelection]] = {}
-            for selection in self.store.list_runtime_selections():
-                legacy.setdefault(selection.application_id, []).append(selection)
-            channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
-                               for identity, values in legacy.items()}
+            installation_records = self.store.list_installations()
+            if callable(read_channels):
+                snapshots, _ = read_channels(include_pending=False, **channel_options)
+                channels_by_app = {snapshot.application_id: snapshot for snapshot in snapshots}
+            else:
+                legacy: dict[str, list[RuntimeSelection]] = {}
+                for selection in self.store.list_runtime_selections():
+                    legacy.setdefault(selection.application_id, []).append(selection)
+                channels_by_app = {identity: RuntimeChannelSnapshot.from_legacy(identity, values)
+                                   for identity, values in legacy.items()}
+        installations = {item.application_id: item for item in installation_records if item.status != "removed"}
+        installed_scope = None
+        if installed_only:
+            installed_scope = set(installations) | {identity for identity, snapshot in channels_by_app.items()
+                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
         operations: dict[str, Any] = {}
-        if summary:
-            operations = {item['application_id']: item for item in self.store.latest_operation_summaries()}
-        else:
-            for operation in self.store.list_operations(latest_only=True):
-                operations.setdefault(operation.application_id, operation)
+        if include_operations:
+            operation_profile = {"require_addressed": True} if require_addressed else {}
+            if summary:
+                scope = {"application_ids": installed_scope} if installed_scope is not None else {}
+                operations = {item["application_id"]: item for item in
+                              self.store.latest_operation_summaries(**scope, **operation_profile)}
+            else:
+                scoped_operations = getattr(self.store, "list_latest_operations_for_ids", None)
+                current = (scoped_operations(installed_scope, **operation_profile)
+                           if installed_scope is not None and callable(scoped_operations)
+                           else self.store.list_operations(latest_only=True, **operation_profile))
+                for operation in current:
+                    operations.setdefault(operation.application_id, operation)
         channel_sets = self.store.list_channel_sets() if summary else {}
         models: list[dict[str, Any]] = []
-        if installed_only:
+        if installed_scope is not None:
             # The installed view already has exact identities. Do not hydrate
             # every unrelated catalog/managed-project declaration first.
-            identities = set(installations) | {identity for identity, snapshot in channels_by_app.items()
-                if snapshot.selected_edition is not None and snapshot.selected_edition.source == "local_trial"}
             applications = []
-            for identity in sorted(identities):
+            for identity in sorted(installed_scope):
                 try:
                     applications.append(self.store.get_application(identity))
                 except FileNotFoundError:
                     continue
+        elif require_addressed:
+            applications = self.store.observe_catalog_definitions()
         else:
             applications = self.store.list_applications()
+        observe_publisher_channels = getattr(self.store, "observe_publisher_channels", None) if require_addressed else None
         for application in applications:
             installation = installations.get(application.application_id)
             subscription = subscriptions.get(application.application_id)
@@ -3342,6 +3441,8 @@ class ApplicationService:
                     channel_sets.get(application.application_id, {}).get("channels")
                     or {}
                 )
+            elif callable(observe_publisher_channels):
+                reader_kwargs["channels"] = observe_publisher_channels(application)
             models.append(
                 reader(
                     application,

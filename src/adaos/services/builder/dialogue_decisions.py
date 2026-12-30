@@ -262,9 +262,12 @@ def reviewed_change_input(invocation, decision, action_id):
     sources = [[source] for _ in issues]
     if review:
         from .discussion import plan_requirements
-        if issues != plan_requirements(review["items"]):
+        from .ticket_iteration import execution_items
+
+        if issues != plan_requirements(execution_items(review)):
             raise ValueError("The signed scope no longer matches the approved discussion")
         sources = [list(dict.fromkeys([*item["source_message_ids"], source])) for item in review["items"]]
+        sources.extend([source] for _ in review.get("ticket_items", ()))
     result = {"request": text, "change_id": change_id, "change_set_id": change_id if planned else target["id"],
               "source_message_ids": list(dict.fromkeys([ref for refs in sources for ref in refs])),
               "issues": [{**issue, "issue_id": f"I-{token}-{index}", "source_message_ids": refs}
@@ -415,8 +418,11 @@ def _start_discussion_change(choice, app, change_id, review):
         result = prototype.submit_request(statement, webspace_id=choice["webspace_id"], locale=choice["locale"],
             source_kind="chat", expected_ui_revision=revision, metadata=metadata,
             conversation_context={key: choice[key] for key in ("conversation_id", "thread_id")})
-    return (result.get("sdk") or {}).get("decision_outcome") or {
+    outcome = (result.get("sdk") or {}).get("decision_outcome") or {
         "status": "input_required", "reason_code": "prototype_result_unconfirmed"}
+    if outcome["status"] == "dispatched":
+        outcome = {**outcome, "prototype_dispatch": {"change_ref": "change:" + change_id, "base_revision": revision}}
+    return outcome
 
 
 def handle_confirmed_action(response_id, apply, *, expected_operation=None):
@@ -466,6 +472,9 @@ def handle_confirmed_action(response_id, apply, *, expected_operation=None):
         outcome = {key: receipt[key], "operation": choice["operation"], "target_ref": choice["target_ref"]}
         if status == "dispatched" and initial_canvas_revision is not None:
             outcome["base_revision"] = initial_canvas_revision
+        if (status == "dispatched" and choice["operation"] == "builder.change.plan_and_start"
+                and choice["command"] == "plan_prototype_change" and receipt.get("prototype_dispatch")):
+            outcome["prototype_dispatch"] = receipt["prototype_dispatch"]
         question = receipt.get("message")
         if status == "input_required" and isinstance(question, str) and question.strip():
             outcome["requested_input"] = question.strip()[:1000]

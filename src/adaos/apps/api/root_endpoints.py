@@ -91,7 +91,8 @@ from adaos.services.drive_public_links import (
     root_public_link_metadata,
     stream_hub_public_link,
 )
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL, canonical_zone_id
+from adaos.sdk import navigation
+from adaos.services.zone_hosts import canonical_zone_id
 
 router = APIRouter()
 root_router = APIRouter(prefix="/v1/root", tags=["root"])
@@ -1781,9 +1782,7 @@ class DrivePublicLinkRegisterRequest(BaseModel):
 
 
 def _drive_public_app_url(public_token: str, zone_id: str | None, app_base: Any = None) -> str:
-    base = str(app_base or os.getenv("ADAOS_PUBLIC_APP_URL") or DEFAULT_PUBLIC_APP_BASE_URL).strip().rstrip("/")
-    if not base:
-        base = DEFAULT_PUBLIC_APP_BASE_URL
+    base = str(app_base or os.getenv("ADAOS_PUBLIC_APP_URL") or "").strip().rstrip("/") or navigation.public_app_base()
     if "://" not in base:
         base = f"https://{base}"
     zone = canonical_zone_id(zone_id) or "lo"
@@ -2537,7 +2536,7 @@ async def root_mcp_descriptors(
         "ok": True,
         "auth": {"method": auth.get("method")},
         "scope": scope,
-        "descriptors": list_descriptor_registry(),
+        "descriptors": await asyncio.to_thread(list_descriptor_registry),
     }
 
 

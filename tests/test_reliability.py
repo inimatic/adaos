@@ -1221,6 +1221,38 @@ def test_hub_member_connection_state_keeps_old_linkless_member_as_dormant_invent
     assert snapshot["availability_policy"]["dormant_after_s"] == 604_800.0
 
 
+def test_hub_member_connection_state_uses_controller_power_for_exact_member(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from adaos.services.registry import dedicated_member_power
+
+    node = {"subnet_id": "sn_exact", "roles": ["member"], "node_label": "Cloud GPU Small", "online": False,
+            "last_seen": 1_699_990_000.0}
+    directory = SimpleNamespace(list_known_nodes=lambda: [
+        {**node, "node_id": "cloud-current"}, {**node, "node_id": "cloud-other"},
+    ])
+    monkeypatch.setattr("adaos.services.registry.subnet_directory.get_directory", lambda: directory)
+    monkeypatch.setattr("adaos.services.subnet.link_manager.hub_link_manager_snapshot", lambda: {"members": []})
+    monkeypatch.setattr("adaos.services.device_inventory.list_devices", lambda **kwargs: [])
+    monkeypatch.setattr("adaos.services.reliability.time.time", lambda: 1_700_000_000.0)
+    observation = dedicated_member_power._project_status("sn_exact", {"node": {
+        "member_id": "cloud-current", "phase": "stopped", "profile_saved": True,
+        "stop_releases_vm": True, "billing_state": "released",
+    }})
+    monkeypatch.setattr(dedicated_member_power, "_observation", observation)
+
+    snapshot = hub_member_connection_state_snapshot(
+        role="hub", route_mode="hub", connected_to_hub=None, node_id="hub-1",
+    )
+
+    sleeping, other = snapshot["known_members"]
+    assert sleeping["state"] == sleeping["availability_scope"] == "sleeping"
+    assert sleeping["availability_reason"] == "dedicated_cloud_stopped"
+    assert other["state"] == "offline"
+    assert other["availability_scope"] == "active"
+    assert other["availability_reason"] == "recently_offline"
+
+
 def test_hub_member_connection_state_ignores_detached_linkless_members(monkeypatch) -> None:
     class _FakeDirectory:
         def list_known_nodes(self):
@@ -2891,6 +2923,25 @@ def test_yjs_sync_runtime_snapshot_accepts_webrtc_yjs_without_active_yws(monkeyp
     assert "browser_yjs_no_active_session_with_browser_ws" not in reason
     assert snapshot["transport"]["active_yws_connections"] == 0
     assert snapshot["transport"]["webrtc_open_yjs_channels"] == 1
+
+
+def test_media_plane_runtime_snapshot_reads_inventory_only_when_supplied(monkeypatch) -> None:
+    from adaos.services import media_library
+
+    def unexpected_scan():
+        pytest.fail("Runtime diagnostics must not list media files")
+
+    monkeypatch.setattr(media_library, "list_media_files", unexpected_scan)
+    scope = dict(role="hub", route_mode="hub", connected_to_hub=None)
+
+    health = media_plane_runtime_snapshot(**scope)
+    explicit = media_plane_runtime_snapshot(inventory_items=[{"size_bytes": 12}], **scope)
+
+    assert health["available"] is True
+    assert health["counts"]["file_total"] is None
+    assert health["counts"]["total_bytes"] is None
+    assert explicit["counts"]["file_total"] == 1
+    assert explicit["counts"]["total_bytes"] == 12
 
 
 def test_media_plane_runtime_snapshot_exposes_live_update_guard(monkeypatch) -> None:

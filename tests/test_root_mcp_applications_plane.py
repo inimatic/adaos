@@ -321,8 +321,11 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.changes",
         "applications.show",
         "applications.observe_federated_release",
+        "applications.observe_node_availability",
         "applications.observe_cbs",
+        "applications.observe_tool_interface",
         "applications.list_cbs_requirements",
+        "applications.list_cbs_requirement_contracts",
         "applications.list_package_impact",
         "applications.list_cbs_dependency_impact",
         "applications.assess_updates",
@@ -361,6 +364,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.list_trial_access",
         "applications.get_prerelease_rollout",
         "applications.list_development_reports",
+        "applications.development.publication_reports",
         "applications.get_development_report_status",
         "applications.list_development_report_intakes",
         "applications.list_development_report_appeals",
@@ -380,6 +384,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
         "applications.development.work_plan",
         "applications.development.conversation_context",
         "applications.development.list_planning_applications",
+        "applications.development.list_cbs_requirements",
         "applications.development.compare_editions",
         "applications.development.read_edition_source",
         "applications.development.get_edition_facts",
@@ -415,7 +420,7 @@ def test_applications_plane_is_registered_with_bounded_contracts() -> None:
     }
     forbidden = {"path", "command", "process", "git_credentials", "registry_path"}
     project_source_tools = {"applications.development.get_edition_facts", "applications.development.plan_source_alignment",
-                            "applications.development.apply_source_alignment"}
+                            "applications.development.apply_source_alignment", "applications.development.list_cbs_requirements"}
     for contract in contracts:
         expected_adapter = (
             "adaos.sdk.builder.applications"
@@ -1542,6 +1547,7 @@ def test_applications_contract_descriptor_and_capability_profile_are_published()
         "trial_and_prerelease",
     } == set(groups)
     assert "applications.list" in groups["catalog_and_detail"]["tool_ids"]
+    assert "applications.observe_tool_interface" in groups["catalog_and_detail"]["tool_ids"]
     assert "applications.apply" in groups["lifecycle"]["tool_ids"]
     assert "applications.access.grant" in groups["access"]["tool_ids"]
     assert {

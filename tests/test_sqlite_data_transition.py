@@ -58,6 +58,43 @@ def test_verified_empty_chain_reuses_snapshot_without_mutation_or_writable_alias
     assert len(rows(beta)) == 2
 
 
+def test_stage_reuses_verified_installed_chain_without_creating_a_writable_alias(tmp_path):
+    adapter, stable = seed(tmp_path)
+    migrations = [RelationalMigration(1, "extra", ("ALTER TABLE records ADD COLUMN extra TEXT",))]
+    initialize_sqlite_schema(stable, migrations, development=True)
+    snapshot, destination, beta = [tmp_path / f"{name}.sqlite" for name in ("snapshot", "migrated", "beta")]
+    baseline = adapter.snapshot(stable, snapshot, operation_key="base")
+    original = snapshot.read_bytes()
+
+    staged, proof = adapter.stage_migration(snapshot, destination, snapshot_digest=baseline["digest"],
+                                            migrations=migrations, operation_key="forward")
+    assert staged == snapshot and proof["digest"] == baseline["digest"]
+    assert not destination.exists()
+    adapter.install(staged, beta, staged_digest=proof["digest"])
+    write(beta, "INSERT INTO records (id, value) VALUES (2, 'new Beta data')")
+    assert snapshot.read_bytes() == original
+    assert len(rows(beta)) == 2
+
+
+def test_stage_keeps_previous_effect_and_stages_new_migration(tmp_path):
+    adapter, stable = seed(tmp_path)
+    applied = RelationalMigration(1, "extra", ("ALTER TABLE records ADD COLUMN extra TEXT",))
+    pending = RelationalMigration(2, "next", ("ALTER TABLE records ADD COLUMN next TEXT",))
+    initialize_sqlite_schema(stable, [applied], development=True)
+    snapshot = tmp_path / "snapshot.sqlite"
+    baseline = adapter.snapshot(stable, snapshot, operation_key="base")
+    previous = tmp_path / "previous.sqlite"
+    old = adapter.migrate(snapshot, previous, snapshot_digest=baseline["digest"],
+                          migrations=[applied], operation_key="previous")
+    assert adapter.stage_migration(snapshot, previous, snapshot_digest=baseline["digest"],
+                                   migrations=[applied], operation_key="previous") == (previous, old)
+    forward = tmp_path / "forward.sqlite"
+    staged, _ = adapter.stage_migration(snapshot, forward, snapshot_digest=baseline["digest"],
+                                        migrations=[applied, pending], operation_key="forward")
+    assert staged == forward
+    assert [row[0] for row in rows(forward, "SELECT version FROM adaos_schema_migrations ORDER BY version")] == [1, 2]
+
+
 def test_empty_chain_cannot_discard_installed_migration_history(tmp_path):
     adapter, stable = seed(tmp_path)
     initialize_sqlite_schema(stable, [RelationalMigration(1, "existing", ("CREATE TABLE another(id INTEGER)",))], development=True)

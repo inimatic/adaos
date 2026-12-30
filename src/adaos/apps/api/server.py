@@ -980,18 +980,12 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         )
 
         # The first browser registration emits an exact device-registry
-        # invalidation.  Without an in-memory baseline that exact update has
-        # to enumerate every registry source (applications, devices and NLU
-        # lookups) while the first Management datasources are competing for
-        # the same SQLite/GIL budget.  Build the bounded baseline before HTTP
-        # admission so the registration becomes an incremental device-only
-        # update instead of a 4-30 second first-paint stall.
+        # invalidation. Warm the shared identity view so registration can
+        # update one browser endpoint while Home loads its scoped catalog.
         phase_started = time.perf_counter()
-        from adaos.services.named_entities import (
-            refresh_named_entity_registry_snapshot,
-        )
+        from adaos.services.named_entities import get_named_entity_registry
 
-        named_entity_snapshot = refresh_named_entity_registry_snapshot(
+        named_entity_snapshot = get_named_entity_registry(shared_workspace=True).refresh(
             webspace_id=default_webspace_id(),
         )
         phases_ms["named_entity_registry"] = round(
@@ -1000,14 +994,11 @@ async def _prewarm_interactive_home_read_models() -> dict[str, Any]:
         )
 
         phase_started = time.perf_counter()
-        from adaos.services.application_registry_projection import (
-            ApplicationRegistryProjection,
-        )
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
         from adaos.services.runtime_paths import current_state_dir
 
-        projects = ApplicationRegistryProjection(
-            current_state_dir()
-        ).list_development_projects(limit=500)
+        registry = ApplicationRegistryProjection(current_state_dir())
+        projects = registry.list_development_projects(limit=500)
         phases_ms["development_projects"] = round(
             (time.perf_counter() - phase_started) * 1000.0,
             3,
@@ -2230,7 +2221,7 @@ def _seal_application_registry_projection_epoch(app: FastAPI) -> dict[str, Any] 
             shutdown_request_id=shutdown_request_id,
             shutdown_reason=str(getattr(app.state, "shutdown_reason", "signal") or "signal"),
             shutdown_scope=str(getattr(app.state, "shutdown_lifecycle_scope", "subnet") or "subnet"),
-            verify_snapshot=False,
+            verification_budget_s=1.0,
         )
         app.state.application_registry_projection_seal_receipt = receipt
         app.state.application_registry_projection_seal_error = None
@@ -2399,6 +2390,7 @@ async def _runtime_context(app: FastAPI):
         eventbus=app.state.bus,
         base_dir=app.state.ctx.paths.base_dir(),
         hub_restarted=bool(app.state.restart_marker),
+        runtime_ready=lambda: is_ready() and not is_draining(),
     )
     app.state.router_service = router_service
     from adaos.services.conversation_delivery import DeliveryWorker
@@ -2634,15 +2626,20 @@ async def _runtime_context(app: FastAPI):
     _schedule_startup_tail(_dispatch_work_plans(), name="runtime-builder-work-plans")
 
     async def _recover_personal_inference() -> None:
-        from adaos.services.ai.service import ai_service
         await _wait_for_runtime_boot_task()
         ctx = get_ctx()
         if ctx.config.role != "hub":
             return
+
+        def resume_queue() -> None:
+            from adaos.services.ai.service import ai_service
+
+            ai_service(ctx, existing_only=True)
+
         # A standby must leave the active slot's durable queue with its owner.
         while not is_draining():
             if runtime_shared_state_write_authorized():
-                await asyncio.to_thread(ai_service, ctx, existing_only=True)
+                await asyncio.to_thread(resume_queue)
                 return
             await asyncio.sleep(5)
 
@@ -2677,6 +2674,42 @@ async def _runtime_context(app: FastAPI):
             await asyncio.sleep(30)
 
     _schedule_startup_tail(_recover_builder_reviews(), name="runtime-builder-review-delivery")
+
+    async def _deliver_development_reports() -> None:
+        from adaos.services.applications import get_development_report_service
+        from adaos.services.applications.development_reports import DevelopmentReportStore
+        from adaos.services.applications.report_verification_notices import publish_local_ticket_reviews
+        from adaos.services.development_tickets import DevelopmentTicketService
+
+        await _wait_for_runtime_boot_task()
+        ctx = get_ctx()
+        if ctx.config.role != "hub":
+            return
+        subnet = str(ctx.config.subnet_id)
+        store = DevelopmentReportStore(Path(ctx.paths.state_dir()), subnet_ref="subnet:" + subnet.removeprefix("subnet:"))
+
+        def deliver():
+            tickets = DevelopmentTicketService(state_dir=store.state_dir).list_tickets(status="resolved", limit=100)
+            if tickets:
+                publish_local_ticket_reviews(ctx, subnet_ref=store.subnet_ref, tickets=tickets)
+            saved = store.read()
+            if not (saved["reports"] or saved["intakes"] or saved["outbox"]):
+                return
+            service = get_development_report_service()
+            service.reconcile_report_status(limit=50)
+            service.reconcile_planned_tickets(limit=50)
+            service.flush_outbox(limit=50)
+            service.receive(limit=50)
+
+        while True:
+            if not is_draining() and runtime_shared_state_write_authorized():
+                try:
+                    await asyncio.to_thread(deliver)
+                except Exception:
+                    logging.getLogger("adaos.development_reports").debug("Report delivery will retry", exc_info=True)
+            await asyncio.sleep(30)
+
+    _schedule_startup_tail(_deliver_development_reports(), name="runtime-development-report-delivery")
 
     async def _restore_trial_permission_projections() -> None:
         await _wait_for_runtime_boot_task()
@@ -3089,6 +3122,9 @@ async def _runtime_context(app: FastAPI):
         _run_post_ready_catalog_and_materialization_prewarm(app),
         name="post-ready-catalog-materialization-prewarm",
     )
+    from adaos.services.applications.federated_catalog_sync import run_root_catalog_refresh
+
+    _schedule_startup_tail(run_root_catalog_refresh(get_ctx()), name="root-application-catalog-refresh")
 
     from adaos.services.node_maintenance import from_context as maintenance_from_context
     from adaos.services.node_maintenance.worker import ensure_worker, stop_worker
@@ -3331,15 +3367,18 @@ app.add_middleware(
 
 @app.middleware("http")
 async def private_network_access_middleware(request: Request, call_next):
+    from adaos.apps.api.attachment_playback import playback_cors
+
     origin = str(request.headers.get("origin") or "").strip()
     requested_method = str(request.headers.get("access-control-request-method") or "").strip().upper()
     requested_headers = str(request.headers.get("access-control-request-headers") or "").strip()
     requested_private_network = str(request.headers.get("access-control-request-private-network") or "").strip().lower()
+    credentialed_playback = bool(origin) and playback_cors(request)
     if (
         origin
         and request.method.upper() == "OPTIONS"
         and requested_method
-        and requested_private_network == "true"
+        and (requested_private_network == "true" or credentialed_playback)
     ):
         response = Response(status_code=204)
         response.headers["Access-Control-Allow-Origin"] = origin
@@ -3347,6 +3386,8 @@ async def private_network_access_middleware(request: Request, call_next):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
         if requested_headers:
             response.headers["Access-Control-Allow-Headers"] = requested_headers
+        if credentialed_playback:
+            response.headers["Access-Control-Allow-Credentials"] = "true"
         response.headers["Vary"] = "Origin"
         return response
 
@@ -3355,6 +3396,8 @@ async def private_network_access_middleware(request: Request, call_next):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Private-Network"] = "true"
         response.headers["Vary"] = "Origin"
+    if credentialed_playback:
+        response.headers["Access-Control-Allow-Credentials"] = "true"
     return response
 
 
@@ -4159,6 +4202,8 @@ class _UsersAccessReads:
 @app.post("/api/admin/root_mcp/call", dependencies=[Depends(require_token)])
 async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Response = None):
     from adaos.services.companion.plane import TOOLS as companion_lab_tools
+    from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL
+    from adaos.services.applications.registry_read import DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL
     from adaos.services.root_mcp.applications_plane import local_lifecycle_tool_capabilities
     from adaos.services.root_mcp.public_sites_plane import local_tool_capabilities as public_site_tool_capabilities
     from adaos.services.root_mcp.site_studio_entitlements_plane import local_tool_capabilities as site_studio_entitlement_tool_capabilities
@@ -4200,8 +4245,12 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         "applications.update_settings": "applications.apply",
         "applications.show": "applications.read",
         "applications.observe_federated_release": "applications.read",
+        NODE_AVAILABILITY_TOOL: NODE_AVAILABILITY_CAPABILITY,
         "applications.observe_cbs": "applications.read",
+        "applications.observe_tool_interface": "applications.read",
         "applications.list_cbs_requirements": "applications.read",
+        "applications.list_cbs_requirement_contracts": "applications.read",
+        DEVELOPMENT_CBS_TOOL: DEVELOPMENT_CBS_CAPABILITY,
         "applications.list_package_impact": "applications.read",
         "applications.list_cbs_dependency_impact": "applications.read",
         "applications.access.show": "applications.read",
@@ -4334,7 +4383,7 @@ async def admin_root_mcp_call(body: AdminRootMcpCallRequest, http_response: Resp
         response = await reads.run(call_arguments)
     else:
         response = await run_runtime_interactive(invoke_root_mcp_tool, tool_id, **call_arguments)
-    if tool_id == "applications.release_links.issue" and http_response is not None:
+    if tool_id in {"applications.release_links.issue", NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL} and http_response is not None:
         http_response.headers["Cache-Control"] = "no-store"
     return {"ok": response.ok, "scope": scope, "response": response.to_dict()}
 

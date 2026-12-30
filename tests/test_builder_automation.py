@@ -9082,6 +9082,8 @@ def test_scenario_automation_keeps_published_companions_outside_project_envelope
 def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope(
     tmp_path: Path,
 ) -> None:
+    from adaos.services.skill_factory_sources import materialize_source_snapshot
+
     service = _service(tmp_path)
     assert service.workspace_service is not None
     assert service.workspace_service.skills_root is not None
@@ -9103,6 +9105,14 @@ def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope
     service.workspace_service.create_draft(kind='skill', artifact_id='recipes_skill',
         source_idea='Create the initial explicitly selected owned implementation.')
 
+    published_companion = Path(service.workspace_service.skills_root) / "recipes_skill"
+    for installed_skill in (published_companion, workspace_skill):
+        contracts = installed_skill / "contracts"
+        contracts.mkdir(parents=True)
+        (contracts / "capability.contract.json").write_text('{"title":"Published"}', encoding="utf-8")
+        (contracts / "binding.definition.json").write_text('{"version":"1.0.0"}', encoding="utf-8")
+    (published_companion / "internal_notes.txt").write_text("Outside the contract directory", encoding="utf-8")
+
     started = service.start_from_execute(
         object_type="scenario",
         object_id="recipes",
@@ -9121,6 +9131,22 @@ def test_scenario_automation_keeps_installed_only_skill_outside_mutable_envelope
     ]
     assert "skills/voice_chat_skill/" not in task["forge"]["sparse_paths"]
     assert not (service.dev_skills_root / "voice_chat_skill").exists()
+
+    snapshot = task["forge"]["source_snapshot"]
+    portable_attachments = [
+        row for row in snapshot["attachments"] if row["name"].startswith("current_publication_cbs_")
+    ]
+    assert [row["name"] for row in portable_attachments] == ["current_publication_cbs_recipes_skill"]
+    workbench = tmp_path / "prepared"
+    materialize_source_snapshot(state_dir=service.state_dir, reference=snapshot, workspace=workbench)
+    retained = workbench / portable_attachments[0]["target_path"]
+    assert sorted(path.name for path in retained.iterdir()) == [
+        "binding.definition.json", "capability.contract.json",
+    ]
+    assert (retained / "capability.contract.json").read_bytes() == (
+        published_companion / "contracts/capability.contract.json"
+    ).read_bytes()
+    assert not (workbench / "skills/recipes_skill/contracts/capability.contract.json").exists()
 
 
 def test_missing_known_project_source_is_not_replaced_by_automation_scaffold(tmp_path):
@@ -13902,6 +13928,7 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
     service = _service(tmp_path)
     saved: list[dict] = []
     calls: list[str] = []
+    candidate_application = {"id": "recipes", "version": "0.1.1", "stage": "alpha"}
 
     monkeypatch.setattr(
         "adaos.services.core_update_policy.current_env_type", lambda: "dev"
@@ -13939,12 +13966,15 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
                     "object_id": "recipes",
                     "stage": "automation",
                     "revision": "task.previous",
+                    "application": {"id": "recipes", "version": "0.1.0", "stage": "alpha"},
                     "follow_active": True,
                 },
             }
 
         def set_preview_target(self, **kwargs):  # noqa: ANN003
             calls.append(f"pin:{kwargs['target']['revision']}")
+            assert kwargs["target"]["application"] == candidate_application
+            assert kwargs["target"]["label"] == "active: recipes · 0.1.1"
             return {"preview_target": kwargs["target"]}
 
         def set_active_draft(self, **kwargs):  # noqa: ANN003
@@ -13970,7 +14000,7 @@ def test_finalize_runs_browser_feedback_after_builder_host_becomes_inactive(
 
     class FakeWorkflow:
         def snapshot_current_automation(self, *args, **kwargs):  # noqa: ARG002
-            return {"path": "automation/0.1.1"}
+            return {"path": "automation/0.1.1", "application": candidate_application}
 
         def describe(self, *args, **kwargs):  # noqa: ARG002
             return {"active_phase": "automation", "automation": {}}

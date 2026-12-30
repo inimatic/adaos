@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from adaos import build_info
 
@@ -105,6 +108,45 @@ def test_build_info_uses_active_slot_manifest_without_parent_git_discovery(monke
     assert build_info._compute_version() == "0.1.391+1.6076dcd"
     assert build_info._compute_build_date() == "2026-06-23T14:05:15+00:00"
     assert build_info._compute_git_commit() == "6076dcd123456789"
+
+
+def test_unslotted_installed_build_never_discovers_ancestor_checkout(monkeypatch, tmp_path: Path) -> None:
+    _clear_build_env(monkeypatch)
+    (tmp_path / ".git").mkdir()
+    installed = tmp_path / ".venv" / "Lib" / "site-packages"
+    installed.mkdir(parents=True)
+    monkeypatch.setattr(build_info, "_repo_root", lambda: installed)
+    monkeypatch.setattr(build_info, "_installed_distribution_version", lambda: "2.5.0")
+    probes = []
+
+    def run(command, **_kwargs):
+        probes.append(command)
+        return SimpleNamespace(stdout="ancestor")
+
+    monkeypatch.setattr(build_info.subprocess, "run", run)
+    observed = build_info._load_build_info()
+    assert probes == []
+    assert observed.version == "2.5.0"
+    assert (observed.git_commit, observed.source_branch, observed.source_dirty) == ("", "", None)
+
+
+@pytest.mark.parametrize("worktree", [False, True])
+def test_build_info_git_probe_uses_the_source_root_marker(monkeypatch, tmp_path: Path, worktree: bool) -> None:
+    marker = tmp_path / ".git"
+    if worktree:
+        marker.write_text("gitdir: ../main/.git/worktrees/checkout\n", encoding="utf-8")
+    else:
+        marker.mkdir()
+    monkeypatch.setattr(build_info, "_repo_root", lambda: tmp_path)
+    probes = []
+
+    def run(command, *, cwd, **_kwargs):
+        probes.append((command, cwd))
+        return SimpleNamespace(stdout="abc123\n")
+
+    monkeypatch.setattr(build_info.subprocess, "run", run)
+    assert build_info._git("rev-parse", "HEAD") == "abc123"
+    assert probes == [(("git", "rev-parse", "HEAD"), tmp_path)]
 
 
 def test_compute_git_commit_prefers_explicit_identity(monkeypatch) -> None:

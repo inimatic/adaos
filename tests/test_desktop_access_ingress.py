@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import threading
 import time
 from types import SimpleNamespace
 
@@ -142,11 +143,122 @@ def test_switch_observation_records_actual_ingress_and_handler_phases(authority,
     assert len(seen) == 1
     phases = seen[0]
     assert {"ingress.authentication.queue", "ingress.authentication.run",
-            "ingress.attachment.queue", "ingress.attachment.run", "ingress.total",
+            "ingress.total",
             "ingress.to_handler", "interactive_queue", "access_before", "access_after",
             "authenticated_core_total"} <= phases.keys()
+    assert "ingress.attachment.run" not in phases
     assert all(value >= 0 for value in phases.values())
     assert phases["authenticated_core_total"] >= phases["ingress.total"]
+
+
+@pytest.mark.asyncio
+async def test_switch_observation_batches_waiting_owner_reads_before_the_native_snapshot(authority, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from adaos.apps.api import desktop_access, node_api
+    from adaos.services.scenario import application_switch_observation
+    from adaos.services.workspaces import index
+
+    owner = authority.access.owner
+    guest = SubjectRef("user", "switch-batch-guest")
+    authority.share(DesktopPrincipal(owner), "a", guest)
+    owner_headers = {"X-AdaOS-Token": "owner-node-secret"}
+    guest_headers = {"X-AdaOS-Desktop-Credential": credential(authority, guest)}
+    generation = 1
+    native_reads: list[int] = []
+    manifest_reads: list[str] = []
+    first_started = asyncio.Event()
+    followers_admitted = asyncio.Event()
+    release_first = threading.Event()
+    loop = asyncio.get_running_loop()
+    admitted = 0
+
+    def observe_manifest(webspace_id):
+        manifest_reads.append(webspace_id)
+        return index.WebspaceManifest(webspace_id, "", 1)
+
+    def observe(webspace_id, *, timing_sink, workspace_row):
+        assert workspace_row.workspace_id == webspace_id == "a"
+        cut = generation
+        native_reads.append(cut)
+        if cut == 1:
+            loop.call_soon_threadsafe(first_started.set)
+            assert release_first.wait(10)
+        return {"state": "ready", "entries": [{"scenario_id": f"owner-{cut}"}]}
+
+    async def record_admission(*args):
+        nonlocal admitted
+        admitted += 1
+        if admitted == 5:
+            followers_admitted.set()
+        return await batch(*args)
+
+    batch = desktop_access.coalesce_owner_observation
+    monkeypatch.setattr(desktop_access, "coalesce_owner_observation", record_admission)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe_manifest)
+    monkeypatch.setattr(application_switch_observation, "observe_application_switches", observe)
+    monkeypatch.setattr(application_switch_observation, "observe_delegated_application_switches",
+                        lambda *_args, **_kwargs: {"state": "ready", "entries": []})
+    app = FastAPI()
+    path = "/api/node/yjs/webspaces/a/application-switches"
+    app.add_api_route("/api/node/yjs/webspaces/{webspace_id}/application-switches",
+                      node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)])
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get(path, headers=owner_headers))
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            followers = [asyncio.create_task(client.get(path, headers=owner_headers)) for _ in range(4)]
+            paired = await client.get(path, headers=guest_headers)
+            assert paired.json() == {"state": "ready", "entries": []}
+            await asyncio.wait_for(followers_admitted.wait(), 5)
+            assert native_reads == [1]
+            assert manifest_reads == ["a", "a"]
+            followers[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await followers[0]
+            generation = 2
+        finally:
+            release_first.set()
+        assert (await first).json()["entries"] == [{"scenario_id": "owner-1"}]
+        for response in await asyncio.gather(*followers[1:]):
+            assert response.json()["entries"] == [{"scenario_id": "owner-2"}]
+        assert native_reads == [1, 2]
+        assert manifest_reads == ["a", "a", "a"]
+        generation = 3
+        assert (await client.get(path, headers=owner_headers)).json()["entries"] == [{"scenario_id": "owner-3"}]
+        assert native_reads == [1, 2, 3]
+        assert app.state.desktop_owner_observations == {}
+
+
+@pytest.mark.parametrize("role", ["hub", "member"])
+def test_switch_owner_observation_checks_current_and_compatibility_workspaces(authority, monkeypatch, role):
+    from adaos.apps.api import node_api
+    from adaos.services.workspaces import index
+    from adaos.services.yjs import webspace
+
+    addresses = []
+
+    def observe_manifest(workspace_id):
+        addresses.append(workspace_id)
+        return index.WebspaceManifest("desktop", "", 1) if workspace_id == "desktop" else None
+
+    monkeypatch.setattr(webspace, "_DEFAULT_WEBSPACE_ID", "desktop")
+    monkeypatch.setattr(index, "observe_workspace_manifest", observe_manifest)
+    monkeypatch.setattr(node_api, "load_config", lambda: SimpleNamespace(role=role))
+    app = FastAPI()
+    app.add_api_route(
+        "/api/node/yjs/webspaces/{webspace_id}/application-switches",
+        node_api.node_yjs_application_switches, dependencies=[Depends(require_desktop_caller)],
+    )
+    headers = {"X-AdaOS-Token": "owner-node-secret"}
+    with TestClient(app) as client:
+        for requested in ("missing", "default"):
+            response = client.get(f"/api/node/yjs/webspaces/{requested}/application-switches", headers=headers)
+            assert response.status_code == 403
+            assert response.json()["detail"] == "desktop_access_denied"
+    assert addresses == ["missing", "default"]
 
 
 @pytest.mark.parametrize("caller", ["paired_owner", "desktop_guest", "rebound_owner", "revoked_owner"])
@@ -379,8 +491,8 @@ def test_admitted_attachment_rechecks_transient_busy_without_delaying_explicit_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_result", ["ok", "timeout", "revoked"])
-async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch, retry_result):
+@pytest.mark.parametrize("retry_result", ["ok", "recovered_after_timeout", "timeout", "revoked"])
+async def test_yws_keeps_frames_paused_until_fresh_access_or_pause_deadline(monkeypatch, retry_result):
     from adaos.services import desktop_access
 
     access_ready = asyncio.Event()
@@ -390,13 +502,16 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
     calls = []
     closed = []
 
-    async def observe(*args, **kwargs):
+    async def observe(*args, deadline, **kwargs):
         calls.append(access_ready.is_set())
         if len(calls) == 1:
             raise TimeoutError()
         recheck_started.set()
         await release.wait()
         if retry_result == "timeout":
+            await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+            raise TimeoutError()
+        if retry_result == "recovered_after_timeout" and len(calls) == 2:
             raise TimeoutError()
         if retry_result == "revoked":
             raise PermissionError("desktop_access_revoked")
@@ -408,6 +523,8 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
     async def busy():
         closed.append("busy")
 
+    monkeypatch.setattr(desktop_access, "_DESKTOP_ACCESS_OBSERVATION_SECONDS", 0.25)
+    monkeypatch.setattr(desktop_access, "_DESKTOP_ACCESS_PAUSE_SECONDS", 0.5)
     monkeypatch.setattr(desktop_access, "_watch_desktop_access_once", observe)
     watcher = asyncio.create_task(desktop_access.watch_desktop_access(
         DesktopPrincipal(SubjectRef("user", "owner")), "b", denied,
@@ -418,12 +535,15 @@ async def test_yws_pauses_frames_for_one_current_access_observation(monkeypatch,
         assert calls == [True, False]
         assert not access_ready.is_set() and not closed
         release.set()
-        if retry_result == "ok":
+        if retry_result in {"ok", "recovered_after_timeout"}:
             await asyncio.wait_for(access_ready.wait(), 4)
             assert not watcher.done() and not closed
+            if retry_result == "recovered_after_timeout":
+                assert calls == [True, False, False]
         else:
             await asyncio.wait_for(watcher, 4)
             assert closed == ["busy" if retry_result == "timeout" else "denied"]
+            assert not access_ready.is_set()
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
@@ -886,6 +1006,11 @@ def test_exact_decision_observation_route_rechecks_desktop_and_interaction_autho
         assert observed.json()["next_action"]["address"]==address
         owner_session={"X-AdaOS-Desktop-Credential":credential(authority,owner)}
         assert client.get(path,params=params,headers=owner_session).json()==observed.json()
+        question_params = {**params, "include_question": "true"}
+        described = client.get(path, params=question_params, headers=owner_session).json()
+        assert described["task"]["message"] == "Owner review?"
+        assert described["next_action"] == observed.json()["next_action"]
+        assert client.get(path, params=question_params, headers=guest_headers).status_code == 404
         assert client.get(path,params=params,headers=guest_headers).status_code==404
         assert client.get(path,params=params).status_code==401
         assert client.get(path,params={**params,"node_id":"wrong"},headers=owner_headers).status_code==404

@@ -36,6 +36,7 @@ export function isOptionalLocalDiscoveryRequest({url, method}) {
   if (target.protocol !== 'http:' || target.username || target.password
     || !['127.0.0.1', 'localhost'].includes(target.hostname)
     || !['8777', '8778'].includes(target.port)) return false
-  if (target.pathname === '/api/ping') return target.search === ''
-  return target.pathname === '/api/node/status' && target.search === '?profile=probe'
+  if (target.pathname === '/api/ping') return ['', '?realtime_ingress=1'].includes(target.search)
+  return target.pathname === '/api/node/status'
+    && ['?profile=probe', '?profile=probe&realtime_ingress=1'].includes(target.search)
 }

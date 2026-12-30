@@ -399,9 +399,22 @@ def test_retention_removes_only_terminal_promoted_trial_workspace(
     }
     assert terminal_targets == {str(trial.resolve()), str(trial_state.resolve())}
 
-    retention.run(dry_run=False, now=now, trials_only=True)
+    unreferenced_package = retention.package_store.root / "sha256" / "aa" / ("a" * 64 + ".zip")
+    unreferenced_package.parent.mkdir(parents=True, exist_ok=True)
+    unreferenced_package.write_bytes(b"package with unresolved references")
+    _old(unreferenced_package, now=now)
+
+    full_plan = retention.run(dry_run=True, now=now)
+    assert not full_plan["ok"]
+    assert full_plan["distribution_cleanup_blocked"]
+    assert full_plan["actions"] == plan["actions"]
+    result = retention.run(dry_run=False, now=now)
+    assert not result["ok"] and result["deleted_count"] == 2
+    assert unreferenced_package.is_file()
     assert not trial.exists()
     assert not trial_state.exists()
+    idle = retention.run(dry_run=False, now=now)
+    assert idle["distribution_cleanup_blocked"] and idle["cleanup_job"] is None
 
 
 def test_retention_preserves_active_and_unproven_trial_workspaces(

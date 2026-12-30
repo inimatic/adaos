@@ -40,6 +40,7 @@ def test_prompt_context_round_trip(project_root: Path) -> None:
         llm_profile={"id": "gpt-5", "provider": "openai"},
         workflow_state="prototype",
         archived=True,
+        interface_locales=["en", "fr-FR"],
     )
     loaded = prompt_context.get("scenario", "builder")
 
@@ -48,6 +49,7 @@ def test_prompt_context_round_trip(project_root: Path) -> None:
     assert selected["archived"] is True
     assert loaded["builder_llm_model"] == "gpt-5"
     assert loaded["workflow_state"] == "prototype"
+    assert loaded["builder_interface_locales"] == ["en", "fr"]
     assert loaded["tz_addenda"][0]["text"] == "Keep the 029 layout."
     assert (project_root / "tz" / "base_tz.md").read_text(
         encoding="utf-8"

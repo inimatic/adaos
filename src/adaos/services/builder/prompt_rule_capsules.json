@@ -1,7 +1,7 @@
 {
   "schema": "adaos.builder.prompt_rule_registry.v1",
-  "version": "0.7.4",
-  "published_at": "2026-12-10T00:00:00+00:00",
+  "version": "0.7.8",
+  "published_at": "2026-12-25T00:00:00+00:00",
   "authority_ref": "core:adaos.prompt-rule-registry",
   "items": [
     {
@@ -46,6 +46,21 @@
       ]
     },
     {
+      "id": "adaos.application.project_archives.v1",
+      "title": "Application project archive contract",
+      "source": "adaos.sdk.data.projects",
+      "applicability": {
+        "target_types": ["project", "skill", "scenario"],
+        "match_any": [".adaosproj", "project archive", "project export", "project import", "application project", "архив проекта", "экспорт проекта", "импорт проекта", "перенос проекта"]
+      },
+      "rules": [
+        "Use the public SDK and manifest_contracts.application_project_archives from public-sdk-contracts.json. Declare each versioned project type and implement capture and atomic restore in the owning skill.",
+        "The portable archive holds only the selected project's authoritative data and attachments. For one snapshot_id, repeat import opens the same destination project. Keep the existing result export as its own application action.",
+        "Use the Drive picker modal and its selection receipt for a Drive import or export. Pass the receipt to the project SDK and keep filesystem addresses and provider credentials with Drive.",
+        "Prove editing after export from one selected edition and import into a separate edition's data root. A damaged or incompatible archive must publish no project."
+      ]
+    },
+    {
       "id": "adaos.ui.declarative_state.v1",
       "title": "Declarative UI state and identity",
       "source": "docs/guides/llm-skill-development.md#page-state-and-full-surface-layout-rules",
@@ -66,6 +81,7 @@
       "id": "adaos.ui.interaction_resources.v1",
       "title": "UI interaction and delivery states",
       "source": "docs/guides/llm-skill-development.md#declarative-ui-authoring-guidelines",
+      "verification_profile": "ui.dialog_form.v1",
       "applicability": {
         "target_types": ["skill", "scenario"],
         "concepts": ["ui", "kanban_board", "drag_drop", "resource_query", "resource_crud"],
@@ -73,10 +89,29 @@
       },
       "rules": [
         "Declare initial focus, default action, stable action feedback, loading, empty, stale, permission-denied, unavailable, and retry behavior where the surface can encounter them.",
+        "Use the normal WebUI action and exact target for subnet requests. Runtime owns route availability and recovery feedback by default. Use action.availability for additional freshness or waiting requirements. Keep enabledIf for domain rules.",
         "Bind submitted form arguments using $event.values.<fieldId> or the complete $event.values object. Never invent $form. Exact declarative references are typed; qualify a real isolated browser submission and persisted readback, not only rendering or direct handler tests.",
         "Show running work and recovery in the owning task using feedback.taskProgress and schema adaos.ui.task_progress.v1. Use Notifications for facts and the human-decision contract for a workflow that is waiting for a person's answer.",
         "Use stable typed resources and core delivery mechanisms for icons and media; do not embed machine-local paths or make decorative state carry domain meaning.",
         "Preserve keyboard, focus, readable labels, and bounded responsive layout across modal and page surfaces."
+      ]
+    },
+    {
+      "id": "adaos.ui.visual_reference.v1",
+      "title": "Visual references and interactive design fidelity",
+      "source": "adaos.sdk.builder.prototype.reference_context",
+      "applicability": {
+        "target_types": ["skill", "scenario"],
+        "match_any": ["visualize", "visual reference", "design reference", "html mockup", "html-черновик", "дизайн-эталон"]
+      },
+      "rules": [
+        "Retain the selected prototype as an owned design reference. Record the important screen states, information hierarchy, and interactions that the reference demonstrates.",
+        "For each screen record what the user must see together, what must be in the first viewport, and what is opened by a specific action. Preserve a shared overview and its details in the same page flow when the reference uses both. A tab with the same label does not satisfy this requirement.",
+        "Translate each required interaction into admitted semantic components, data routes, and state. Request a reusable capability with an example and evidence when the component contract cannot express it.",
+        "Keep global navigation and context distinct from local actions. Place inspection and editing close to the selected evidence, give the primary content the available space, and disclose secondary commands on demand.",
+        "Use the platform theme, one primary action per control group, and readable labels. Keep control geometry and text wrapping consistent across enabled, selected, and unselected states.",
+        "Compare the running interface with the reference at the same usable content widths. Capture the selected states with representative data. Verify co-visible sections, the first useful content without scrolling, and the selected context after closing an overlay. A successful build, a visible title, or a generic desktop and compact smoke test is insufficient evidence of this comparison.",
+        "When structured edits apply without a model turn, say so in the evidence. Keep the compact screen-level requirements and their reference artifact links in the brief, and record which requirements were verified against the running application."
       ]
     },
     {

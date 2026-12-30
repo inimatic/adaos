@@ -7,6 +7,47 @@ from adaos.services.scenarios import loader as scenarios_loader
 from adaos.services.scenarios.loader import _resolve_ui_manifest
 
 
+def test_installed_management_ui_uses_its_package_instead_of_workspace_edits(monkeypatch, tmp_path):
+    from adaos.domain.artifact_release import ArtifactSourceRef
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.applications.store import ApplicationStore
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore, build_artifact_package
+
+    manifest = "id: web_desktop\nversion: 0.3.106\nui:\n  manifest: webui.json\n"
+    package_source = tmp_path / "sealed"
+    package_source.mkdir()
+    (package_source / "scenario.yaml").write_text(manifest, encoding="utf-8")
+    (package_source / "webui.json").write_text(
+        json.dumps({"ui": {"application": {"title": "Installed Management"}}}), encoding="utf-8",
+    )
+    artifact = build_artifact_package(
+        package_source, kind="scenario", source_ref=ArtifactSourceRef(
+            forge="local", repository="management-test", revision="a" * 40, path_scope=("scenarios/web_desktop/",),
+        ),
+    )
+    package_dir = get_ctx().paths.state_dir() / "artifact_pipeline" / "packages"
+    ContentAddressedPackageStore(package_dir).put(artifact.archive_bytes, expected_digest=artifact.ref.digest)
+    monkeypatch.setattr(ApplicationStore, "get_installation", lambda *_: SimpleNamespace(
+        status="active", installed_release_digest="sha256:" + "b" * 64,
+    ))
+    monkeypatch.setattr(ApplicationStore, "get_release", lambda *_: SimpleNamespace(
+        project_release=SimpleNamespace(components=(artifact.ref,)),
+    ))
+
+    working_copy = tmp_path / "working"
+    working_copy.mkdir()
+    (working_copy / "scenario.yaml").write_text(manifest, encoding="utf-8")
+    (working_copy / "webui.json").write_text(
+        json.dumps({"ui": {"application": {"title": "Management draft"}}}), encoding="utf-8",
+    )
+    monkeypatch.setattr(scenarios_loader, "_candidate_roots", lambda *_: (working_copy,))
+
+    installed = scenarios_loader.read_content("web_desktop")
+    assert installed["ui"]["application"]["title"] == "Installed Management"
+    assert scenarios_loader.scenario_source_fingerprint("web_desktop") == artifact.ref.digest.removeprefix("sha256:")
+    assert scenarios_loader.read_content("web_desktop", space="dev")["ui"]["application"]["title"] == "Management draft"
+
+
 def test_scenario_root_resolves_manifest_id_through_workspace_registry(
     monkeypatch, tmp_path
 ) -> None:

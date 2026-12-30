@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-import time
 from typing import Any, Mapping
 
 from adaos.domain.application_access import ApplicationAccessGrant
@@ -18,6 +17,7 @@ from adaos.domain.node_identity import node_identity_token
 from adaos.services.agent_context import use_ctx
 from adaos.services.invocation_journal import InvocationJournal, MemberTerminalOutcome
 from adaos.services.skill.tool_contract import side_effects_are_read_only
+from adaos.services.subnet.peer_clock import authority_time
 
 MEMBER_AUTHORIZATION_SCHEMA = "adaos.invocation.member_authorization.v1"
 MEMBER_AUTHORIZATION_RESULT_SCHEMA = "adaos.invocation.member_authorization_result.v2"
@@ -86,6 +86,7 @@ class MemberExecutionRequest:
             arguments = value["arguments"]
             mutating = value["mutating"]
             if (envelope.logical_target is None or envelope.executor_node_ref == envelope.admitted_by
+                    or (mutating and envelope.logical_target.address.partition_id is not None)
                     or (mutating and not envelope.control.idempotency_key)
                     or (not mutating and not side_effects_are_read_only(envelope.effect))
                     or envelope.control.deadline_at is None or envelope.input_digest != canonical_payload_digest(arguments)):
@@ -192,7 +193,7 @@ def verify_member_dispatch(value: Any, request: MemberAuthorizationRequest, *, r
     deadline = value["deadline_at"]
     if type(deadline) not in (int, float) or not 0 < deadline < 10**12:
         raise InvocationAdmissionError("authority_invalid", "member_authorization_invalid_deadline")
-    if time.time() >= deadline:
+    if authority_time() >= deadline:
         raise InvocationAdmissionError("deadline_exceeded", "member_dispatch_expired")
     try:
         probe = ExecutorObservationRequest.from_mapping(value["executor_probe"])
@@ -205,7 +206,7 @@ def verify_member_dispatch(value: Any, request: MemberAuthorizationRequest, *, r
         raise InvocationAdmissionError("binding_unavailable", witness["reason_code"])
     if _slot_digest(witness["runtime_slot_ref"], witness["resolved_manifest_digest"]) != value["slot_digest"]:
         raise InvocationAdmissionError("binding_mismatch", "member_executor_slot_changed")
-    if time.time() >= deadline:
+    if authority_time() >= deadline:
         raise InvocationAdmissionError("deadline_exceeded", "member_dispatch_expired")
     if execution_phase is not None:
         try:
@@ -276,7 +277,8 @@ def authorize_member_dispatch(
     if route.selected is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_member_route_changed")
     try:
-        probe = build_executor_observation_request(route.active_binding, route.selected, issuer_node_id=config.node_id)
+        probe = build_executor_observation_request(route.executor_binding or route.active_binding, route.selected,
+                                                   issuer_node_id=config.node_id)
     except TopologyExecutionError as exc:
         raise InvocationAdmissionError("binding_unavailable", "member_executor_unavailable") from exc
     dispatched_envelope()

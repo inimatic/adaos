@@ -3,10 +3,11 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from adaos.adapters.db import SqliteScenarioRegistry, SqliteSkillRegistry
-from adaos.services.bootstrap import load_config
+from adaos.services.access_links import browser_runtime_snapshots
 from adaos.services.capacity import get_local_capacity
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.device_inventory import list_devices as list_device_inventory_records
+from adaos.services.node_config import load_config
 from adaos.services.scenario.manager import ScenarioManager
 from adaos.services.skill.manager import SkillManager
 from adaos.services.system_model.governance import apply_governance_defaults
@@ -209,26 +210,15 @@ def _browser_session_payloads() -> list[dict[str, Any]]:
         return scoped_id, payload
 
     merged: dict[str, dict[str, Any]] = {}
-    try:
-        from adaos.services.yjs.gateway_ws import active_browser_session_snapshot
-
-        snapshot = active_browser_session_snapshot()
-    except Exception:
-        snapshot = {}
-    for item in list(snapshot.get("peers") or []):
+    yws_snapshot, rtc_snapshot = browser_runtime_snapshots()
+    for item in list(yws_snapshot.get("peers") or []):
         if not isinstance(item, dict):
             continue
         device_id, payload = _session_identity(item)
         if not device_id:
             continue
         merged[device_id] = payload
-    try:
-        from adaos.services.webrtc.peer import webrtc_peer_snapshot
-
-        snapshot = webrtc_peer_snapshot()
-    except Exception:
-        snapshot = {}
-    for item in list(snapshot.get("peers") or []):
+    for item in list(rtc_snapshot.get("peers") or []):
         if not isinstance(item, dict):
             continue
         device_id, payload = _session_identity(item)

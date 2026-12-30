@@ -1312,7 +1312,10 @@ def test_package_plan_qualifies_related_tickets_once_with_bounded_budget(
         service.autonomous_repair_qualification(ticket["ticket_id"])["ready"]
         for ticket in tickets
     )
-    assert all(
-        service.get_ticket(ticket["ticket_id"])["status"] == "in_builder"
-        for ticket in tickets
-    )
+    for ticket in tickets:
+        prepared = service.get_ticket(ticket["ticket_id"])
+        assert prepared["status"] == "ready_for_builder"
+        assert any(
+            ref.get("mode") == "package" and ref.get("repair_id") == planned["repair"]["repair_id"]
+            for ref in prepared["builder_refs"]
+        )

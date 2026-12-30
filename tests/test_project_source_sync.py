@@ -11,6 +11,7 @@ import yaml
 from adaos.domain.artifact_release import canonical_payload_digest, sha256_digest
 from adaos.services.artifact_pipeline.project_source_sync import ProjectSourceSync, SourceSyncError, capture_project
 from adaos.services.artifact_pipeline.source_snapshots import SourceSnapshot
+from adaos.services.artifact_pipeline.storage import atomic_write_json
 from adaos.services.development_source_admission import SourceAdmissionError
 
 
@@ -212,6 +213,46 @@ def test_only_typed_prewrite_refusal_releases_writer_and_keeps_frozen_evidence(s
         with pytest.raises(SourceSyncError, match='requires reconciliation'):
             sync.checkpoint('demo', 'change_one', operation_id='new_admitted_request')
         assert remote.writes == 0
+
+
+@pytest.mark.parametrize('retry_operation', ['deferred', 'new'])
+def test_storage_reserve_defers_a_write_without_holding_the_writer(source, retry_operation):
+    workspace, remote, factory = source
+    expected = capture_project(workspace, 'demo')
+    real_write = remote.write
+
+    def refuse_for_capacity(request):
+        error = RuntimeError('source storage reserve required')
+        error.error_code = 'source_storage_reserve_required'
+        error.status_code = 409
+        raise error
+
+    remote.write = refuse_for_capacity
+    sync = factory()
+    with pytest.raises(RuntimeError, match='storage reserve'):
+        sync.checkpoint('demo', 'change_one', operation_id='capacity-blocked')
+    scope = sync._scope('demo', 'change_one')
+    path, archive = sync._paths(scope, 'capacity-blocked')
+    assert sync._read_json(path)['state'] == 'deferred'
+    assert sync._read_json(path)['defer_code'] == 'source_storage_reserve_required'
+    assert SourceSnapshot.from_archive(archive.read_bytes()).digest == expected.digest
+    assert remote.writes == 0
+
+    # A crash can leave the fence behind after the deferral was recorded.
+    assert sync._read_json(sync.root / 'active.json') == {}
+    atomic_write_json(sync.root / 'active.json', {'scope': scope, 'operation_id': 'capacity-blocked'})
+    assert 'pending_operation' not in factory().status('demo', 'change_one')
+    (workspace / 'skills/worker/tests/test_worker.py').write_text('assert 5 == 5\n', encoding='utf-8')
+    remote.write = real_write
+    if retry_operation == 'deferred':
+        result = factory().checkpoint('demo', 'change_one', operation_id='capacity-blocked')
+        assert result['confirmed_revision'] == expected.digest
+        assert 'defer_code' not in sync._read_json(path)
+    else:
+        result = factory().checkpoint('demo', 'change_two', operation_id='fresh')
+        assert result['confirmed_revision'] == capture_project(workspace, 'demo').digest
+    assert result['operation_state'] == 'remote_confirmed'
+    assert remote.writes == 1
 
 
 def test_edit_during_send_is_local_work_and_retry_never_restores_old_source(source):

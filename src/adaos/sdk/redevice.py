@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from threading import Lock, Thread
 from typing import Any, Mapping
 
 from adaos.services.redevice_versions import endpoint_version_info
@@ -25,6 +27,11 @@ TRANSPORT_LADDER = (
 )
 
 DEFAULT_INLINE_COMMAND_BYTES = 80_000
+_REGISTRY_REFRESH_INTERVAL_S = 20.0
+_registry_refresh_lock = Lock()
+_registry_refresh_running = False
+_registry_refresh_completed: tuple[tuple[str, str, str], float] | None = None
+_log = logging.getLogger(__name__)
 
 
 def _text(value: Any) -> str:
@@ -932,6 +939,56 @@ def fetch_endpoint_snapshot(
         hub_id=hub_id,
         owner_id=owner_id,
     )
+
+
+def request_registry_refresh() -> bool:
+    """Schedule ReDevice reconciliation separately from local inventory reads."""
+    from adaos.services.agent_context import get_ctx, use_ctx
+
+    global _registry_refresh_running
+    ctx = get_ctx()
+    authority = getattr(ctx, "authority_context", None) or ctx
+    with use_ctx(authority):
+        hub_id, owner_id = _local_scope()
+        root_base = _root_base()
+    if not hub_id or not root_base:
+        return False
+    scope = (root_base, hub_id, owner_id)
+    with _registry_refresh_lock:
+        if _registry_refresh_running:
+            return False
+        if _registry_refresh_completed is not None:
+            latest_scope, finished_at = _registry_refresh_completed
+            if latest_scope == scope and time.monotonic() - finished_at < _REGISTRY_REFRESH_INTERVAL_S:
+                return False
+        _registry_refresh_running = True
+
+    try:
+        Thread(target=_refresh_registry, args=(authority, scope), name="redevice-registry-refresh", daemon=True).start()
+    except RuntimeError:
+        with _registry_refresh_lock:
+            _registry_refresh_running = False
+        return False
+    return True
+
+
+def _refresh_registry(authority: Any, scope: tuple[str, str, str]) -> None:
+    from adaos.services.agent_context import use_ctx
+
+    global _registry_refresh_completed, _registry_refresh_running
+    root_base, hub_id, owner_id = scope
+    try:
+        with use_ctx(authority):
+            client = bridge(root_base)
+            snapshot = client.fetch_endpoint_snapshot(sync_registry=False, hub_id=hub_id, owner_id=owner_id)
+            if snapshot["remote"]["ok"] and (_root_base(), *_local_scope()) == scope:
+                client.sync_local_registry(snapshot["endpoints"])
+    except Exception as exc:
+        _log.debug("ReDevice registry refresh failed (%s)", type(exc).__name__)
+    finally:
+        with _registry_refresh_lock:
+            _registry_refresh_completed = (scope, time.monotonic())
+            _registry_refresh_running = False
 
 
 def send_command(code: str, command: Mapping[str, Any], *, root_base: str | None = None) -> dict[str, Any]:

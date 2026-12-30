@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import anyio
 from fastapi import FastAPI
+from starlette.requests import Request
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import development_tickets as tickets_api
+from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.builder.workspace import BuilderSourceRecoveryRequired
 from adaos.services.development_tickets import DevelopmentTicketService
 
@@ -23,6 +28,56 @@ def _client(service: DevelopmentTicketService) -> TestClient:
 
 def _headers() -> dict[str, str]:
     return {"X-AdaOS-Token": "dev-local-token"}
+
+
+def test_builder_package_returns_the_exact_runtime_conflict(tmp_path, monkeypatch):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    reason = "This Application runtime is inactive; reopen the selected channel"
+
+    def blocked(*args, **kwargs):
+        raise RuntimeChannelConflict(reason)
+
+    monkeypatch.setattr(DevelopmentTicketService, "start_autonomous_package", blocked)
+    monkeypatch.setattr(tickets_api, "_get_automation_service", object)
+    response = _client(service).post("/api/development-tickets/builder-packages/bpackage.test/start",
+                                     headers=_headers(), json={"webspace_id": "desktop"})
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "code": "builder_runtime_channel_conflict", "package_id": "bpackage.test", "message": reason,
+    }
+
+
+def test_builder_package_prototype_passes_the_authenticated_request_to_tool_admission(monkeypatch):
+    from adaos.apps.api import tool_bridge
+
+    request = Request({"type": "http", "headers": []})
+    request.state.adaos_owner_node_credential = True
+    digest = "sha256:" + "a" * 64
+
+    def selection(webspace_id, application_id):
+        assert (webspace_id, application_id) == ("desktop", "adaos_builder")
+        return SimpleNamespace(release_digest=digest)
+
+    async def invoke(call, origin, response, ctx):
+        assert origin is request and origin.state.adaos_owner_node_credential
+        assert call.context["application_release_digest"] == digest
+        assert call.context["webspace_id"] == "desktop"
+        assert call.tool == "builder_skill:update_current_scenario"
+        assert call.intent == "mutation"
+        assert call.idempotency_key == "m.package.prototype.request"
+        return {"ok": True, "result": {"session_id": "scenario.example"}}
+
+    monkeypatch.setattr(tool_bridge, "call_tool", invoke)
+    service = SimpleNamespace(application_store=SimpleNamespace(get_runtime_selection=selection))
+    tool_runner = tickets_api._package_tool_runner(request, service)
+
+    async def execute():
+        return await anyio.to_thread.run_sync(lambda: tool_runner(
+            "builder_skill", "update_current_scenario",
+            {"webspace_id": "desktop", "_meta": {"message_id": "m.package.prototype.request"}}, timeout=120,
+        ))
+
+    assert anyio.run(execute) == {"session_id": "scenario.example"}
 
 
 def test_ticket_list_can_omit_duplicated_legacy_envelope(tmp_path, monkeypatch):
@@ -309,6 +364,68 @@ def test_development_ticket_api_replays_create_request_without_new_occurrence(tm
     assert replayed.json()["request_replayed"] is True
     assert replayed.json()["ticket"]["ticket_id"] == created.json()["ticket"]["ticket_id"]
     assert replayed.json()["ticket"]["occurrence_count"] == 1
+
+
+def test_feedback_acknowledgement_survives_overlapping_submissions(tmp_path, monkeypatch, caplog):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tickets_api, "_ticket_detail", lambda *args: pytest.fail("intake ran Builder qualification"))
+    client = _client(service)
+    path = "/api/development-tickets"
+    headers = {**_headers(), "Origin": "https://inimatic.com", "X-AdaOS-Trace-Id": "devticket.test"}
+    body = {"summary": "Private test note", "request_id": "create-1"}
+    caplog.set_level(logging.INFO, logger="adaos.development_tickets")
+    monkeypatch.setattr(tickets_api._LOG, "handlers", [caplog.handler])
+
+    def submit(_):
+        response = client.post(path + "?projection=evidence", headers=headers, json=body)
+        assert response.status_code == 201
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, range(2)))
+    assert sorted(result["request_replayed"] for result in results) == [False, True]
+    saved = client.get(path + "/requests/create-1", headers=headers).json()
+    assert saved["ticket"]["ticket_id"] == results[0]["ticket"]["ticket_id"] == results[1]["ticket"]["ticket_id"]
+    assert saved["ticket"]["occurrence_count"] == saved["signals"][0]["occurrence_count"] == 1
+    assert client.get(path + "/requests/missing", headers=headers).status_code == 404
+    assert client.post(path, headers=headers, json={}).status_code == 422
+    assert "trace_id=devticket.test status=201" in caplog.text
+    assert "trace_id=devticket.test status=422" in caplog.text
+    assert body["summary"] not in caplog.text
+
+
+def test_ticket_validation_failure_leaves_no_signal_or_receipt(tmp_path):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    with pytest.raises(ValueError, match="priority"):
+        service.capture_ticket("failed", signal_fields={"kind": "feedback_note", "summary": "Atomic intake"},
+                               ticket_fields={"kind": "feedback", "priority": "invalid"})
+    assert not service.state_path.exists()
+
+
+def test_feedback_comment_and_priority_acknowledge_without_builder(tmp_path, monkeypatch):
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tickets_api, "_ticket_detail", lambda *args: pytest.fail("intake ran Builder qualification"))
+    assisted = []
+    monkeypatch.setattr(DevelopmentTicketService, "assist_ticket_comment", lambda self, _, *, comment_id: assisted.append(comment_id))
+    client = _client(service)
+    base = "/api/development-tickets"
+    created = client.post(base + "?projection=evidence", headers=_headers(), json={"summary": "Initial note"}).json()
+    path = f"{base}/{created['ticket']['ticket_id']}"
+    updated = client.patch(path + "?projection=evidence", headers=_headers(),
+                           json={"priority": "must", "expected_revision": created["ticket"]["revision"]})
+    assert updated.json()["ticket"]["priority"] == "must"
+    comment_path = path + "/comment?projection=evidence"
+    body = {"body": "Original comment", "request_id": "comment-1"}
+    first = client.post(comment_path, headers=_headers(), json=body).json()
+    client.post(comment_path, headers=_headers(), json={"body": "Another comment", "assist": False})
+    replay = client.post(comment_path, headers=_headers(), json=body).json()
+    assert assisted == [first["comment_id"]] == [replay["comment_id"]]
+    assert replay["assistant_pending"]
+    saved = client.get(path + "?projection=evidence", headers=_headers()).json()["ticket"]
+    assert saved["priority"] == "must"
+    assert [c.get("request_id") for c in saved["comments"]] == ["comment-1", None]
 
 
 def test_alpha_review_findings_keep_their_edition_and_replay_after_supersession(tmp_path, monkeypatch):
@@ -1689,6 +1806,53 @@ def test_development_ticket_list_excludes_platform_debt_before_limit(tmp_path: P
     ]
 
 
+def test_header_counts_survive_filters_and_limits_and_refresh_after_close(tmp_path, monkeypatch):
+    from adaos.services import development_tickets
+
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    monkeypatch.setattr(tickets_api, "_schedule_ticket_development_report_sync", lambda *args, **kwargs: None)
+    client = _client(service)
+    base = "/api/development-tickets"
+
+    def create(summary, target, **extra):
+        response = client.post(base + "?projection=evidence", headers=_headers(), json={
+            "summary": summary, "target_scope": target, **extra,
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["ticket"]["ticket_id"]
+
+    form = create("Edit drive file", {"type": "modal", "id": "rename_file", "scenario_id": "drive"},
+                  origin_scope={"scenario_ref": "scenario:drive"})
+    create("Second drive note", {"type": "application", "id": "drive"}, origin_scope={"scenario_id": "catalog"})
+    create("Catalog note", {"type": "scenario", "id": "catalog"})
+    create("Legacy report", {"type": "client", "id": "browser"}, metadata={"current_scenario": "legacy_app"})
+    create("Platform finding", {"type": "scenario", "id": "drive"}, kind="runtime_compatibility_debt")
+
+    classified = []
+    classify = development_tickets._ticket_application_key
+
+    def observe(ticket):
+        classified.append(ticket["ticket_id"])
+        return classify(ticket)
+
+    monkeypatch.setattr(development_tickets, "_ticket_application_key", observe)
+    path = base + "?projection=summary&include_application_counts=true&limit=1"
+    payload = client.get(path, headers=_headers()).json()
+    assert len(payload["items"]) == 1
+    expected = {"drive": 2, "catalog": 1, "legacy_app": 1}
+    assert payload["active_by_application"] == expected
+    assert len(classified) == 4
+    filtered = client.get(path + "&search=unmatched", headers=_headers()).json()
+    assert filtered["items"] == []
+    assert filtered["active_by_application"] == expected
+    assert len(classified) == 4
+    assert "active_by_application" not in client.get(base + "?projection=summary", headers=_headers()).json()
+
+    closed = client.post(f"{base}/{form}/close", headers=_headers(), json={"reason": "refused"})
+    assert closed.status_code == 200, closed.text
+    assert client.get(path, headers=_headers()).json()["active_by_application"] == {"drive": 1, "catalog": 1, "legacy_app": 1}
+
+
 def test_development_ticket_list_applies_target_before_limit(tmp_path: Path) -> None:
     service = DevelopmentTicketService(state_dir=tmp_path)
     client = _client(service)
@@ -2275,11 +2439,11 @@ def test_report_sync_retries_unlinked_feedback_and_coalesces_polling(
         def __init__(self) -> None:
             self.flushes = 0
             self.receives = 0
-            self.application_reads = 0
+            self.application_reads = []
             self.application_store = self
 
-        def list_applications(self):
-            self.application_reads += 1
+        def application_definitions_for_identities(self, identities):
+            self.application_reads.append(set(identities))
             return ()
 
         def flush_outbox(self, *, limit: int) -> None:
@@ -2292,25 +2456,63 @@ def test_report_sync_retries_unlinked_feedback_and_coalesces_polling(
             return None
 
     reports = _Reports()
-    forwarded: list[str] = []
     monkeypatch.setattr(tickets_api, "_REPORT_SYNC_NEXT_AT", 0.0)
     monkeypatch.setattr(
         "adaos.services.applications.get_development_report_service",
         lambda: reports,
     )
-    monkeypatch.setattr(
-        tickets_api,
-        "_forward_ticket_to_application_publisher",
-        lambda _service, ticket_id, **_kwargs: forwarded.append(ticket_id),
-    )
 
     tickets_api._sync_ticket_development_reports(service)
     tickets_api._sync_ticket_development_reports(service)
 
-    assert forwarded == [ticket["ticket_id"]]
+    assert service.get_ticket(ticket["ticket_id"])["source"] == "client_feedback"
     assert reports.flushes == 50
     assert reports.receives == 50
-    assert reports.application_reads == 1
+    assert reports.application_reads == [{"mail_focus_reader"}]
+
+
+def test_report_forwarding_reads_one_scope_and_keeps_ambiguous_feedback_local() -> None:
+    shared = {
+        "mail": {
+            "source": "client_feedback", "summary": "Mail feedback",
+            "target_scope": {"type": "scenario", "id": "reader"},
+        },
+        "ambiguous": {
+            "source": "ui_feedback", "summary": "Shared project feedback",
+            "target_scope": {"type": "project", "id": "shared"},
+        },
+    }
+    candidates = [
+        SimpleNamespace(application_id="mail", legacy_project_id="mail", slug="mail",
+                        publisher_ref="subnet:publisher", entrypoints=({"presentation_ref": "scenario:Reader"},)),
+        SimpleNamespace(application_id="one", legacy_project_id="shared", slug="one",
+                        publisher_ref="subnet:publisher", entrypoints=()),
+        SimpleNamespace(application_id="two", legacy_project_id="shared", slug="two",
+                        publisher_ref="subnet:other", entrypoints=()),
+    ]
+    reads = []
+    sent = []
+    linked = []
+
+    def observe(identities):
+        reads.append(set(identities))
+        return candidates
+
+    def create(**payload):
+        sent.append((payload["application_id"], payload["idempotency_key"]))
+        return {"report": {"report_id": "pending"}}
+
+    reports = SimpleNamespace(
+        subnet_ref="subnet:local",
+        application_store=SimpleNamespace(application_definitions_for_identities=observe),
+        create_report=create,
+    )
+    service = SimpleNamespace(get_ticket=shared.get, link_development_report=lambda ticket_id, **_: linked.append(ticket_id))
+    tickets_api._forward_ticket_development_reports(((ticket_id, service) for ticket_id in shared), reports=reports)
+
+    assert reads == [{"reader", "shared"}]
+    assert sent == [("mail", "dev-ticket:mail")]
+    assert linked == ["mail"]
 
 
 def test_application_tokens_include_nested_scenario_identity() -> None:

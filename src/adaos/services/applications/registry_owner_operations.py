@@ -9,9 +9,10 @@ test results, publication receipts and recovery authority stay with the owner.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import sqlite3
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 from pathlib import Path
 
 from .registry_operations import OperationRecordCandidates, PendingOperationReference
@@ -19,6 +20,10 @@ from .registry_operations import OperationRecordCandidates, PendingOperationRefe
 
 OWNER_OPERATION_FAMILIES = ("authoring", "distribution")
 AUTHORING_UPDATED_INDEX = "application_authoring_by_application_update"
+AUTHORING_SOURCE_INDEX = "application_authoring_by_application_source"
+AUTHORING_COUNT_TRIGGERS = ("application_authoring_count_added", "application_authoring_count_removed",
+                            "application_authoring_count_moved")
+_OWNER_SOURCE_VALIDATOR = b"adaos.application.owner-operation-source.v1\x00"
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +61,47 @@ class OwnerOperationQuery:
 class OperationOwner(Protocol):
     @property
     def lock_path(self) -> Path: ...
+    @property
+    def operation_directory(self) -> Path: ...
     def get(self, operation_id: str) -> dict[str, Any]: ...
-    def authoritative_operation_summaries(self): ...
+    def observe_operation_sources(
+        self, prepared: Mapping[str, PreparedOperationSource],
+    ) -> Iterator[OperationSource]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedOperationSource:
+    operation_id: str
+    projected_fields: bytes
+    witness: str
+
+
+@dataclass(frozen=True, slots=True)
+class OperationSource:
+    operation_id: str
+    source_digest: bytes
+    summary: Mapping[str, Any] | None
+
+
+def _projected_fields(values: Sequence[Any]) -> bytes:
+    return json.dumps(list(values), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _source_witness(source_digest: bytes, fields: bytes) -> str:
+    return hashlib.sha256(_OWNER_SOURCE_VALIDATOR + source_digest + fields).hexdigest()
+
+
+def observe_operation_source(
+    path: Path, prepared: PreparedOperationSource | None,
+    validate: Callable[[Path, bytes], Mapping[str, Any]],
+) -> OperationSource:
+    """Use the same current bytes for a source check and any required validation."""
+    content = path.read_bytes()
+    source_digest = hashlib.sha256(content).digest()
+    if prepared is not None and _source_witness(source_digest, prepared.projected_fields) == prepared.witness:
+        return OperationSource(prepared.operation_id, source_digest, None)
+    summary = validate(path, content)
+    return OperationSource(summary["operation_id"], source_digest, summary)
 
 
 def owner_for_family(state_dir: Path, family: str) -> OperationOwner:
@@ -148,6 +192,13 @@ def ensure_owner_operations_schema(con: sqlite3.Connection) -> None:
         subnet_ref TEXT, queued INTEGER NOT NULL, payload_json TEXT NOT NULL,
         PRIMARY KEY(family,operation_id)
     )""")
+    # Older owners still insert positional values into the existing index.
+    # Keep the optional source evidence in its own dependent row.
+    con.execute("""CREATE TABLE IF NOT EXISTS application_owner_operation_source(
+        family TEXT NOT NULL, operation_id TEXT NOT NULL, witness TEXT NOT NULL,
+        PRIMARY KEY(family,operation_id),
+        FOREIGN KEY(family,operation_id) REFERENCES application_owner_operation_index(family,operation_id) ON DELETE CASCADE
+    )""")
     con.execute("""CREATE INDEX IF NOT EXISTS application_owner_operation_by_app
         ON application_owner_operation_index(family,application_id,created_at DESC,operation_id DESC)""")
     con.execute("""CREATE INDEX IF NOT EXISTS application_owner_operation_by_queue
@@ -159,9 +210,49 @@ def ensure_owner_operations_schema(con: sqlite3.Connection) -> None:
     con.execute(f"""CREATE INDEX IF NOT EXISTS {AUTHORING_UPDATED_INDEX} ON application_owner_operation_index(
         subnet_ref,application_id,json_extract(payload_json,'$.updated_at') DESC,operation_id DESC
     ) WHERE family='authoring'""")
+    con.execute(f"""CREATE INDEX IF NOT EXISTS {AUTHORING_SOURCE_INDEX} ON application_owner_operation_index(
+        subnet_ref,application_id,json_extract(payload_json,'$.updated_at') DESC,operation_id DESC
+    ) WHERE family='authoring' AND json_extract(payload_json,'$.intent.source_webspace_id') <> ''""")
+    _ensure_authoring_counts(con)
 
 
-def reset_owner_operation_epoch(con: sqlite3.Connection) -> None:
+def _ensure_authoring_counts(con: sqlite3.Connection) -> None:
+    # Keep the aggregate in the same commit as the prepared owner rows.
+    # The triggers also follow older writers that still use the original table.
+    if con.execute("""SELECT COUNT(*) FROM sqlite_schema WHERE name IN
+                   ('application_authoring_operation_count',?,?,?)""", AUTHORING_COUNT_TRIGGERS).fetchone()[0] == 4:
+        return
+    con.execute("""CREATE TABLE IF NOT EXISTS application_authoring_operation_count(
+        subnet_ref TEXT NOT NULL, application_id TEXT NOT NULL, operation_count INTEGER NOT NULL CHECK(operation_count>=0),
+        PRIMARY KEY(subnet_ref,application_id)
+    ) WITHOUT ROWID""")
+    added, removed, moved = AUTHORING_COUNT_TRIGGERS
+    increment = """INSERT INTO application_authoring_operation_count
+        SELECT NEW.subnet_ref,NEW.application_id,1 WHERE NEW.family='authoring' AND NEW.subnet_ref IS NOT NULL
+        ON CONFLICT(subnet_ref,application_id) DO UPDATE SET operation_count=operation_count+1;"""
+    decrement = """UPDATE application_authoring_operation_count SET operation_count=operation_count-1
+        WHERE OLD.family='authoring' AND subnet_ref=OLD.subnet_ref AND application_id=OLD.application_id;
+        DELETE FROM application_authoring_operation_count WHERE OLD.family='authoring'
+        AND subnet_ref=OLD.subnet_ref AND application_id=OLD.application_id AND operation_count=0;"""
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {added} AFTER INSERT ON application_owner_operation_index
+        WHEN NEW.family='authoring' AND NEW.subnet_ref IS NOT NULL BEGIN {increment} END""")
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {removed} AFTER DELETE ON application_owner_operation_index
+        WHEN OLD.family='authoring' AND OLD.subnet_ref IS NOT NULL BEGIN {decrement} END""")
+    con.execute(f"""CREATE TRIGGER IF NOT EXISTS {moved}
+        AFTER UPDATE OF family,subnet_ref,application_id ON application_owner_operation_index
+        WHEN (OLD.family='authoring' OR NEW.family='authoring')
+        AND (OLD.family<>NEW.family OR OLD.subnet_ref IS NOT NEW.subnet_ref OR OLD.application_id<>NEW.application_id)
+        BEGIN {decrement} {increment} END""")
+    con.execute("DELETE FROM application_authoring_operation_count")
+    con.execute("""INSERT INTO application_authoring_operation_count
+        SELECT subnet_ref,application_id,COUNT(*) FROM application_owner_operation_index
+        WHERE family='authoring' AND subnet_ref IS NOT NULL GROUP BY subnet_ref,application_id""")
+
+
+def reset_owner_operation_epoch(con: sqlite3.Connection, *, preserve_sources: bool = False) -> None:
+    scope = (" WHERE family NOT IN (SELECT family FROM application_owner_operation_state WHERE ready=1)"
+             if preserve_sources else "")
+    con.execute("DELETE FROM application_owner_operation_source" + scope)
     con.execute("UPDATE application_owner_operation_state SET ready=0,generation=generation+1")
 
 
@@ -174,27 +265,46 @@ def owner_operation_ready(con: sqlite3.Connection, family: str) -> bool:
     return row is not None and row[0] == 1
 
 
-def apply_owner_operation(con: sqlite3.Connection, family: str, summary: Mapping[str, Any]) -> None:
+def prepared_operation_sources(con: sqlite3.Connection, family: str) -> dict[str, PreparedOperationSource]:
+    rows = con.execute("""SELECT o.family,o.operation_id,o.application_id,o.action,o.status,o.created_at,
+                          o.subnet_ref,o.queued,o.payload_json,s.witness
+                          FROM application_owner_operation_source s JOIN application_owner_operation_index o
+                            ON o.family=s.family AND o.operation_id=s.operation_id WHERE s.family=?""", (family,))
+    return {row[1]: PreparedOperationSource(row[1], _projected_fields(row[:-1]), row[-1]) for row in rows}
+
+
+def apply_owner_operation(
+    con: sqlite3.Connection, family: str, summary: Mapping[str, Any], *, source_digest: bytes | None = None,
+) -> None:
     previous = con.execute("""SELECT application_id FROM application_owner_operation_index
         WHERE family=? AND operation_id=?""", (family, summary["operation_id"])).fetchone()
     if previous is not None and previous[0] != summary["application_id"]:
         raise ValueError("native operation owner identity changed")
+    values = (family, summary["operation_id"], summary["application_id"], summary["action"], summary["status"],
+              summary["created_at"], summary.get("subnet_ref"), int(bool(summary.get("queued_for_core"))),
+              json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     con.execute("""INSERT INTO application_owner_operation_index VALUES(?,?,?,?,?,?,?,?,?)
         ON CONFLICT(family,operation_id) DO UPDATE SET
             application_id=excluded.application_id,action=excluded.action,status=excluded.status,
             created_at=excluded.created_at,subnet_ref=excluded.subnet_ref,queued=excluded.queued,
-            payload_json=excluded.payload_json""",
-        (family, summary["operation_id"], summary["application_id"], summary["action"], summary["status"],
-         summary["created_at"], summary.get("subnet_ref"), int(bool(summary.get("queued_for_core"))),
-         json.dumps(dict(summary), ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
+            payload_json=excluded.payload_json""", values)
+    if source_digest is not None:
+        witness = _source_witness(source_digest, _projected_fields(values))
+        con.execute("""INSERT INTO application_owner_operation_source VALUES(?,?,?)
+            ON CONFLICT(family,operation_id) DO UPDATE SET witness=excluded.witness""",
+            (family, summary["operation_id"], witness))
 
 
 def authoring_development_states(
-    con: sqlite3.Connection, subnet_ref: str, application_id: str | None,
+    con: sqlite3.Connection, subnet_ref: str, application_ids: tuple[str, ...] | None,
 ) -> dict[str, dict[str, Any]] | None:
     """Count committed operations and read the newest display and source facts."""
-    scope = " AND application_id=:application" if application_id is not None else ""
-    params = {"subnet": subnet_ref, "application": application_id}
+    if application_ids == ():
+        return {}
+    address_predicate = " IN (SELECT value FROM json_each(:applications))"
+    scope = " AND application_id" + address_predicate if application_ids is not None else ""
+    count_scope = " AND c.application_id" + address_predicate if application_ids is not None else ""
+    params = {"subnet": subnet_ref, "applications": json.dumps(application_ids)}
     if con.execute(
         "SELECT 1 FROM application_navigation_intent WHERE fact LIKE 'authoring:%'" + scope + " LIMIT 1",
         params,
@@ -205,25 +315,22 @@ def authoring_development_states(
     con.create_function("normalize_workspace_ref", 1, lambda value: (value or "").strip() or None,
                         deterministic=True)
     rows = con.execute(f"""
-        WITH counts AS (
-            SELECT application_id,COUNT(*) AS operation_count
-            FROM application_owner_operation_index
-            WHERE family='authoring' AND subnet_ref=:subnet{scope}
-            GROUP BY application_id
-        )
         SELECT c.application_id,o.status,o.action,json_extract(o.payload_json,'$.updated_at') AS updated_at,
                c.operation_count,
                (SELECT normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id'))
-                FROM application_owner_operation_index s WHERE s.family='authoring' AND s.subnet_ref=:subnet
+                FROM application_owner_operation_index s INDEXED BY {AUTHORING_SOURCE_INDEX}
+                WHERE s.family='authoring' AND s.subnet_ref=c.subnet_ref
                  AND s.application_id=c.application_id
+                 AND json_extract(s.payload_json,'$.intent.source_webspace_id') <> ''
                  AND normalize_workspace_ref(json_extract(s.payload_json,'$.intent.source_webspace_id')) IS NOT NULL
                 ORDER BY json_extract(s.payload_json,'$.updated_at') DESC,s.operation_id DESC LIMIT 1) AS source_webspace_id
-        FROM counts c JOIN application_owner_operation_index o ON o.family='authoring' AND o.operation_id=(
+        FROM application_authoring_operation_count c
+        CROSS JOIN application_owner_operation_index o ON o.family='authoring' AND o.operation_id=(
             SELECT h.operation_id FROM application_owner_operation_index h
-            WHERE h.family='authoring' AND h.subnet_ref=:subnet AND h.application_id=c.application_id
+            WHERE h.family='authoring' AND h.subnet_ref=c.subnet_ref AND h.application_id=c.application_id
             ORDER BY json_extract(h.payload_json,'$.updated_at') DESC,h.operation_id DESC LIMIT 1
         )
-        WHERE o.action!='delete' OR o.status!='succeeded'
+        WHERE c.subnet_ref=:subnet{count_scope} AND (o.action!='delete' OR o.status!='succeeded')
     """, params)
     return {row["application_id"]: {
         "exists": True, "status": row["status"], "latest_action": row["action"],

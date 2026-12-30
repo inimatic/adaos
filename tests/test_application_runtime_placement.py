@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.application import Application, RuntimeSelection
+from adaos.services.application_registry_projection import ApplicationRegistryProjection
 from adaos.services.applications import runtime_placement
 from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelSnapshot
 from adaos.services.applications.store import ApplicationStore
@@ -71,6 +72,7 @@ def test_entrypoint_index_observes_definition_creation_and_change(tmp_path, edit
     writer = ApplicationStore(tmp_path)
     assert reader.application_ids_for_entrypoint("scenario:editor") == ()
     definition = editor_application
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(writer)
     writer.save_application(definition, expected_revision=0)
     assert reader.application_ids_for_entrypoint("scenario:editor") == ("sample",)
     writer.save_application(replace(definition, revision=2, entrypoints=(
@@ -82,16 +84,16 @@ def test_entrypoint_index_observes_definition_creation_and_change(tmp_path, edit
 
 def test_navigation_entrypoint_index_ignores_unselected_definitions(tmp_path, editor_application, monkeypatch):
     from adaos.services.applications import store as store_module
+    from test_application_registry_navigation import release, selection
 
     store = ApplicationStore(tmp_path)
     store.save_application(editor_application, expected_revision=0)
-    store.save_runtime_selection(RuntimeSelection(
-        webspace_id="desktop", application_id="sample", source="local_trial",
-        release_digest="sha256:" + "a" * 64, runtime_root_ref="trial:sample-beta", revision=1,
-    ), expected_revision=0)
+    value = store.put_release(release(editor_application))
+    store.save_runtime_selection(selection(value), expected_revision=0)
     unused = replace(editor_application, application_id="unused", slug="unused",
                      legacy_project_id="unused")
     store.save_application(unused, expected_revision=0)
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
     original = store_module._read
     unused_path = store_module.application_definition_record_path(tmp_path, "unused")
 
@@ -100,25 +102,24 @@ def test_navigation_entrypoint_index_ignores_unselected_definitions(tmp_path, ed
         return original(path)
 
     monkeypatch.setattr(store_module, "_read", read)
-    store_module._application_entrypoint_index.cache_clear()
     assert store.runtime_application_ids_for_entrypoint("scenario:editor") == ("sample",)
     assert store.runtime_application_ids_for_entrypoint("scenario:other") == ()
 
 
 def test_open_ignores_locked_channel_of_unrelated_application(tmp_path, editor_application, monkeypatch):
+    from test_application_registry_navigation import release, selection
+
     store = ApplicationStore(tmp_path)
     store.save_application(editor_application, expected_revision=0)
     store.save_application(replace(
         editor_application, application_id="unrelated", slug="unrelated", legacy_project_id="unrelated",
         entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:other"},),
     ), expected_revision=0)
-    selected = RuntimeSelection(
-        webspace_id="desktop", application_id="sample", source="local_trial",
-        release_digest="sha256:" + "a" * 64, runtime_root_ref="trial:sample-beta", revision=1,
-    )
+    selected = selection(store.put_release(release(editor_application)))
     store.save_runtime_selection(selected, expected_revision=0)
     other_channel = ApplicationRuntimeChannel(tmp_path, "unrelated")
     other_channel.retire()
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
     monkeypatch.setattr(ApplicationStore, "release_has_runtime_entrypoint", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(runtime_placement, "observe_runtime_admission", lambda *_args, **_kwargs: {
         "admission": "admitted", "admission_kind": "installed_local_beta",

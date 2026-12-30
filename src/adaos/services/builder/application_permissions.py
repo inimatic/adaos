@@ -280,6 +280,8 @@ def _component_capabilities(
     *,
     dev_skills_root: Path,
 ) -> tuple[list[str], list[dict[str, Any]]]:
+    from adaos.services.skill.tool_contract import tool_contract_from_manifest
+
     inferred: list[str] = []
     sources: list[dict[str, Any]] = []
     for ref in _owned_refs(project):
@@ -293,12 +295,28 @@ def _component_capabilities(
             if str(item).strip()
         ]
         inferred.extend(capabilities)
+        operations = []
+        tools = manifest.get("tools")
+        if isinstance(tools, Mapping):
+            for name in sorted(key for key in tools if isinstance(key, str) and isinstance(tools[key], Mapping)):
+                contract = tool_contract_from_manifest(manifest, name)
+                access = contract["application_access"]
+                operations.append({
+                    "tool_ref": f"tool:{skill_id}:{name}",
+                    "permissions": list(contract["permissions"]),
+                    "app_capability": access.get("capability"),
+                    "resource_argument": access.get("resource_argument"),
+                    "effect": contract["side_effects"],
+                    "evidence": "authored_tool_contract",
+                })
+                inferred.extend(contract["permissions"])
         sources.append(
             {
                 "component_ref": ref,
                 "manifest_ref": f"skills/{skill_id}/skill.yaml",
                 "manifest_digest": digest,
                 "capabilities": sorted(dict.fromkeys(capabilities)),
+                "operations": operations,
             }
         )
     return sorted(dict.fromkeys(inferred)), sources
@@ -385,6 +403,7 @@ def application_permissions_context(
         }
 
     declared = list(profile.flat_permissions)
+    has_skill = any(ref.startswith("skill:") for ref in _declared_component_refs(project))
     undeclared = sorted(set(inferred) - set(declared))
     unused = sorted(set(declared) - set(inferred))
     high_risk_undeclared = [item for item in undeclared if is_high_risk_permission(item)]
@@ -404,7 +423,7 @@ def application_permissions_context(
         "manifest_digest": project_digest,
         "declaration_status": declaration_status,
         "authority_status": "valid" if declaration_status == "present" else "undeclared",
-        "repair_required": declaration_status != "present",
+        "repair_required": declaration_status != "present" and bool(has_skill or declared or inferred),
         "authoring_contract": _authoring_contract(),
         "profile": profile.to_dict(),
         "profile_digest": profile.digest,
@@ -419,6 +438,7 @@ def application_permissions_context(
         "authoring_requirements": [
             "Keep project permission_profile aligned with every owned skill capability.",
             "Narrow each tool's permissions and map application_access capability to an application role grant when domain actions differ from permission IDs.",
+            "Mock-only Prototypes without executable skill bindings have empty permission requirements. Describe future real access separately and request consent only when a bound skill uses a protected resource.",
             "For durable uploaded bytes declare storage.blob and separate authorized upload/read tools; workspace.write gates upload and workspace.read gates retrieval.",
             "Declare application_roles only when the application has differentiated rights; enforce rights in tools, not only in UI visibility.",
             "When roles are declared, mark exactly one owner-compatible role with default_for: {owner: <same-role-id>} so Builder can provision publisher access without guessing.",

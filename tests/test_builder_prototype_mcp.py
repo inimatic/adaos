@@ -21,8 +21,12 @@ def test_published_snapshot_matches_core_and_is_an_independent_value():
     snapshot = mcp.library_snapshot()
     path = Path(__file__).parents[1] / "src/adaos/integrations/adaos-backend/backend/prototype-context-library.json"
     assert snapshot == json.loads(path.read_text(encoding="utf-8"))
-    assert len(snapshot["fragments"]) == 31
-    assert snapshot["library_digest"] == digest(prototype.semantic_generation_guidance())
+    guidance = prototype.semantic_generation_guidance()
+    expected_ids = (set(guidance) - {"contract", "ux_recommendations"}) | {
+        "ux." + key for key in guidance["ux_recommendations"]
+    }
+    assert {fragment["id"] for fragment in snapshot["fragments"]} == expected_ids
+    assert snapshot["library_digest"] == digest(guidance)
     for fragment in snapshot["fragments"]:
         assert fragment["content_digest"] == digest(fragment["content"])
     snapshot["fragments"][0]["content"] = "mutated"
@@ -44,7 +48,9 @@ def test_indexed_delivery_preserves_task_authority_and_does_not_mutate(available
     assert receipt["output_sha256"] == digest(projected)
     assert stable["prototype_retrieval"]["available"] is available
     assert bool(stable["prototype_retrieval"]["tools"]) is available
-    assert len(stable["prototype_retrieval"]["dimensions"]) == 31
+    assert [row["id"] for row in stable["prototype_retrieval"]["dimensions"]] == [
+        fragment["id"] for fragment in mcp.library_snapshot()["fragments"]
+    ]
 
 
 def test_unknown_platform_authority_is_not_silently_discarded():

@@ -14,6 +14,18 @@ from adaos.services.root.client import RootHttpError
 
 PREFERENCE = "builder.conversation_model"
 SYSTEM = "system"
+AUTO = "auto"
+PROVIDER_DEFAULT = "default"
+_PREFERRED_EFFORTS = ("max", "high")
+_EFFORT_LABELS = {
+    "none": ("None", "Нет"),
+    "minimal": ("Minimal", "Минимальный"),
+    "low": ("Low", "Низкий"),
+    "medium": ("Medium", "Средний"),
+    "high": ("High", "Высокий"),
+    "xhigh": ("Extra high", "Очень высокий"),
+    "max": ("Max", "Максимальный"),
+}
 
 # Public, non-identifying messages for the user's Development settings.
 _CHATGPT_MESSAGES = {
@@ -121,13 +133,38 @@ def _catalog(ctx, actor):
     return options, {"root": root_status, "personal": personal_status}, personal_state
 
 
+def _effective_effort(choice, requested):
+    supported = choice.get("supported_reasoning_efforts") or ()
+    if requested in supported:
+        return requested
+    if requested != PROVIDER_DEFAULT:
+        return next((effort for effort in _PREFERRED_EFFORTS if effort in supported), PROVIDER_DEFAULT)
+    return PROVIDER_DEFAULT
+
+
+def _reasoning_options(choice, *, russian):
+    supported = choice.get("supported_reasoning_efforts") or ()
+    automatic = "Автоматически" if russian else "Automatic"
+    provider = "По умолчанию у провайдера" if russian else "Provider default"
+    effort = _effective_effort(choice, AUTO)
+    labels = {key: values[int(russian)] for key, values in _EFFORT_LABELS.items()}
+    return [
+        {"value": AUTO, "label": f"{automatic} · {labels.get(effort, provider)}"},
+        *([{"value": PROVIDER_DEFAULT, "label": provider}] if supported else []),
+        *({"value": value, "label": labels.get(value, value)} for value in dict.fromkeys(supported)),
+    ]
+
+
 def _settings(saved, options, providers, personal_state, *, russian):
     selected = saved["choice_id"] if saved else SYSTEM
     unavailable = "недоступна" if russian else "unavailable"
     system_label = "Системная модель" if russian else "System default"
-    items = [{"id": SYSTEM, "value": SYSTEM, "label": system_label, "available": True}]
+    fallback = _reasoning_options({}, russian=russian)
+    items = [{"id": SYSTEM, "value": SYSTEM, "label": system_label, "available": True, "reasoning_options": fallback}]
     available = selected == SYSTEM
     subscription_output_accepted = False
+    requested = AUTO
+    effective = PROVIDER_DEFAULT
     for option in options:
         enabled = option["available"]
         if option["id"] == selected:
@@ -136,19 +173,27 @@ def _settings(saved, options, providers, personal_state, *, russian):
             subscription_output_accepted = (option["transport"] == "personal"
                                             and option["binding_ref"] == saved.get("binding_ref")
                                             and saved.get("subscription_output_policy") == "provider_default")
+            if available:
+                stored = saved.get("reasoning_effort", AUTO)
+                supported = option.get("supported_reasoning_efforts") or ()
+                if supported and (stored == PROVIDER_DEFAULT or stored in supported):
+                    requested = stored
+                effective = _effective_effort(option, requested)
         label = option["label"]
         if not enabled:
             label += f" ({unavailable})"
         elif option["id"] == selected and not available:
             label += " (аккаунт изменился)" if russian else " (account changed)"
         items.append({"id": option["id"], "value": option["id"], "label": label,
-                      "available": enabled, "funding_source": option["funding_source"]})
+                      "available": enabled, "funding_source": option["funding_source"],
+                      "reasoning_options": _reasoning_options(option, russian=russian)})
     if saved and not any(r["id"] == selected for r in items):
         route = "ChatGPT" if selected.startswith("personal::") else "API"
         items.append({"id": selected, "value": selected, "label": f"{saved['model']} · {route} ({unavailable})",
-                      "available": False})
+                      "available": False, "reasoning_options": fallback})
     message = _CHATGPT_MESSAGES.get(personal_state, _CHATGPT_MESSAGES["unavailable"])[0 if russian else 1]
     return {"choice_id": selected, "available": available, "options": items, "providers": providers,
+            "reasoning_effort": requested, "effective_reasoning_effort": effective,
             "subscription_output_accepted": subscription_output_accepted,
             "chatgpt": {"state": personal_state, "message": message, "can_manage": personal_state != "owner_only"}}
 
@@ -163,31 +208,67 @@ def _russian(profile):
     return str(profile.language or profile.locale or "").lower().startswith("ru")
 
 
-def set_default(ctx, actor, choice_id, *, subscription_output_accepted=False, dry_run=False):
+def set_default(ctx, actor, choice_id, *, reasoning_effort=None, subscription_output_accepted=False, dry_run=False):
     _require_user(actor)
     options, providers, personal_state = _catalog(ctx, actor)
+    profiles = _profiles(ctx)
+    previous = _saved(profiles.get_preferences(actor.id, actor=actor))
     saved = None
     if choice_id != SYSTEM:
         choice = validate_choice(options, choice_id, subscription_output_accepted=subscription_output_accepted)
+        if reasoning_effort is None and previous and previous["choice_id"] == choice_id:
+            previous_effort = previous.get("reasoning_effort")
+            if (previous.get("binding_ref") == choice.get("binding_ref")
+                    and (previous_effort == PROVIDER_DEFAULT or previous_effort in choice["supported_reasoning_efforts"])):
+                reasoning_effort = previous_effort
+        requested = reasoning_effort or AUTO
+        if requested not in {AUTO, PROVIDER_DEFAULT} and requested not in choice["supported_reasoning_efforts"]:
+            raise ValueError("The selected model does not advertise this reasoning effort.")
         saved = {"choice_id": choice["id"], "model": choice["model"]}
+        saved.update(reasoning_effort=requested, effective_reasoning_effort=_effective_effort(choice, requested))
         if choice["transport"] == "personal":
             saved.update(binding_ref=choice["binding_ref"], subscription_output_policy="provider_default")
     if not dry_run:
-        _profiles(ctx).update_preferences({PREFERENCE: saved}, actor.id, actor=actor)
-    return _settings(saved, options, providers, personal_state, russian=_russian(_profiles(ctx).get_profile(actor.id, actor=actor)))
+        profiles.update_preferences({PREFERENCE: saved}, actor.id, actor=actor)
+    return _settings(saved, options, providers, personal_state, russian=_russian(profiles.get_profile(actor.id, actor=actor)))
+
+
+def _execution_effort(ctx, actor, saved, profile):
+    if profile.get("resource_ref") == RESOURCE_REF:
+        binding, models, _ = _personal_catalog(ctx, actor)
+        model = next((row for row in models if row.get("id") == profile.get("model") and row.get("available", True)), None)
+        if model and binding == profile.get("binding_ref"):
+            choice = {"supported_reasoning_efforts": (model.get("capabilities") or {}).get("efforts")}
+            return _effective_effort(choice, (saved or {}).get("reasoning_effort", AUTO))
+        return PROVIDER_DEFAULT
+    if saved and "effective_reasoning_effort" in saved:
+        return saved["effective_reasoning_effort"]
+    if saved:
+        options, _, _ = _catalog(ctx, actor)
+        if choice := next((row for row in options if row["id"] == saved["choice_id"] and row["available"]), None):
+            return _effective_effort(choice, saved.get("reasoning_effort", AUTO))
+    return None
 
 
 def project_selection(state):
     """Resolve at read time. Never copy a user's choice into shared project state."""
-    if state.get("builder_llm_model") or state.get("llm_profile_id") or state.get("llm_profile"):
-        return {"builder_llm_selection_source": "project"}
     from adaos.services.policy.caller import current_caller
 
     actor = current_caller()
+    has_project_choice = any(state.get(key) for key in ("builder_llm_model", "llm_profile_id", "llm_profile"))
     if actor is not None and actor.kind == "user":
         from adaos.services.agent_context import get_ctx
 
-        saved = _saved(_profiles(get_ctx()).get_preferences(actor.id, actor=actor))
+        ctx = get_ctx()
+        saved = _saved(_profiles(ctx).get_preferences(actor.id, actor=actor))
+        if has_project_choice:
+            profile = state.get("llm_profile") or {}
+            model = state.get("builder_llm_model") or state.get("llm_profile_id") or profile.get("model")
+            personal = profile.get("resource_ref") == RESOURCE_REF
+            same_choice = (saved and saved["choice_id"] == f"{'personal' if personal else 'root'}::{model}"
+                           and (not personal or profile.get("binding_ref") == saved.get("binding_ref")))
+            effort = _execution_effort(ctx, actor, saved if same_choice else None, {**profile, "model": model})
+            return {"builder_llm_selection_source": "project", "builder_llm_selected_reasoning_effort": effort}
         if saved:
             model = saved["model"]
             if saved["choice_id"] == f"root::{model}":
@@ -200,5 +281,6 @@ def project_selection(state):
             else:
                 raise ValueError("Re-select the conversation model and account in Development.")
             return {"builder_llm_selection_source": "user", "builder_llm_model": model,
-                    "llm_profile_id": model, "llm_profile": profile, "llm_provider": profile.get("provider")}
-    return {"builder_llm_selection_source": "system"}
+                    "llm_profile_id": model, "llm_profile": profile, "llm_provider": profile.get("provider"),
+                    "builder_llm_selected_reasoning_effort": _execution_effort(ctx, actor, saved, profile)}
+    return {"builder_llm_selection_source": "project" if has_project_choice else "system"}

@@ -91,8 +91,7 @@ from adaos.domain.application import ApplicationReleaseChanged
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
-    BROWSER_CONTROL_BUSY_CLOSE_REASON,
-    BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
+    BrowserControlBusy, browser_control_busy_close_reason, run_runtime_browser_control, run_runtime_attachment_control,
     runtime_attachment_pending_limit,
 )
 
@@ -7221,7 +7220,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
     We use the websocket path as the webspace id (e.g. "default").
     """
 
-    async def get_room(self, name: str) -> YRoom:  # type: ignore[override]
+    async def get_room(self, name: str, *, navigation_preparation: asyncio.Task | None = None) -> YRoom:  # type: ignore[override]
         webspace_id = name or "default"
         room_open_started = time.perf_counter()
         created_room = False
@@ -7486,6 +7485,7 @@ class WorkspaceWebsocketServer(WebsocketServer):
                                     workspace_manifest_scenario=(workspace.get("current_scenario_overlay")
                                                                  or workspace.get("home_scenario")),
                                     workspace_current_selector=bool(workspace.get("current_scenario_overlay")),
+                                    navigation_preparation=navigation_preparation,
                                 ),
                                 cancel_on_timeout=False,
                             )
@@ -7501,7 +7501,10 @@ class WorkspaceWebsocketServer(WebsocketServer):
                         # snapshots. Sanitize before the first sync frame.
                         with room.ydoc.begin_transaction() as txn:
                             if space == "workspace":
+                                from adaos.services.named_entity_projection import protect_shared_workspace_named_entities
+
                                 protect_shared_workspace_launcher_catalogs(room.ydoc, txn)
+                                protect_shared_workspace_named_entities(room.ydoc, txn, webspace_id=webspace_id)
                             data = room.ydoc.get_map("data")
                             previous = data.get("webspaces")
                             raw = json.loads(previous.to_json()) if hasattr(previous, "to_json") else previous
@@ -7785,6 +7788,7 @@ def live_webspace_materialized_payload(webspace_id: str) -> dict[str, Any] | Non
 _y_server_started = False
 _y_server_task: asyncio.Task[None] | None = None
 _room_locks: dict[str, asyncio.Lock] = {}
+_room_acquisitions: dict[str, asyncio.Task[YRoom]] = {}
 
 
 def _task_exception_summary(task: asyncio.Task[Any] | None) -> str | None:
@@ -7825,6 +7829,9 @@ def _recreate_y_server_after_failure(reason: str) -> None:
     except Exception:
         pass
     y_server = WorkspaceWebsocketServer(auto_clean_rooms=False)
+    for acquisition in _room_acquisitions.values():
+        acquisition.cancel()
+    _room_acquisitions.clear()
     _room_locks.clear()
     _y_server_started = False
     _y_server_task = None
@@ -7897,6 +7904,20 @@ def _room_materialized_scenario(ydoc: Any) -> str | None:
         return _room_optional_token(_room_branch_get(materialization, "scenario_id"))
     except Exception:
         return None
+
+
+def _preview_selection_matches(identity: Any, selected: Mapping[str, Any]) -> bool:
+    preview = _room_branch_get(identity, "preview")
+    application = _room_branch_get(preview, "application")
+    expected_app = selected.get("application")
+    return (
+        _room_branch_get(identity, "revision") == selected.get("revision")
+        and _room_branch_get(preview, "stage") == selected.get("stage")
+        and all(
+            _room_branch_get(application, key) == _room_branch_get(expected_app, key)
+            for key in ("id", "version", "stage")
+        )
+    )
 
 
 def _room_materialization_mismatch(ydoc: Any) -> bool:
@@ -8585,16 +8606,35 @@ async def _apply_room_materialized_payload(
         )
 
         catalog = payload.get("catalog")
-        if payload.get("source_mode") == "workspace" and isinstance(catalog, Mapping):
-            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+        if payload.get("source_mode") == "workspace":
+            from adaos.services.applications.presentation import (
+                SHARED_WORKSPACE_LAYOUT_BRANCHES,
+                shared_workspace_launcher_catalog,
+                shared_workspace_launcher_ids,
+            )
 
-            shared_catalog = shared_workspace_launcher_catalog(catalog)
-            if shared_catalog != catalog:
-                payload = {**payload, "catalog": shared_catalog}
+            changes = {}
+            changed_paths = set()
+            if isinstance(catalog, Mapping):
+                shared_catalog = shared_workspace_launcher_catalog(catalog)
+                if shared_catalog != catalog:
+                    changes["catalog"] = shared_catalog
+                    changed_paths.add("data.catalog")
+            shared_launchers = shared_workspace_launcher_ids(catalog) if isinstance(catalog, Mapping) else frozenset()
+            for path, redact in SHARED_WORKSPACE_LAYOUT_BRANCHES.items():
+                field = path.split(".", 1)[1]
+                original = payload.get(field)
+                if isinstance(original, Mapping):
+                    shared = redact(original, shared_launchers)
+                    if shared != original:
+                        changes[field] = shared
+                        changed_paths.add(path)
+            if changes:
+                payload = {**payload, **changes}
                 fingerprints = payload.get(_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY)
                 if isinstance(fingerprints, Mapping):
                     payload[_MATERIALIZED_PAYLOAD_BRANCH_FINGERPRINTS_KEY] = {
-                        key: value for key, value in fingerprints.items() if key != "data.catalog"
+                        key: value for key, value in fingerprints.items() if key not in changed_paths
                     }
         runtime = WebspaceScenarioRuntime()
         # Publish the selector authority before mutating the room.  The room
@@ -9887,6 +9927,7 @@ async def _ensure_room_effective_materialized(
     workspace_selection_revision: str | None = None,
     workspace_manifest_scenario: str | None = None,
     workspace_current_selector: bool = False,
+    navigation_preparation: asyncio.Task | None = None,
 ) -> bool:
     """Resolve and apply missing effective branches before exposing a cold room."""
 
@@ -9933,12 +9974,29 @@ async def _ensure_room_effective_materialized(
         )
     checkpoint_identity = _room_branch_get(projection_contract, "identity")
     checkpoint_application = _room_branch_get(checkpoint_identity, "application_id")
+    selected_preview = None
+    if space == "dev":
+        from adaos.services.builder.workbench import BuilderWorkbenchService
+        from adaos.services.runtime_executor import run_runtime_interactive
+
+        def read_selected_preview():
+            return BuilderWorkbenchService.from_context().existing_preview_target(webspace_id)
+
+        try:
+            target = await run_runtime_interactive(read_selected_preview)
+        except (OSError, ValueError) as exc:
+            raise BrowserControlBusy("preview_selection_unavailable") from exc
+        if (target and target.get("stage") in {"prototype", "automation"} and target.get("revision")
+                and (target.get("scenario_id") or target.get("object_id")) == expected_scenario):
+            selected_preview = target
     projection_generation_ready = bool(
         _room_branch_get(projection_contract, "generation")
         and _room_branch_get(projection_contract, "payload_hash")
         and _room_branch_get(projection_contract, "complete") is True
         and _room_branch_get(projection_contract, "scenario_id") == expected_scenario
     )
+    if projection_generation_ready and selected_preview is not None:
+        projection_generation_ready = _preview_selection_matches(checkpoint_identity, selected_preview)
     persisted_checkpoint_ready = (
         str((seed_result or {}).get("mode") or "").strip() == "persisted_effective_state"
         and projection_generation_ready
@@ -10048,7 +10106,7 @@ async def _ensure_room_effective_materialized(
             # projection. Resolve it as an owner observation without an Open.
             workspace_selection = _WorkspaceSelectionProjection(manifest_revision, None, basis)
     cached_payload = None
-    if not retain_application and workspace_selection is None:
+    if not retain_application and workspace_selection is None and selected_preview is None:
         try:
             from adaos.services.scenario.webspace_runtime import (  # pylint: disable=import-outside-toplevel
                 get_webspace_rebuild_materialized_payload,
@@ -10140,10 +10198,21 @@ async def _ensure_room_effective_materialized(
             # A passive attachment and a no-op reopen both reconstruct an
             # existing view. Resolve its current edition through the owner
             # and reuse its prepared payload without replaying the old Open.
-            identity = await run_runtime_interactive(
-                _scenario_switch_materialization_identity, webspace_id=webspace_id,
-                scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
-            )
+            async def read_identity():
+                return await run_runtime_interactive(
+                    _scenario_switch_materialization_identity, webspace_id=webspace_id,
+                    scenario_id=expected_scenario, source_mode="workspace", require_addressed=True,
+                )
+
+            preparing = navigation_preparation is not None and not navigation_preparation.done()
+            identity = await read_identity()
+            if identity is None and preparing:
+                # All room waiters share this bootstrap and the existing owner
+                # task. Leave the guarded carrier pending until we can retry
+                # the exact current edition, within the room's wait budget.
+                _ylog.info("YRoom waiting for Application navigation preparation webspace=%s", webspace_id)
+                await asyncio.shield(navigation_preparation)
+                identity = await read_identity()
             if identity is None or retain_application and any(identity.get(key) != previous_identity.get(key) for key in (
                 "application_id", "application_release_digest", "runtime_authority_digest",
             )):
@@ -10171,6 +10240,12 @@ async def _ensure_room_effective_materialized(
             raise RuntimeError("room_bootstrap_resolver_missing_payload")
         if identity is not None and (payload.get("navigation_id") or not materialized_payload_release_matches(identity, payload)):
             raise ApplicationReleaseChanged()
+        if selected_preview is not None:
+            metadata = payload.get("metadata") or {}
+            resolved_identity = _room_branch_get(metadata.get("materialization"), "identity")
+            if (not _preview_selection_matches(resolved_identity, selected_preview)
+                    or await run_runtime_interactive(read_selected_preview) != selected_preview):
+                raise BrowserControlBusy("preview_selection_changed")
         apply_options: dict[str, Any] = {}
         if identity is not None:
             apply_options["materialization_identity"] = identity
@@ -10258,6 +10333,8 @@ async def _ensure_room_effective_materialized(
         )
         if workspace_selection is not None:
             raise BrowserControlBusy("workspace_selection_projection_pending") from exc
+        if selected_preview is not None:
+            raise BrowserControlBusy("preview_selection_projection_pending") from exc
         return False
 
 
@@ -10587,11 +10664,15 @@ async def _workspace_bootstrap_snapshot(webspace_id: str) -> dict[str, Any]:
     return await run_runtime_attachment_control(_workspace_bootstrap_snapshot_sync, webspace_id)
 
 
-async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False) -> None:
+async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False,
+                                      lane: str = "attachment_control", attempt_id: str | None = None) -> None:
     """Backpressure is retriable transport state, never an authentication result."""
+    reason = browser_control_busy_close_reason(lane)
+    if attempt_id is not None:
+        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=reason)
     if accepted or await _accept_websocket(websocket, channel="browser.control.busy"):
         with contextlib.suppress(Exception):
-            await websocket.close(code=1013, reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            await websocket.close(code=1013, reason=reason)
 
 
 async def ensure_webspace_ready(webspace_id: str, scenario_id: str | None = None) -> None:
@@ -10695,7 +10776,7 @@ class FastAPIWebsocketAdapter:
             # or consume a frame. Actually close the transport with a
             # retryable reason before the room prunes this recipient.
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                await self.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
+                await self.close(1013, browser_control_busy_close_reason())
             return False
         except (PermissionError, ValueError, RuntimeError):
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
@@ -10877,7 +10958,10 @@ async def _recover_stale_yws_room_bootstrap(webspace: str, dev_id: str, *, waite
         _ylog.warning("failed to evict YStore during stale yws room bootstrap recovery webspace=%s", webspace, exc_info=True)
 
 
-async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: str | None = None) -> YRoom:
+async def _acquire_yws_room(
+    webspace_id: str, dev_id: str, *, yws_attempt_id: str | None = None,
+    navigation_preparation: asyncio.Task | None = None,
+) -> YRoom:
     """
     Resolve YJS room with bounded waiting and cache fallback.
 
@@ -10903,23 +10987,15 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
             await asyncio.sleep(min(0.25, remaining))
 
     yws_attempt_token = str(yws_attempt_id or "").strip()
-    token = _CURRENT_YWS_ATTEMPT_ID.set(yws_attempt_token)
-    try:
-        wait_task: asyncio.Task[YRoom] = asyncio.create_task(y_server.get_room(webspace))
-    finally:
-        _CURRENT_YWS_ATTEMPT_ID.reset(token)
     attempts = 0
 
-    def _consume_background_room_bootstrap(task: asyncio.Task[YRoom]) -> None:
+    def _release_room_acquisition(task: asyncio.Task[YRoom]) -> None:
+        if _room_acquisitions.get(webspace) is task:
+            _room_acquisitions.pop(webspace, None)
         try:
             task.result()
         except asyncio.CancelledError:
-            _ylog.warning(
-                "background yws room bootstrap task was cancelled webspace=%s dev=%s yws_attempt=%s",
-                webspace,
-                dev_id,
-                yws_attempt_token or None,
-            )
+            pass
         except Exception:
             _ylog.warning(
                 "background yws room bootstrap task failed webspace=%s dev=%s yws_attempt=%s",
@@ -10929,11 +11005,25 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
                 exc_info=True,
             )
 
+    # Authorizations belong to each connection. Room construction belongs to
+    # the current Core and survives an individual waiter's timeout or cancel.
+    wait_task = _room_acquisitions.get(webspace)
+    if wait_task is None or wait_task.done():
+        token = _CURRENT_YWS_ATTEMPT_ID.set(yws_attempt_token)
+        try:
+            wait_task = asyncio.create_task(y_server.get_room(
+                webspace, **({"navigation_preparation": navigation_preparation} if navigation_preparation is not None else {}),
+            ))
+        finally:
+            _CURRENT_YWS_ATTEMPT_ID.reset(token)
+        _room_acquisitions[webspace] = wait_task
+        wait_task.add_done_callback(_release_room_acquisition)
+
     try:
         while True:
             attempts += 1
             if timeout_s <= 0.0:
-                return await wait_task
+                return await asyncio.shield(wait_task)
 
             remaining_for_wait = max(max_wait_s - (time.perf_counter() - started), 0.0)
             if remaining_for_wait <= 0.0:
@@ -11009,7 +11099,6 @@ async def _acquire_yws_room(webspace_id: str, dev_id: str, *, yws_attempt_id: st
             yws_attempt_id=yws_attempt_token,
             waited_s=waited_s,
         )
-        wait_task.add_done_callback(_consume_background_room_bootstrap)
         _ylog.warning(
             "leaving yws room bootstrap task running after room wait timeout webspace=%s dev=%s yws_attempt=%s waited_s=%.3f",
             webspace,
@@ -11369,10 +11458,13 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
     adapter = FastAPIWebsocketAdapter(websocket, path=webspace_id)
     adapter.desktop_principal = desktop_principal
     try:
-        room_ref = await _acquire_yws_room(webspace_id, dev_id, yws_attempt_id=attempt_id)
+        app_state = getattr(getattr(websocket, "app", None), "state", None)
+        room_ref = await _acquire_yws_room(
+            webspace_id, dev_id, yws_attempt_id=attempt_id,
+            navigation_preparation=getattr(app_state, "application_navigation_task", None),
+        )
     except BrowserControlBusy:
-        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
-        await _close_browser_control_busy(websocket, accepted=True)
+        await _close_browser_control_busy(websocket, accepted=True, attempt_id=attempt_id)
         return
     except asyncio.TimeoutError:
         _remember_yws_attempt(attempt_id, "room_timeout")
@@ -11455,7 +11547,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
 
         desktop_access_watch = asyncio.create_task(watch_desktop_access(
             desktop_principal, webspace_id, _close_revoked_desktop,
-            close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
+            close_busy=lambda: adapter.close(1013, browser_control_busy_close_reason("revocation_control")),
             yws_attempt_id=attempt_id,
             client_attempt_id=client_attempt_id or None,
             access_ready=adapter.desktop_access_ready,
@@ -12305,17 +12397,25 @@ async def _process_events_command_impl(
             return None
         new_webspace = _coerce_gateway_webspace_id(target)
         target_scenario = str(payload.get("scenario_id") or "").strip()
+        phase = payload.get("attachment_phase")
         try:
             await _require_gateway_desktop_access(principal, new_webspace, attachment=True)
             switch_result: dict[str, Any] | None = None
-            if target_scenario:
+            if phase == "commit":
+                room = y_server.rooms.get(_shorten_webspace_id(new_webspace))
+                if room is None or not room.ready or (
+                    target_scenario and _room_current_scenario(room.ydoc) != target_scenario
+                ):
+                    await _ack(False, error="desktop_attachment_not_ready")
+                    return None
+            elif target_scenario:
                 from adaos.services.scenario.webspace_runtime import switch_webspace_scenario
 
                 switch_result = await switch_webspace_scenario(
                     new_webspace,
                     target_scenario,
                     set_home=False,
-                    wait_for_rebuild=True,
+                    wait_for_rebuild=phase != "prepare",
                     request_source="gateway_ws.desktop.webspace.use",
                     request_client=str(client_label or "").strip() or None,
                     **({"desktop_principal": principal} if principal is not None else {}),
@@ -12323,14 +12423,17 @@ async def _process_events_command_impl(
                 if not bool(switch_result.get("accepted", switch_result.get("ok", True))):
                     await _ack(False, error=str(switch_result.get("error") or "scenario_unavailable"))
                     return None
-            else:
+            elif phase != "prepare":
                 await ensure_webspace_ready(new_webspace)
-            await _update_device_presence(new_webspace, device_id or "dev-unknown")
             ack_data: dict[str, Any] = {"webspace_id": new_webspace}
             if target_scenario:
                 ack_data["scenario_id"] = target_scenario
                 if switch_result is not None:
                     ack_data["scenario_switch"] = switch_result
+            if phase == "prepare":
+                await _ack(data={**ack_data, "attachment_phase": "prepared"})
+                return None
+            await _update_device_presence(new_webspace, device_id or "dev-unknown")
             await _ack(data=ack_data)
             return new_webspace
         except Exception:
@@ -13094,7 +13197,7 @@ async def events_ws(websocket: WebSocket):
                     removed = _unregister_ws_event_subscription_topics(websocket, message.get("topics"))
                     await _notify_ws_subscription_change(websocket, removed, "unsubscribed")
             except BrowserControlBusy:
-                await _close_browser_control_busy(websocket, accepted=True)
+                await _close_browser_control_busy(websocket, accepted=True, lane="browser_control")
                 return
             except Exception:
                 _log.warning("events subscription processing failed", exc_info=True)
@@ -13345,7 +13448,7 @@ async def events_ws(websocket: WebSocket):
                     subscription_queue.put_nowait(msg)
                     last_subscription_key = key
                 except asyncio.QueueFull:
-                    await _close_browser_control_busy(websocket, accepted=True)
+                    await _close_browser_control_busy(websocket, accepted=True, lane="browser_control")
                     break
                 continue
 

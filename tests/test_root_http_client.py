@@ -97,6 +97,86 @@ def test_ssl_context_cache_isolates_client_credentials_and_rotation(tmp_path, mo
     assert rotated is not public
 
 
+def test_hosted_registry_resolution_uses_the_hub_identity_with_either_ca_mode(tmp_path, monkeypatch) -> None:
+    import json
+    from datetime import datetime, timedelta, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from ipaddress import ip_address
+    from threading import Thread
+    from types import SimpleNamespace
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    now = datetime.now(timezone.utc)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Hosted Root test CA")])
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def certificate(name, public_key):
+        return (x509.CertificateBuilder().subject_name(name).issuer_name(ca_name)
+                .public_key(public_key).serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(hours=1)))
+
+    ca_cert = certificate(ca_name, ca_key.public_key()).add_extension(
+        x509.BasicConstraints(ca=True, path_length=0), critical=True,
+    ).sign(ca_key, hashes.SHA256())
+    ca_path = tmp_path / "ca.pem"
+    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+    def identity(name, *, server=False):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        builder = certificate(subject, key.public_key())
+        if server:
+            builder = builder.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), False)
+        cert_path = tmp_path / f"{name}.pem"
+        key_path = tmp_path / f"{name}.key"
+        cert_path.write_bytes(builder.sign(ca_key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        return cert_path, key_path
+
+    hub_cert, hub_key = identity("hub-publisher")
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(*identity("root", server=True))
+    server_tls.load_verify_locations(cafile=ca_path)
+    server_tls.verify_mode = ssl.CERT_REQUIRED
+    observed = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            subject = dict(part[0] for part in self.connection.getpeercert()["subject"])
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            observed.append((self.path, subject["commonName"], request, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"lease":"verified-fixture"}')
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.socket = server_tls.wrap_socket(server.socket, server_side=True)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"https://127.0.0.1:{server.server_port}"
+            config = SimpleNamespace(root_settings=SimpleNamespace(base_url=base_url),
+                                     hub_cert_path=lambda: hub_cert, hub_key_path=lambda: hub_key,
+                                     ca_cert_path=lambda: ca_path)
+            client = RootHttpClient.from_hub_config(config)
+            assert client is not None
+            for mode in ("append", "replace"):
+                monkeypatch.setenv("ADAOS_ROOT_CA_MODE", mode)
+                assert client.resolve_mcp_registry_read("a" * 43) == {"lease": "verified-fixture"}
+                with pytest.raises(RootHttpError):
+                    RootHttpClient(base_url, verify=str(ca_path)).resolve_mcp_registry_read("a" * 43)
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    assert observed == [("/v1/hub/mcp/registry-read/resolve", "hub-publisher", {"ticket": "a" * 43}, None)] * 2
+
+
 @pytest.mark.parametrize("pooled", [False, True])
 def test_mtls_httpx_mutation_does_not_authenticate_certificate_free_clients(monkeypatch, tmp_path, pooled) -> None:
     root_client_module._SSL_CONTEXT_CACHE.clear()

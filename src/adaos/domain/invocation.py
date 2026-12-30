@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, fields
 import hashlib
-import json
 import math
 import re
 from typing import Any, Literal, Mapping, get_args
 
-from adaos.domain.artifact_release import canonical_payload_digest
+from adaos.domain.artifact_release import CanonicalJsonSizeExceeded, bounded_canonical_payload_digest, canonical_payload_digest
+from adaos.domain.distributed_runtime import PARTITION_READ_ID_PATTERN
 from adaos.domain.personalization_access import ScopeRef, SubjectRef
 
 
@@ -24,6 +24,7 @@ REQUEST_SCHEMA = "adaos.invocation.request.v1"
 PROJECTION_SCHEMA = "adaos.invocation.context_projection.v1"
 ATTEMPT_SCHEMA = "adaos.invocation.attempt.v1"
 ATTEMPT_PROJECTION_SCHEMA = "adaos.invocation.attempt_projection.v1"
+READ_ONLY_SIDE_EFFECTS = frozenset({"safe", "none", "read", "read_only", "readonly"})
 _CONTEXT_REF = re.compile(r"ic\.v1\.[A-Za-z0-9_-]{43}\Z")
 _TOOL_REF = re.compile(r"tool:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _MAX_JSON_INPUT_BYTES = 32 * 1024 * 1024
@@ -116,22 +117,6 @@ def _dataclass_fields(value: Any, declaration: type, label: str) -> dict[str, An
     return _wire_fields(value, {item.name for item in fields(declaration)}, label)
 
 
-def _bounded_canonical_json_digest(value: Mapping[str, Any], *, maximum_bytes: int) -> tuple[str, int]:
-    """Hash canonical JSON incrementally so a bounded request needs no full copy."""
-    encoder = json.JSONEncoder(
-        allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-    )
-    digest = hashlib.sha256()
-    size = 0
-    for chunk in encoder.iterencode(value):
-        encoded = chunk.encode("utf-8")
-        size += len(encoded)
-        if size > maximum_bytes:
-            raise InvocationContractError("request input exceeds size limit")
-        digest.update(encoded)
-    return "sha256:" + digest.hexdigest(), size
-
-
 @dataclass(frozen=True, slots=True)
 class InvocationRequest:
     """Normalized untrusted local browser request, not admitted authority.
@@ -175,12 +160,12 @@ class InvocationRequest:
     @classmethod
     def bind(cls, *, arguments: Mapping[str, Any], **claims: Any) -> "InvocationRequest":
         try:
-            input_digest, input_size_bytes = _bounded_canonical_json_digest(
+            input_digest, input_size_bytes = bounded_canonical_payload_digest(
                 dict(arguments), maximum_bytes=_MAX_JSON_INPUT_BYTES,
             )
+        except CanonicalJsonSizeExceeded as exc:
+            raise InvocationContractError("request input exceeds size limit") from exc
         except (TypeError, ValueError, OverflowError, RecursionError) as exc:
-            if isinstance(exc, InvocationContractError):
-                raise
             raise InvocationContractError("request input is not canonical JSON") from exc
         return cls(input_digest=input_digest, input_size_bytes=input_size_bytes, **claims)
 
@@ -442,6 +427,7 @@ class LogicalOperationAddress:
     capability_ref: str
     operation_id: str
     requirement_ref: str | None = None
+    partition_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.group_id is not None:
@@ -456,6 +442,20 @@ class LogicalOperationAddress:
             _text(self.requirement_ref, "logical requirement", 300),
         ):
             raise InvocationContractError("invalid logical requirement")
+        if self.partition_id is not None and (
+            not isinstance(self.partition_id, str) or not re.fullmatch(PARTITION_READ_ID_PATTERN, self.partition_id)
+        ):
+            raise InvocationContractError("invalid logical partition")
+
+    @property
+    def resource_ref(self) -> str | None:
+        return f"partition:{self.partition_id}" if self.partition_id is not None else None
+
+    def to_dict(self) -> dict[str, Any]:
+        result = asdict(self)
+        if self.partition_id is None:
+            result.pop("partition_id")
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,6 +498,7 @@ class LogicalInvocationTarget:
 
     def to_dict(self) -> dict[str, Any]:
         result = {"schema": LOGICAL_TARGET_SCHEMA, **asdict(self)}
+        result["address"] = self.address.to_dict()
         if self.group_resolution is None:
             result.pop("group_resolution")
         return result
@@ -512,14 +513,18 @@ class LogicalInvocationTarget:
         document = _wire_fields(value, expected, "logical target")
         if document.pop("schema") != LOGICAL_TARGET_SCHEMA:
             raise InvocationContractError("invalid logical target schema")
-        document["address"] = LogicalOperationAddress(**_dataclass_fields(
-            document["address"], LogicalOperationAddress, "logical operation address",
-        ))
+        address = document["address"]
+        address_fields = {"group_id", "capability_ref", "operation_id", "requirement_ref"}
+        if isinstance(address, Mapping) and "partition_id" in address:
+            if address["partition_id"] is None:
+                raise InvocationContractError("invalid logical partition")
+            address_fields.add("partition_id")
+        document["address"] = LogicalOperationAddress(**_wire_fields(address, address_fields, "logical operation address"))
         return cls(**document)
 
     def projection(self) -> dict[str, Any]:
         # No physical node, lease, activation, grants or routing witness.
-        return {**asdict(self.address), "binding_digest": self.binding_digest,
+        return {**self.address.to_dict(), "binding_digest": self.binding_digest,
                 **({"group_resolution": self.group_resolution} if self.group_resolution is not None else {})}
 
 
@@ -599,9 +604,9 @@ class InvocationEnvelope:
             raise InvocationContractError("deadline precedes admission")
         if self.logical_target is not None and (
             not isinstance(self.logical_target, LogicalInvocationTarget)
-            or self.application.runtime_source != "stable_installation"
-            or self.application.runtime_root_ref != "workspace"
-            or provider.runtime_root_ref != "workspace"
+            or provider.runtime_root_ref != self.application.runtime_root_ref
+            or (self.application.runtime_root_ref != "workspace"
+                and (self.logical_target.address.partition_id is None or self.effect.strip().lower() not in READ_ONLY_SIDE_EFFECTS))
         ):
             raise InvocationContractError("logical target/authority mismatch")
         if self.executor_node_ref != self.admitted_by and (
@@ -612,6 +617,12 @@ class InvocationEnvelope:
     @property
     def executor_node_ref(self) -> str:
         return self.logical_target.node_ref if self.logical_target is not None else self.admitted_by
+
+    @property
+    def executor_runtime_root_ref(self) -> str:
+        # A registered Member executor owns a Workspace slot. Its caller and
+        # semantic binding retain their separate Application runtime scope.
+        return "workspace" if self.executor_node_ref != self.admitted_by else self.binding.provider.runtime_root_ref
 
     def _admission_record(self) -> dict[str, str]:
         admission = {"admitted_by": self.admitted_by}

@@ -82,6 +82,70 @@ def _authority(tmp_path: Path, *, publisher_ref: str | None = None) -> TrustedMe
     )
 
 
+def test_root_catalog_subscription_requires_previously_pinned_publisher_and_refreshes_exact_input(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from adaos.domain.artifact_release import canonical_json_bytes, canonical_payload_digest
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications import federated_catalog_sync as delivery
+    from adaos.services.applications.trusted_metadata_delta import build_catalog_delta
+
+    publisher_ref = "subnet:publisher"
+    publisher = _authority(tmp_path / "producer", publisher_ref=publisher_ref)
+    pin = publisher.signers["root"].key_id
+    target = _target_with_confirmed_stable(publisher)
+    bundle = publisher.publish((target,))
+    previous = None
+    calls = []
+
+    class Root:
+        def get_application_catalog_bundle(self, origin, *, accepted_digest=None, allow_delta=False):
+            assert origin == "publisher"
+            calls.append((accepted_digest, allow_delta))
+            if accepted_digest == canonical_payload_digest(bundle):
+                return None
+            if allow_delta and previous and accepted_digest == canonical_payload_digest(previous):
+                return canonical_json_bytes(build_catalog_delta(previous, bundle))
+            return canonical_json_bytes(bundle)
+
+    monkeypatch.setattr(delivery, "_hub_root", lambda _: Root())
+    state = tmp_path / "receiver"
+    ctx = SimpleNamespace(config=SimpleNamespace(role="hub"), paths=SimpleNamespace(state_dir=lambda: state))
+    federation = ApplicationRegistryProjection(state).federation
+    wrong = delivery.RootCatalogSource(publisher_ref, "sha256:" + "f" * 64)
+    with pytest.raises(TrustedMetadataError, match="pinned root key"):
+        delivery.follow_root_catalog(ctx, wrong)
+    assert calls[-1] == (None, False)
+    source = delivery.RootCatalogSource(publisher_ref, pin)
+    diagnostic = delivery.follow_root_catalog(ctx, source)
+    assert diagnostic["status"] == "current" and diagnostic["delivery"] == "following"
+    initial = canonical_payload_digest(bundle)
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-1] == (initial, True)
+    previous = bundle
+    bundle = publisher.publish(())
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-1] == (initial, True)
+    assert federation.catalog_diagnostics(pin)["accepted_bundle_digest"] == canonical_payload_digest(bundle)
+    assert federation.observe_release(pin, target["application_id"], target["release_digest"])["state"] == "not_observed"
+
+    # Keep the canonical trust head while simulating loss of its local delta input.
+    for path in federation._catalog_input_slots(federation.metadata_client(pin, publisher_ref=publisher_ref)):
+        path.unlink(missing_ok=True)
+    previous = bundle
+    bundle = publisher.publish((target,))
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert calls[-2:] == [(canonical_payload_digest(previous), True), (None, False)]
+    assert federation.catalog_diagnostics(pin)["accepted_bundle_digest"] == canonical_payload_digest(bundle)
+    assert federation.observe_release(pin, target["application_id"], target["release_digest"])["state"] == "current"
+
+    assert delivery.unfollow_root_catalog(ctx, source)["status"] == "unfollowed"
+    received = len(calls)
+    asyncio.run(delivery.refresh_followed_catalogs(ctx))
+    assert len(calls) == received
+
+
 def _target(authority: TrustedMetadataAuthority, *, status: str = "active"):
     application, release = _records()
     return authority.release_target(
@@ -498,6 +562,53 @@ def test_federated_catalog_keeps_only_signed_public_release_facts(tmp_path: Path
     ) == value
     with pytest.raises(FileNotFoundError):
         ApplicationStore(state).get_application(public["application_id"])
+
+
+def test_signed_role_impacts_use_the_same_trust_cut_and_keep_the_original_release_fact(tmp_path: Path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+    authority = _authority(tmp_path / "publisher", publisher_ref="subnet:publisher")
+    root = authority.signers["root"].key_id
+    profile = _permission_disclosure()
+    impact = {
+        "role_set_digest": profile["role_set_digest"], "count": 2, "items": [
+            {"role_id": "editor", "sensitive": True, "assignable_to": ["owner"], "grant_count": 2,
+             "required_permission_count": 1, "optional_permission_count": 1},
+            {"role_id": "viewer", "sensitive": False, "assignable_to": ["guest", "member"], "grant_count": 1,
+             "required_permission_count": 1, "optional_permission_count": 0},
+        ],
+    }
+    target = _target_with_confirmed_stable(authority) | {
+        "permission_profile_summary": profile, "role_impact_summary": impact,
+    }
+    with pytest.raises(TrustedMetadataError, match="public role impact summary"):
+        authority.publish((target | {"role_impact_summary": impact | {"role_set_digest": ATTESTATION_DIGEST}},), now=NOW)
+    with pytest.raises(TrustedMetadataError, match="public role impact summary"):
+        authority.publish((target | {"role_impact_summary": impact | {"items": [
+            impact["items"][0] | {"optional_permission_count": 2}, impact["items"][1],
+        ]}},), now=NOW)
+    registry = ApplicationRegistryProjection(tmp_path / "receiver")
+    federation = registry.federation
+    bundle = authority.publish((target,), now=NOW)
+    address = (root, target["application_id"], target["release_digest"])
+    assert federation.import_catalog(root, bundle, now=NOW, publisher_ref="subnet:publisher") == 1
+    assert federation.observe_release(*address, now=NOW)["release"]["role_impact_summary"] == impact
+    with registry.navigation._write() as con:
+        rows = con.execute("SELECT fact_family,payload_json FROM federated_application_fact").fetchall()
+        stored = {row["fact_family"]: json.loads(row["payload_json"]) for row in rows}
+        assert stored["application_role_impact"] == impact
+        assert "role_impact_summary" not in stored["application_release"]
+        con.execute("DELETE FROM federated_application_fact WHERE fact_family='application_role_impact'")
+    assert "role_impact_summary" not in federation.observe_release(*address, now=NOW)["release"]
+    assert federation.import_catalog(root, bundle, now=NOW, publisher_ref="subnet:publisher") == 1
+    assert federation.observe_release(*address, now=NOW)["release"]["role_impact_summary"] == impact
+    assert federation.catalog_diagnostics(root, now=NOW)["projected_public_release_count"] == 1
+
+    later = NOW + timedelta(minutes=5)
+    previous_format = authority.publish(({key: value for key, value in target.items() if key != "role_impact_summary"},),
+                                        now=later)
+    assert federation.import_catalog(root, previous_format, now=later, publisher_ref="subnet:publisher") == 1
+    assert "role_impact_summary" not in federation.observe_release(*address, now=later)["release"]
 
 
 def test_invalid_confirmed_channel_cannot_advance_receiver_trust(tmp_path, monkeypatch):

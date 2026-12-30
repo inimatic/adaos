@@ -18,7 +18,7 @@ from adaos.domain.invocation import (
     ApplicationEditionExecutionIdentity, ApplicationExecutionIdentity, InvocationAdmissionError, RuntimeClosureProviderIdentity,
 )
 from adaos.services.application_registry_projection import ApplicationRegistryProjectionError
-from .lifecycle import observe_runtime_admission, workspace_release_kind
+from .lifecycle import matches_active_installation, observe_runtime_admission
 from .read_observation import observe_read, read_phase
 from .runtime_channel import ApplicationRuntimeChannel, RuntimeChannelConflict, RuntimeChannelObservation, RuntimeChannelSnapshot
 from .runtime_selection import (
@@ -36,6 +36,7 @@ class SelectedAuthority:
     release: ApplicationRelease
     # Detached private declaration; never carried into the envelope.
     interface: Mapping[str, Any]
+    application_title: str
 
     def runtime_context(self) -> dict[str, Any]:
         """Compatibility shape for the *same* Application access evaluator."""
@@ -102,7 +103,8 @@ class ApplicationInvocationAuthority:
         try:
             # A selected runtime must have a transaction-owning channel. The
             # migration-only JSON/installed fallback cannot provide this lease.
-            channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
+            with read_phase("native_channel"):
+                channel = ApplicationRuntimeChannel(self.state_dir, application_id).observe_snapshot()
             snapshot = channel.snapshot
             selection = snapshot.placement(webspace_id) if snapshot is not None else None
             if snapshot is None or selection is None:
@@ -128,19 +130,19 @@ class ApplicationInvocationAuthority:
     ) -> SelectedAuthority:
         if placement_generation is None:
             raise InvocationAdmissionError("authority_invalid", "placement_generation_unavailable")
-        release, interface, facts = self._verified_release_facts(
+        release, interface, facts, application_title = self._verified_release_facts(
             selection, transition_pending=transition_pending, materialization=materialization,
         )
         identity = ApplicationExecutionIdentity(
             **facts, webspace_id=selection.webspace_id, selection_revision=selection.revision,
             placement_generation=placement_generation,
         )
-        return SelectedAuthority(identity, selection, release, interface)
+        return SelectedAuthority(identity, selection, release, interface, application_title)
 
     def _observe_edition_authority(
         self, edition: SelectedRuntimeEdition, *, transition_pending: bool,
     ) -> SelectedEditionAuthority:
-        release, interface, facts = self._verified_release_facts(edition, transition_pending=transition_pending)
+        release, interface, facts, _ = self._verified_release_facts(edition, transition_pending=transition_pending)
         identity = ApplicationEditionExecutionIdentity(**facts, edition_revision=edition.revision)
         return SelectedEditionAuthority(identity, edition, release, interface)
 
@@ -152,10 +154,12 @@ class ApplicationInvocationAuthority:
         """The same exact release/admission law for scoped and logical owner identities."""
         application_id = selection.application_id
         workspace = selection.runtime_root_ref == "workspace"
-        # The Workspace channel-set read below validates the current definition.
+        application = None
+        # A Trial verifies its own exact current definition before the release.
         if not workspace:
             with read_phase("trial_application_definition", measure_thread_cpu=True):
-                if self.store.get_application(application_id).application_id != application_id:
+                application = self.store.get_application(application_id)
+                if application.application_id != application_id:
                     raise InvocationAdmissionError("authority_invalid", "application_identity_mismatch")
         scenario_id = materialization[1] if materialization is not None else None
         with read_phase("release_source", measure_thread_cpu=True):
@@ -187,23 +191,24 @@ class ApplicationInvocationAuthority:
                 installation = self.store.get_installation(application_id)
         except FileNotFoundError:
             installation = None
-        exact_installation = (
-            installation if installation is not None and installation.status == "active"
-            and installation.installed_release_digest == selection.release_digest else None
-        )
+        exact_installation = installation if matches_active_installation(installation, selection.release_digest) else None
         if selection.source == "stable_installation" and exact_installation is None:
             raise InvocationAdmissionError("context_stale", "installation_changed")
-        workspace_kind = None
         if workspace and exact_installation is not None:
-            with read_phase("workspace_release_channel", measure_thread_cpu=True):
-                workspace_kind = workspace_release_kind(self.store, application_id, selection.release_digest,
-                                                        verified_lifecycle=release.lifecycle)
+            with read_phase("workspace_application_definition", measure_thread_cpu=True):
+                application = self.store.get_application(application_id)
         with read_phase("runtime_admission", measure_thread_cpu=True):
-            admission = observe_runtime_admission(
-                self.state_dir, selection, store=self.store, installation=installation,
-                workspace_kind=workspace_kind, transition_pending=transition_pending,
-            )
-        if admission.get("admission") not in {"admitted", "expiring"}:
+            if workspace:
+                # The exact installation and channel fence admit this runtime.
+                # Publication channels classify its release on lifecycle surfaces.
+                admitted = exact_installation is not None and not transition_pending
+            else:
+                admission = observe_runtime_admission(
+                    self.state_dir, selection, store=self.store, installation=installation,
+                    transition_pending=transition_pending,
+                )
+                admitted = admission.get("admission") in {"admitted", "expiring"}
+        if not admitted or application is None:
             raise InvocationAdmissionError("authority_invalid", "runtime_admission_unavailable")
         if materialization is not None:
             channel, _, materialized_digest = materialization
@@ -222,7 +227,7 @@ class ApplicationInvocationAuthority:
             "runtime_root_ref": selection.runtime_root_ref, "runtime_source": selection.source,
             "installation_id": exact_installation.installation_id if exact_installation else None,
             "installation_revision": exact_installation.revision if exact_installation else None,
-        }
+        }, application.display["title"]
 
     def selected_edition(self, application_id: str, *, release_digest: str | None = None) -> SelectedEditionAuthority:
         """Read one current native logical provider, not a presentation launch."""
@@ -258,7 +263,8 @@ class ApplicationInvocationAuthority:
         """Check the rendered host of a launcher whose declaring Application is separate."""
         try:
             owner = ApplicationRuntimeChannel(self.state_dir, application_id)
-            channel = owner.observe_snapshot()
+            with read_phase("native_channel"):
+                channel = owner.observe_snapshot()
             snapshot = channel.snapshot
             authority = snapshot.placement(webspace_id) if snapshot is not None else None
             installation = None
@@ -425,11 +431,15 @@ class ApplicationInvocationAuthority:
             # A Trial must use its own admitted closure; never execute a
             # production or other Trial copy just because it has the same id.
             raise InvocationAdmissionError("binding_unavailable", "trial_dependency_binding_missing")
-        try:
-            indexed = self.navigation.component_candidates(component_ref, installed_compatibility=False,
-                                                           include_placements=False)
-        except _OWNER_ERRORS as exc:
-            raise InvocationAdmissionError("binding_unavailable", "provider_index_unavailable") from exc
+
+        def observe_candidates():
+            try:
+                return self.navigation.component_candidates(component_ref, installed_compatibility=False,
+                                                            include_placements=False)
+            except _OWNER_ERRORS as exc:
+                raise InvocationAdmissionError("binding_unavailable", "provider_index_unavailable") from exc
+
+        indexed = observe_candidates()
         if indexed is None:
             raise InvocationAdmissionError("binding_unavailable", "provider_index_unprepared")
         candidates = tuple(item for item in indexed.selected_editions if item.runtime_root_ref == "workspace")
@@ -448,7 +458,15 @@ class ApplicationInvocationAuthority:
             ):
                 providers.append(provider)
         if not self.navigation.catalog_cut_current(indexed.generation, epoch_id=indexed.epoch_id):
-            raise InvocationAdmissionError("binding_unavailable", "provider_index_changed")
+            # Another Application edit or Desktop placement may have advanced
+            # the catalog while the exact Workspace editions stayed current.
+            if len(providers) == 1:
+                providers[0] = self.recheck_edition(providers[0].identity)
+            current = observe_candidates()
+            if (current is None or current.epoch_id != indexed.epoch_id
+                    or tuple(item for item in current.selected_editions
+                             if item.runtime_root_ref == "workspace") != candidates):
+                raise InvocationAdmissionError("binding_unavailable", "provider_index_changed")
         if len(providers) != 1:
             # The historical no-lock profile still requires a selected
             # exact Workspace owner; an arbitrary unplaced slot is not proof.

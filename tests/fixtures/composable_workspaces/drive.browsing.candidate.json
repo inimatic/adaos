@@ -1,0 +1,715 @@
+{
+  "schema": "adaos.builder.semantic_prototype_candidate.v2",
+  "document_id": "drive_browsing_witness",
+  "title": {
+    "en": "AdaOS Drive"
+  },
+  "layout": {
+    "pattern": "workbench",
+    "density": "compact",
+    "content_width": "fluid",
+    "scroll": "page",
+    "regions": [
+      {
+        "id": "toolbar",
+        "role": "toolbar",
+        "priority": 80,
+        "scroll": "none",
+        "wide": "stack",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0,
+        "placement": {
+          "band": "top",
+          "order": 10
+        }
+      },
+      {
+        "id": "left",
+        "role": "collection",
+        "priority": 100,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 284,
+        "preferred_px": 480,
+        "max_px": 2400,
+        "grow": 1,
+        "placement": null
+      },
+      {
+        "id": "right",
+        "role": "detail",
+        "priority": 100,
+        "scroll": "region",
+        "wide": "pane",
+        "compact": "stack",
+        "min_px": 284,
+        "preferred_px": 480,
+        "max_px": 2400,
+        "grow": 1,
+        "placement": null
+      },
+      {
+        "id": "context",
+        "role": "status",
+        "priority": 80,
+        "scroll": "none",
+        "wide": "stack",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0,
+        "placement": {
+          "band": "bottom",
+          "order": 10
+        }
+      },
+      {
+        "id": "commands",
+        "role": "commands",
+        "priority": 80,
+        "scroll": "none",
+        "wide": "stack",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0,
+        "placement": {
+          "band": "bottom",
+          "order": 20
+        }
+      },
+      {
+        "id": "transfers",
+        "role": "utility",
+        "priority": 80,
+        "scroll": "none",
+        "wide": "stack",
+        "compact": "stack",
+        "min_px": null,
+        "preferred_px": null,
+        "max_px": null,
+        "grow": 0,
+        "placement": {
+          "band": "bottom",
+          "order": 30
+        }
+      }
+    ],
+    "workspace": {
+      "mode_switcher": null,
+      "groups": [],
+      "compact_peers": {
+        "id": "drive-peers",
+        "default_region_ref": "left",
+        "members": [
+          {
+            "region_ref": "left",
+            "label": {
+              "en": "Left"
+            }
+          },
+          {
+            "region_ref": "right",
+            "label": {
+              "en": "Right"
+            }
+          }
+        ]
+      },
+      "browsing": {
+        "panes": [
+          {
+            "view_ref": "left_files",
+            "initial_location_ref": "meetings"
+          },
+          {
+            "view_ref": "right_files",
+            "initial_location_ref": "cloud"
+          }
+        ],
+        "locations": [
+          {
+            "id": "work",
+            "label": {
+              "en": "Work files"
+            },
+            "parent_ref": null
+          },
+          {
+            "id": "projects",
+            "label": {
+              "en": "Projects"
+            },
+            "parent_ref": "work"
+          },
+          {
+            "id": "meetings",
+            "label": {
+              "en": "Meetings"
+            },
+            "parent_ref": "projects"
+          },
+          {
+            "id": "audio",
+            "label": {
+              "en": "Recordings"
+            },
+            "parent_ref": "meetings"
+          },
+          {
+            "id": "google",
+            "label": {
+              "en": "Google Drive"
+            },
+            "parent_ref": null
+          },
+          {
+            "id": "backups",
+            "label": {
+              "en": "Backups"
+            },
+            "parent_ref": "google"
+          },
+          {
+            "id": "cloud",
+            "label": {
+              "en": "Meetings"
+            },
+            "parent_ref": "backups"
+          }
+        ],
+        "entry_location_field_ref": "directory",
+        "entry_child_location_field_ref": "child_location",
+        "name_field_ref": "name",
+        "description_field_ref": "size",
+        "preview_field_refs": [
+          "type_label",
+          "size",
+          "date",
+          "notes"
+        ],
+        "summary_region_ref": "context",
+        "queue_region_ref": "transfers",
+        "operations": [
+          {
+            "id": "rename",
+            "label": {
+              "en": "Rename"
+            },
+            "operation": "review",
+            "target": "current_record",
+            "description": {
+              "en": "Review the name of the current entry."
+            }
+          },
+          {
+            "id": "preview",
+            "label": {
+              "en": "Preview"
+            },
+            "operation": "preview",
+            "target": "current_record",
+            "description": null
+          },
+          {
+            "id": "copy",
+            "label": {
+              "en": "Copy"
+            },
+            "operation": "enqueue",
+            "target": "marked_records_to_peer",
+            "description": {
+              "en": "Review the selected entries and their destination."
+            }
+          },
+          {
+            "id": "new_folder",
+            "label": {
+              "en": "New folder"
+            },
+            "operation": "review",
+            "target": "active_location",
+            "description": {
+              "en": "Review the directory for a new folder."
+            }
+          },
+          {
+            "id": "queue",
+            "label": {
+              "en": "Transfers"
+            },
+            "operation": "toggle_queue",
+            "target": "workspace",
+            "description": null
+          }
+        ],
+        "command_bars": [
+          {
+            "id": "desktop_menu",
+            "region_ref": "toolbar",
+            "band": "top",
+            "visibility": "wide",
+            "buttons": [],
+            "menus": [
+              {
+                "id": "file",
+                "label": {
+                  "en": "File"
+                },
+                "operation_refs": [
+                  "rename",
+                  "new_folder"
+                ]
+              },
+              {
+                "id": "view",
+                "label": {
+                  "en": "View"
+                },
+                "operation_refs": [
+                  "preview"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "phone_menu",
+            "region_ref": "toolbar",
+            "band": "top",
+            "visibility": "compact",
+            "buttons": [],
+            "menus": [
+              {
+                "id": "actions",
+                "label": {
+                  "en": "Actions"
+                },
+                "operation_refs": [
+                  "rename",
+                  "new_folder"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "shortcuts",
+            "region_ref": "commands",
+            "band": "bottom",
+            "visibility": "all",
+            "buttons": [
+              {
+                "operation_ref": "rename",
+                "shortcut": "F2"
+              },
+              {
+                "operation_ref": "preview",
+                "shortcut": "F3"
+              },
+              {
+                "operation_ref": "copy",
+                "shortcut": "F5"
+              },
+              {
+                "operation_ref": "new_folder",
+                "shortcut": "F7"
+              },
+              {
+                "operation_ref": "queue",
+                "shortcut": null
+              }
+            ],
+            "menus": []
+          }
+        ]
+      }
+    }
+  },
+  "resources": [
+    {
+      "id": "entries",
+      "item_label": {
+        "en": "Directory entry"
+      },
+      "item_semantics": "One file or folder in a directory.",
+      "fulfills": [],
+      "read_only_when": null,
+      "fields": [
+        {
+          "id": "name",
+          "label": {
+            "en": "Name"
+          },
+          "value_type": "short_text",
+          "required": true,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "size",
+          "label": {
+            "en": "Size"
+          },
+          "value_type": "short_text",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "date",
+          "label": {
+            "en": "Date"
+          },
+          "value_type": "short_text",
+          "required": true,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "entry_kind",
+          "label": {
+            "en": "Entry kind"
+          },
+          "value_type": "short_text",
+          "required": true,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "directory",
+          "label": {
+            "en": "Directory"
+          },
+          "value_type": "short_text",
+          "required": true,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "child_location",
+          "label": {
+            "en": "Folder location"
+          },
+          "value_type": "short_text",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "entry_icon",
+          "label": {
+            "en": "Entry icon"
+          },
+          "value_type": "short_text",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "type_label",
+          "label": {
+            "en": "Type"
+          },
+          "value_type": "short_text",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "icon_tone",
+          "label": {
+            "en": "Icon tone"
+          },
+          "value_type": "short_text",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        },
+        {
+          "id": "notes",
+          "label": {
+            "en": "Preview"
+          },
+          "value_type": "markdown",
+          "required": false,
+          "editable": false,
+          "options": [],
+          "help_text": null,
+          "placeholder": null,
+          "visible_when": null,
+          "fulfills": []
+        }
+      ],
+      "records": [
+        {
+          "id": "audio",
+          "values": [
+            "Recordings",
+            null,
+            "18.12.26",
+            "folder",
+            "meetings",
+            "audio",
+            "folder-outline",
+            "Папка",
+            "warning",
+            null
+          ]
+        },
+        {
+          "id": "meeting",
+          "values": [
+            "Project.adaosproj",
+            "4,8 ГБ",
+            "18.12.26",
+            "project",
+            "meetings",
+            null,
+            "document-outline",
+            "Проект AdaOS",
+            "tertiary",
+            null
+          ]
+        },
+        {
+          "id": "recording",
+          "values": [
+            "Interview.wav",
+            "164 МБ",
+            "18.12.26",
+            "data",
+            "audio",
+            null,
+            "code-outline",
+            "Файл данных",
+            "secondary",
+            null
+          ]
+        },
+        {
+          "id": "meeting11",
+          "values": [
+            "Archive.adaosproj",
+            "2,7 ГБ",
+            "11.12.26",
+            "project",
+            "cloud",
+            null,
+            "document-outline",
+            "Проект AdaOS",
+            "tertiary",
+            null
+          ]
+        }
+      ]
+    }
+  ],
+  "views": [
+    {
+      "id": "left_files",
+      "role": "collection",
+      "title": {
+        "en": "Left"
+      },
+      "resource_ref": "entries",
+      "region_role": "left",
+      "surface": "inline",
+      "presentation": "table",
+      "field_refs": [
+        "name",
+        "size",
+        "date"
+      ],
+      "field_display": [
+        {
+          "field_ref": "name",
+          "align": "start",
+          "overflow": "truncate",
+          "table": {
+            "width_px": null,
+            "compact_visibility": null,
+            "sortable": true,
+            "leading_icon": {
+              "icon_field_ref": "entry_icon",
+              "tooltip_field_ref": "type_label",
+              "tone_field_ref": "icon_tone"
+            }
+          }
+        },
+        {
+          "field_ref": "size",
+          "align": "end",
+          "overflow": "truncate",
+          "table": {
+            "width_px": 72,
+            "compact_visibility": null,
+            "sortable": true,
+            "leading_icon": null
+          }
+        },
+        {
+          "field_ref": "date",
+          "align": "end",
+          "overflow": "truncate",
+          "table": {
+            "width_px": 80,
+            "compact_visibility": "hide",
+            "sortable": true,
+            "leading_icon": null
+          }
+        }
+      ],
+      "empty_state": {
+        "title": {
+          "en": "This folder is empty"
+        },
+        "detail": null
+      },
+      "initial_selection_id": "meeting",
+      "selection": {
+        "mode": "multiple",
+        "indicator": "checkbox",
+        "row_activation": "select",
+        "scope": "view"
+      },
+      "scope_filters": [],
+      "filter": null,
+      "query_controls": [],
+      "selection_filter": null,
+      "compact_presentation": null,
+      "presentation_options": null,
+      "activation_source_view_ref": null,
+      "section": null,
+      "media": null,
+      "preview_actions": [],
+      "fulfills": []
+    },
+    {
+      "id": "right_files",
+      "role": "collection",
+      "title": {
+        "en": "Right"
+      },
+      "resource_ref": "entries",
+      "region_role": "right",
+      "surface": "inline",
+      "presentation": "table",
+      "field_refs": [
+        "name",
+        "size",
+        "date"
+      ],
+      "field_display": [
+        {
+          "field_ref": "name",
+          "align": "start",
+          "overflow": "truncate",
+          "table": {
+            "width_px": null,
+            "compact_visibility": null,
+            "sortable": true,
+            "leading_icon": {
+              "icon_field_ref": "entry_icon",
+              "tooltip_field_ref": "type_label",
+              "tone_field_ref": "icon_tone"
+            }
+          }
+        },
+        {
+          "field_ref": "size",
+          "align": "end",
+          "overflow": "truncate",
+          "table": {
+            "width_px": 72,
+            "compact_visibility": null,
+            "sortable": true,
+            "leading_icon": null
+          }
+        },
+        {
+          "field_ref": "date",
+          "align": "end",
+          "overflow": "truncate",
+          "table": {
+            "width_px": 80,
+            "compact_visibility": "hide",
+            "sortable": true,
+            "leading_icon": null
+          }
+        }
+      ],
+      "empty_state": {
+        "title": {
+          "en": "This folder is empty"
+        },
+        "detail": null
+      },
+      "initial_selection_id": null,
+      "selection": {
+        "mode": "multiple",
+        "indicator": "checkbox",
+        "row_activation": "select",
+        "scope": "view"
+      },
+      "scope_filters": [],
+      "filter": null,
+      "query_controls": [],
+      "selection_filter": null,
+      "compact_presentation": null,
+      "presentation_options": null,
+      "activation_source_view_ref": null,
+      "section": null,
+      "media": null,
+      "preview_actions": [],
+      "fulfills": []
+    }
+  ],
+  "relationships": [],
+  "commands": [],
+  "capability_surfaces": [],
+  "representative_states": [],
+  "requirement_bindings": [],
+  "capability_gaps": [],
+  "automation_requirements": []
+}

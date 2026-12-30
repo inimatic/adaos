@@ -1177,6 +1177,12 @@ class BuilderWorkbenchService:
                         if isinstance(legacy_binding.get("preview_target"), Mapping)
                         else {}
                     )
+                    if selected_preview_target.get("follow_active"):
+                        effective_target = await asyncio.to_thread(
+                            self.existing_preview_target, dev_id, expected_source_webspace_id=source_id,
+                        )
+                        if effective_target:
+                            selected_preview_target = effective_target
                     target_stage = str(selected_preview_target.get("stage") or "").strip().lower()
                     target_revision = str(selected_preview_target.get("revision") or "").strip()
                     target_scenario = str(selected_preview_target.get("scenario_id") or selected_preview_target.get("object_id") or "").strip()
@@ -1348,22 +1354,19 @@ class BuilderWorkbenchService:
         if not isinstance(target, Mapping):
             return None
         effective = dict(target)
-        if not bool(effective.get("follow_active")):
-            return effective
         scenario_id = str(
             effective.get("scenario_id") or effective.get("object_id") or ""
         ).strip()
         if not scenario_id:
             return effective
-        metadata = _read_json(
-            Path(self.state_dir or current_state_dir())
-            / "builder"
-            / "workflow_snapshots"
-            / "scenario"
-            / _safe_path_token(scenario_id)
-            / "automation"
-            / "snapshot.json"
-        )
+        from .automation_snapshot import automation_snapshot_root, read_automation_application
+
+        root = automation_snapshot_root(Path(self.state_dir or current_state_dir()), scenario_id)
+        if not bool(effective.get("follow_active")):
+            if effective.get("stage") == "automation" and effective.get("revision"):
+                effective["application"] = read_automation_application(root, scenario_id, effective["revision"])
+            return effective
+        metadata = _read_json(root / "snapshot.json")
         retained_revision = str(metadata.get("task_id") or "").strip()
         if (
             metadata.get("object_type") != "scenario"
@@ -1415,8 +1418,18 @@ class BuilderWorkbenchService:
             effective["resolved_follow_active_stage"] = True
         if str(effective.get("revision") or "").strip() != retained_revision:
             effective["revision"] = retained_revision
-            effective["label"] = f"active: {scenario_id} @ {retained_revision}"
+            effective.pop("application", None)
             effective["resolved_follow_active"] = True
+        application = read_automation_application(root, scenario_id, retained_revision)
+        if effective.get("application") != application:
+            effective["application"] = application
+            effective["resolved_follow_active"] = True
+        if effective.get("resolved_follow_active"):
+            version = (application or {}).get("version")
+            effective["label"] = (
+                f"active: {scenario_id} · {version}"
+                if version else f"active: {scenario_id} @ {retained_revision}"
+            )
         return effective
 
     def get_workspace_binding(self, source_webspace_id: str | None = None) -> dict[str, Any]:
@@ -1876,9 +1889,12 @@ class BuilderWorkbenchService:
         """Resolve the retained preview for inspection without selecting or advancing an edition."""
         from adaos.sdk import navigation
         from adaos.sdk.builder.preview import public_app_base
+        from .errors import PreviewOperationSuperseded
 
         source = safe_source_webspace_id(source_webspace_id)
         current = self.reconciler.describe(source)
+        if operation_id and current.get("operation_id") and current["operation_id"] != operation_id:
+            raise PreviewOperationSuperseded("The Preview selection changed. Read the current selection in Builder")
         evidence = current.get("review_evidence") or {}
         preview = str(evidence.get("preview_webspace_id") or "")
         try:
@@ -2071,6 +2087,7 @@ class BuilderWorkbenchService:
         ticket_id: str | None = None,
         selected_object_type: str | None = None,
         selected_object_id: str | None = None,
+        expected_alpha_version: str | None = None,
     ) -> dict[str, Any]:
         target_surface = str(surface or "preview").strip().lower()
         if target_surface not in {"preview", "authoring"}:
@@ -2081,7 +2098,22 @@ class BuilderWorkbenchService:
             raise ValueError("selected_object_type and selected_object_id must be provided together")
 
         binding = await asyncio.to_thread(self.get_workspace_binding, source_webspace_id)
-        if target_surface == "preview":
+        if expected_alpha_version is not None:
+            if target_surface != "preview" or not runtime_scenario_id:
+                raise ValueError("Alpha Preview requires the selected scenario and version")
+            source_id = self.resolve_source_webspace_id(source_webspace_id)
+            alpha_target = await asyncio.to_thread(
+                self._catalog_alpha_target, runtime_scenario_id, expected_alpha_version,
+            )
+            previous = binding.get("preview_target")
+            if previous != alpha_target:
+                binding = await asyncio.to_thread(
+                    self.set_preview_target, source_webspace_id=source_id, target=alpha_target,
+                )
+            binding = await self.ensure_dev_webspace(
+                source_id, runtime_scenario_id=runtime_scenario_id, force_runtime_reload=previous != alpha_target,
+            )
+        elif target_surface == "preview":
             binding = await self.ensure_dev_webspace(
                 source_webspace_id,
                 active_draft_id=active_draft_id if active_draft_id is not None else binding.get("active_draft_id"),
@@ -2151,6 +2183,36 @@ class BuilderWorkbenchService:
         return {
             **self.open_dev_webspace(source_id, base_url=base_url),
             "binding": binding,
+        }
+
+    def _catalog_alpha_target(self, scenario_id: str, expected_version: str) -> dict[str, Any]:
+        from .automation_snapshot import automation_snapshot_root, read_accepted_application
+        from adaos.services.applications.runtime_integrity import observe_development_alpha
+        from adaos.services.agent_context import get_ctx
+
+        scenario = str(scenario_id).strip()
+        root = automation_snapshot_root(Path(self.state_dir or current_state_dir()), scenario)
+        checkpoint = read_accepted_application(root, scenario)
+        revision = str(checkpoint.get("task_id") or "")
+        if not revision:
+            raise ValueError("The selected Alpha has no retained Automation result")
+        application = checkpoint.get("application")
+        if (not application or application.get("version") != expected_version
+                or not application.get("id")):
+            raise ValueError("The selected Alpha version has no matching Preview source")
+        alpha = observe_development_alpha(get_ctx(), application["id"]) or {}
+        if alpha.get("version") != expected_version or alpha.get("primary_ref") != f"scenario:{scenario}":
+            raise ValueError("The selected Alpha changed. Refresh the application catalog")
+        if checkpoint.get("manifest_digest"):
+            from adaos.sdk.developer import compositions
+
+            if compositions.get(application["id"]).get("manifest_digest") != checkpoint["manifest_digest"]:
+                raise ValueError("The Alpha source changed after its Preview was prepared")
+        return {
+            "schema": "adaos.builder.preview_target.v1", "object_type": "scenario",
+            "object_id": scenario, "scenario_id": scenario, "stage": "automation",
+            "revision": revision, "label": f"Alpha {expected_version}",
+            "follow_active": False, "application": application,
         }
 
     def dialog_widget_config(

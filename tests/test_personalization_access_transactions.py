@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from adaos.domain.personalization_access import Grant, ScopeRef, SubjectRef
+from adaos.domain.personalization_access import Grant, Membership, ScopeRef, SessionKey, SubjectRef
 from adaos.services.personalization_access import (
     PersonalizationAccessError, PersonalizationAccessService, PersonalizationAccessStore,
 )
@@ -76,6 +76,42 @@ def test_access_failed_persistence_does_not_leak_pending_facts(tmp_path, monkeyp
     with pytest.raises(OSError):
         store.put_user(READER)
     assert store.snapshot() == before
+
+
+def test_live_access_diagnostics_count_only_changed_committed_input_families(tmp_path, monkeypatch):
+    from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
+
+    path = tmp_path / "access.json"
+    store, other = PersonalizationAccessStore(path), PersonalizationAccessStore(path)
+    session = SessionKey("private-session", "key", subject=READER)
+    membership = Membership(READER, SCOPE, "guest", grant_id="private-membership")
+    baseline = live_policy_input_commit_counts()
+    with store.batch():
+        other.put_session(session)
+        other.put_membership(membership)
+        assert live_policy_input_commit_counts() == baseline
+    committed = live_policy_input_commit_counts()
+    assert committed == {**baseline, "session_commit_total": baseline["session_commit_total"] + 1,
+                         "membership_commit_total": baseline["membership_commit_total"] + 1}
+    other.put_session(session)
+    other.put_membership(membership)
+    with store.batch():
+        other.update_session(session.session_id, {"status": "revoked"})
+        other.put_session(session)
+    assert live_policy_input_commit_counts() == committed
+
+    def fail():
+        raise OSError("write failed")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "_save_now", fail)
+        with pytest.raises(OSError, match="write failed"):
+            store.delete_user_account(READER.id)
+    assert store.get_session(session.session_id)["status"] == "active"
+    assert live_policy_input_commit_counts() == committed
+    store.delete_user_account(READER.id)
+    assert live_policy_input_commit_counts() == {**committed, "session_commit_total": committed["session_commit_total"] + 1,
+        "membership_commit_total": committed["membership_commit_total"] + 1}
 
 
 @pytest.mark.parametrize("contents", ["{", "[]", '{"grants": []}'])

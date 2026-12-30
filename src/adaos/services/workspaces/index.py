@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -43,11 +44,10 @@ _ENSURED_WORKSPACE_SCHEMA_REVISIONS: set[tuple[str, str]] = set()
 _WARNED_UNRESOLVED_WORKSPACE_IDS: set[str] = set()
 @dataclass(frozen=True, slots=True)
 class _PendingScenarioOverlay:
-    scenario_id: Any
+    scenario_id: str | None
     requested_at: float
     reason: str
-    navigation_id: str | None = None
-    deferred_selection: DeferredWorkspaceSelection | None = None
+    deferred_selection: DeferredWorkspaceSelection
 
 
 _PENDING_CURRENT_SCENARIO_OVERLAYS: dict[str, _PendingScenarioOverlay] = {}
@@ -1072,21 +1072,28 @@ def existing_workspace_ids(workspace_ids: Iterable[str]) -> set[str]:
     if not targets:
         return set()
     ids = tuple(dict.fromkeys(targets.values()))
-    found: set[str] = set()
-    with get_ctx().sql.connect(read_only=True) as con:
-        try:
-            for offset in range(0, len(ids), 128):
-                chunk = ids[offset:offset + 128]
-                placeholders = ",".join("?" for _ in chunk)
-                rows = con.execute(
-                    f"SELECT workspace_id FROM y_workspaces WHERE workspace_id IN ({placeholders})",
-                    chunk,
-                ).fetchall()
-                found.update(row[0] for row in rows)
-        except sqlite3.OperationalError as exc:
-            if "no such table: y_workspaces" not in str(exc).lower():
-                raise
-            return set()
+    sql = get_ctx().sql
+    read = getattr(sql, "fetch_readonly", None)
+    chunk_size = 128
+
+    def select_ids(fetch, chunk: tuple[str, ...]) -> set[str]:
+        placeholders = ",".join("?" for _ in chunk)
+        statement = f"SELECT workspace_id FROM y_workspaces WHERE workspace_id IN ({placeholders})"
+        return {row[0] for row in fetch(statement, chunk)}
+
+    try:
+        if callable(read) and len(ids) <= chunk_size:
+            found = select_ids(read, ids)
+        else:
+            # Keep larger observations on one database handle across chunks.
+            found = set()
+            with sql.connect(read_only=True) as con:
+                for offset in range(0, len(ids), chunk_size):
+                    found.update(select_ids(con.execute, ids[offset:offset + chunk_size]))
+    except sqlite3.OperationalError as exc:
+        if "no such table: y_workspaces" not in str(exc).lower():
+            raise
+        return set()
     return {original for original, normalized in targets.items() if normalized in found}
 
 
@@ -1112,9 +1119,18 @@ def observe_workspace_manifest(workspace_id: str) -> Optional[WebspaceManifest]:
     request-time authorization to initialize or repair the catalog.
     """
     workspace_id = _normalize_workspace_id(workspace_id)
-    with get_ctx().sql.connect(read_only=True) as con:
-        row = con.execute(f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?",
-                          (workspace_id,)).fetchone()
+    sql = get_ctx().sql
+    statement = f"SELECT {_ROW_SELECT} FROM y_workspaces WHERE workspace_id=?"
+    read = getattr(sql, "fetch_readonly", None)
+    if callable(read):
+        try:
+            rows = read(statement, (workspace_id,))
+        except FileNotFoundError as exc:
+            raise sqlite3.OperationalError("workspace_catalog_unavailable") from exc
+        row = rows[0] if rows else None
+    else:
+        with sql.connect(read_only=True) as con:
+            row = con.execute(statement, (workspace_id,)).fetchone()
     return _row_from_db(row) if row is not None else None
 
 
@@ -1548,10 +1564,16 @@ def set_workspace_manifest(
 def _emit_application_pin_change(before: WebspaceManifest, after: WebspaceManifest) -> None:
     if before.ui_overlay_json == after.ui_overlay_json:
         return
-    if set(effective_application_pins(before.desktop_overlay)) != set(effective_application_pins(after.desktop_overlay)):
+    old_layout, new_layout = before.desktop_overlay, after.desktop_overlay
+    pins_changed = set(effective_application_pins(old_layout)) != set(effective_application_pins(new_layout))
+    if pins_changed:
         from adaos.services.application_launcher_events import publish_workspace_application_pins_changed
 
         publish_workspace_application_pins_changed(after.workspace_id)
+    if pins_changed or any(old_layout.get(key) != new_layout.get(key) for key in ("iconOrder", "iconMediaOverrides")):
+        from adaos.services.application_launcher_events import publish_workspace_application_layout_changed
+
+        publish_workspace_application_layout_changed(after.workspace_id)
 
 
 class WorkspaceOverlayConflict(ValueError):
@@ -2280,30 +2302,23 @@ def _current_scenario_overlay_retry_worker() -> None:
             _INFLIGHT_CURRENT_SCENARIO_OVERLAYS[webspace_id] = pending
         deferred = pending.deferred_selection
         try:
-            if deferred is not None:
-                _persist_navigation_selector(deferred.receipt, deferred=deferred)
-            elif pending.navigation_id:
-                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id, navigation_id=pending.navigation_id)
-            else:
-                set_workspace_current_scenario_overlay(webspace_id, pending.scenario_id)
+            _persist_navigation_selector(deferred.receipt, deferred=deferred)
         except NavigationSuperseded:
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
         except (_WorkspaceSelectionChanged, WorkspaceDeletedError, CallerAccessDenied) as exc:
-            if deferred is not None:
-                _discard_deferred_selection(deferred)
-                reason = "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "workspace_selection_changed"
-                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
+            _discard_deferred_selection(deferred)
+            reason = "desktop_access_denied" if isinstance(exc, CallerAccessDenied) else "workspace_selection_changed"
+            mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 _WORKSPACE_PERSISTENCE_DIAGNOSTICS["overlay_superseded_total"] += 1
             continue
         except (sqlite3.OperationalError, WorkspaceSelectionRecoveryUnavailable) as exc:
             if isinstance(exc, sqlite3.OperationalError) and "locked" not in str(exc).lower():
-                if deferred is not None:
-                    mark_navigation_selector_persistence(deferred.receipt, "failed", reason="selector_storage_error")
+                mark_navigation_selector_persistence(deferred.receipt, "failed", reason="selector_storage_error")
                 with _WORKSPACE_SCHEMA_LOCK:
                     _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                     diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -2331,9 +2346,8 @@ def _current_scenario_overlay_retry_worker() -> None:
             retry_delay_s = min(2.0, retry_delay_s * 2.0)
             continue
         except Exception as exc:
-            if deferred is not None:
-                reason = "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError) else "selector_storage_error"
-                mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
+            reason = "desktop_access_unavailable" if isinstance(exc, PersonalizationAccessError) else "selector_storage_error"
+            mark_navigation_selector_persistence(deferred.receipt, "failed", reason=reason)
             with _WORKSPACE_SCHEMA_LOCK:
                 _INFLIGHT_CURRENT_SCENARIO_OVERLAYS.pop(webspace_id, None)
                 diagnostics = _WORKSPACE_PERSISTENCE_DIAGNOSTICS
@@ -2357,23 +2371,7 @@ def _current_scenario_overlay_retry_worker() -> None:
             diagnostics["last_overlay_error"] = ""
 
 
-def defer_workspace_current_scenario_overlay(
-    workspace_id: str,
-    scenario_id: Any,
-    *,
-    reason: str,
-    navigation_id: str | None = None,
-) -> dict[str, Any]:
-    from adaos.services.yjs.projection_convergence import navigation_commit
-    token = _normalize_workspace_id(workspace_id)
-    normalized_reason = str(reason or "sqlite.locked").strip() or "sqlite.locked"
-    with navigation_commit(token, navigation_id):
-        return _enqueue_current_scenario_overlay(
-            token, _PendingScenarioOverlay(scenario_id, time.time(), normalized_reason, navigation_id),
-        )
-
-
-def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverlay) -> dict[str, Any]:
+def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverlay) -> None:
     global _CURRENT_SCENARIO_OVERLAY_WORKER
     with _WORKSPACE_SCHEMA_LOCK:
         coalesced = (
@@ -2396,15 +2394,6 @@ def _enqueue_current_scenario_overlay(token: str, pending: _PendingScenarioOverl
                 daemon=True,
             )
             _CURRENT_SCENARIO_OVERLAY_WORKER.start()
-    return {
-        "accepted": True,
-        "pending": True,
-        "coalesced": coalesced,
-        "webspace_id": token,
-        "scenario_id": str(pending.scenario_id or "").strip() or None,
-        "reason": pending.reason,
-        "requested_at": pending.requested_at,
-    }
 
 
 def _set_workspace_desktop_field(workspace_id: str, field: str, value: Any) -> WebspaceManifest:
@@ -2442,8 +2431,39 @@ def set_workspace_page_schema_overlay(workspace_id: str, page_schema: Any) -> We
     return _set_workspace_desktop_field(workspace_id, "pageSchema", _clone_overlay_json_dict(page_schema))
 
 
-def set_workspace_icon_order_overlay(workspace_id: str, icon_order: Any) -> WebspaceManifest:
-    return _set_workspace_desktop_field(workspace_id, "iconOrder", _clone_overlay_text_list(icon_order))
+def set_workspace_icon_order_overlay(workspace_id: str, icon_order: Any, *, visible: frozenset[str] | None = None) -> WebspaceManifest:
+    requested = _clone_overlay_text_list(icon_order)
+    if visible is None:
+        return _set_workspace_desktop_field(workspace_id, "iconOrder", requested)
+    if set(requested) - visible:
+        raise ValueError("An icon order must address visible launchers")
+
+    def patch(overlay: dict[str, Any]) -> None:
+        desktop = overlay.setdefault("desktop", {})
+        next_visible = iter(requested)
+        order = []
+        for reference in desktop.get("iconOrder", ()):
+            if reference not in visible:
+                order.append(reference)
+            else:
+                replacement = next(next_visible, None)
+                if replacement is not None:
+                    order.append(replacement)
+        desktop["iconOrder"] = [*order, *next_visible]
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
+
+
+def set_workspace_icon_media_item(workspace_id: str, item_id: str, media: Mapping[str, Any] | None) -> WebspaceManifest:
+    def patch(overlay: dict[str, Any]) -> None:
+        desktop = overlay.setdefault("desktop", {})
+        overrides = desktop.setdefault("iconMediaOverrides", {})
+        if media is None:
+            overrides.pop(item_id, None)
+        else:
+            overrides[item_id] = dict(media)
+
+    return set_workspace_manifest(workspace_id, _patch_ui_overlay=patch)
 
 
 def set_workspace_widget_order_overlay(workspace_id: str, widget_order: Any) -> WebspaceManifest:

@@ -455,6 +455,7 @@ export interface WebUiActionButton {
   disabled?: boolean
   visibleIf?: string
   enabledIf?: string
+  shortcut?: 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8' | 'F9' | 'F10' | 'F11' | 'F12'
   value?: unknown
   stateKey?: string
   /** Keep the menu trigger's authored label/icon when false. Defaults to true. */
@@ -549,6 +550,7 @@ export interface WebUiStepInputs {
 export interface WebUiGroupInputs {
   layout?: 'row' | 'stack' | 'grid' | 'section' | 'disclosure'
   gap?: 'none' | 'xs' | 'sm' | 'md' | 'lg'
+  justify?: 'space-between'
   columns?: number
   minItemWidthPx?: number
   wrap?: boolean
@@ -685,6 +687,7 @@ export interface WebUiLayout {
   version: 2
   pattern: WebUiLayoutPattern
   density: 'compact' | 'comfortable' | 'spacious'
+  appearance?: 'framed'
   contentWidth?: 'fluid' | 'bounded' | 'reading'
   maxContentWidthPx?: number
   scroll?: 'page' | 'regions'
@@ -693,6 +696,8 @@ export interface WebUiLayout {
     id: string
     regionIds: readonly string[]
     defaultRegionId: string
+    activeStateKey?: string
+    revealStateKey?: string
   }
   interaction?: {
     selection?: 'none' | 'single' | 'multiple'
@@ -746,6 +751,7 @@ export interface WebUiWidgetConfig {
   dataSource?: Record<string, unknown>
   inputs?: WebUiFormInputs | WebUiListInputs | WebUiStepInputs | WebUiGroupInputs | WebUiOutlineInputs | WebUiDetailsInputs | WebUiChatInputs | WebUiActionsInputs | Record<string, unknown>
   actions?: readonly WebUiAction[]
+  visibleAt?: 'wide' | 'compact'
   [key: string]: unknown
 }
 

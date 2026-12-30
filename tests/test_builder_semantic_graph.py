@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from adaos.sdk.builder import semantic_ui as sdk
 from adaos.services.builder import semantic_graph as graph
 from adaos.services.builder.semantic_prototype import compile_semantic_prototype, compile_semantic_prototype_candidate
+from adaos.services.builder.task_spec import seal
 from adaos.services.builder.workflow import BuilderWorkflowError, BuilderWorkflowService
-from test_builder_semantic_prototype import _multi_resource_fixture, _multi_resource_candidate
+from test_builder_semantic_prototype import _automation_requirement, _multi_resource_fixture, _multi_resource_candidate
 
 
 def make_graph_project(tmp_path):
@@ -43,6 +46,39 @@ def make_graph_project(tmp_path):
 @pytest.fixture
 def graph_project(tmp_path):
     return make_graph_project(tmp_path)
+
+
+def test_implementation_reconciliation_replays_only_owned_caption(graph_project):
+    from adaos.services.builder.errors import SemanticBaselineDrift
+    from adaos.services.builder.semantic_continuation import reconcile_labels
+
+    _, _, root, document = graph_project
+    project = "project:semantic_labels"
+    original = graph._read(root / "webui.json")
+    baseline = graph.verify_baseline(document, original, project_ref=project, runtime_root=root)
+    operation = {"seq": 1, "kind": "label.set", "ref": "view:work-list", "locale": "en",
+                 "expected": next(view["title"]["en"] for view in document["views"] if view["id"] == "work-list"),
+                 "text": "Updated work list"}
+    candidate = graph.reduce_graph(document, [operation], write_refs=[operation["ref"]])["semantic_document"]
+    compiled = compile_semantic_prototype(candidate, project_ref=project, primary_locale=baseline["primary_locale"])
+    implementation = copy.deepcopy(baseline["compiled"]["webui"])
+    page = implementation["ui"]["application"]["desktop"]["pageSchema"]
+    call = {"type": "callSkill", "target": "work.copy", "params": {"destination": "$state.peer_folder"}}
+    page["autoActions"] = [call]
+    locale_assets = copy.deepcopy(baseline["compiled"]["locale_dictionaries"])
+    locale_assets["en"]["implementation.extra"] = "Live app copy"
+    result, dictionaries = reconcile_labels(baseline, compiled, implementation, locale_assets)
+    assert result["ui"]["application"]["desktop"]["pageSchema"]["autoActions"] == [call]
+    assert dictionaries["en"]["implementation.extra"] == "Live app copy"
+    assert "Updated work list" in dictionaries["en"].values()
+    assert result != compiled["webui"]
+
+    incompatible = copy.deepcopy(compiled)
+    incompatible["webui"]["ui"]["application"]["desktop"]["pageSchema"]["autoActions"] = [
+        {**call, "params": {"destination": "$state.active_folder"}},
+    ]
+    with pytest.raises(SemanticBaselineDrift, match="beyond the checked labels"):
+        reconcile_labels(baseline, incompatible, implementation, locale_assets)
 
 
 def operation(service, document, **changes):
@@ -168,6 +204,84 @@ def test_reducer_rejects_invalid_or_out_of_scope_operations(graph_project, chang
         sdk.replay(document, [{**request["ops"][0], **change}], write_refs=request["write_refs"])
 
 
+def test_legacy_baseline_uses_exact_admitted_brief_for_typed_deferrals(tmp_path, monkeypatch):
+    root = tmp_path / "semantic_labels"
+    journal = root / "llm_jobs"
+    journal.mkdir(parents=True)
+    project = "project:semantic_labels"
+    brief, source = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(source)
+    job = brief["principal_jobs"][0]
+    typed_ref = "req:" + "a" * 24
+    binding = next(item for item in candidate["requirement_bindings"] if item["requirement_ref"] == job["id"])
+    binding.update(requirement_ref=typed_ref, semantic_refs=[{"kind": "view", "id": candidate["views"][0]["id"]}])
+    job["id"] = typed_ref
+    brief = seal(brief, id_key="brief_id", prefix="brief:")
+    candidate["automation_requirements"] = [_automation_requirement(typed_ref)]
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief, project_ref=project)
+    document = compiled["semantic_document"]
+    webui = compiled["webui"]
+    details = next(widget for widget in webui["ui"]["application"]["desktop"]["pageSchema"]["widgets"]
+                   if widget["type"] == "item.details")
+    details["inputs"]["emptyText"] = "No details available."
+
+    with pytest.raises(BuilderWorkflowError, match="retained Prototype Brief"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+
+    task = seal({"scope": {"project_ref": "scenario:semantic_labels"}, "brief_digest": brief["digest"],
+                 "interpretation_status": "admitted"})
+    plan = seal({"brief_ref": brief["brief_id"], "brief_digest": brief["digest"],
+                 "task_spec_ref": task["task_spec_id"], "task_spec_digest": task["digest"]},
+                id_key="generation_plan_id", prefix="generation-plan:")
+    path = journal / (plan["generation_plan_id"].replace(":", "-") + ".json")
+    record = {"schema": "adaos.builder.generation_admission.v1", "brief": brief, "task_spec": task,
+              "generation_plan": plan}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    from adaos.sdk.builder import prototype
+
+    authoring = False
+
+    @contextmanager
+    def authoring_context(feature, *, effect):
+        nonlocal authoring
+        assert effect == "observe"
+        authoring = True
+        try:
+            yield
+        finally:
+            authoring = False
+
+    resolve_root = graph._scenario_root
+
+    def scenario_root(project_ref, runtime_root):
+        if runtime_root is None:
+            assert authoring
+            runtime_root = root
+        return resolve_root(project_ref, runtime_root)
+
+    monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", authoring_context)
+    monkeypatch.setattr(graph, "_scenario_root", scenario_root)
+    verified = prototype.verify_semantic_source(document, webui, project_ref=project)
+    assert verified["semantic_digest"] == graph.digest(document)
+
+    from adaos.services.builder.semantic_request_scope import request_target
+
+    workflow = SimpleNamespace(project_root=lambda kind, identity: root,
+                               _owner_project_manifest=lambda kind, identity: {"id": "semantic_labels"})
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: workflow)
+    with request_target("scenario:semantic_labels"):
+        recovered = prototype.verify_semantic_source(document, webui, project_ref="")
+    assert recovered == verified
+
+    details["inputs"]["emptyText"] = "An uncompiled application-specific message."
+    with pytest.raises(BuilderWorkflowError, match="baseline drift"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+    record["brief"]["principal_jobs"][0]["statement"] = "A different requirement"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(BuilderWorkflowError, match="retained Prototype Brief"):
+        graph.verify_baseline(document, webui, project_ref=project, runtime_root=root)
+
+
 def test_digest_marker_does_not_mask_actual_runtime_drift(graph_project):
     service, _, root, document = graph_project
     webui = json.loads((root / "webui.json").read_text(encoding="utf-8"))
@@ -175,6 +289,17 @@ def test_digest_marker_does_not_mask_actual_runtime_drift(graph_project):
     with pytest.raises(BuilderWorkflowError, match="baseline drift"):
         sdk.verify_source(document, webui, project_ref="project:semantic_labels")
     assert service.workflow.current_prototype_revision("scenario", "semantic_labels") == "001"
+
+
+def test_restored_webui_self_pointer_does_not_change_the_semantic_baseline(graph_project):
+    _, _, root, document = graph_project
+    webui = json.loads((root / "webui.json").read_bytes())
+    webui["ui"]["manifest"] = "webui.json"
+    assert graph.verify_baseline(document, webui, project_ref="project:semantic_labels", runtime_root=root)
+
+    webui["ui"]["manifest"] = "other-webui.json"
+    with pytest.raises(BuilderWorkflowError, match="baseline drift"):
+        graph.verify_baseline(document, webui, project_ref="project:semantic_labels", runtime_root=root)
 
 
 def test_transaction_compiles_and_survives_exact_retry_and_undo(graph_project, monkeypatch):

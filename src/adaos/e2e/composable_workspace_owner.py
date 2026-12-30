@@ -25,17 +25,25 @@ from adaos.services.skill_factory_sources import materialize_source_snapshot
 
 SCOPE = ObservationOwnerScope("user:owner", "subnet:local", "desktop", "owner-node")
 
-def accepted_reference(fixtures: Path, state: Path, name: str, *, decision_fixture: bool = False, preview_fixture: bool = False):
+def accepted_reference(fixtures: Path, state: Path, name: str, *, decision_fixture: bool = False,
+                       preview_fixture: bool = False, nested_analytics: bool = False, result_review: bool = False):
     brief = json.loads((fixtures / f"{name}.brief.json").read_text(encoding="utf-8"))
     document = json.loads((fixtures / f"{name}.semantic.webui.json").read_text(encoding="utf-8"))
     project = f"scenario:{name}_reference"
-    if preview_fixture:
-        from adaos.e2e.composable_workspace_conformance import workspace_preview_reference
+    if preview_fixture or nested_analytics or result_review:
+        from adaos.e2e.composable_workspace_conformance import (
+            workspace_analytics_reference, workspace_preview_reference, workspace_result_review_reference,
+        )
         from adaos.services.builder.semantic_prototype import compile_semantic_prototype_candidate
         candidate=json.loads((fixtures / f"{name}.candidate.json").read_text(encoding="utf-8"))
-        candidate,brief=workspace_preview_reference(candidate,brief,name)
+        if preview_fixture:
+            candidate,brief=workspace_preview_reference(candidate,brief,name)
+        if nested_analytics:
+            candidate, brief = workspace_analytics_reference(candidate, brief)
+        if result_review:
+            candidate, brief = workspace_result_review_reference(candidate, brief)
         document=compile_semantic_prototype_candidate(candidate,brief=brief,project_ref=project)["semantic_document"]
-    if decision_fixture:
+    if decision_fixture and not result_review:
         if name != "pm":
             raise ValueError("Use the independently specified PM decision fixture")
         surface = next(row for row in document["capability_surfaces"] if row["id"] == "pm-next")
@@ -93,15 +101,18 @@ def setup_reference(fixtures: Path, tmp_path: Path, name: str = "builder"):
     return publication, acceptance, selected_observation_profile({"data_binding": binding_state}), state, store, operation, surface
 
 
-def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: ObservationOwnerScope, *, preview_fixture: bool = False):
+def setup_decision_reference(fixtures: Path, state: Path, address: dict, scope: ObservationOwnerScope, *,
+                             preview_fixture: bool = False, nested_analytics: bool = False, result_review: bool = False):
     """One explicitly reviewed fixture-to-owner port, with no human/production claim."""
-    publication, acceptance = accepted_reference(fixtures, state, "pm", decision_fixture=True, preview_fixture=preview_fixture)
+    publication, acceptance = accepted_reference(fixtures, state, "pm", decision_fixture=True,
+        preview_fixture=preview_fixture, nested_analytics=nested_analytics, result_review=result_review)
     surface = next(row for row in publication["document"]["capability_surfaces"] if row["id"] == "pm-next")
     ref = "surface:" + surface["id"]
     implementation = address["projection_id"]
     profile = {"schema":"adaos.builder.binding_profile.v1", "profile_id":"fixture:reviewed-decision", "mode":"sandbox",
         "logical_schema_ref":"adaos.ui.task_progress.v1", "source_ref":implementation,
-        "sensitivity":"internal", "capabilities":["feedback.taskProgress"], "read_policy":"sandbox", "write_policy":"none",
+        "sensitivity":"internal", "capabilities":list(dict.fromkeys(["feedback.taskProgress", surface["capability_ref"]])),
+        "read_policy":"sandbox", "write_policy":"none",
         "owner":"builder.semantic_options", "expires_at":None, "redaction":"policy",
         "implementation_mappings":[{"logical_ref":ref,"implementation_ref":implementation,"status":"mapped"}],
         "workspace_observation_bindings":[{"surface_ref":ref,"expected_surface_digest":digest(surface),
@@ -168,5 +179,6 @@ def browser_owner_observation_packet(fixtures: Path, root: Path) -> dict:
                 dictionaries[definition["locale"]] = json.loads((source / definition["path"]).read_text(encoding="utf-8"))
         packet["references"][name] = {"webui": webui, "receipt": receipt, "dictionaries": dictionaries,
             "source_snapshot_digest": reference["digest"], "task_id": operation.operation_id, "widget_id": surface["id"],
-            "before": before, "after": after, "missing": foreign, "foreign_scope": activity_snapshot(state, operation.application_id, "other-desktop")}
+            "before": before, "after": after, "missing": foreign,
+            "other_application": activity_snapshot(state, "other-application", SCOPE.webspace_id)}
     return packet

@@ -67,8 +67,6 @@ def _reset_tool_bridge_runtime_guards(monkeypatch) -> None:
         tool_bridge_module._WORKSPACE_RUNTIME_LOCKS.clear()
     if hasattr(tool_bridge_module, "_TOOL_CALL_IDEMPOTENCY_CACHE"):
         tool_bridge_module._TOOL_CALL_IDEMPOTENCY_CACHE.clear()
-    if hasattr(tool_bridge_module, "_EXACT_TRIAL_ASYNC_CACHE"):
-        tool_bridge_module._EXACT_TRIAL_ASYNC_CACHE.clear()
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_ASYNC_INFLIGHT"):
         tool_bridge_module._EXACT_TRIAL_ASYNC_INFLIGHT.clear()
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_MANAGER_CACHE"):
@@ -76,7 +74,6 @@ def _reset_tool_bridge_runtime_guards(monkeypatch) -> None:
     if hasattr(tool_bridge_module, "_EXACT_TRIAL_MANAGER_INFLIGHT"):
         tool_bridge_module._EXACT_TRIAL_MANAGER_INFLIGHT.clear()
     for cache_name in (
-        "_APPLICATION_RUNTIME_ASYNC_CACHE",
         "_APPLICATION_RUNTIME_ASYNC_INFLIGHT",
         "_APPLICATION_ACCESS_ASYNC_CACHE",
         "_APPLICATION_ACCESS_ASYNC_INFLIGHT",
@@ -544,6 +541,102 @@ def test_binary_attachment_upload_rejects_a_forged_tool_receipt(monkeypatch) -> 
             )
         )
     assert error.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("grant_allowed", "maximum", "blob_permission", "expected_status"),
+    [(True, 16, True, 200), (False, 16, True, 403), (True, 8, True, 413), (True, 16, False, 413)],
+    ids=["private-beta", "grant-denied", "tool-limit", "blob-not-declared"],
+)
+def test_large_application_attachment_checks_launch_and_grant_before_streaming(
+    tmp_path, monkeypatch, grant_allowed, maximum, blob_permission, expected_status,
+):
+    from hashlib import sha256
+
+    from adaos.services.skill import data_paths
+    from adaos.services.storage import upload_context
+
+    content = b"recording"
+    events = []
+
+    class ObservedRequest(_BinaryRequest):
+        async def stream(self):
+            events.append("stream")
+            yield content[:3]
+            yield content[3:]
+
+    request = ObservedRequest(content, content_type="audio/wav")
+    request.headers[tool_bridge_module.CONTEXT_HEADER] = "test-launch"
+    request.headers["idempotency-key"] = "test-upload"
+    permissions = ["workspace.write", "storage.blob"] if blob_permission else ["workspace.write"]
+    manifest = {"source": str(tmp_path), "tools": {"upload_media": {
+        "schema": {"input": {"properties": {"size_bytes": {"maximum": maximum}}}},
+        "permissions": {"required": permissions},
+    }}}
+    runtime_ctx = object()
+    manager = SimpleNamespace(ctx=runtime_ctx, observe_active_runtime=lambda _skill: ({"ready": True}, manifest))
+    binding = object()
+    prepared = SimpleNamespace(binding=binding, contract={"side_effects": "local_write", "permissions": permissions},
+                               request=SimpleNamespace(idempotency_key="test-upload"))
+
+    async def resolve(body, source, _ctx, ref):
+        assert source is request and body.context["webspace_id"] == "desktop"
+        assert ref == "test-launch" and body.arguments["size_bytes"] == len(content)
+        assert "digest" not in body.arguments
+        events.append("launch")
+        return body, prepared, manager, None, {}
+
+    async def authorize(**kwargs):
+        assert kwargs["prepared_invocation"] is prepared and kwargs["manager"] is manager
+        events.append("grant")
+        return kwargs["body"], {
+            "decision": {"decision": "allow" if grant_allowed else "deny", "grant_id": "test-grant"},
+            "context": {"grant_revision": 1, "grant_set_digest": "test-revision"},
+        }
+
+    def verify(active, exact_binding, *, status, manifest):
+        assert active is manager and exact_binding is binding and status["ready"]
+        assert manifest["source"] == str(tmp_path)
+        events.append("binding")
+
+    def data_root(active, current_skill):
+        assert active is runtime_ctx and current_skill.name == "meeting_skill"
+        return tmp_path / "trial-data"
+
+    async def execute(body, _request, _response, _ctx):
+        verified = upload_context.consume_verified_tool_upload()
+        assert verified.content.path.read_bytes() == content
+        assert body.arguments["digest"] == f"sha256:{sha256(content).hexdigest()}"
+        events.append("tool")
+        return {"result": {
+            "owner_ref": "skill:meeting_skill", "logical_name": "recordings", **verified.metadata(),
+            "ref": f"adaos-blob:binding:{verified.digest}",
+        }}
+
+    monkeypatch.setattr(upload_context, "MAX_TOOL_ATTACHMENT_BYTES", 8)
+    monkeypatch.setattr(tool_bridge_module, "_prepare_tool_from_launch", resolve)
+    monkeypatch.setattr(tool_bridge_module, "_authorize_application_tool_call", authorize)
+    monkeypatch.setattr(tool_bridge_module, "verify_component_binding", verify)
+    monkeypatch.setattr(data_paths, "resolve_skill_data_root", data_root)
+    monkeypatch.setattr(tool_bridge_module, "_call_tool_with_identity", execute)
+    monkeypatch.setattr(tool_bridge_module.shutil, "disk_usage", lambda _stage: SimpleNamespace(free=10 * 1024**3))
+
+    async def upload():
+        return await tool_bridge_module.upload_tool_attachment(
+            "meeting_skill", "upload_media", request, Response(), field_id="attachment",
+            filename="recording.wav", read_tool="read_media", webspace_id="desktop", ctx=_fake_ctx(),
+        )
+
+    if expected_status == 200:
+        result = asyncio.run(upload())
+        assert result["size_bytes"] == len(content)
+        assert events == ["launch", "grant", "binding", "stream", "tool"]
+    else:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(upload())
+        assert error.value.status_code == expected_status
+        assert events == (["launch", "grant", "binding"] if grant_allowed else ["launch", "grant"])
+    assert not list((tmp_path / "trial-data" / "attachment_ingress").glob("*.part"))
 
 
 @pytest.mark.parametrize('download', [False,True])
@@ -1429,8 +1522,12 @@ def test_call_tool_prepares_workspace_runtime_before_single_mutation(monkeypatch
     assert calls == ["prepare", "run"]
 
 
-@pytest.mark.parametrize("channel_conflict", [False, True])
-def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel_conflict) -> None:
+@pytest.mark.parametrize(("failure", "error_code"), [
+    ("write", "tool_execution_failed_no_retry"),
+    ("channel", "application_runtime_inactive"),
+    ("existing_file", "tool_target_exists"),
+])
+def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, failure, error_code) -> None:
     calls: list[str] = []
 
     class _FakeSkillManager:
@@ -1439,9 +1536,11 @@ def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel
 
         def run_tool(self, *_args, **_kwargs):
             calls.append("run")
-            if channel_conflict:
+            if failure == "channel":
                 from adaos.services.applications.runtime_channel import RuntimeChannelConflict
                 raise RuntimeChannelConflict("Application runtime is inactive")
+            if failure == "existing_file":
+                raise FileExistsError("Target name already exists")
             raise RuntimeError("write failed")
 
     monkeypatch.setattr(tool_bridge_module, "is_accepting_new_work", lambda: True)
@@ -1471,7 +1570,7 @@ def test_call_tool_does_not_repeat_or_proxy_failed_mutation(monkeypatch, channel
         )
 
     assert excinfo.value.status_code == 409
-    assert excinfo.value.detail["error"] == ("application_runtime_inactive" if channel_conflict else "tool_execution_failed_no_retry")
+    assert excinfo.value.detail["error"] == error_code
     assert excinfo.value.detail["retryable"] is False
     assert calls == ["run"]
 
@@ -2143,10 +2242,8 @@ def test_exact_application_authority_collapses_concurrent_first_paint(monkeypatc
         calls.append(args)
         # Keep the first worker alive long enough for the second request to
         # observe and join the same in-flight authority lookup.
-        import time
-
         time.sleep(0.03)
-        return "runtime"
+        return f"runtime-{len(calls)}"
 
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", resolve)
     ctx = _fake_ctx()
@@ -2160,16 +2257,16 @@ def test_exact_application_authority_collapses_concurrent_first_paint(monkeypatc
                 ctx, "desktop", "web_desktop", "sha256:test", "skill", "management", True
             ),
         )
-        cached = await tool_bridge_module._selected_trial_exact_singleflight(
+        current = await tool_bridge_module._selected_trial_exact_singleflight(
             ctx, "desktop", "web_desktop", "sha256:test", "skill", "management", True
         )
-        return values, cached
+        return values, current
 
-    values, cached = asyncio.run(run())
+    values, current = asyncio.run(run())
 
-    assert values == ["runtime", "runtime"]
-    assert cached == "runtime"
-    assert len(calls) == 1
+    assert values == ["runtime-1", "runtime-1"]
+    assert current == "runtime-2"
+    assert len(calls) == 2
 
 
 def test_exact_trial_manager_cache_is_release_and_package_scoped() -> None:
@@ -2765,21 +2862,25 @@ permission_profile:
     ]
 
 
-def test_production_application_context_ambiguity_is_a_bounded_conflict(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("profile_preparing", [False, True])
+def test_production_application_context_reports_conflict_or_retryable_preparation(
+    tmp_path, monkeypatch, profile_preparing,
 ) -> None:
     from adaos.services.applications.access import ApplicationAccessError
     from adaos.services.applications.access_management import (
         ApplicationAccessManagementService,
     )
 
-    monkeypatch.setattr(
-        ApplicationAccessManagementService,
-        "resolve_runtime_context",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            ApplicationAccessError("Application runtime context is ambiguous")
-        ),
-    )
+    if profile_preparing:
+        from adaos.services.applications.store import ApplicationStore
+        from test_application_registry_navigation import application
+
+        ApplicationStore(tmp_path).save_application(application(), expected_revision=0)
+    else:
+        def ambiguous(*args, **kwargs):
+            raise ApplicationAccessError("Application runtime context is ambiguous")
+
+        monkeypatch.setattr(ApplicationAccessManagementService, "resolve_runtime_context", ambiguous)
     ctx = SimpleNamespace(authority_state_dir=tmp_path, paths=None)
 
     with pytest.raises(HTTPException) as excinfo:
@@ -2803,6 +2904,10 @@ def test_production_application_context_ambiguity_is_a_bounded_conflict(
             )
         )
 
+    if profile_preparing:
+        assert excinfo.value.status_code == 503
+        assert excinfo.value.detail == {"error": "application_authority_unavailable", "retryable": True}
+        return
     assert excinfo.value.status_code == 409
     assert excinfo.value.detail == {
         "error": "application_context_ambiguous",

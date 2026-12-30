@@ -106,13 +106,15 @@ def _require_local_user_scope(state_dir: Path, binding: Mapping[str, Any], scope
     return actor_id
 
 
-def _decision_observation(state_dir: Path, binding: Mapping[str, Any], scope: ObservationOwnerScope, *, retain_existing: bool) -> dict[str, Any]:
+def _decision_observation(state_dir: Path, binding: Mapping[str, Any], scope: ObservationOwnerScope, *,
+                          retain_existing: bool, include_question: bool = False) -> dict[str, Any]:
     from adaos.services.pending_action_projection import PendingActionProjectionError, observe_exact_pending_decision
 
     actor_id = _require_local_user_scope(state_dir, binding, scope)
     try:
         observed = observe_exact_pending_decision(binding["decision_address"],
-            principal={"kind": "user", "id": actor_id, "actor_id": scope.actor_ref}, webspace_id=scope.webspace_id)
+            principal={"kind": "user", "id": actor_id, "actor_id": scope.actor_ref}, webspace_id=scope.webspace_id,
+            include_question=include_question)
     except PendingActionProjectionError as exc:
         raise BuilderWorkflowError("Exact owner decision observation is unavailable") from exc
     if not retain_existing and observed["next_action"] != {"type": "review_pending_action", "address": binding["decision_address"]}:
@@ -149,11 +151,12 @@ def preview_observation_data_source(owner_address: Mapping[str, Any]) -> dict[st
             "cacheTtlMs":0,"preserveLastValue":False,"invalidationTags":["builder.preview.observation"]}
 
 
-def decision_observation_data_source(owner_address: Mapping[str, Any]) -> dict[str, Any]:
+def decision_observation_data_source(owner_address: Mapping[str, Any], *, include_question: bool = False) -> dict[str, Any]:
     """Lower a reviewed address, not a generated URL or a response capability."""
     return {"kind": "api", "url": f"/api/node/yjs/webspaces/{owner_address['webspace_id']}/conversation/decision-observation",
             "method": "GET", "params": {"node_id": owner_address["node_id"],
-                "address": json.dumps(owner_address["decision_address"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))},
+                "address": json.dumps(owner_address["decision_address"], ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                **({"include_question": True} if include_question else {})},
             "cacheTtlMs": 0, "preserveLastValue": False,
             "invalidationTags": ["conversation.pending_decision_observation"]}
 
@@ -222,7 +225,9 @@ def bind_workspace_observations(
         is_decision = "decision_address" in binding
         is_preview = "preview_address" in binding
         capability = "visual.workspacePreview" if is_preview else "feedback.taskProgress"
-        if (ref in seen or surface is None or surface.get("capability_ref") != capability
+        is_next_decision = is_decision and (surface or {}).get("capability_ref") == "feedback.nextDecision"
+        semantic_capability = "feedback.nextDecision" if is_next_decision else capability
+        if (ref in seen or surface is None or surface.get("capability_ref") != semantic_capability
                 or surface.get("binding_contract") != binding["binding_contract"]
                 or surface.get("binding_mode") != "fixture" or digest(surface) != binding["expected_surface_digest"]):
             raise BuilderWorkflowError("Workspace observation fixture identity or contract is stale/incompatible")
@@ -234,11 +239,11 @@ def bind_workspace_observations(
         if (len(mapped) != 1 or mapped[0]["status"] != "mapped"
                 or mapped[0]["implementation_ref"] != implementation):
             raise BuilderWorkflowError("Workspace observation requires its exact reviewed implementation mapping")
-        if capability not in profile["capabilities"]:
+        if semantic_capability not in profile["capabilities"]:
             raise BuilderWorkflowError("Workspace observation binding profile does not admit this data contract")
         widget = widgets.get(surface["id"])
         locators = compiled["source_map"].get(ref, [])
-        if (widget is None or widget.get("type") != surface["capability_ref"] or widget.get("actions")
+        if (widget is None or widget.get("type") != capability or widget.get("actions")
                 or widget.get("dataSource", {}).get("kind") != "static"
                 or widget["dataSource"].get("literal") is not True
                 or len(locators) != 1 or not locators[0].endswith("@" + widget["id"])):
@@ -253,10 +258,11 @@ def bind_workspace_observations(
             fixture = surface.get("fixture") or {}
             if fixture.get("status") not in {"unknown", "input_required"} or fixture.get("progress") or fixture.get("stages"):
                 raise BuilderWorkflowError("A decision observation needs a reviewed non-progressing decision fixture")
-            observation = _decision_observation(Path(state_dir), binding, scope, retain_existing=retain_existing)
+            observation = _decision_observation(Path(state_dir), binding, scope, retain_existing=retain_existing,
+                                                include_question=is_next_decision)
             observed = observation["task"]
             owner_address = {key: copy.deepcopy(binding[key]) for key in ("decision_address", "node_id", "webspace_id")}
-            widget["dataSource"] = decision_observation_data_source(owner_address)
+            widget["dataSource"] = decision_observation_data_source(owner_address, include_question=is_next_decision)
             # Navigation to canonical owner review only; never a widget action.
             widget["inputs"] = {"taskKey": "task"}
         else:
@@ -336,6 +342,7 @@ def verify_workspace_observation_realization(
         meta = webui["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"]
         if actual != receipt or digest(document) != prior["semantic_digest"] or meta.get("semantic_digest") != prior["semantic_digest"]:
             raise BuilderWorkflowError("Workspace observation binding no longer has its exact admitted semantic source and receipt")
+        capabilities = {f"surface:{surface['id']}": surface["capability_ref"] for surface in document["capability_surfaces"]}
         for binding in prior["bindings"]:
             identity = binding["surface_ref"].removeprefix("surface:")
             if binding.get("owner_effects") != [] or not binding["source_locator"].endswith("@" + identity):
@@ -349,7 +356,8 @@ def verify_workspace_observation_realization(
                 if expected.get("dataSource") != preview_observation_data_source(owner):
                     raise BuilderWorkflowError("Retained workspace Preview observation is not an exact read-only owner port")
             elif "decision_address" in owner:
-                if (expected.get("dataSource") != decision_observation_data_source(owner)
+                include_question = capabilities.get(binding["surface_ref"]) == "feedback.nextDecision"
+                if (expected.get("dataSource") != decision_observation_data_source(owner, include_question=include_question)
                         or expected.get("inputs") != {"taskKey": "task"}):
                     raise BuilderWorkflowError("Retained workspace decision observation is not an exact navigation-only owner port")
             elif (expected.get("dataSource") != {"kind": "stream", "receiver": "applications.operation_activity",

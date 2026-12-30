@@ -1135,6 +1135,25 @@ def test_sdk_control_plane_device_helpers(monkeypatch) -> None:
     assert devices[0]["kind"] == "device"
 
 
+def test_local_node_labels_use_the_inventory_owner_without_operational_reads(monkeypatch) -> None:
+    from adaos.sdk import system
+    from adaos.services import agent_context, subnet_alias
+
+    owner = types.SimpleNamespace(config=types.SimpleNamespace(node_id="hub-demo", subnet_id="demo"))
+    app = types.SimpleNamespace(config=None, authority_context=owner)
+
+    def read_alias(*, subnet_id):
+        assert agent_context.get_ctx() is owner
+        assert subnet_id == "demo"
+        return "Demo subnet"
+
+    monkeypatch.setattr(subnet_alias, "load_subnet_alias", read_alias)
+    with agent_context.use_ctx(app):
+        assert system.get_local_node_labels() == {
+            "node_id": "hub-demo", "subnet_id": "demo", "subnet_display_name": "Demo subnet",
+        }
+
+
 def test_sdk_control_plane_device_helpers_forward_bounded_filters(monkeypatch) -> None:
     from adaos.sdk import control_plane
 

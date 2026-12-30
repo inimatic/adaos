@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import os
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
 
@@ -14,6 +15,14 @@ DEFAULT_SUPERVISOR_PORT: Final[int] = 8776
 DEFAULT_RUNTIME_PORT: Final[int] = 8777
 DEFAULT_CANDIDATE_RUNTIME_PORT: Final[int] = 8778
 DEFAULT_DEV_RUNTIME_PORT: Final[int] = 8779
+
+CHECKOUT_SOURCE_MODE: Final[str] = "checkout"
+MANAGED_SLOT_SOURCE_MODE: Final[str] = "managed_slot"
+SOURCE_MODE_ENV: Final[str] = "ADAOS_SUPERVISOR_SOURCE_MODE"
+
+
+def checkout_mode() -> bool:
+    return os.getenv(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
 
 
 def runtime_graceful_shutdown_timeout_sec() -> int:

@@ -612,6 +612,10 @@ _IMPLEMENTATION_SDK_SYMBOLS = {
     "adaos.sdk.data.blob.store",
     "adaos.sdk.data.lifecycle.ensure_database",
     "adaos.sdk.data.preview_binding.preview_data_binding",
+    "adaos.sdk.data.projects.export_project",
+    "adaos.sdk.data.projects.import_project",
+    "adaos.sdk.data.projects.read_attachment",
+    "adaos.sdk.data.projects.stage_import",
     "adaos.sdk.data.skill_env.skill_data_root",
     "adaos.sdk.llm.content.generate",
     "adaos.sdk.llm.media.image_input",
@@ -683,8 +687,20 @@ def _exported_implementation_functions():
         if item.get("kind") != "sdk_function" or not module.startswith("adaos.sdk."):
             continue
         fn = getattr(importlib.import_module(module), name.rsplit(".", 1)[-1])
-        functions[name] = {"name": name, "module": module, "signature": f"{name}{inspect.signature(fn)}",
-                           "summary": item.get("summary") or ""}
+        entry: dict[str, Any] = {
+            "name": name, "module": module, "signature": f"{name}{inspect.signature(fn)}",
+            "summary": item.get("summary") or "",
+        }
+        contract = item["contract"]
+        support = contract["runtime_support"]
+        if support.get("webui_action") == "callCapability":
+            entry["webui_operation"] = {
+                "target": support["webui_target"], "operation_id": support["operation_id"],
+                "provider_sdk": name, "provider_arguments": item["input_schema"],
+                "output_schema": item["output_schema"], "capabilities": contract["capabilities"],
+                "errors": contract["errors"], "boundedness": contract["boundedness"],
+            }
+        functions[name] = entry
     return functions
 
 
@@ -693,11 +709,71 @@ def _named_sdk_signatures(bundle, checks):
     return [contracts[name] for name in _named_sdk_functions(contracts, checks)]
 
 
+def _webui_capability_call_contract(functions: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    from importlib.resources import files
+
+    from adaos.services.storage.file_mounts import FILES_CAPABILITY
+
+    schema = json.loads(files("adaos.abi").joinpath("webui.v1.schema.json").read_text(encoding="utf-8"))
+    operations: dict[str, dict[str, Any]] = {}
+    for function in functions.values():
+        operation = function.get("webui_operation")
+        if operation is not None:
+            operations.setdefault(operation["target"], {})[operation["operation_id"]] = dict(operation)
+    directory = operations.get(FILES_CAPABILITY, {}).get("directory.list")
+    if directory is not None:
+        provider_result = directory["output_schema"]
+        location = schema["$defs"]["fileSourceDirectoryResultLocation"]
+        directory["host_result_schema"] = {
+            **provider_result,
+            "description": "Successful WebUI action result when params.locationPreference is present.",
+            "properties": {**provider_result["properties"], **location["properties"]},
+            "required": [*provider_result["required"], *location["required"]],
+        }
+    return {
+        "authority": "abi:webui.v1.schema.json#/$defs/callCapabilityActionParams",
+        "type": "callCapability",
+        "params_schema": schema["$defs"]["callCapabilityActionParams"],
+        "operations": operations,
+        "app_admission": (
+            "Declare a versioned Project CBS requirement, such as capability:workspace.files.read@^1.0.0, "
+            "with a compatible trusted delivery. "
+            "Core resolves the Application launch, current binding, recipient and permission. "
+            "For file mounts require workspace.read on the exact selected partition in the current environment. "
+            "Core supplies the normal consent flow for an eligible read. The WebUI supplies no tokens, nodes, native paths or grants."
+        ),
+        "operation_usage": (
+            "Use the operation ID as params.operation_id and the capability as action.target. Set params.partition_id "
+            "to the raw registered partition ID, for example 'studio'. Set params.arguments.resource_ref to the canonical "
+            "resource reference 'partition:studio'. Core requires resource_ref to equal 'partition:' followed by the "
+            "exact partition_id. If the picker returns a resource reference, surface both values explicitly in UI data. "
+            "Provider SDK methods run inside the admitted provider. Their argument schema covers the operation payload "
+            "and the WebUI adds the resource_ref used for Core admission. Bind result, pending and error state to the originating panel. "
+            "For directory.list with locationPreference, use host_result_schema for the bound Browser result and output_schema "
+            "for the provider response. Browser appends the confirmed location after admission and a successful provider operation."
+        ),
+        "example": {
+            "on": "select", "type": "callCapability", "target": FILES_CAPABILITY,
+            "params": {
+                "operation_id": "directory.list", "partition_id": "$state.mount.partition_id",
+                "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$state.folder.relative"},
+                "locationPreference": {"panel": "left", "restore": True},
+            },
+            "resultStateKey": "directoryPage", "pendingStateKey": "directoryLoading", "errorStateKey": "directoryError",
+        },
+        "example_state": {"mount": {"partition_id": "studio", "resource_ref": "partition:studio"},
+                          "folder": {"relative": ""}},
+        "unavailable": "Display the unavailable source when Core cannot admit its binding or owner. Preserve the active folder on failure.",
+        "preview": "Use fixture data for mock prototypes. Real partition calls require an admitted Workspace or Trial application.",
+    }
+
+
 @lru_cache(maxsize=1)
 def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
     """Return the bounded baseline shared by isolated implementation workers."""
     from adaos.sdk.applications import operation_activity_contract
     from adaos.services.ai.contracts import connection_status_contract
+    from adaos.services.application_project_archive import ARCHIVE_MEDIA_TYPE, ARCHIVE_SCHEMA, MAX_ARCHIVE_BYTES
     from adaos.services.applications.data_lifecycle import automation_data_contract
     from adaos.services.skill.data_route_contract import automation_stream_contract
     from adaos.services.conversational_communication_contract import automation_contract
@@ -719,6 +795,7 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
             "missing_remote_import_is_not_a_capability_blocker": True,
         },
         "contracts": contracts,
+        "webui_actions": {"callCapability": _webui_capability_call_contract(functions)},
         "manifest_contracts": {
             "application_operation_activity": operation_activity_contract(),
             "application_execution": {
@@ -733,6 +810,45 @@ def _cached_implementation_sdk_contract_bundle() -> dict[str, Any]:
                 "acceptance": "Use the normal application entry point with the UI closed. Prove controlled Core restart, abrupt executor interruption, preservation of cancellation, and a single terminal result.",
             },
             "owned_skill_data_lifecycle": automation_data_contract(),
+            "system_file_source_picker": {
+                "action": {"type": "navigateModal", "params": {"modalId": "adaos-file-sources",
+                           "resultBindings": {"file_source": "source"}}},
+                "result": "source contains partition_id, resource_ref, label, provider and node_id. Confirming writes the scoped result binding. Cancelling leaves it unchanged and stops followups.",
+                "direct_menu": {
+                    "data_source": {"kind": "api", "url": "/api/file-sources", "includeWebspaceContext": True,
+                                    "invalidationTags": ["files.sources"],
+                                    "params": {"scenario_id": "<current scenario id>"}},
+                    "option_value_path": "partition_id", "option_label_path": "label",
+                    "management_action": {"type": "navigateModal", "params": {"modalId": "adaos-file-source-settings"}},
+                    "presentation": "Use ui.actions optionsDataSource for connected sources and set refreshOptionsOnOpen:true on the button. Place source settings in trailingOptions with menuAction and separatorBefore. Use label as the caption and node_label as optional context.",
+                    "local_settings": "With modalId adaos-file-source-settings, localSourcesModalId can name an existing modal in the same Application. Core offers that modal as a local-folder option and keeps the originating Application and scope.",
+                    "parent_row": {"inputs": {"leadingActionRow": {"id": "parent", "label": "..", "ariaLabel": "Parent folder", "icon": "arrow-up-outline", "visibleIf": "$state.path !== ''"}},
+                                   "on": "click:parent", "description": "This ui.table row precedes records independently of sorting and selection."},
+                    "root_crumb": {"id": ".", "label": "Source root", "icon": "home-outline", "showLabel": False,
+                                   "description": "navigation.breadcrumbs accepts icon, showLabel and localized ariaLabel on its items, including values supplied by the data source."},
+                    "location": "Pass locationPreference with a distinct panel and restore:true when selecting a source. On explicit folder navigation, pass the same panel and omit restore. The successful directory.list result includes relative, partition_id and resource_ref. Use each panel's own result for its next action.",
+                },
+                "use": "Pass source.partition_id as callCapability.params.partition_id and source.resource_ref as params.arguments.resource_ref for capability:workspace.files.read. The original Application, edition and current permission question are enforced when the capability is invoked.",
+                "presentation": "Project the returned entries into the panel using page state or a read-only projection. Keep a directory read usable with folder read access. If an explicit action persists workspace data, declare every permission used by the handler and apply that action's own permission policy.",
+                "authority": "This Core browser surface owns node discovery, cloud authorization and folder publication. The Application builds its source selection entry point and uses the returned address through an admitted operation. Keep provider credentials and private paths outside its state.",
+            },
+            "application_project_archives": {
+                "manifest": {"project_archives": {"schema": "adaos.skill.project_archives.v1", "types": [
+                    {"project_type": "example.project", "data_version": 1, "readable_versions": [1]},
+                ]}},
+                "archive": {"schema": ARCHIVE_SCHEMA, "extension": ".adaosproj", "media_type": ARCHIVE_MEDIA_TYPE,
+                            "max_bytes": MAX_ARCHIVE_BYTES},
+                "adapter": "adaos.sdk.data.projects.ProjectArchiveAdapter declares project_type, data_version and readable_versions. capture(project_id) returns ProjectSnapshot(project_id, revision, data, assets). data is JSON and assets maps stable names to immutable owned files. restore(PreparedProject) returns ProjectImport(project_id, created).",
+                "export": "Use export_project(adapter, project_id) from a synchronous workspace.write tool. Return a download URL built from the receipt, the logical store project-exports and the normal owned attachment route. Use read_attachment(ref) in the workspace.read tool.",
+                "import": "Use stage_import(filename) in the verified binary upload tool, with a matching read tool using read_attachment(ref, uploaded=True). Confirm import in a separate workspace.write tool and pass the owned archive digest to import_project(adapter, ref). Declare storage.blob and the normal tool permissions.",
+                "drive_picker": {
+                    "action": "Use navigateModal with modalId adaos-drive-project-import or adaos-drive-project-export. Map selection to a local state key with resultBindings. A successful selection permits a followup callSkill action.",
+                    "tool": "Pass the opaque selection to import_project(adapter, drive_selection=selection) or export_project(adapter, project_id, drive_selection=selection). Bind it to the caller's current desktop and show the archive's file name on save.",
+                    "authority": "Core issues a selection receipt for a connected Drive location. Drive retains filesystem addresses and provider credentials.",
+                },
+                "transaction": "Save snapshot_id and the new local project ID with the domain records in one transaction. Retry returns that ID. Verify references and migrations before publication, scope capture to the selected project, and publish no active jobs or credentials. Declare attachment_ingress as a reconstructible directory when the skill uses data_lifecycle.",
+                "acceptance": "Exercise the declared download/upload or Drive picker in separate data roots representing Alpha and Beta. Verify repeat import, missing or damaged attachments, and continuing edits in the restored project.",
+            },
             "supervised_service_stop": {
                 "manifest": {"runtime": {"kind": "service"}, "service": {"stop_channel": "stdin-eof-v1"}},
                 "observer": "adaos.sdk.skills.lifecycle.supervisor_stop_event",
@@ -4182,6 +4298,7 @@ def _selected_prompt_rule_capsules(
     repair_hints: Mapping[str, Any],
     context_packet: Mapping[str, Any],
     context_service: ContextControlService | None = None,
+    required_rule_ids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Compile small task-relevant rules instead of injecting whole guides."""
 
@@ -4245,6 +4362,7 @@ def _selected_prompt_rule_capsules(
     selected = select_prompt_rules(
         target_type=target_type,
         evidence=evidence,
+        required_rule_ids=required_rule_ids,
         domain_packs=[
             *_string_list(repair_hints.get("domain_packs")),
             *_string_list(prompt_facts.get("domain_packs")),
@@ -4285,6 +4403,8 @@ def _selected_prompt_rule_capsules(
                 "search_hooks",
             )
         }
+        if rule.get("verification_profile"):
+            item["verification_profile"] = rule["verification_profile"]
         if context_service is not None:
             capsule = context_service.register_capsule(context_capsule_request(rule))
             item["context_ref"] = capsule["capsule_id"]
@@ -9428,6 +9548,16 @@ class LocalSkillFactoryWorker:
                     raise ValueError(f"{op} requires a JSON file: {relative}")
                 original_text = before_bytes.decode("utf-8")
                 document = json.loads(original_text)
+                original_body = original_text.strip()
+                indentation = re.search(r"[\r\n]([ \t]+)\S", original_body)
+                indent = indentation[1] if indentation else None
+                ensure_ascii = original_body.isascii() and "\\u" in original_body
+                separators = None
+                compact_separators = (",", ":")
+                if indent is None and original_body == json.dumps(
+                    document, ensure_ascii=ensure_ascii, separators=compact_separators
+                ):
+                    separators = compact_separators
                 pointer = str(operation.get("pointer") or "")
                 if op == "json_add":
                     _json_pointer_add(
@@ -9466,14 +9596,16 @@ class LocalSkillFactoryWorker:
                         )
                     moved = _json_pointer_remove(document, from_pointer)
                     _json_pointer_add(document, pointer, moved)
-                newline = "\r\n" if "\r\n" in original_text else "\n"
-                trailing = original_text.endswith(("\n", "\r"))
-                rendered = json.dumps(document, ensure_ascii=False, indent=2)
-                if newline != "\n":
-                    rendered = rendered.replace("\n", newline)
-                if trailing:
-                    rendered += newline
-                path.write_bytes(rendered.encode("utf-8"))
+                line_break = re.search(r"\r\n?|\n", original_text)
+                newline = line_break[0] if line_break else "\n"
+                rendered = json.dumps(
+                    document, ensure_ascii=ensure_ascii, indent=indent, separators=separators
+                )
+                leading = original_text[: len(original_text) - len(original_text.lstrip())]
+                trailing = original_text[len(original_text.rstrip()) :]
+                path.write_bytes(
+                    (leading + _text_for_newline_style(rendered, newline) + trailing).encode("utf-8")
+                )
             else:
                 raise ValueError(
                     f"unsupported structured edit operation: {op or '<missing>'}"
@@ -11963,6 +12095,14 @@ class LocalSkillFactoryWorker:
         companion = companions[0] if companions else ""
         source = dict(request.get("source") or {})
         artifacts = dict(request.get("artifacts") or {})
+        from adaos.services.builder.automation_form_contract import (
+            ARTIFACT_KEY as form_contract_artifact,
+            assigned_form_contract,
+            form_rule_digest,
+            required_form_prompt,
+        )
+
+        form_contract = assigned_form_contract(request, scenario_id=target_id)
         strategy = context_strategy(
             artifacts.get("context_strategy") or os.getenv("ADAOS_BUILDER_CONTEXT_STRATEGY")
         )
@@ -12111,11 +12251,20 @@ class LocalSkillFactoryWorker:
             repair_hints=capsule_repair_hints,
             context_packet=context_packet,
             context_service=ContextControlService(state_dir=self.state_dir),
+            required_rule_ids=(form_contract["rule_id"],) if form_contract else (),
         )
+        form_contract_section = ""
+        if form_contract:
+            capsule = next((rule for rule in prompt_rule_capsules
+                            if rule["id"] == form_contract["rule_id"]), None)
+            if not capsule or form_rule_digest(capsule) != form_contract["rule_digest"]:
+                raise ValueError("Start a new Automation task because the admitted form rule is missing or changed")
+            form_contract_section = required_form_prompt(form_contract, capsule)
         packet = {
             "schema": PACKET_SCHEMA,
             "task_id": assignment.get("task_id"),
             "target": target,
+            **({form_contract_artifact: form_contract} if form_contract else {}),
             "companion_skill_ids": companions,
             "allowed_paths": allowed,
             "acceptance": dict(assignment.get("acceptance") or {}),
@@ -12437,7 +12586,13 @@ When `scenarios/{target_id}/.builder_previous_automation` exists, treat it as th
 
 ## Current Publication
 
-When `scenarios/{target_id}/.builder_current_publication` exists, treat it as immutable reference for established capabilities and bindings. The accepted Prototype, not that older publication, owns the current information architecture and layout. Reuse applicable behavior in the editable candidate without restoring the older UI. Never edit the retained publication directory itself. Tests that require obsolete widget identities must be migrated to preserve behavioral coverage under the accepted layout, not used to revert that layout.
+When `scenarios/{target_id}/.builder_current_publication` exists, treat it as immutable reference for established capabilities and bindings. The `components/skills/<skill_id>/contracts` subdirectory can hold the installed companion's portable contracts. The accepted Prototype, not that older publication, owns the current information architecture and layout. Reuse applicable behavior in the editable candidate without restoring the older UI. Never edit the retained publication directory itself. Tests that require obsolete widget identities must be migrated to preserve behavioral coverage under the accepted layout, not used to revert that layout.
+
+For each retained action, resolve its tool against the owned companion skill manifest before searching for an SDK method or an external MCP contract. The declared companion tool is the integration contract for the WebUI, including when its unchanged implementation uses an internal service. Carry forward the accepted tool inputs, outputs, effects and access policy. Apply the public SDK and dependency rules to any new or changed runtime dependency. Use a tool admission or validation result as evidence when an existing binding is blocked, and report any independent operation that can still be implemented.
+
+For a provider declared in `contracts/provider.cbs.yaml`, tool input and output schemas referenced by its operations are part of the portable capability contract. An optional field can change that contract's digest even if the provider descriptor is unchanged. Use any retained portable contract as the source for published operation schemas. Keep UI-only inputs and response shapes behind application-specific tools when retaining the published contract. A deliberate change to the portable interface requires its own compatible contract and binding versions. Core compiles and compares the portable records during independent qualification. Submit focused behavioral checks from the task workspace and identify the Core check as pending when it runs outside the task.
+
+For a Trial of a Project with a permission profile, put executable access-matrix checks in `test_application_contract.py` in an owned project, scenario, or companion skill test directory. Exercise both permitted and denied operations through the Application's access boundary using bounded test data. Trial preparation requires the worker's passing report for this test in the same sealed Automation result.
 """
             if target_type == "scenario"
             else ""
@@ -12847,6 +13002,14 @@ the accepted semantic Application.
             """## Commit-bound public AdaOS SDK contracts
 
 Read indexed `public-sdk-contracts.json`: authoritative signatures/response_contracts.
+For a declared read-only WebUI capability, use `webui_actions.callCapability` for the
+action shape, operation results and Core authorization. SDK provider methods and
+topology inspection have their own roles in the operation contract.
+Use `development_validation.ui_patch.contract.action_availability` for subnet
+actions. The runtime applies route availability and recovery feedback by default.
+Declare additional data freshness and operation-specific waiting only as needed.
+For an incompatible editable interaction projection, use the admitted identity and
+policy in `development_validation.ui_patch.contract.interaction` and revalidate.
 Core is absent in isolation; origin validates. Parse selected entries, never print/search all.
 """
             if packet.get("public_sdk_contracts_ref")
@@ -12888,7 +13051,8 @@ canonical accepted WebUI digest before this model turn. Trust that receipt and
 do not try to recreate its canonicalization with raw JSON serialization. The
 manifest-bound `webui.json` is the UI source of truth. Preserve any existing inline
 `scenario.json.ui.application` projection and apply the same necessary binding
-edits to both sources within the task's manifest scope. Forge owns release
+edits to both sources within the task's manifest scope. Package tests resolve
+the manifest-bound WebUI and compare the inline mirror when present. Forge owns release
 bookkeeping and may update manifest versions after candidate checks. Never pin raw manifest
 bytes, raw SHA-256 values, `version`, or `updated_at` in package tests; validate
 the accepted UI semantics or a canonical projection that excludes release
@@ -12997,7 +13161,8 @@ Root outage. Never inspect bearer-token environment values.
                 "Discovery evidence grants no additional target or write authority.\n"
             )
         prompt_rule_capsules_section = _prompt_rule_capsules_markdown(
-            prompt_rule_capsules, compact_accents=strategy in {"accents", "adaptive"}
+            [rule for rule in prompt_rule_capsules if not form_contract or rule["id"] != form_contract["rule_id"]],
+            compact_accents=strategy in {"accents", "adaptive"},
         )
         if bounded_repair:
             bounded_prompt_title = (
@@ -13069,6 +13234,8 @@ change, edit directly and do not rediscover the same structures.
 {transition_requirements}
 
 {prompt_rule_capsules_section}
+
+{form_contract_section}
 
 {development_feedback_contract}
 
@@ -13144,6 +13311,8 @@ Immutable inputs and limits from the source snapshot. Read only the listed paths
 {transition_requirements}
 
 {prompt_rule_capsules_section}
+
+{form_contract_section}
 
 {development_feedback_contract}
 
@@ -13904,6 +14073,27 @@ Summarize behavior and checks. The worker records results, provenance and commit
 
         before_signature = signature(before)
         after_signature = signature(after)
+        before_provenance = before_signature["compiler_provenance"]
+        after_provenance = after_signature["compiler_provenance"]
+        if before_provenance[1] != after_provenance[1]:
+            from adaos.services.webui_interaction import webui_interaction_identity
+
+            before_meta = json.loads(before_provenance[1])
+            after_meta = json.loads(after_provenance[1])
+            current_interaction = webui_interaction_identity()
+            prior_interaction = before_meta.get("interaction_contract")
+            # The accepted source pins the previous policy. A refresh to the
+            # current policy within that version preserves the UI signature.
+            if (
+                isinstance(prior_interaction, dict)
+                and prior_interaction.keys() == current_interaction.keys()
+                and type(prior_interaction["version"]) is int
+                and prior_interaction["version"] == current_interaction["version"]
+                and isinstance(prior_interaction["source_digest"], str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", prior_interaction["source_digest"])
+                and {**before_meta, "interaction_contract": current_interaction} == after_meta
+            ):
+                before_provenance[1] = after_provenance[1]
         if before_signature != after_signature:
             changes = {
                 key: {
@@ -14511,6 +14701,19 @@ Summarize behavior and checks. The worker records results, provenance and commit
         self._validate_skill_data_routes(workspace, checks, errors)
         self._validate_skill_dependency_isolation(workspace, checks, errors)
         self._validate_application_permissions(assignment, workspace, checks, errors)
+        from adaos.services.builder.automation_form_contract import assigned_form_contract, form_browser_checks
+
+        target_id = _safe_token((assignment.get("target") or {}).get("id"), fallback="")
+        try:
+            form_contract = assigned_form_contract(assignment.get("realize_request"), scenario_id=target_id)
+            if form_contract:
+                candidate = _read_json(workspace / "scenarios" / target_id / "webui.json")
+                form_browser_checks(form_contract, candidate)
+                checks.append({"kind": "webui.automation_form_contract", "ok": True,
+                               "contract_id": form_contract["contract_id"]})
+        except (OSError, ValueError) as exc:
+            checks.append({"kind": "webui.automation_form_contract", "ok": False})
+            errors.append(str(exc))
         self._validate_brief_contract_requirements(
             assignment, workspace, checks, errors
         )
@@ -15682,6 +15885,7 @@ Summarize behavior and checks. The worker records results, provenance and commit
             declared_databases,
             require_native_tools,
         )
+        from adaos.services.application_project_archive import declared_project_archives
 
         for project_path in sorted(workspace.glob("projects/*/project.yaml")):
             project_relative = project_path.relative_to(workspace).as_posix()
@@ -15728,6 +15932,9 @@ Summarize behavior and checks. The worker records results, provenance and commit
                         raise ValueError("skill manifest must be an object")
                     require_native_tools(manifest)
                     databases = declared_databases(manifest)
+                    project_archives = declared_project_archives(manifest)
+                    if project_archives and "storage.blob" not in manifest.get("capabilities", ()):
+                        raise ValueError("skill project_archives requires storage.blob")
                 except Exception as exc:
                     errors.append(
                         f"{manifest_relative}: owned Application skill data lifecycle: "
@@ -15736,6 +15943,8 @@ Summarize behavior and checks. The worker records results, provenance and commit
                     checks.append(check)
                     continue
                 check.update(ok=True, databases=sorted(databases))
+                if project_archives:
+                    check["project_archive_types"] = sorted(project_archives)
                 checks.append(check)
 
     @staticmethod

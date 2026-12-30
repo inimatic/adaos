@@ -40,7 +40,7 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     member = {'id': 'node:member:scenario:remote', 'application_id': 'remote',
               'application_release_digest': 'sha256:' + 'c' * 64}
     legacy = {'apps': [restricted, layout_alias, retained_action, ambient, member], 'widgets': [],
-              'applicationLaunchers': 'principal'}
+              'applicationLaunchers': 'principal', 'application_registry': private}
     catalog = {'apps': [ambient, member], 'widgets': [], 'applicationLaunchers': 'principal'}
     doc = Y.YDoc()
     with doc.begin_transaction() as txn:
@@ -60,6 +60,7 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     assert release.encode() in before and b"fixture-private-native-manifest" in before
     found, retained_http_catalog = _read_ydoc_json_path(doc, 'data/catalog/apps', shared_workspace_catalog=True)
     assert found and retained_http_catalog == catalog['apps']
+    assert _read_ydoc_json_path(doc, 'data/catalog/application_registry', shared_workspace_catalog=True) == (False, None)
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
     update = Y.encode_state_as_update(doc)
@@ -80,6 +81,125 @@ def test_workspace_first_sync_only_exposes_current_catalog_profile_for_retained_
     with doc.begin_transaction() as txn:
         projection.protect_shared_workspace_launcher_catalogs(doc, txn)
     assert Y.encode_state_as_update(doc) == update
+
+
+def test_shared_layout_projects_only_currently_shared_launcher_references():
+    from adaos.apps.api.node_api import _read_ydoc_json_path
+    from adaos.services.named_entity_projection import protect_shared_workspace_named_entities
+    from adaos.services.yjs import scenario_projection as projection
+
+    hidden = 'layout:sample:scenario:private_fixture'
+    public = 'scenario:workspace_home'
+    private = {'id': hidden, 'application_id': 'private_fixture', 'application_release_digest': 'sha256:' + 'b' * 64}
+    catalog = {'apps': [private, {'id': public}], 'applicationLaunchers': 'principal'}
+    installed = {'apps': [hidden, public], 'widgets': ['existing-widget']}
+    icon = {'path': '/media/files/content/example.png', 'mime': 'image/png', 'sha256': 'c' * 64}
+    layout = {'installed': installed, 'pinnedApplications': [hidden, public], 'iconOrder': [hidden, public],
+              'iconMediaOverrides': {hidden: icon, public: icon}, 'pinnedWidgets': [{'id': 'existing-widget'}]}
+    expected_installed = {'apps': [public], 'widgets': ['existing-widget']}
+    expected_layout = {**layout, 'installed': expected_installed, 'pinnedApplications': [public], 'iconOrder': [public],
+                       'iconOrderPositions': {public: 1}, 'iconMediaOverrides': {public: icon}}
+    doc = Y.YDoc()
+    with doc.begin_transaction() as txn:
+        ui, data = doc.get_map('ui'), doc.get_map('data')
+        registry = doc.get_map('registry')
+        scenario_label = {'canonical_ref': 'scenario:private_fixture', 'kind': 'scenario', 'display_label': 'Private fixture'}
+        assistant = {'canonical_ref': 'assistant:workspace', 'kind': 'assistant', 'display_label': 'Assistant'}
+        local_desktop = {'canonical_ref': 'webspace:desktop', 'kind': 'webspace', 'display_label': 'Home'}
+        other_desktop = {'canonical_ref': 'webspace:private_workspace', 'kind': 'webspace', 'display_label': 'Private Workspace'}
+        skill = {'canonical_ref': 'skill:private_skill', 'kind': 'skill', 'display_label': 'Private Skill'}
+        modal = {'canonical_ref': 'modal:private_modal', 'kind': 'modal', 'display_label': 'Private Modal'}
+        identity_rows = (scenario_label, assistant, local_desktop, other_desktop, skill, modal)
+        conflict = {'label': 'Private fixture', 'candidates': [scenario_label, assistant]}
+        registry.set(txn, 'namedEntitiesV2', Y.YMap({
+            'entities': Y.YMap({row['canonical_ref']: Y.YMap(row) for row in identity_rows}),
+            'meta': {'count': len(identity_rows)}, 'conflicts': {'fixture': conflict},
+        }))
+        registry.set(txn, 'named_entities', {'items': list(identity_rows), 'conflicts': [conflict]})
+        ui.set(txn, 'current_scenario', 'web_desktop')
+        for key, value in (('catalog', catalog), ('desktop', layout), ('installed', installed)):
+            data.set(txn, key, Y.YMap({**value, 'iconMediaOverrides': Y.YMap(value['iconMediaOverrides'])}) if key == 'desktop' else value)
+        ui.set(txn, 'application', {'desktop': layout})
+        nodes, current = projection.open_projection(ui, txn, 'web_desktop', 'owner-cut')
+        # Older catalogs can already be protected while the corresponding
+        # Layout still carries the alias. The same rule handles both formats.
+        public_catalog = {**catalog, 'apps': [{'id': public}]}
+        projection.write_projection_branch(current, txn, 'data.catalog', public_catalog)
+        projection.write_projection_branch(current, txn, 'data.desktop', layout)
+        projection.write_projection_branch(current, txn, 'data.installed', installed)
+        projection.commit_projection(doc, txn, 'web_desktop', nodes, current, 'fixture-active-hash')
+        nodes.set(txn, 'retained', Y.YMap({'scope': 'owner-cut'}))
+        retained = nodes.get('retained')
+        projection.write_projection_branch(retained, txn, 'data.catalog', catalog)
+        projection.write_projection_branch(retained, txn, 'ui.application', {'desktop': layout, 'page': 'x' * 4096})
+
+    assert _read_ydoc_json_path(doc, 'data/desktop/pinnedApplications', shared_workspace_catalog=True) == (True, [public])
+    assert _read_ydoc_json_path(
+        doc, 'registry/namedEntitiesV2/entities', shared_workspace_catalog=True, webspace_id='desktop',
+    ) == (True, {'assistant:workspace': assistant, 'webspace:desktop': local_desktop})
+    assert hidden.encode() in Y.encode_state_as_update(doc)
+    with doc.begin_transaction() as txn:
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn, webspace_id='desktop')
+    update = Y.encode_state_as_update(doc)
+    assert hidden.encode() not in update
+    assert b'scenario:private_fixture' not in update and b'Private fixture' not in update
+    assert all(value not in update for value in (b'private_skill', b'private_modal', b'private_workspace'))
+    replica = Y.YDoc()
+    Y.apply_update(replica, update)
+    assert projection.effective_branch(replica, 'data', 'desktop') == expected_layout
+    assert projection.effective_branch(replica, 'data', 'installed') == expected_installed
+    retained = replica.get_map('ui').get('application_projections').get('retained')
+    assert projection.decode_projection_branch(retained.get('ui.application')) == {'desktop': expected_layout, 'page': 'x' * 4096}
+    with doc.begin_transaction() as txn:
+        assert not projection.set_effective_branch(doc, txn, 'data', 'desktop', layout)
+        projection.protect_shared_workspace_launcher_catalogs(doc, txn)
+        protect_shared_workspace_named_entities(doc, txn, webspace_id='desktop')
+    assert Y.encode_state_as_update(doc) == update
+
+
+def test_cached_workspace_materialization_projects_overlay_against_the_current_shared_catalog():
+    from adaos.services.scenario.webspace_runtime import (
+        WebspaceResolverInputs,
+        WebspaceResolverOutputs,
+        _apply_webspace_overlay_to_resolved,
+    )
+
+    hidden = "scenario:restricted_application"
+    shared = "scenario:public_workspace"
+    visible_icon = {"path": "/media/files/content/public.png", "mime": "image/png", "sha256": "c" * 64}
+    hidden_icon = {"path": "/media/files/content/restricted.png", "mime": "image/png", "sha256": "d" * 64}
+    native_overlay = {
+        "installed": {"apps": [shared, hidden]},
+        "pinnedApplications": [hidden, shared],
+        "iconOrder": [hidden, shared],
+        "iconMediaOverrides": {hidden: hidden_icon, shared: visible_icon},
+    }
+    core = WebspaceResolverOutputs(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+        application={"desktop": {"iconOrderPositions": {shared: 9}}},
+        desktop={"iconOrderPositions": {shared: 9}},
+        catalog={"apps": [{"id": shared}, {
+            "id": hidden, "application_id": "restricted_application",
+            "application_release_digest": "sha256:" + "e" * 64,
+        }]},
+    )
+    result = _apply_webspace_overlay_to_resolved(
+        core, WebspaceResolverInputs(
+            webspace_id="desktop", scenario_id="web_desktop",
+            source_mode="workspace", overlay_snapshot=native_overlay,
+        ),
+    )
+    assert result.catalog["apps"] == [{"id": shared}]
+    assert result.installed["apps"] == [shared]
+    assert result.desktop["installed"]["apps"] == [shared]
+    for layout in (result.application["desktop"], result.desktop):
+        assert layout["pinnedApplications"] == [shared]
+        assert layout["iconOrder"] == [shared]
+        assert layout["iconOrderPositions"] == {shared: 1}
+        assert layout["iconMediaOverrides"] == {shared: visible_icon}
+    assert native_overlay["pinnedApplications"] == [hidden, shared]
+    assert core.application["desktop"]["iconOrderPositions"] == {shared: 9}
 
 
 def test_workspace_first_sync_omits_unreadable_catalogs_without_losing_valid_branches():

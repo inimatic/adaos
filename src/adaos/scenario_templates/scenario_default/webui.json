@@ -6,10 +6,10 @@
       "desktop": {
         "pageSchema": {
           "id": "template-id",
-          "title": "New Scenario",
+          "title": "New Application",
           "title_i18n": {
             "key": "scenario.template-id.title",
-            "fallback": "New Scenario"
+            "fallback": "New Application"
           },
           "layout": {
             "version": 2,

@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from adaos.services.policy.live_input_diagnostics import record_live_policy_input_commits
+
 
 SCHEMA = "adaos.runtime_action_grants.v1"
 _TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$")
@@ -178,6 +180,8 @@ def remember_runtime_action_grant(
         store["grants"][grant_id] = grant
         store["revision"] = int(store.get("revision") or 0) + 1
         _write(path, store)
+        if grant != previous:
+            record_live_policy_input_commits("approval_grant")
     return dict(grant)
 
 
@@ -193,6 +197,7 @@ def revoke_runtime_action_grant(ctx: Any, grant_id: str) -> bool:
         grant["updated_at"] = time.time()
         store["revision"] = int(store.get("revision") or 0) + 1
         _write(path, store)
+        record_live_policy_input_commits("approval_grant")
     return True
 
 

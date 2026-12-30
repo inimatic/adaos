@@ -137,7 +137,7 @@ def _patch_reload_dependencies(
     ) -> None:
         captured.append((webspace_id, scenario_id, dev))
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     async def _fake_rebuild(self, webspace_id: str, **_kwargs):
@@ -270,7 +270,7 @@ def test_webspace_service_create_persists_manifest(monkeypatch) -> None:
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_seed_webspace_from_scenario", _fake_seed)
@@ -302,7 +302,7 @@ def test_webspace_service_list_filters_by_manifest_kind(monkeypatch) -> None:
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_seed_webspace_from_scenario", _fake_seed)
@@ -333,7 +333,7 @@ def test_webspace_listing_exposes_manifest_metadata(monkeypatch) -> None:
     async def _fake_seed(_webspace_id: str, _scenario_id: str, *, dev: bool | None = None) -> None:
         return None
 
-    async def _fake_sync_listing() -> None:
+    async def _fake_sync_listing(_webspace_ids=None) -> None:
         return None
 
     monkeypatch.setattr(webspace_runtime_module, "_seed_webspace_from_scenario", _fake_seed)
@@ -549,31 +549,45 @@ def test_workspace_schema_is_applied_once_per_database_under_concurrency(tmp_pat
     assert snapshot["schema_cache_hit_total"] >= 11
 
 
-def test_deferred_current_scenario_overlay_retries_sqlite_lock(monkeypatch) -> None:
-    recovered = threading.Event()
-    calls: list[tuple[str, str]] = []
-    baseline = workspace_index_module.workspace_persistence_diagnostics_snapshot()
+def test_confirmed_current_scenario_overlay_retries_sqlite_lock(monkeypatch) -> None:
+    from adaos.services.yjs import projection_convergence as convergence
 
-    def _persist(webspace_id: str, scenario_id: str) -> None:
-        calls.append((webspace_id, scenario_id))
-        if len(calls) == 1:
+    webspace_id = "deferred-overlay-space"
+    ensure_workspace(webspace_id)
+    set_workspace_current_scenario_overlay(webspace_id, "web_desktop")
+    request_id = "nav:deferred-overlay"
+    target = convergence.NavigationTarget("media_center")
+    assert convergence.claim_navigation(webspace_id, request_id, target=target)
+    receipt = convergence.confirm_navigation_selection(webspace_id, request_id, target.scenario_id)
+
+    recovered = threading.Event()
+    allow_recovery = threading.Event()
+    calls: list[bool] = []
+    baseline = workspace_index_module.workspace_persistence_diagnostics_snapshot()
+    original = workspace_index_module._persist_navigation_selector
+
+    def _persist(confirmed, *, deferred=None) -> None:
+        assert confirmed == receipt
+        calls.append(deferred is not None)
+        if len(calls) <= 2:
             raise sqlite3.OperationalError("database is locked")
+        assert allow_recovery.wait(timeout=4.0)
+        original(confirmed, deferred=deferred)
         recovered.set()
 
     with workspace_index_module._WORKSPACE_SCHEMA_LOCK:
         assert not workspace_index_module._PENDING_CURRENT_SCENARIO_OVERLAYS
         assert not workspace_index_module._INFLIGHT_CURRENT_SCENARIO_OVERLAYS
         assert workspace_index_module._CURRENT_SCENARIO_OVERLAY_WORKER is None
-    monkeypatch.setattr(workspace_index_module, "set_workspace_current_scenario_overlay", _persist)
+    monkeypatch.setattr(workspace_index_module, "_persist_navigation_selector", _persist)
 
-    accepted = workspace_index_module.defer_workspace_current_scenario_overlay(
-        "deferred-overlay-space",
-        "media_center",
-        reason="test.sqlite_locked",
-    )
-
-    assert accepted["accepted"] is True
-    assert accepted["pending"] is True
+    try:
+        accepted = workspace_index_module.apply_navigation_selector_receipt(receipt)
+        assert accepted["state"] == "deferred"
+        assert accepted["pending"] is True
+        assert get_workspace(webspace_id).current_scenario_overlay == "web_desktop"
+    finally:
+        allow_recovery.set()
     assert recovered.wait(timeout=2.0)
     deadline = time.time() + 2.0
     while time.time() < deadline:
@@ -581,10 +595,9 @@ def test_deferred_current_scenario_overlay_retries_sqlite_lock(monkeypatch) -> N
         if snapshot["overlay_pending_total"] == 0 and not snapshot["overlay_worker_alive"]:
             break
         time.sleep(0.01)
-    assert calls == [
-        ("deferred-overlay-space", "media_center"),
-        ("deferred-overlay-space", "media_center"),
-    ]
+    assert calls == [False, True, True]
+    assert get_workspace(webspace_id).current_scenario_overlay == "media_center"
+    assert convergence.navigation_selector_persistence(webspace_id, request_id)["state"] == "ready"
     assert snapshot["overlay_pending_total"] == 0
     assert snapshot["overlay_queued_total"] == 0
     assert snapshot["overlay_inflight_total"] == 0

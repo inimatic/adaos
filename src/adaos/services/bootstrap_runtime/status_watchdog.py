@@ -101,6 +101,13 @@ class BootstrapStatusWatchdogService:
 
     def start_heartbeats(self, lifecycle: BootstrapLifecycleCoordinator) -> None:
         """Register watchdog loops in the active bootstrap task generation."""
+        if getattr(self.config, "role", None) == "hub" and getattr(self.config, "zone_id", None) == "ru":
+            from adaos.services.registry.dedicated_member_power import watch_dedicated_member_power
+
+            lifecycle.start_task_once(
+                "adaos-dedicated-member-power",
+                lambda: watch_dedicated_member_power(self.config),
+            )
         if self.control_report_enabled:
             lifecycle.start_task_once(
                 "adaos-control-lifecycle-heartbeat",

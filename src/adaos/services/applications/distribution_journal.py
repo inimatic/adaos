@@ -7,11 +7,12 @@ nor selects an edition; it addresses the owner's current receipt by Candidate.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from adaos.services.artifact_pipeline.storage import atomic_write_json
 from .registry_owner_operations import (
-    OwnerOperationQuery, owner_operation_summary, read_owner_operation_records, read_owner_operations,
+    OperationSource, OwnerOperationQuery, PreparedOperationSource, observe_operation_source,
+    owner_operation_summary, read_owner_operation_records, read_owner_operations,
 )
 from .store import ApplicationStore, _read
 
@@ -24,6 +25,10 @@ class DistributionOperationJournal:
     @property
     def root_path(self) -> Path:
         return self.store.root / "distribution"
+
+    @property
+    def operation_directory(self) -> Path:
+        return self.root_path
 
     @property
     def lock_path(self) -> Path:
@@ -54,9 +59,19 @@ class DistributionOperationJournal:
         projection.finish_owner_operation(intent, "distribution", value)
 
     def authoritative_operation_summaries(self):
-        for path in self.root_path.glob("*.json"):
+        for path in self.operation_directory.glob("*.json"):
             value = self.get(path.stem)
             yield owner_operation_summary("distribution", value)
+
+    def observe_operation_sources(self, prepared: Mapping[str, PreparedOperationSource]) -> Iterator[OperationSource]:
+        def summarize(path: Path, source: bytes) -> dict[str, Any]:
+            summary = owner_operation_summary("distribution", _read(path, source=source))
+            if self.path(summary["operation_id"]) != path:
+                raise ValueError("distribution operation identity mismatch")
+            return summary
+
+        for path in self.operation_directory.glob("*.json"):
+            yield observe_operation_source(path, prepared.get(path.stem), summarize)
 
     def summaries(self, application_id: str, *, require_addressed: bool = False) -> list[dict[str, Any]]:
         query = OwnerOperationQuery(application_ids=(application_id,))
@@ -65,6 +80,9 @@ class DistributionOperationJournal:
         if current is not None:
             return current
         # Standalone/bootstrap compatibility, never a prepared page miss.
+        from .registry_navigation import record_application_inventory_fallback
+
+        record_application_inventory_fallback(self.state_dir, "distribution_operation")
         return [summary for summary in self.authoritative_operation_summaries() if query.matches(summary)]
 
     def recent_history(self, application_id: str, *, limit: int,

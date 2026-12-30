@@ -68,13 +68,26 @@ class GenerationJournals:
                 "Core generation journal owner is missing or invalid; explicit recovery required"
             ) from error
 
-    def prepare(self, project_ref):
+    def _expected_owner(self, project_ref):
         scope = resolve_authoring_scope(self.workflow, project_ref)
-        owner = seal(
+        return seal(
             {"schema": _SCHEMA, "source_scope": scope},
             id_key="journal_ref",
             prefix="generation-journal:",
         )
+
+    def find(self, project_ref):
+        """Locate an already retained owner without creating a journal."""
+        expected = self._expected_owner(project_ref)
+        directory = self._directory(expected["journal_ref"])
+        if not (directory / "owner.json").is_file():
+            return None
+        if self._read(expected["journal_ref"]) != expected:
+            raise GenerationJournalRejected("Core generation journal owner conflicts")
+        return directory
+
+    def prepare(self, project_ref):
+        owner = self._expected_owner(project_ref)
         directory = self._directory(owner["journal_ref"])
         lock = WorkflowAuthority._safe(self.root / ("." + directory.name + ".lock"))
         with mutation_lock(lock, timeout_s=30):

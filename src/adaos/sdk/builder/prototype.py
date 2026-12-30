@@ -221,7 +221,7 @@ def submit_request(
     compatibility backend until generation ownership moves fully into Core.
     """
 
-    from adaos.services.builder.prototype_requests import submit_request as submit
+    from adaos.services.builder.prototype_requests import _apply_design_basis, submit_request as submit
 
     global _WORKSPACE_PORT, _PERSONAL_PORT
     # Scope this cutover to the admitted semantic proposer. General generation
@@ -257,6 +257,7 @@ def submit_request(
         expected_ui_revision=expected_ui_revision,
         auto_apply=auto_apply,
         timeout_seconds=timeout_seconds,
+        reviewed_context=_apply_design_basis,
     )
 
 
@@ -307,13 +308,74 @@ def candidate_status(
 
 def add_reference(*, project_ref: str, name: str, media_type: str, text: str,
                   selected_variant: str | None = None, source_reference: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Retain an explicit text/HTML design reference; never execute or fetch it."""
+    """Retain an explicit text, HTML, or inline PNG design reference."""
     from adaos.sdk import access
     access.require('applications.develop')
     access.require('workspace.write')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().add(project_ref=project_ref, name=name, media_type=media_type,
                                           text=text, selected_variant=selected_variant, source_reference=source_reference)
+
+
+def retain_application_basis(project_id: str, *, source_project_id: str) -> dict[str, Any]:
+    """Reference an existing application's exact DEV presentation from a design draft."""
+    import json
+
+    from adaos.sdk import access
+    from adaos.sdk.developer import compositions, projects, prompt_context
+    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES
+    from adaos.services.builder_context import digest
+    from .applications import _application_for_project, _local_subnet_ref
+
+    access.require("applications.develop")
+    access.require("workspace.read")
+    access.require("workspace.write")
+    target = compositions.get(project_id)
+    if source_project_id == project_id or not any(
+        row["ref"] == f"scenario:{project_id}" and row.get("role") == "primary"
+        for row in target["components"]["owned"]
+    ):
+        raise ValueError("Create a separate desktop application for the Prototype study")
+    application = _application_for_project(source_project_id)
+    if application is None or application.publisher_ref != _local_subnet_ref() or application.lifecycle != "active":
+        raise PermissionError("The local publisher cannot use this application as a design basis")
+    source_ref = f"project:{source_project_id}"
+    retained = prompt_context.get("scenario", project_id).get("prototype_basis")
+    if retained is not None:
+        if retained["project_ref"] != source_ref:
+            raise ValueError("This application has a different Prototype basis")
+        return retained
+    if _application_for_project(project_id) is not None:
+        raise ValueError("Choose a new application ID for the Prototype study")
+    source = compositions.get(source_project_id)
+    primary = next((row["ref"] for row in source["components"]["owned"] if row.get("role") == "primary"), "")
+    kind, _, scenario_id = primary.partition(":")
+    if kind != "scenario":
+        raise ValueError("The source application must have a desktop presentation")
+    manifest = projects.describe(kind, scenario_id)
+    path = (manifest.get("ui") or {}).get("manifest") or "webui.json"
+    file = projects.read_file(kind, scenario_id, path, max_bytes=MAX_FILE_BYTES)
+    if file["truncated"]:
+        raise ValueError("The source presentation exceeds the Builder reference limit")
+    webui = json.loads(file["content"].lstrip("\ufeff"))
+    basis = {
+        "project_ref": source_ref,
+        "presentation_ref": primary,
+        "presentation_version": manifest.get("version"),
+        "presentation_digest": digest(webui),
+    }
+    receipt = add_reference(
+        project_ref=f"scenario:{project_id}", name="application-design-basis.json",
+        media_type="application/json", text=json.dumps({
+            **basis,
+            "title": source["catalog"]["title"],
+            "description": source["catalog"].get("description"),
+            "purpose": "Preserve the user's tasks during interface redesign. Existing composition is free to change. "
+                       "Runtime bindings describe existing behavior and grant no authority to execute it in this Prototype.",
+            "webui": webui,
+        }, ensure_ascii=False, separators=(",", ":")),
+    )
+    return prompt_context._retain_prototype_basis(project_id, {**basis, "reference": receipt})
 
 
 def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en') -> dict[str, Any]:
@@ -328,6 +390,63 @@ def design_reference_task(scenario_id: str, *, statement: str, locale: str = 'en
     access.require('workspace.write')
     state = _generation_workflow().describe('scenario', scenario_id, include_inspection=False)
     return retain_task(state, statement=statement, locale=locale)
+
+
+def design_history_reference(scenario_id: str, *, explicit_references: list[Mapping[str, Any]] | None = None,
+                             expected_revision: str | None = None,
+                             expected_webui_digest: str | None = None) -> dict[str, Any] | None:
+    """Retain the selected application's source and available history for a design pass."""
+    import json
+
+    from adaos.sdk import access
+    from adaos.sdk.core.authoring import _require_authoring_access
+    from adaos.services.builder.reference_artifacts import MAX_FILE_BYTES, MAX_REFERENCE_COUNT, MAX_TOTAL_BYTES
+    from adaos.services.builder.ui_studio import BuilderUIStudioService, compact_webui_inventory
+    from adaos.services.builder_context import digest
+
+    _require_authoring_access(effect='mutate')
+    access.require('applications.develop')
+    access.require('workspace.read')
+    access.require('workspace.write')
+    project_ref = f'scenario:{scenario_id}'
+    references = reference_context(project_ref=project_ref, receipts=explicit_references) if explicit_references else []
+    limit = min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - sum(row['receipt']['content_bytes'] for row in references))
+    if len(explicit_references or ()) >= MAX_REFERENCE_COUNT or limit < 1024:
+        return None
+    studio = BuilderUIStudioService.from_context()
+    _, _, webui, revision = studio._base(project_ref)
+    if expected_webui_digest is not None:
+        from adaos.services.resources.prototype import prototype_webui_digest
+        if revision != expected_revision or prototype_webui_digest(webui) != expected_webui_digest:
+            raise ValueError("The reviewed working presentation changed before Prototype generation")
+    state = _generation_workflow().lifecycle_state('scenario', scenario_id)
+    revisions = history('scenario', scenario_id, limit=8)
+    style = studio.latest(project_ref).get('approved_projection') or {}
+    change_history = [record['change'] for record in (state.get('change_portfolio') or {}).values() if record.get('change')]
+    recent_changes = sorted(change_history, key=lambda change: change.get('updated_at') or '', reverse=True)[:4]
+    value = {
+        'project_ref': project_ref,
+        'base_revision': revision,
+        'presentation_digest': digest(webui),
+        'purpose': 'Use the current application for existing tasks. Read history for earlier decisions and preserve those still applicable.',
+        'prototype_revisions': [{key: row.get(key) for key in ('revision', 'availability', 'webui_digest', 'publication_ref')}
+                                for row in revisions['items']],
+        'prototype_revision_count': revisions['total'],
+        'recent_workflow': [{key: item[key] for key in ('action', 'reason') if isinstance(item.get(key), str)}
+                            for item in (state.get('history') or [])[-8:]],
+        'recent_changes': [{key: row.get(key) for key in ('change_id', 'status', 'request')} for row in recent_changes],
+        'approved_projection': {key: style[key] for key in ('revision', 'webui_digest', 'style') if key in style},
+        'webui': webui,
+    }
+    text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > limit:
+        del value['webui']
+        value['webui_inventory'] = compact_webui_inventory(webui)
+        text = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+    if len(text.encode('utf-8')) > limit:
+        return None
+    return add_reference(project_ref=project_ref, name='application-design-history.json',
+                         media_type='application/json', text=text)
 
 
 def validate_design_handoff(scenario_id: str, *, task: Mapping[str, Any],
@@ -351,6 +470,12 @@ def reference_context(*, project_ref: str, receipts: list[Mapping[str, Any]]) ->
     access.require('workspace.read')
     from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts
     return BuilderReferenceArtifacts().resolve(project_ref=project_ref, receipts=receipts)
+
+
+def reference_model_inputs(artifacts: list[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    from adaos.services.builder.reference_artifacts import model_reference_inputs
+
+    return model_reference_inputs(artifacts)
 
 
 def model_context(brief: Mapping[str, Any], *, compact: bool = False) -> dict[str, Any]:
@@ -434,6 +559,7 @@ def task_admission_failure(error: Exception, *, locale: str = 'en') -> dict[str,
     return {'ok': False, 'status': 'blocked', 'error': 'prototype_task_interpretation_rejected',
             'detail': summary, 'findings': error.findings,
             'next_action': action,
+            **({'questions': list(error.questions)} if error.questions else {}),
             'candidate_created': False, 'paid_candidate_generation': False}
 
 
@@ -456,18 +582,14 @@ def prepare_initial_replay(*, project_ref, artifact_root, journal_dir, job_id,
                            request_text, expected_base_ref) -> dict[str, Any] | None:
     """Recover only retained Core meaning and acknowledged original input."""
     from adaos.services.builder.prototype_recovery import prepare_initial_replay as prepare
-    from adaos.sdk.builder.workflow import _service
-    return prepare(project_ref=project_ref,artifact_root=artifact_root,journal_dir=journal_dir,workflow=_service(),
+    return prepare(project_ref=project_ref,artifact_root=artifact_root,journal_dir=journal_dir,workflow=_generation_workflow(),
         job_id=job_id,request_text=request_text,expected_base_ref=expected_base_ref)
 
 
 def retained_generation_meaning(*, project_ref, journal_dir, job_id, request_text, expected_revision):
     """Read the exact admitted meaning of a retained failed generation turn."""
-    from adaos.sdk import access
-    from adaos.sdk.builder.workflow import _service
     from adaos.services.builder.generation_authoring import retained_generation_meaning as read
-    access.require('applications.develop')
-    return read(_service(), project_ref=project_ref, journal_dir=journal_dir, job_id=job_id,
+    return read(_generation_workflow(), project_ref=project_ref, journal_dir=journal_dir, job_id=job_id,
         request_text=request_text, expected_revision=expected_revision)
 
 
@@ -585,8 +707,11 @@ def compile_semantic_candidate(
 
 def verify_semantic_source(document: Mapping[str, Any], webui: Mapping[str, Any], *, project_ref: str) -> dict[str, Any]:
     """Verify effective UI before constructing a semantic follow-up context."""
+    from adaos.sdk.core.authoring import _authoring_context
     from adaos.services.builder.semantic_graph import verify_baseline
-    result = verify_baseline(document, webui, project_ref=project_ref)
+
+    with _authoring_context("builder.prototype.verify_semantic_source", effect="observe"):
+        result = verify_baseline(document, webui, project_ref=project_ref)
     return {"semantic_digest": result["semantic_digest"], "primary_locale": result["primary_locale"]}
 
 

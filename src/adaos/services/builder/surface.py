@@ -87,6 +87,82 @@ def normalize_builder_locale(value: Any) -> str:
 
 
 _TURN_DECISIONS = {
+    "interface_locales_saved": {
+        "en": "Builder saved the interface languages for new Prototype work.",
+        "ru": "Builder сохранил набор языков для нового интерфейса.",
+    },
+    "locale_delta_ready": {
+        "en": "Builder identified the missing translations. The localization delta preserves existing wording.",
+        "ru": "Builder определил, каких переводов не хватает. В дельту локализации входят только эти строки.",
+    },
+    "locale_current": {
+        "en": "This language already covers the localized interface keys in this Prototype.",
+        "ru": "Для этого языка уже есть переводы всех ключей локализации текущего прототипа.",
+    },
+    "semantic_source_current": {
+        "en": "The working Prototype already uses the migrated source.",
+        "ru": "Рабочий прототип уже использует источник после миграции.",
+    },
+    "prototype_launch_preparing": {
+        "en": "Prototype · Confirmation received. Preparing to start.",
+        "ru": "Прототип · Подтверждение получено. Готовлю запуск.",
+    },
+    "prototype_launch_dispatched": {
+        "en": "Prototype · The generation job was accepted.",
+        "ru": "Прототип · Задача на сборку принята.",
+    },
+    "prototype_launch_completed": {
+        "en": "Prototype · A new revision is ready for review.",
+        "ru": "Прототип · Новая редакция готова к проверке.",
+    },
+    "prototype_launch_input_required": {
+        "en": "Prototype · More information is needed before starting.",
+        "ru": "Прототип · Для запуска нужно уточнение.",
+    },
+    "prototype_visible_target_required": {
+        "en": "Your request is saved. Tell me which screen and visible controls you want to change so I can prepare the Preview.",
+        "ru": "Запрос сохранён. Уточните экран и подписи элементов, которые нужно изменить. По ним я подготовлю предпросмотр.",
+    },
+    "prototype_current_source_unavailable": {
+        "en": "Your request is saved. Builder could not verify the current interface for this edit. "
+              "Use Dev tickets to report this problem from the current Change.",
+        "ru": "Запрос сохранён. Builder не смог проверить текущий интерфейс для этой правки. "
+              "Сообщить о сбое можно через Dev tickets в текущем изменении.",
+    },
+    "semantic_implementation_resolution_required": {
+        "en": "Your request is saved in this conversation. The Prototype and the working implementation differ after Automation. "
+              "For a label edit, specify the current and new text in quotes and its language. "
+              "For a behavior change, tell me which command should act on which file or folder and how it should be invoked. "
+              "I can use that decision to prepare an implementation change.",
+        "ru": "Запрос сохранён в этом диалоге. После автоматизации прототип и рабочая реализация расходятся. "
+              "Если меняем подпись, укажите текущий и новый текст в кавычках и язык. "
+              "Если меняем поведение, уточните, какая команда должна работать с каким файлом или папкой и как её вызывать. "
+              "По этому решению я подготовлю изменение реализации.",
+    },
+    "semantic_implementation_command_resolution": {
+        "en": "Your request is saved. The working implementation differs from the completed Automation result for {commands}. "
+              "Should I preserve the last verified command behavior, or should the new behavior be included in this Change? "
+              "For new behavior, specify the destination and whether the same rule applies from the menu and the keyboard.",
+        "ru": "Запрос сохранён. Рабочая реализация расходится с результатом завершённой автоматизации для команд «{commands}». "
+              "Сохранить последнее проверенное поведение или включить новое в это изменение? "
+              "Для нового поведения укажите адресат и должно ли правило одинаково действовать из меню и с клавиатуры.",
+    },
+    "prototype_launch_rejected": {
+        "en": "Prototype · The launch was rejected.",
+        "ru": "Прототип · Запуск отклонён.",
+    },
+    "prototype_launch_failed": {
+        "en": "Prototype · Work stopped with an error.",
+        "ru": "Прототип · Работа остановилась из-за ошибки.",
+    },
+    "prototype_launch_cancelled": {
+        "en": "Prototype · The launch was cancelled.",
+        "ru": "Прототип · Запуск отменён.",
+    },
+    "prototype_launch_unconfirmed": {
+        "en": "Prototype · The launch could not be confirmed.",
+        "ru": "Прототип · Запуск не подтверждён.",
+    },
     "dialogue_cancelled": {"en": "This dialogue request was cancelled.", "ru": "Запрос в этом диалоге отменён."},
     "dialogue_root_upgrade": {
         "en": "The Root server needs an update to accept private API requests. Once its operator updates the service, send your question here again.",

@@ -1,4 +1,6 @@
 """P0 owner-driven navigation profile: actual file/channel authorities."""
+import asyncio
+from contextlib import closing
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -14,13 +16,13 @@ from types import SimpleNamespace
 import pytest
 
 from adaos.domain.application import (
-    Application, ApplicationInstallation, ApplicationRelease, RuntimeSelection,
+    Application, ApplicationInstallation, ApplicationRelease, ApplicationReleaseExpectation, RuntimeSelection,
 )
 from adaos.domain.artifact_release import (
     ArtifactPackageRef, ArtifactSourceRef, ProjectCompositionLock,
     ProjectMemberLock, ProjectRelease, ResolvedDependency,
 )
-from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.application_registry_projection import APPLICATION_STORE_SOURCE_KIND, ApplicationRegistryProjection
 from adaos.services.applications import registry_navigation, runtime_selection, store as store_module
 from adaos.services.applications.registry_source_validation import ApplicationRecordFact
 from adaos.services.applications.registry_navigation import (
@@ -83,6 +85,52 @@ def release(app, presentation="editor", *, supporting=(), version="1.0.0", decla
         project_release=project, accepted_candidate_id=f"candidate-{presentation}",
         acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
     )
+
+
+def tool_package(path, *, version="1.0.0", read_only=True, operation_id=None):
+    from adaos.services.artifact_pipeline.packages import build_artifact_package
+
+    path.mkdir()
+    schema_type = "integer" if read_only else "string"
+    (path / "skill.yaml").write_text(json.dumps({
+        "name": "prepared_worker", "version": version,
+        "tools": [{"name": "inspect", "entry": "handler:inspect",
+                   "side_effects": "read_only" if read_only else "local_write",
+                   "input_schema": {"type": "object", "properties": {"value": {"type": schema_type}}},
+                   "output_schema": {"type": schema_type}}],
+    }), encoding="utf-8")
+    (path / "handler.py").write_text("def inspect(value):\n    return value\n", encoding="utf-8")
+    if operation_id:
+        contracts = path / "contracts"
+        contracts.mkdir()
+        (contracts / "provider.cbs.yaml").write_text(json.dumps({
+            "schema": "adaos.cbs.provider_authoring.v1", "authorship": {"origin": "human_authored"},
+            "capability": {
+                "ref": "capability:metrics.manage", "version": version, "title": "Manage metrics",
+                "operations": [{"operation_id": operation_id, "tool": "inspect", "errors": ["permission_denied"]}],
+            },
+            "binding": {
+                "ref": "binding-definition:metrics.worker", "version": version,
+                "entry_protocol": "adaos.skill.tools.v1", "logical_entrypoint": "metrics.worker",
+                "physical_member": "handler.py", "modes": ["production"], "profile_classes": ["local"],
+            },
+        }), encoding="utf-8")
+    source = ArtifactSourceRef(forge="github", repository="example/worker", revision="a" * 40,
+                               path_scope=("skills/prepared_worker/",))
+    return build_artifact_package(path, kind="skill", source_ref=source)
+
+
+def release_with_tool(app, package, *, dependency=False):
+    presentation = app.entrypoints[0]["presentation_ref"].split(":", 1)[1]
+    base = release(app, presentation, version=package.version, declared=False)
+    project = base.project_release
+    if dependency:
+        exact = ResolvedDependency(package.kind, package.artifact_id, package.version, package.digest)
+        project = replace(project, resolved_dependencies=(exact,), release_digest=None)
+    else:
+        project = replace(project, components=(*project.components, package), release_digest=None)
+    project = project.seal()
+    return replace(base, project_release=project, provenance_refs=(project.release_digest,))
 
 
 def selection(value, *, room="desktop", revision=1, trial=True):
@@ -182,6 +230,99 @@ def registry(tmp_path):
     projection.navigation.rebuild(store)
     return SimpleNamespace(store=store, projection=projection, nav=projection.navigation,
                            app=app, beta=beta, state=tmp_path)
+
+
+def test_release_tool_interfaces_use_exact_package_and_support_a_late_install(registry, tmp_path, monkeypatch):
+    from adaos.services.applications import release_tool_interfaces
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+
+    store = registry.store
+    packages = ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages")
+    app = store.get_application("sample")
+    stable_package = tool_package(tmp_path / "stable_skill", operation_id="metric.inspect")
+    beta_package = tool_package(tmp_path / "beta_skill", version="1.1.0", read_only=False, operation_id="metric.refresh")
+    packages.put(stable_package.archive_bytes)
+    prepared = []
+    compile_package = release_tool_interfaces.prepare_skill_package_interface
+
+    def observe_prepare(verified):
+        prepared.append(verified.ref.digest)
+        return compile_package(verified)
+
+    monkeypatch.setattr(release_tool_interfaces, "prepare_skill_package_interface", observe_prepare)
+    stable = store.put_release(release_with_tool(app, stable_package.ref))
+    beta = store.put_release(release_with_tool(app, beta_package.ref))
+    store.set_channel(app.application_id, "stable", stable.release_digest, expected_release_digest=None)
+    store.set_channel(app.application_id, "prerelease", beta.release_digest, expected_release_digest=None)
+    other = store.save_application(application("other"), expected_revision=0)
+    shared = store.put_release(release_with_tool(other, stable_package.ref, dependency=True))
+
+    def read(release, name="inspect"):
+        target = ApplicationReleaseExpectation(release.application_id, release.release_digest)
+        return store.get_release_tool_interface(target, component_ref="skill:prepared_worker", tool_name=name)
+
+    assert prepared == [stable_package.ref.digest]
+    stable_fact = read(stable)
+    assert stable_fact["input_schema"]["properties"]["value"]["type"] == "integer"
+    assert stable_fact["policy"]["side_effects"] == "read_only"
+    assert stable_fact["logical_operation"]["operation_id"] == "metric.inspect"
+    assert read(shared)["tool_interface_digest"] == stable_fact["tool_interface_digest"]
+    assert read(shared)["logical_operation"] == stable_fact["logical_operation"]
+    ambiguous_project = replace(stable.project_release, release_digest=None,
+                                resolved_dependencies=shared.project_release.resolved_dependencies).seal()
+    ambiguous = store.put_release(replace(stable, project_release=ambiguous_project))
+    with pytest.raises(NavigationProjectionUnavailable, match="release_component_ambiguous"):
+        read(ambiguous)
+    with pytest.raises(NavigationProjectionUnavailable, match="skill_package_interface_unprepared"):
+        read(beta)
+    with pytest.raises(FileNotFoundError, match="exact Skill package"):
+        read(stable, "no_such_tool")
+
+    packages.put(beta_package.archive_bytes)
+    store.save_installation(installation(beta), expected_revision=0)
+    beta_before_promotion = read(beta)
+    store.set_channel(app.application_id, "stable", beta.release_digest, expected_release_digest=stable.release_digest)
+    store.set_channel(app.application_id, "prerelease", None, expected_release_digest=beta.release_digest)
+    (tmp_path / "stable_skill" / "skill.yaml").write_text("tools: []\n", encoding="utf-8")
+    registry.nav.rebuild(store)
+    monkeypatch.setattr(ContentAddressedPackageStore, "package_path",
+                        lambda *_: pytest.fail("addressed interface reopened a package"))
+    monkeypatch.setattr(store, "list_applications", lambda: pytest.fail("addressed interface listed applications"))
+    assert read(stable) == stable_fact
+    beta_fact = read(beta)
+    assert beta_fact == beta_before_promotion
+    assert beta_fact["output_schema"] == {"type": "string"}
+    assert beta_fact["policy"]["side_effects"] == "local_write"
+    assert beta_fact["tool_interface_digest"] != stable_fact["tool_interface_digest"]
+    assert beta_fact["logical_operation"]["operation_id"] == "metric.refresh"
+    assert beta_fact["logical_operation"]["capability_contract_digest"] != stable_fact["logical_operation"]["capability_contract_digest"]
+    assert prepared == [stable_package.ref.digest, beta_package.ref.digest]
+
+
+def test_logical_tool_declaration_prepares_existing_exact_abi_rows_at_owner_write(registry, tmp_path):
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+
+    r = registry
+    package = tool_package(tmp_path / "logical_tool", operation_id="metric.inspect")
+    ContentAddressedPackageStore(r.state / "artifact_pipeline" / "packages").put(package.archive_bytes)
+    stable = r.store.put_release(release_with_tool(r.app, package.ref))
+    target = ApplicationReleaseExpectation(stable.application_id, stable.release_digest)
+
+    def read():
+        return r.store.get_release_tool_interface(target, component_ref=package.ref.key, tool_name="inspect")
+
+    original = read()
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("ALTER TABLE application_skill_tool_interface DROP COLUMN logical_operation_json")
+    legacy = read()
+    assert legacy == {key: value for key, value in original.items() if key != "logical_operation"}
+    r.store.save_installation(installation(stable), expected_revision=0)
+    assert read() == original
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("""UPDATE application_skill_tool_interface SET logical_operation_json='{}'
+                       WHERE package_digest=?""", (package.ref.digest,))
+    with pytest.raises(NavigationProjectionUnavailable, match="invalid_skill_logical_operation"):
+        read()
 
 
 def test_interrupted_release_recovers_its_interface_and_access_declarations(registry, monkeypatch):
@@ -359,6 +500,42 @@ def test_grouped_grant_read_rechecks_changed_application_without_losing_other_sc
     assert pending
 
 
+def test_grant_recheck_reuses_only_the_current_epoch_and_scope(registry, monkeypatch):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    r = registry
+    app_id, subject = r.app.application_id, "user:member"
+    grant = ApplicationAccessGrant(
+        grant_id="appgrant.member", subject_ref=subject, application_id=app_id,
+        application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+        issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+    )
+    r.store.save_application_access_grant(grant, expected_revision=0)
+    read_references = registry_navigation.grant_references
+    calls = []
+
+    def observe(*args):
+        calls.append(args[2])
+        return read_references(*args)
+
+    monkeypatch.setattr(registry_navigation, "grant_references", observe)
+    before = r.nav.access_grant_reference_cut(app_id, subject)
+    assert before.epoch_id and len(before.references) == 1
+    assert r.nav.access_grant_reference_cut(app_id, subject, previous=before) is before
+    assert r.store.addressed_application_access_grants(app_id, subject) == (grant,)
+    assert calls == [(subject,), (subject,)]
+
+    another_subject = "user:another"
+    assert r.nav.access_grant_reference_cut(app_id, another_subject, previous=before).references == ()
+    r.nav.begin_access_grant(replace(grant, grant_id="appgrant.another", subject_ref=another_subject))
+    unrelated = r.nav.access_grant_reference_cut(app_id, subject, previous=before)
+    assert unrelated.references == before.references and unrelated.generation != before.generation
+
+    r.nav.begin_access_grant(replace(grant, revision=2, status="revoked"))
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
+        r.nav.access_grant_reference_cut(app_id, subject, previous=unrelated)
+
+
 def test_bounded_menu_component_candidates_share_the_exact_cut(registry, monkeypatch):
     from contextlib import contextmanager
     from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
@@ -514,7 +691,10 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
         {"entrypoint_id": "main", "presentation_ref": "scenario:editor", "default": True}
     ]
     prepared["entrypoints"].clear()
-    assert r.nav.release_interface(r.app.application_id, r.beta.release_digest)["entrypoints"]
+    with monkeypatch.context() as repeated:
+        repeated.setattr(registry_navigation, "valid_prepared_interface",
+                         lambda *_: pytest.fail("revalidated the identical interface payload"))
+        assert r.nav.release_interface(r.app.application_id, r.beta.release_digest)["entrypoints"]
     r.store.save_application(replace(r.app, revision=2, entrypoints=(
         {"entrypoint_id": "main", "presentation_ref": "scenario:dev_new"},
     )), expected_revision=1)
@@ -525,8 +705,6 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     monkeypatch.setattr(ApplicationStore, "list_applications", explode)
     monkeypatch.setattr(ApplicationStore, "list_runtime_selections", explode)
     monkeypatch.setattr(ApplicationStore, "list_installations", explode)
-    monkeypatch.setattr(ApplicationStore, "_entrypoint_index_for_paths", explode)
-    monkeypatch.setattr(runtime_selection, "_trial_selection_fingerprint", explode)
     assert r.store.application_ids_for_entrypoint("scenario:dev_new") == ("sample",)
     assert r.store.application_ids_for_entrypoint("scenario:editor") == ()
     assert r.store.runtime_application_ids_for_entrypoint("scenario:editor") == ("sample",)
@@ -540,6 +718,42 @@ def test_prepared_release_identity_and_selected_entrypoints_are_not_dev(registry
     selected = runtime_selection.selected_application(ctx, "desktop", "scenario", "helper", workspace_is_dev=False)
     assert selected.release_digest == r.beta.release_digest
     assert runtime_selection.selected_application(ctx, "other", "scenario", "helper", workspace_is_dev=False) is None
+
+
+def test_bound_trial_source_reobserves_only_the_current_prepared_owner(registry, monkeypatch):
+    from adaos.services.scenario import webspace_runtime
+
+    r = registry
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: r.state))
+    room, scenario = "desktop", "editor"
+    observe = lambda: runtime_selection.addressed_scenario_release_observation(
+        ctx, room, scenario, workspace_is_dev=False, open_destination=False,
+    )
+    bound = observe()
+    assert bound is not None and bound.component_cut is not None
+
+    other = r.store.save_application(application("neighbor", "elsewhere"), expected_revision=0)
+    other_release = r.store.put_release(release(other, "elsewhere"))
+    r.store.save_runtime_selection(selection(other_release, room=room), expected_revision=0)
+    current = observe()
+    assert current.component_cut != bound.component_cut and current.digest == bound.digest
+
+    exact_sources = []
+    runtime = SimpleNamespace(component=lambda kind, identity: (kind, identity), verified_source=exact_sources.append)
+    resolved = []
+
+    def resolve(context, candidate, release_digest, *, application_id):
+        assert context is ctx
+        resolved.append((candidate, release_digest, application_id))
+        return runtime
+
+    monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
+    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", resolve)
+    monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_: pytest.fail("opened the native Trial inventory"))
+    assert webspace_runtime._scenario_exists_in_webspace(scenario, space="workspace", webspace_id=room,
+        workspace_is_dev=False, require_admission=True, bound_trial=bound)
+    assert resolved == [(r.beta.accepted_candidate_id, r.beta.release_digest, r.app.application_id)]
+    assert exact_sources == [("scenario", "editor")]
 
 
 def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monkeypatch):
@@ -576,28 +790,22 @@ def test_catalog_candidate_read_logs_sqlite_open_and_read_phases(registry, monke
     assert "subnet:publisher" not in messages[0]
 
 
-@pytest.mark.parametrize(
-    ("lookup", "source"),
-    [
-        ("application_ids_for_entrypoint", "definition_candidates"),
-        ("runtime_application_ids_for_entrypoint", "runtime_candidates"),
-    ],
-)
-def test_unprepared_entrypoint_compatibility_scan_reports_slow_source(registry, monkeypatch, lookup, source):
+def test_entrypoints_and_placements_defer_while_the_native_profile_prepares(registry, monkeypatch):
     r = registry
-    warnings = []
-    clock_values = iter((1.0, 1.3))
-    monkeypatch.setattr(r.store, "_navigation_projection", lambda: SimpleNamespace(
-        lookup=lambda *_args, **_kwargs: None,
-    ))
-    monkeypatch.setattr(r.store, "_entrypoint_index_for_paths", lambda *_args: ("sample",))
-    monkeypatch.setattr(store_module.time, "perf_counter", lambda: next(clock_values))
-    monkeypatch.setattr(store_module._log, "warning", lambda message, *args: warnings.append(message % args))
+    with sqlite3.connect(r.nav.registry.db_path) as con:
+        con.execute("UPDATE application_navigation_state SET ready=0")
+    monkeypatch.setattr(r.store, "_list_current",
+                        lambda *_args, **_kw: pytest.fail("unprepared discovery opened the native inventory"))
 
-    assert getattr(r.store, lookup)("scenario:editor") == ("sample",)
-    assert len(warnings) == 1
-    assert f"source={source}" in warnings[0]
-    assert "candidate_paths=1" in warnings[0]
+    with pytest.raises(NavigationProjectionUnavailable, match="definition_entrypoint_projection_unprepared"):
+        r.store.application_ids_for_entrypoint("scenario:editor")
+    with pytest.raises(RuntimeChannelConflict, match="runtime_entrypoint_projection_unprepared"):
+        r.store.runtime_application_ids_for_entrypoint("scenario:editor")
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_unprepared"):
+        r.store.list_webspace_runtime_selections("desktop")
+    counts = r.nav.diagnostics()["process_lookup_counts"]
+    assert counts.get("runtime_candidates.unprepared_fallback", 0) == 0
+    assert counts.get("definition_candidates.unprepared_fallback", 0) == 0
 
 
 def test_selected_release_and_installation_edges_follow_owner_changes(registry):
@@ -779,6 +987,7 @@ def test_unsealed_epoch_requires_authority_rebuild(registry):
 def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry, monkeypatch, changed):
     r = registry
     previous = r.projection.start_epoch(runtime_instance_id="previous")
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
     r.nav.rebuild(r.store)
     stopped = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
     assert stopped["seal_status"] == "verification_deferred"
@@ -789,13 +998,69 @@ def test_clean_restart_reuses_navigation_only_for_exact_native_sources(registry,
         r.store._current_path("definitions", "sample").write_text(json.dumps(updated.to_dict()), encoding="utf-8")
     else:
         monkeypatch.setattr(r.store, "read_navigation_definitions", lambda: pytest.fail("recompiled an unchanged navigation cut"))
+    monkeypatch.setattr(r.store, "read_navigation_installations_and_grants",
+                        lambda: pytest.fail("reconciled other owners for a definition-only change"))
 
+    neighbor_path = r.store._current_path("definitions", neighbor.application_id)
+    native_open = Path.open
+    reads = []
+
+    def observe_open(path, mode="r", *args, **kwargs):
+        if path == neighbor_path and mode in {"rb", "r"}:
+            reads.append(path)
+        return native_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
     r.projection.start_epoch(runtime_instance_id="new")
+    native_stat = Path.stat
+
+    def observe_stat(path, *args, **kwargs):
+        if path == neighbor_path:
+            pytest.fail("the current definition must be opened directly during startup verification")
+        return native_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", observe_stat)
     assert r.nav.interactive_navigation_readiness() == "preparing"
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert bool(result.get("reused")) is (not changed)
+    assert reads == [neighbor_path]
     assert r.nav.lookup("scenario:new" if changed else "scenario:editor", runtime=False) == ("sample",)
+    expected_mode = "definition_edits_reconciled" if changed else "source_witness_reused"
+    assert r.nav.diagnostics()["last_preparation"]["mode"] == expected_mode
     assert r.nav.work_state() == "operations_unprepared"
+
+
+@pytest.mark.parametrize("installation_changed", (False, True))
+def test_closed_navigation_reuses_current_owner_definitions_when_other_sources_match(
+    registry, monkeypatch, installation_changed,
+):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    retired = r.store.save_application(application("retired", "retired_screen"), expected_revision=0)
+    r.nav.rebuild(r.store)
+
+    current = r.store.get_application("sample")
+    r.store.save_application(replace(
+        current, revision=current.revision + 1,
+        entrypoints=({"entrypoint_id": "main", "presentation_ref": "scenario:edited_screen"},),
+    ), expected_revision=current.revision)
+    r.store.save_application(application("new_app", "new_screen"), expected_revision=0)
+    r.store.delete_unpublished_application(retired.application_id, expected_revision=retired.revision)
+    if installation_changed:
+        r.store.save_installation(installation(r.beta), expected_revision=0)
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+
+    if not installation_changed:
+        monkeypatch.setattr(r.store, "read_navigation_definitions",
+                            lambda **_: pytest.fail("reconciled a complete owner-committed definition cut"))
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert bool(result.get("reused")) is (not installation_changed)
+    assert result["definitions_reused"] == 2 and result["definitions_validated"] == 0
+    assert r.nav.lookup("scenario:edited_screen", runtime=False) == ("sample",)
+    assert r.nav.lookup("scenario:editor", runtime=True) == ("sample",)
+    assert r.nav.lookup("scenario:new_screen", runtime=False) == ("new_app",)
+    assert r.nav.lookup("scenario:retired_screen", runtime=False) == ()
 
 
 def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(registry):
@@ -832,6 +1097,344 @@ def test_navigation_diagnostics_keep_the_preparation_cut_and_measured_phases(reg
     assert receipt["phases_ms"]["source_witness_verification"] >= 0
 
 
+def test_restart_reconciles_a_committed_placement_without_a_second_source_scan(registry, monkeypatch):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    r.store.save_runtime_selection(selection(r.beta, room="another-desktop"), expected_revision=0)
+    expected = {value.webspace_id: value for value in r.store.read_application_runtime_channel(r.app.application_id).placements}
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+
+    source_digest = r.store.navigation_source_digest
+    scans = []
+
+    def observe_sources(*args, **kwargs):
+        scans.append(kwargs.get("definition_digests"))
+        return source_digest(*args, **kwargs)
+
+    monkeypatch.setattr(r.store, "navigation_source_digest", observe_sources)
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(scans) == 1 and scans[0]
+    assert result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    assert {value.webspace_id: value for value in r.nav.selections_for_application(r.app.application_id)} == expected
+
+
+@pytest.mark.parametrize("change", ["installation", "channel", "grant", "older_witness"])
+def test_restart_reconciles_known_native_non_definition_changes(registry, monkeypatch, change):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    if change == "older_witness":
+        # A release before these source generations leaves the original
+        # native verification path available on its first upgrade.
+        with r.nav._write() as con:
+            key = registry_navigation._NAVIGATION_WITNESS_META_KEY
+            data = r.projection._get_meta(con, key)
+            data.pop("non_definition_generation")
+            data.pop("access_generation")
+            r.projection._set_meta(con, key, data)
+
+    if change in {"installation", "older_witness"}:
+        r.store.save_installation(installation(r.beta), expected_revision=0)
+    elif change == "channel":
+        r.store.set_channel(r.app.application_id, "prerelease", r.beta.release_digest, expected_release_digest=None)
+    else:
+        r.store.save_application_access_grant(ApplicationAccessGrant(
+            grant_id="appgrant.restart.fixture", subject_ref="user:fixture", application_id=r.app.application_id,
+            application_roles=(), permission_ceiling=(), explicit_denies=(), constraints={},
+            issuer_ref="user:owner", reviewed_permission_profile_digest=digest("profile"),
+        ), expected_revision=0)
+
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    source_digest = r.store.navigation_source_digest
+    scans = []
+
+    def observe_sources(*args, **kwargs):
+        scans.append(kwargs.get("definition_digests"))
+        return source_digest(*args, **kwargs)
+
+    monkeypatch.setattr(r.store, "navigation_source_digest", observe_sources)
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(scans) == (2 if change == "older_witness" else 1)
+    assert scans[-1] and result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    with r.nav._read() as con:
+        row = con.execute("""SELECT installed, json_extract(payload_json,'$.channels.prerelease')
+                             FROM application_index WHERE source_kind='application_store' AND application_id=?""",
+                          (r.app.application_id,)).fetchone()
+        if change in {"installation", "older_witness"}:
+            assert row["installed"] == 1
+        elif change == "channel":
+            assert row[1] == r.beta.release_digest
+    if change == "grant":
+        references = r.nav.access_grant_references(r.app.application_id, "user:fixture")
+        assert [ref.grant_id for ref in references] == ["appgrant.restart.fixture"]
+
+
+@pytest.mark.parametrize("graceful", [True, False])
+def test_startup_upgrades_navigation_database_missing_the_source_generation(registry, graceful):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    with r.nav._write() as con:
+        key = registry_navigation._NAVIGATION_WITNESS_META_KEY
+        witness = r.projection._get_meta(con, key)
+        witness.pop("non_definition_generation")
+        witness.pop("access_generation")
+        r.projection._set_meta(con, key, witness)
+    if graceful:
+        r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    # This database has the current profile and indexes but predates the
+    # additive source generation column.
+    with closing(sqlite3.connect(r.projection.db_path)) as con, con:
+        con.execute("ALTER TABLE application_navigation_state DROP COLUMN non_definition_generation")
+
+    restarted = ApplicationRegistryProjection(r.state)
+    restarted.start_epoch(runtime_instance_id="restarted")
+    assert restarted.navigation.interactive_navigation_readiness() == "preparing"
+    prepared = restarted.navigation.rebuild(r.store, only_if_unprepared=True)
+    assert prepared["status"] == "ready"
+    assert bool(prepared.get("reused")) is graceful
+    assert restarted.navigation.lookup("scenario:editor", runtime=True) == (r.app.application_id,)
+    with restarted.navigation._read() as con:
+        witness = restarted._get_meta(con, key)
+        assert witness["non_definition_generation"] == 0
+
+    r.store.save_installation(installation(r.beta), expected_revision=0)
+    with restarted.navigation._read() as con:
+        assert restarted.navigation._state(con)["non_definition_generation"] == 1
+
+
+def test_restart_keeps_source_reuse_for_a_new_unreferenced_release(registry, monkeypatch):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    r.store.put_release(release(r.app, "editor", version="3.0.0"))
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    monkeypatch.setattr(r.store, "read_navigation_installations_and_grants",
+                        lambda: pytest.fail("reconciled unrelated owners for a release outside the navigation sources"))
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["reused"] is True
+
+
+def test_full_rebuild_keeps_empty_channel_revisions_and_pending_fence(registry):
+    r = registry
+    former = r.store.save_application(application("former", "former_screen"), expected_revision=0)
+    prior_release = release(former, "former_screen")
+    r.store.put_release(prior_release)
+    prior_placement = selection(prior_release)
+    r.store.save_runtime_selection(prior_placement, expected_revision=0)
+    channel = ApplicationRuntimeChannel(r.state, former.application_id)
+    channel.retire()
+    retired = channel.read_snapshot()
+    identity = r.store._selection_identity(prior_placement.webspace_id, former.application_id)
+    store_module.atomic_write_json(r.store._current_path("runtime_selections", identity), prior_placement.to_dict())
+    with sqlite3.connect(channel.path) as con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending-retirement"}),))
+
+    result = r.nav.rebuild(r.store)
+    assert result["pending_runtime_fences"] == 1
+    assert prior_placement not in r.store.list_runtime_selections()
+    with r.nav._read() as con:
+        entry = con.execute("""SELECT edition_revision,placements_revision,payload_json,transition_pending
+                               FROM application_selected_edition_index WHERE application_id=?""",
+                            (former.application_id,)).fetchone()
+        assert tuple(entry) == (retired.edition_revision, retired.placements_revision, None, 1)
+        assert not con.execute("SELECT 1 FROM application_selected_placement_index WHERE application_id=?",
+                               (former.application_id,)).fetchone()
+
+
+@pytest.mark.parametrize("cut", ["sealed", "unsealed", "damaged_fence"])
+def test_runtime_channel_rebuild_checks_native_bytes_and_preserves_a_retired_fence(registry, monkeypatch, cut):
+    r = registry
+    before = r.projection.start_epoch(runtime_instance_id="previous-native-channels")
+    former = r.store.save_application(application("former", "former_screen"), expected_revision=0)
+    prior_release = r.store.put_release(release(former, "former_screen"))
+    prior_placement = selection(prior_release)
+    r.store.save_runtime_selection(prior_placement, expected_revision=0)
+    retired = ApplicationRuntimeChannel(r.state, former.application_id)
+    retired.retire()
+    identity = r.store._selection_identity(prior_placement.webspace_id, former.application_id)
+    store_module.atomic_write_json(r.store._current_path("runtime_selections", identity), prior_placement.to_dict())
+    with closing(sqlite3.connect(retired.path)) as con, con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending-retirement"}),))
+    expected_retired = retired.read_snapshot()
+    assert r.nav.rebuild(r.store)["runtime_channels_validated"] == 2
+    if cut == "damaged_fence":
+        with r.nav._write() as con:
+            con.execute("""UPDATE application_selected_edition_index SET transition_pending=0
+                           WHERE application_id=?""", (former.application_id,))
+    if cut != "unsealed":
+        r.projection.seal_epoch(before["epoch_id"], verify_snapshot=False)
+
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    first = channel.read_snapshot()
+    moved = replace(first.placements[0], webspace_id="new-native-room")
+    newer = replace(first, placements=(moved,), placements_revision=first.placements_revision + 1,
+                    placement_generations=((moved.webspace_id, first.placements_revision + 1),))
+    with closing(sqlite3.connect(channel.path)) as con, con:
+        con.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(newer),))
+    r.projection.start_epoch(runtime_instance_id="restart-native-channels")
+
+    native_connect = sqlite3.connect
+    opened = []
+
+    def observe_connect(database, *args, **kwargs):
+        if "/runtime_channels/" in str(database).replace("\\", "/"):
+            opened.append(database)
+        return native_connect(database, *args, **kwargs)
+
+    with monkeypatch.context() as native:
+        native.setattr(sqlite3, "connect", observe_connect)
+        result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert len(opened) == result["runtime_channels_validated"] == (1 if cut == "sealed" else 2)
+    assert any(channel.path.name in str(address) for address in opened)
+    assert result["runtime_channel_rows_retained"] == result["runtime_channels_reused"] == int(cut == "sealed")
+    assert result["pending_runtime_fences"] == 1
+    assert r.nav.selections_for_application(r.app.application_id) == (moved,)
+    assert r.nav.selections_for_application(former.application_id) == ()
+    with r.nav._read() as con:
+        row = con.execute("""SELECT edition_revision,placements_revision,payload_json,transition_pending
+                             FROM application_selected_edition_index WHERE application_id=?""",
+                          (former.application_id,)).fetchone()
+    assert tuple(row) == (expected_retired.edition_revision, expected_retired.placements_revision, None, 1)
+
+
+def test_runtime_channel_rebuild_observes_wal_state_instead_of_reusing_the_main_file(registry):
+    r = registry
+    before = r.projection.start_epoch(runtime_instance_id="rollback-channel")
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    original = channel.read_snapshot()
+    moved = replace(original.placements[0], webspace_id="wal-room")
+    newer = replace(original, placements=(moved,), placements_revision=original.placements_revision + 1,
+                    placement_generations=((moved.webspace_id, original.placements_revision + 1),))
+    assert r.nav.rebuild(r.store)["runtime_channels_validated"] == 1
+    r.projection.seal_epoch(before["epoch_id"], verify_snapshot=False)
+
+    with closing(sqlite3.connect(channel.path)) as owner:
+        assert owner.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        owner.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(newer),))
+        owner.commit()
+        assert channel.path.with_suffix(".sqlite3-wal").is_file()
+        r.projection.start_epoch(runtime_instance_id="wal-channel")
+        observed = r.nav.rebuild(r.store, only_if_unprepared=True)
+        assert observed["runtime_channels_reused"] == 0
+        assert observed["runtime_channels_validated"] == 1
+        assert r.nav.selections_for_application(r.app.application_id) == (moved,)
+        with r.nav._read() as con:
+            assert con.execute("SELECT COUNT(*) FROM application_runtime_channel_source").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("new_file", ["another.sqlite3", "journal"], ids=["new-channel", "new-sidecar"])
+def test_navigation_source_digest_rejects_a_moving_channel_directory(registry, monkeypatch, new_file):
+    r = registry
+    channel = ApplicationRuntimeChannel(r.state, r.app.application_id)
+    if new_file == "journal":
+        changed_path = channel.path.with_suffix(".sqlite3-journal")
+    else:
+        changed_path = channel.path.parent / new_file
+    native_open = Path.open
+
+    def open_with_directory_change(path, *args, **kwargs):
+        if path == channel.path and not changed_path.exists():
+            changed_path.write_bytes(b"new channel directory member")
+        return native_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_with_directory_change)
+    assert r.store.navigation_source_digest(((r.app.application_id, r.beta.release_digest),)) is None
+    assert changed_path.is_file()
+
+
+@pytest.mark.parametrize("cut", ["external", "native_commit", "unsealed"])
+def test_catalog_rebuild_reuses_validated_native_channel_pointers(registry, monkeypatch, cut):
+    r = registry
+    store = r.store
+    prior = r.projection.start_epoch(runtime_instance_id="previous-channel-pointers")
+    upcoming = store.put_release(release(r.app, "editor", version="8.0.0"))
+    former = store.set_channel(r.app.application_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    sibling = store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    other_release = store.put_release(release(sibling, "neighbor_screen"))
+    store.set_channel(sibling.application_id, "stable", other_release.release_digest, expected_release_digest=None)
+    assert r.nav.rebuild(store)["channel_sets_validated"] == 2
+    if cut == "native_commit":
+        store.set_channel(r.app.application_id, "stable", upcoming.release_digest,
+                          expected_release_digest=r.beta.release_digest)
+    if cut != "unsealed":
+        r.projection.seal_epoch(prior["epoch_id"], verify_snapshot=False)
+    if cut != "native_commit":
+        store_module.atomic_write_json(store._channel_path(r.app.application_id), {
+            **former, "revision": former["revision"] + 1, "channels": {"stable": upcoming.release_digest},
+        })
+
+    r.projection.start_epoch(runtime_instance_id="restarted-channel-pointers")
+    validated = []
+    validate = ApplicationStore._validate_channel_set
+
+    def observe_validation(payload, **options):
+        validated.append(payload["application_id"])
+        return validate(payload, **options)
+
+    monkeypatch.setattr(ApplicationStore, "_validate_channel_set", staticmethod(observe_validation))
+    result = r.nav.rebuild(store, only_if_unprepared=True)
+    expected = {"external": {r.app.application_id}, "native_commit": set(),
+                "unsealed": {r.app.application_id, sibling.application_id}}[cut]
+    assert set(validated) == expected
+    assert len(validated) == result["channel_sets_validated"] == len(expected)
+    assert result["channel_sets_reused"] == 2 - len(expected)
+    with r.nav._read() as con:
+        rows = con.execute("""SELECT application_id,stable_release_digest FROM application_index
+                             WHERE source_kind=? ORDER BY application_id""", (APPLICATION_STORE_SOURCE_KIND,)).fetchall()
+    assert dict(rows) == {sibling.application_id: other_release.release_digest, r.app.application_id: upcoming.release_digest}
+
+
+def test_native_channel_preparation_checks_installed_applications_first(registry, monkeypatch):
+    r = registry
+    store = r.store
+    store.save_installation(installation(r.beta), expected_revision=0)
+    store.set_channel(r.app.application_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    former = store.save_application(application("former", "former_screen"), expected_revision=0)
+    former_release = store.put_release(release(former, "former_screen"))
+    store.set_channel(former.application_id, "stable", former_release.release_digest, expected_release_digest=None)
+    store.save_runtime_selection(selection(former_release), expected_revision=0)
+    ApplicationRuntimeChannel(r.state, former.application_id).retire()
+    runtime = ApplicationRuntimeChannel(r.state, r.app.application_id).path
+    publisher = store._channel_path(r.app.application_id)
+    preferred = {runtime, publisher}
+    native_glob = Path.glob
+    native_connect = sqlite3.connect
+    native_validate = ApplicationStore._validate_channel_set
+    runtime_opens = []
+    publisher_reads = []
+
+    def directory_order(path, pattern):
+        entries = native_glob(path, pattern)
+        if path in {runtime.parent, publisher.parent}:
+            return iter(sorted(entries, key=lambda record: record in preferred))
+        return entries
+
+    def observe_connect(database, *args, **kwargs):
+        if "/runtime_channels/" in str(database).replace("\\", "/"):
+            runtime_opens.append(str(database))
+        return native_connect(database, *args, **kwargs)
+
+    def observe_validation(payload, **options):
+        publisher_reads.append(payload["application_id"])
+        return native_validate(payload, **options)
+
+    monkeypatch.setattr(Path, "glob", directory_order)
+    monkeypatch.setattr(sqlite3, "connect", observe_connect)
+    monkeypatch.setattr(ApplicationStore, "_validate_channel_set", staticmethod(observe_validation))
+    result = r.nav.rebuild(store)
+    assert result["runtime_channels_validated"] == result["channel_sets_validated"] == 2
+    assert runtime.name in runtime_opens[0]
+    assert publisher_reads == [r.app.application_id, former.application_id]
+
+
 def test_catalog_card_checkpoint_schema_upgrades_an_existing_navigation_projection(registry):
     r = registry
     native_channel = r.store.read_application_runtime_channel(r.app.application_id)
@@ -859,6 +1462,10 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
 
     edited = replace(unchanged, revision=2, display={"title": "Saved before shutdown"})
     r.store.save_application(edited, expected_revision=unchanged.revision)
+    with r.projection._connect() as con:
+        # A distinct row ID detects a delete-and-reinsert of the unchanged entrypoint.
+        con.execute("""UPDATE application_entrypoint_index SET rowid=10000
+                       WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,))
     if restart != "unsealed":
         sealed = r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
         assert sealed["seal_status"] == "verification_deferred"
@@ -875,6 +1482,8 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         with r.projection._connect() as con:
             con.execute("""UPDATE application_release_interface SET payload_json='{}'
                            WHERE application_id=? AND release_digest=?""", (r.beta.application_id, r.beta.release_digest))
+            con.execute("""UPDATE application_entrypoint_index SET presentation_ref='scenario:wrong'
+                           WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,))
 
     rebuilt = []
     insert = r.projection._insert_application_store_summary
@@ -891,9 +1500,21 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
         return prepare_release_interface(release)
 
     monkeypatch.setattr(registry_navigation, "prepare_release_interface", observe_compile)
+    validated = []
+    validate = Application.from_mapping
+
+    def observe_validation(cls, payload):
+        validated.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(Application, "from_mapping", classmethod(observe_validation))
     r.projection.start_epoch(runtime_instance_id="restarted")
     result = r.nav.rebuild(r.store, only_if_unprepared=True)
     assert result["status"] == "ready"
+    assert sorted(validated) == ([sample.application_id] if restart.startswith("graceful")
+                                 else [sample.application_id, unchanged.application_id])
+    assert result["definitions_validated"] == len(validated)
+    assert result["definitions_reused"] == 2 - len(validated)
     assert result["catalog_headers_written"] == len(rebuilt)
     assert rebuilt == ([sample.application_id] if restart.startswith("graceful")
                        else [sample.application_id, unchanged.application_id])
@@ -905,7 +1526,62 @@ def test_restart_reconciles_catalog_headers_only_from_a_closed_profile(registry,
             WHERE source_kind='application_store' ORDER BY application_id""").fetchall()
         assert dict(map(tuple, rows)) == {sample.application_id: "Restored offline",
                                          unchanged.application_id: "Saved before shutdown"}
+        if restart in {"graceful", "graceful_new_bytes"}:
+            retained = con.execute("""SELECT rowid FROM application_entrypoint_index
+                WHERE source_kind='application_store' AND application_id=?""", (unchanged.application_id,)).fetchone()
+            assert retained[0] == 10000
     assert r.nav.lookup("scenario:obsolete", runtime=False) == ()
+    assert r.nav.lookup("scenario:other", runtime=False) == (unchanged.application_id,)
+    assert r.nav.lookup("scenario:wrong", runtime=False) == ()
+
+
+@pytest.mark.parametrize("stale", ("validator", "catalog"))
+def test_closed_definition_reconciliation_revalidates_stale_evidence(registry, stale):
+    r = registry
+    previous = r.projection.start_epoch(runtime_instance_id="previous")
+    r.nav.rebuild(r.store)
+    # Advance a different source after preparation to exercise the per-record cut.
+    r.store.save_application(application("neighbor"), expected_revision=0)
+    r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    validation = r.nav.current_record_validation_source("sample", ApplicationRecordFact.DEFINITION)
+    with r.projection._connect() as con:
+        if stale == "validator":
+            con.execute("UPDATE validation_report SET validator_version='previous' WHERE source_id=?",
+                        (validation.source_id,))
+        else:
+            con.execute("""UPDATE application_index SET payload_json=json_set(
+                          payload_json,'$.application.display.title','Damaged')
+                          WHERE source_kind='application_store' AND application_id='sample'""")
+    r.projection.start_epoch(runtime_instance_id="restarted")
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert result["definitions_validated"] == 1
+    assert result["definitions_reused"] == 1
+    current = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
+    assert r.nav.observe_source_validation(validation, current)["status"] == "current"
+    with r.nav._read() as con:
+        payload = con.execute("""SELECT json_extract(payload_json,'$.application.display.title')
+                              FROM application_index WHERE source_kind='application_store' AND application_id='sample'""").fetchone()[0]
+    assert payload == r.app.display["title"]
+
+
+def test_definition_preparation_validates_selected_and_installed_applications_first(registry, monkeypatch):
+    r = registry
+    r.store.save_application(application("unbound"), expected_revision=0)
+    installed = r.store.save_application(application("installed"), expected_revision=0)
+    installed_release = r.store.put_release(release(installed))
+    r.store.save_installation(installation(installed_release), expected_revision=0)
+
+    validated = []
+    validate = Application.from_mapping
+
+    def observe_validation(cls, payload):
+        validated.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(Application, "from_mapping", classmethod(observe_validation))
+    assert r.nav.rebuild(r.store)["definitions_validated"] == 3
+    assert set(validated[:2]) == {r.app.application_id, installed.application_id}
+    assert validated[2:] == ["unbound"]
 
 
 def test_navigation_rebuild_reuses_verified_native_source_bytes(registry, monkeypatch):
@@ -973,6 +1649,51 @@ def test_navigation_rebuild_refuses_a_misplaced_current_definition(registry):
     with pytest.raises(ApplicationStoreError, match="Application path identity mismatch"):
         r.nav.rebuild(r.store)
     assert r.nav.interactive_navigation_readiness(require_prepared=True) == "preparing"
+
+
+@pytest.mark.parametrize("cut", ["sealed", "unsealed", "explicit_rebuild", "damaged_installation"])
+def test_installation_reconciliation_reuses_only_bound_native_records(registry, monkeypatch, cut):
+    r = registry
+    store = r.store
+    previous = r.projection.start_epoch(runtime_instance_id="previous-installations")
+    current = store.save_installation(installation(r.beta), expected_revision=0)
+    retained = {}
+    for app_id, status in (("current_neighbor", "active"), ("old_neighbor", "removed")):
+        definition = store.save_application(application(app_id, app_id), expected_revision=0)
+        accepted = store.put_release(release(definition, app_id))
+        value = installation(accepted, status=status)
+        retained[app_id] = store.save_installation(value, expected_revision=0)
+    r.nav.rebuild(store)
+    if cut == "damaged_installation":
+        with r.nav._write() as con:
+            con.execute("UPDATE application_installation_index SET status='active' WHERE application_id='old_neighbor'")
+    if cut != "unsealed":
+        r.projection.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    changed = replace(current, revision=2, status="degraded")
+    store_module.atomic_write_json(store._current_path("installations", changed.application_id), changed.to_dict())
+    r.projection.start_epoch(runtime_instance_id="restart-installations")
+
+    validations = []
+    validate = ApplicationInstallation.from_mapping
+
+    def observe_validation(cls, payload):
+        validations.append(payload["application_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(ApplicationInstallation, "from_mapping", classmethod(observe_validation))
+    result = r.nav.rebuild(store, only_if_unprepared=cut != "explicit_rebuild")
+    expected = {changed.application_id}
+    if cut != "sealed":
+        expected.add("old_neighbor")
+    if cut in {"unsealed", "explicit_rebuild"}:
+        expected.add("current_neighbor")
+    assert set(validations) == expected
+    assert len(validations) == result["installations_validated"] == len(expected)
+    assert result["installations_reused"] == 3 - len(expected)
+    assert result["installation_rows_retained"] == int(cut == "sealed")
+    assert store.addressed_component_installations(frozenset({"scenario:editor"})) == (changed,)
+    assert store.addressed_component_installations(frozenset({"scenario:current_neighbor"})) == (retained["current_neighbor"],)
+    assert store.addressed_component_installations(frozenset({"scenario:old_neighbor"})) == ()
 
 
 def test_current_catalog_and_explicit_repair_use_the_same_application_source(tmp_path):
@@ -1407,6 +2128,59 @@ def test_current_reverse_lookup_uses_wal_snapshot_and_ignores_unrelated_channel_
             assert r.nav.component_candidates("skill:worker", webspace_id="desktop").selections[0].application_id == "sample"
 
 
+@pytest.mark.parametrize("after_effect", [False, True], ids=("before-commit", "after-commit"))
+def test_interrupted_placement_recovers_only_the_addressed_workspace(registry, monkeypatch, after_effect):
+    r = registry
+    original_cut = r.nav.materialization_cut(space="workspace", webspace_id="desktop")
+    assert original_cut is not None
+    before = r.nav.diagnostics()
+    code = """
+from dataclasses import replace
+from pathlib import Path
+import os, sys
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+from adaos.services.applications import registry_navigation
+from adaos.services.applications.runtime_channel import ApplicationRuntimeChannel
+
+assert Path(registry_navigation.__file__).resolve() == Path(sys.argv[3])
+channel = ApplicationRuntimeChannel(Path(sys.argv[1]), "sample")
+prior = channel.read_snapshot()
+if sys.argv[2] == "after":
+    ApplicationNavigationProjection.finish_selection = lambda *args, **kwargs: os._exit(73)
+else:
+    ApplicationRuntimeChannel._encode_snapshot = staticmethod(lambda *args: os._exit(73))
+channel.select(replace(prior.placements[0], webspace_id="neighbor"), expected_revision=0,
+               join_existing=True, expected_edition_revision=prior.edition_revision)
+raise AssertionError("crash point not reached")
+"""
+    loaded_module = Path(registry_navigation.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]),
+               PYTHONDONTWRITEBYTECODE="1")
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before", str(loaded_module)],
+        env=env, capture_output=True, timeout=30,
+    )
+    assert child.returncode == 73, child.stderr.decode(errors="replace")
+    with pytest.raises(NavigationProjectionUnavailable, match="workspace_selection_projection_pending"):
+        r.nav.selections_for_webspace("neighbor")
+    assert r.nav.materialization_cut_current(original_cut, space="workspace", webspace_id="desktop")
+
+    def unexpected_release_read(*args):
+        pytest.fail("recovering a placement read the unchanged release")
+
+    monkeypatch.setattr(r.store, "get_release", unexpected_release_read)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 0, "recovered": 0, "pending": 0}
+    target = r.nav.selections_for_webspace("neighbor")
+    assert bool(target) is after_effect
+    assert target == tuple(item for item in r.store.read_application_runtime_channel("sample").placements
+                           if item.webspace_id == "neighbor")
+    assert r.nav.materialization_cut_current(original_cut, space="workspace", webspace_id="desktop")
+    after = r.nav.diagnostics()
+    assert after["change_sequence"] == before["change_sequence"] + int(after_effect)
+    assert after["card_change_sequence"] == before["card_change_sequence"]
+
+
 @pytest.mark.parametrize("after_effect", [False, True])
 def test_abrupt_writer_exit_preserves_dirty_obligation(registry, after_effect):
     r = registry
@@ -1419,6 +2193,7 @@ import os, sys
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications import store as module
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+assert Path(module.__file__).resolve() == Path(sys.argv[3])
 s = ApplicationStore(Path(sys.argv[1]))
 a = s.get_application("sample")
 if sys.argv[2] == "after":
@@ -1430,10 +2205,11 @@ s.save_application(replace(a, revision=2, entrypoints=(
 )), expected_revision=1)
 raise AssertionError("crash point not reached")
 """
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"),
+    loaded_module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]),
                PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before"],
+        [sys.executable, "-B", "-c", code, str(r.state), "after" if after_effect else "before", str(loaded_module)],
         env=env, capture_output=True, timeout=30,
     )
     assert result.returncode == 73, result.stderr.decode(errors="replace")
@@ -1451,6 +2227,84 @@ raise AssertionError("crash point not reached")
     digest = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
     binding = r.nav.observe_source_validation(validation, digest)["last_known_good_binding"]
     assert binding["status"] == "current" and binding["revision"] == (2 if after_effect else 1)
+
+
+@pytest.mark.parametrize("fact", ["release", "channels"])
+@pytest.mark.parametrize("after_effect", [False, True], ids=("before-commit", "after-commit"))
+@pytest.mark.parametrize("restart", [False, True], ids=("addressed-replay", "new-epoch"))
+def test_native_release_and_channel_writer_exit_settles_original_address(registry, fact, after_effect, restart):
+    r = registry
+    current = r.store.set_channel("sample", "stable", r.beta.release_digest, expected_release_digest=None)
+    sibling = r.store.save_application(application("sibling", "sibling_screen"), expected_revision=0)
+    sibling_release = r.store.put_release(release(sibling, "sibling_screen"))
+    sibling_cut = r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True)
+    original_selection = r.nav.selections_for_webspace("desktop")
+    candidate = release(r.app, "candidate_screen", version="1.1.0")
+    payload = r.state / "child-release.json"
+    payload.write_text(json.dumps(candidate.to_dict()), encoding="utf-8")
+    if fact == "channels":
+        r.store.put_release(candidate)
+
+    program = """
+from pathlib import Path
+import json, os, sys
+from adaos.domain.application import ApplicationRelease
+from adaos.services.applications import store as native
+from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+state, expected_module, fact, phase = sys.argv[1:]
+assert Path(native.__file__).resolve() == Path(expected_module)
+state = Path(state)
+store = native.ApplicationStore(state)
+value = ApplicationRelease.from_mapping(json.loads((state/'child-release.json').read_text(encoding='utf-8')))
+if phase == 'after':
+    def exit_after(*_args, **_kwargs):
+        os._exit(73)
+    target = 'finish_release' if fact == 'release' else 'finish_channels'
+    setattr(ApplicationNavigationProjection, target, exit_after)
+else:
+    address = (store._release_path('sample', value.release_digest) if fact == 'release'
+               else store._channel_path('sample'))
+    original = native.atomic_write_json
+    def exit_before(path, *args, **kwargs):
+        if path == address:
+            os._exit(73)
+        return original(path, *args, **kwargs)
+    native.atomic_write_json = exit_before
+if fact == 'release':
+    store.put_release(value)
+else:
+    previous = store.get_channels('sample')['channels']['stable']
+    store.set_channel('sample', 'stable', value.release_digest, expected_release_digest=previous)
+raise AssertionError('the interruption point was not reached')
+"""
+    module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(module.parents[3]), PYTHONDONTWRITEBYTECODE="1")
+    result = subprocess.run([sys.executable, "-B", "-c", program, str(r.state), str(module), fact,
+                             "after" if after_effect else "before"], env=env, capture_output=True, timeout=30)
+    assert result.returncode == 73, result.stderr.decode(errors="replace")
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True) == sibling_cut
+
+    if restart:
+        r.projection.start_epoch(runtime_instance_id="native-catalog-recovery")
+        assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    else:
+        assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    expected_release = candidate if after_effect or fact == "channels" else None
+    observed_release = r.nav.release_interface("sample", candidate.release_digest, current_source=True, require_ready=True)
+    assert observed_release == (prepare_release_interface(expected_release) if expected_release else None)
+    expected_channel = candidate.release_digest if fact == "channels" and after_effect else r.beta.release_digest
+    assert r.store.get_channels("sample")["channels"]["stable"] == expected_channel
+    assert r.store.get_channels("sample")["revision"] == current["revision"] + int(fact == "channels" and after_effect)
+    with r.nav._read() as con:
+        projected = con.execute("""SELECT stable_release_digest FROM application_index
+            WHERE application_id='sample' AND source_kind=?""", (APPLICATION_STORE_SOURCE_KIND,)).fetchone()
+    assert projected is not None and projected[0] == expected_channel
+    assert r.nav.selections_for_webspace("desktop") == original_selection
+    assert r.nav.release_interface(sibling.application_id, sibling_release.release_digest, current_source=True) == sibling_cut
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 0, "recovered": 0, "pending": 0}
 
 
 def test_delayed_older_channel_projection_cannot_overwrite_newer_commit(registry, monkeypatch):
@@ -1599,6 +2453,32 @@ def test_committed_owner_mutation_invalidates_previous_graceful_seal(registry):
     assert not r.projection.snapshot_trust_state()["trusted_snapshot"]
 
 
+def test_sealed_navigation_checks_current_native_channel_bytes_before_reusing_headers(registry):
+    r = registry
+    next_release = r.store.put_release(release(r.app, "candidate_screen", version="1.1.0"))
+    current = r.store.set_channel("sample", "stable", r.beta.release_digest, expected_release_digest=None)
+    epoch = r.projection.start_epoch(runtime_instance_id="before-external-channel-write")
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    assert r.projection.seal_epoch(epoch["epoch_id"], shutdown_request_id="fixture-shutdown")["trusted"]
+    assert r.projection.snapshot_trust_state()["trusted_snapshot"]
+
+    # An older writer advances the authoritative pointer without publishing APREG.
+    store_module.atomic_write_json(r.store._channel_path("sample"), {**current, "revision": current["revision"] + 1,
+        "channels": {"stable": next_release.release_digest}})
+    startup_trust = {}
+    r.projection.start_epoch(runtime_instance_id="after-external-channel-write", startup_trust_sink=startup_trust)
+    assert startup_trust["trusted_snapshot"]
+    assert r.nav.work_state() == "unprepared"
+    result = r.nav.rebuild(r.store, only_if_unprepared=True)
+    assert result["catalog_headers_written"] == 1
+    assert result["definitions_reused"] == 1 and result["definitions_validated"] == 0
+    with r.nav._read() as con:
+        row = con.execute("""SELECT stable_release_digest FROM application_index
+            WHERE application_id='sample' AND source_kind=?""", (APPLICATION_STORE_SOURCE_KIND,)).fetchone()
+    assert row is not None and row[0] == next_release.release_digest
+    assert r.nav.selections_for_webspace("desktop")[0].release_digest == r.beta.release_digest
+
+
 def test_profile_upgrade_requires_a_new_current_authority_cut(registry):
     r = registry
     with sqlite3.connect(r.projection.db_path) as con:
@@ -1645,10 +2525,631 @@ def test_core_reconciliation_prepares_once_and_ready_tick_does_not_scan(tmp_path
     assert prepared["status"] == "ready" and prepared["operations"]["status"] == "ready"
     assert projection.navigation.work_state() == "ready"
     monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("ready reconciliation scanned definitions"))
-    monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries", lambda *_: pytest.fail("ready reconciliation scanned operations"))
+    monkeypatch.setattr(ApplicationStore, "observe_navigation_operation_sources", lambda *_: pytest.fail("ready reconciliation scanned operations"))
     assert reconcile_navigation_projection(owner) == {"status": "ready"}
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
     assert reconcile_navigation_projection(owner) == {"status": "deferred"}
+
+
+def test_definition_watch_reconciles_one_external_record_and_fences_invalid_replay(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_definition_watch import DefinitionSourceWatch
+
+    r = registry
+    for identity in ("outside_a", "zz_unrelated"):
+        r.store.save_application(application(identity, identity), expected_revision=0)
+    sample = r.store.get_application("sample")
+    path = r.store._current_path("definitions", sample.application_id)
+    observe = r.store.observe_current_record
+    observe_definitions = r.store.read_navigation_definitions
+    parsed = []
+
+    def observe_one(application_id, *args):
+        parsed.append(application_id)
+        return observe(application_id, *args)
+
+    monkeypatch.setattr(r.store, "observe_current_record", observe_one)
+    monkeypatch.setattr(r.store, "read_navigation_definitions", lambda **_: pytest.fail("definition inventory traversed"))
+    watch = DefinitionSourceWatch()
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+    assert watch.observe(r.store, limit=1)["examined"] == 0
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    assert watch.observe(r.store, limit=1)["source_reads"] == 1
+    assert watch.after_application_id == "outside_a" and parsed == []
+
+    def external(value):
+        store_module.atomic_write_json(path, value.to_dict())
+
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    edited = replace(sample, revision=2, entrypoints=(
+        {"entrypoint_id": "main", "presentation_ref": "scenario:external_screen"},
+    ))
+    external(edited)
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    result = watch.observe(r.store, limit=1)
+    assert result == {"examined": 1, "source_reads": 1, "reconciled": 1, "quarantined": 0, "deferred": 0}
+    assert parsed == ["sample"]
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("sample", 2)]
+
+    external(replace(edited, legacy_project_id="moved"))
+    result = DefinitionSourceWatch().observe(r.store, budget_s=2)
+    assert result["quarantined"] == 1
+    assert r.nav.lookup("scenario:outside_a", runtime=False) == ("outside_a",)
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        r.nav.lookup("scenario:external_screen", runtime=False)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    validation = r.nav.current_record_validation_source("sample", ApplicationRecordFact.DEFINITION)
+    rejected = r.nav.observe_source_validation(validation, None)
+    assert rejected["validation_status"] == "invalid" and rejected["last_known_good_binding"]["revision"] == 2
+
+    path.unlink()
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    external(replace(edited, revision=3, display={"title": "Recovered"}))
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
+    changed = r.nav.catalog_changes(after=changes.next_sequence, limit=100)
+    assert [(change.application_id, change.revision) for change in changed.changes] == [("sample", 3)]
+
+    replaced = replace(edited, revision=4, display={"title": "Superseded"})
+    latest = replace(edited, revision=5, display={"title": "Settled"})
+    external(replaced)
+    original_begin = ApplicationNavigationProjection.begin_definition
+
+    def replace_before_apply(navigation, application_id, value, **options):
+        begun = original_begin(navigation, application_id, value, **options)
+        if options.get("external_observation"):
+            external(latest)
+        return begun
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "begin_definition", replace_before_apply)
+    assert DefinitionSourceWatch().observe(r.store, budget_s=2)["deferred"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="addressed_projection_pending"):
+        r.nav.lookup("scenario:external_screen", runtime=False)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    settled = r.nav.catalog_changes(after=changed.next_sequence, limit=100)
+    assert [(change.application_id, change.revision) for change in settled.changes] == [("sample", 5)]
+
+    monkeypatch.setattr(ApplicationNavigationProjection, "begin_definition", original_begin)
+    managed = replace(application("watch_managed"), kind="project", owner_application_id="sample")
+    r.store.save_application(managed, expected_revision=0)
+    external(replace(latest, revision=6, lifecycle="retired"))
+    assert DefinitionSourceWatch().observe(r.store, budget_s=2)["quarantined"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    assert r.store.recover_current_record_projection("sample", ApplicationRecordFact.DEFINITION) == {
+        "status": "rejected", "reason": "external_definition_requires_owner_repair",
+    }
+
+    monkeypatch.setattr(r.store, "read_navigation_definitions", observe_definitions)
+    r.projection.start_epoch(runtime_instance_id="external-definition-restart")
+    with pytest.raises(NavigationProjectionUnavailable, match="external_definition_requires_owner_repair"):
+        r.nav.rebuild(r.store)
+    assert r.nav.pending_external_definition("sample")[0] is True
+    external(replace(latest, revision=7, display={"title": "Recovered after restart"}))
+    assert r.nav.rebuild(r.store)["status"] == "ready"
+    assert r.nav.pending_external_definition("sample") == (False, None)
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("sample",)
+
+
+def test_definition_watch_discovers_only_unobserved_native_addresses(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_definition_watch import DefinitionSourceWatch
+
+    r = registry
+    for index in range(12):
+        r.store.save_application(application(f"known_{index}"), expected_revision=0)
+    candidate = application("external_app", "external_screen")
+    duplicate = replace(application("duplicate_app", "duplicate_screen"), legacy_project_id="sample")
+    orphan = replace(application("lost_owner", "orphan_screen"), kind="project", owner_application_id="unknown")
+    for value in (candidate, duplicate, orphan):
+        store_module.atomic_write_json(r.store._current_path("definitions", value.application_id), value.to_dict())
+    store_module.atomic_write_json(r.store._current_path("definitions", "wrong_path"), candidate.to_dict())
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    monkeypatch.setattr(r.store, "read_navigation_definitions", lambda **_: pytest.fail("definition inventory traversed"))
+    monkeypatch.setattr(r.store, "list_applications", lambda: pytest.fail("native inventory traversed"))
+
+    with closing(DefinitionSourceWatch()) as watch:
+        monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: False)
+        assert watch.discover(r.store)["examined"] == 0
+        assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+        monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+        receipts = [watch.discover(r.store, entry_limit=3, source_limit=1, budget_s=2) for _ in range(15)]
+
+    assert all(receipt["examined"] <= 3 and receipt["candidates"] <= 1 for receipt in receipts)
+    assert sum(receipt["reconciled"] for receipt in receipts) == 1
+    assert sum(receipt["rejected"] for receipt in receipts) >= 3
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ("external_app",)
+    assert r.nav.lookup("scenario:duplicate_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:orphan_screen", runtime=False) == ()
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("external_app", 1)]
+    validation = r.nav.current_record_validation_source("external_app", ApplicationRecordFact.DEFINITION)
+    digest = "sha256:" + hashlib.sha256(validation.path.read_bytes()).hexdigest()
+    assert r.nav.observe_source_validation(validation, digest)["status"] == "current"
+    assert r.nav.diagnostics()["pending_intents"] == 0
+
+
+def test_new_definition_waits_for_current_bytes_and_a_complete_transaction(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_definition_watch as watcher
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    proposed = application("external_app", "first_screen")
+    actual = replace(application("external_app", "current_screen"), revision=2)
+    path = r.store._current_path("definitions", proposed.application_id)
+    store_module.atomic_write_json(path, proposed.to_dict())
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    original_digest = watcher.native_record_digest
+
+    def replace_before_publication(source_path):
+        assert source_path == path
+        store_module.atomic_write_json(path, actual.to_dict())
+        return original_digest(source_path)
+
+    with closing(watcher.DefinitionSourceWatch()) as watch, monkeypatch.context() as patch:
+        patch.setattr(watcher, "native_record_digest", replace_before_publication)
+        assert watch.discover(r.store, budget_s=2)["deferred"] == 1
+    assert r.nav.lookup("scenario:first_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.catalog_changes(after=checkpoint, limit=100).changes == ()
+
+    original_apply = ApplicationNavigationProjection._apply_definition
+
+    def rollback(self, con, application_id, *args, **kwargs):
+        assert application_id == actual.application_id
+        original_apply(self, con, application_id, *args, **kwargs)
+        raise sqlite3.OperationalError("synthetic projection write interruption")
+
+    with closing(watcher.DefinitionSourceWatch()) as watch, monkeypatch.context() as patch:
+        patch.setattr(ApplicationNavigationProjection, "_apply_definition", rollback)
+        assert watch.discover(r.store, budget_s=2)["deferred"] == 1
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.catalog_changes(after=checkpoint, limit=100).changes == ()
+    assert r.nav.diagnostics()["pending_intents"] == 0
+
+    with closing(watcher.DefinitionSourceWatch()) as watch:
+        assert watch.discover(r.store, budget_s=2)["reconciled"] == 1
+        assert watch.discover(r.store, budget_s=2)["candidates"] == 0
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ("external_app",)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+    assert [(change.application_id, change.revision) for change in changes.changes] == [("external_app", 2)]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_installation_observes_its_new_native_definition_before_catalog_publication(registry, monkeypatch, interrupted):
+    r = registry
+    native = application("external_app", "external_screen")
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    candidate = installation(value)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    monkeypatch.setattr(ApplicationStore, "list_applications", lambda *_: pytest.fail("scanned native definitions"))
+
+    with monkeypatch.context() as held:
+        if interrupted:
+            held.setattr(ApplicationNavigationProjection, "finish_installation", lambda *_: False)
+        assert r.store.save_installation(candidate, expected_revision=0) == candidate
+
+    if interrupted:
+        assert r.nav.diagnostics()["pending_intents"] == 1
+        assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    assert r.nav.diagnostics()["pending_intents"] == 0
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == (native.application_id,)
+    installed = r.nav.installed_component_candidates(frozenset({"scenario:external_screen"}))
+    assert [(ref, item.application_id, item.release_digest) for ref, item in installed] == [
+        ("scenario:external_screen", native.application_id, value.release_digest),
+    ]
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [(native.application_id, "upsert")]
+
+
+def test_installation_defers_a_native_definition_that_reuses_another_projects_identity(registry):
+    r = registry
+    native = replace(application("external_app", "external_screen"), legacy_project_id=r.app.legacy_project_id)
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    r.store.save_installation(installation(value), expected_revision=0)
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 0, "pending": 1}
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:editor", runtime=False) == (r.app.application_id,)
+
+
+def test_installation_retries_when_new_definition_bytes_change_before_projection_commit(registry, monkeypatch):
+    from adaos.services.applications import registry_definition_watch
+
+    r = registry
+    native = application("external_app", "external_screen")
+    current = replace(application("external_app", "current_screen"), revision=2)
+    value = release(native, "external_screen")
+    path = r.store._current_path("definitions", native.application_id)
+    store_module.atomic_write_json(path, native.to_dict())
+    r.store.put_release(value)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    digest_at = registry_definition_watch.native_record_digest
+
+    def replace_before_commit(source_path):
+        assert source_path == path
+        store_module.atomic_write_json(path, current.to_dict())
+        return digest_at(source_path)
+
+    with monkeypatch.context() as held:
+        held.setattr(registry_definition_watch, "native_record_digest", replace_before_commit)
+        assert r.store.save_installation(installation(value), expected_revision=0).installed_release_digest == value.release_digest
+
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:editor", runtime=False) == (r.app.application_id,)
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+
+    assert r.nav.lookup("scenario:external_screen", runtime=False) == ()
+    assert r.nav.lookup("scenario:current_screen", runtime=False) == (native.application_id,)
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [(native.application_id, "upsert")]
+
+
+def test_installation_watch_reconciles_exact_local_writes_and_release_without_inventory(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import InstallationSourceWatch
+
+    r = registry
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    neighbor_release = r.store.put_release(release(neighbor, "neighbor_screen"))
+    other = r.store.save_installation(installation(neighbor_release), expected_revision=0)
+    r.nav.rebuild(r.store)
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(r.store, "list_installations", lambda: pytest.fail("installation inventory traversed"))
+    monkeypatch.setattr(r.store, "list_releases", lambda *args: pytest.fail("release history traversed"))
+    app_id = r.app.application_id
+    refs = frozenset({"scenario:editor"})
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    path = r.store._current_path("installations", app_id)
+
+    def observe():
+        with closing(InstallationSourceWatch()) as watch:
+            response = watch.observe(r.store, limit=2, budget_s=2)
+        assert response["examined"] <= 2 and response["source_reads"] <= 2 and response["reconciled"] == 1
+
+    initial = installation(r.beta)
+    store_module.atomic_write_json(path, initial.to_dict())
+    assert r.store.addressed_component_installations(refs) == ()
+    observe()
+    assert r.store.addressed_component_installations(refs) == (initial,)
+
+    updated_release = release(r.app, "editor", version="9.0.0", supporting=("skill:second",))
+    store_module.atomic_write_json(r.store._release_path(app_id, updated_release.release_digest),
+                                   updated_release.to_dict())
+    assert r.nav.release_interface(app_id, updated_release.release_digest) is None
+    updated = installation(updated_release, revision=2)
+    store_module.atomic_write_json(path, updated.to_dict())
+    observe()
+    assert r.store.addressed_component_installations(refs) == (updated,)
+    assert r.nav.release_interface(app_id, updated.installed_release_digest, current_source=True)
+
+    removed = replace(updated, status="removed", revision=3)
+    store_module.atomic_write_json(path, removed.to_dict())
+    observe()
+    assert r.store.addressed_component_installations(refs) == ()
+    assert r.store.addressed_component_installations(frozenset({"scenario:neighbor_screen"})) == (other,)
+    assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+    changes = r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True)
+    assert [(change.application_id, change.kind) for change in changes.changes] == [
+        (app_id, "upsert"), (app_id, "upsert"), (app_id, "upsert"),
+    ]
+
+
+def test_installation_watch_rejects_replayed_revision_and_rechecks_native_bytes(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_definition_watch
+    from adaos.services.applications.registry_installation_watch import InstallationSourceWatch
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    installed = r.store.save_installation(installation(r.beta), expected_revision=0)
+    path = r.store._current_path("installations", r.app.application_id)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100, installed_only=True).next_sequence
+    references = frozenset({"scenario:editor"})
+
+    def observe():
+        with closing(InstallationSourceWatch()) as watch:
+            return watch.observe(r.store, budget_s=2)
+
+    store_module.atomic_write_json(path, replace(installed, status="removed").to_dict())
+    assert observe()["rejected"] == 1
+    with pytest.raises(NavigationProjectionUnavailable, match="installed_component_source_changed"):
+        r.store.addressed_component_installations(references)
+    assert r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True).changes == ()
+
+    store_module.atomic_write_json(path, replace(installed, status="removed", revision=2).to_dict())
+    latest = replace(installed, revision=3)
+    read_digest = registry_definition_watch.native_record_digest
+
+    def write_during_publication(target):
+        if target == path:
+            store_module.atomic_write_json(path, latest.to_dict())
+        return read_digest(target)
+
+    with monkeypatch.context() as held:
+        held.setattr(registry_definition_watch, "native_record_digest", write_during_publication)
+        assert observe()["deferred"] == 1
+    assert r.nav.catalog_changes(after=checkpoint, limit=100, installed_only=True).changes == ()
+    assert observe()["reconciled"] == 1
+    assert r.store.addressed_component_installations(references) == (latest,)
+
+
+@pytest.mark.asyncio
+async def test_native_installation_notification_reconciles_the_exact_address(registry, monkeypatch):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications import registry_installation_watch
+
+    r = registry
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(registry_installation_watch, "native_record_directory_entries",
+                        lambda *_: pytest.fail("addressed notification walked the installation directory"))
+    started = asyncio.Event()
+    schedule = Observer.schedule
+
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == r.store.root / "installations":
+            started.set()
+        return result
+
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(registry_installation_watch.observe_application_source_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        installed = installation(r.beta)
+        path = r.store._current_path("installations", installed.application_id)
+        await asyncio.to_thread(store_module.atomic_write_json, path, installed.to_dict())
+        refs = frozenset({"scenario:editor"})
+
+        async def projection():
+            while True:
+                try:
+                    observed = await asyncio.to_thread(r.store.addressed_component_installations, refs)
+                except NavigationProjectionUnavailable as exc:
+                    # The notification may commit between the reader's two cuts.
+                    if exc.reason_code not in {"addressed_projection_pending", "installed_component_membership_changed"}:
+                        raise
+                else:
+                    if observed == (installed,):
+                        return
+                await asyncio.sleep(.05)
+
+        await asyncio.wait_for(projection(), timeout=8)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_publisher_channel_watch_bounds_missed_notifications_and_rejects_replayed_revision(registry, monkeypatch):
+    from adaos.services import application_launcher_events, runtime_identity
+    from adaos.services.applications import registry_definition_watch
+    from adaos.services.applications.registry_channel_set_watch import ChannelSetSourceWatch
+
+    r = registry
+    app_id = r.app.application_id
+    sibling = r.store.save_application(application("zz-sibling", "sibling"), expected_revision=0)
+    notifications = []
+
+    def observe_committed_revision(state_dir, application_id):
+        assert state_dir == r.state
+        cut = r.nav.lifecycle_runtime_cut((application_id,), include_publisher_channels=True)
+        notifications.append((application_id, cut.publisher_channel_revisions[application_id]))
+
+    monkeypatch.setattr(application_launcher_events, "publish_application_dashboard_changed", observe_committed_revision)
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    candidate = release(r.app, "editor", version="9.0.0")
+    store_module.atomic_write_json(r.store._release_path(app_id, candidate.release_digest), candidate.to_dict())
+    path = r.store._channel_path(app_id)
+    changed = {**former, "channels": {"stable": candidate.release_digest}}
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(r.store, "list_channel_sets", lambda: pytest.fail("publisher inventory traversed"))
+
+    store_module.atomic_write_json(path, changed)
+    watch = ChannelSetSourceWatch()
+    assert watch.observe(r.store, limit=1, budget_s=2) == {
+        "source_reads": 1, "reconciled": 0, "rejected": 1, "deferred": 0,
+    }
+    store_module.atomic_write_json(path, {**changed, "revision": former["revision"] + 1})
+    assert watch.observe(r.store, limit=1, budget_s=2)["reconciled"] == 0  # sibling
+    assert watch.observe(r.store, limit=1, budget_s=2)["source_reads"] == 0  # rotate
+    assert watch.observe(r.store, limit=1, budget_s=2)["reconciled"] == 1
+    cut = r.nav.lifecycle_runtime_cut((app_id, sibling.application_id), include_publisher_channels=True)
+    assert cut.publisher_channel_revisions == {app_id: former["revision"] + 1}
+    assert r.nav.release_interface(app_id, candidate.release_digest, current_source=True) == prepare_release_interface(candidate)
+    assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+
+    store_module.atomic_write_json(path, {**changed, "revision": former["revision"] + 2})
+    read_digest = registry_definition_watch.native_record_digest
+
+    def advance_before_publication(address):
+        if address == path:
+            store_module.atomic_write_json(path, {**former, "revision": former["revision"] + 3})
+        return read_digest(address)
+
+    with monkeypatch.context() as race:
+        race.setattr(registry_definition_watch, "native_record_digest", advance_before_publication)
+        assert watch.observe(r.store, notified_paths=(path,), budget_s=2)["deferred"] == 1
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions == {
+        app_id: former["revision"] + 1,
+    }
+    assert watch.observe(r.store, notified_paths=(path,), budget_s=2)["reconciled"] == 1
+    assert notifications == [(app_id, former["revision"] + offset) for offset in (0, 1, 3)]
+
+
+@pytest.mark.asyncio
+async def test_native_publisher_file_notification_refreshes_and_retires_the_exact_pointer(registry, monkeypatch):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import observe_application_source_notifications
+
+    r = registry
+    app_id = r.app.application_id
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    candidate = r.store.put_release(release(r.app, "editor", version="9.0.0"))
+    path = r.store._channel_path(app_id)
+    started = asyncio.Event()
+    schedule = Observer.schedule
+
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == r.store.root / "channels":
+            started.set()
+        return result
+
+    def publisher_cut():
+        with r.nav._read() as con:
+            return con.execute("""SELECT stable_release_digest FROM application_index
+                                  WHERE application_id=? AND source_kind=?""", (app_id, APPLICATION_STORE_SOURCE_KIND)).fetchone()[0]
+
+    async def current_pointer(expected):
+        while await asyncio.to_thread(publisher_cut) != expected:
+            await asyncio.sleep(.05)
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(observe_application_source_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await asyncio.to_thread(store_module.atomic_write_json, path, {
+            **former, "revision": former["revision"] + 1, "channels": {"stable": candidate.release_digest},
+        })
+        await asyncio.wait_for(current_pointer(candidate.release_digest), timeout=8)
+        await asyncio.to_thread(path.unlink)
+        await asyncio.wait_for(current_pointer(None), timeout=8)
+        cut = r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True)
+        assert cut.publisher_channel_revisions == {}
+        assert {value.release_digest for value in r.nav.selections_for_application(app_id)} == {r.beta.release_digest}
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def test_preexisting_navigation_profile_prepares_publisher_sources_before_serving(registry):
+    r = registry
+    app_id = r.app.application_id
+    former = r.store.set_channel(app_id, "stable", r.beta.release_digest, expected_release_digest=None)
+    with closing(sqlite3.connect(r.projection.db_path)) as prior:
+        prior.execute("DROP INDEX application_channel_set_source_key")
+        prior.execute("ALTER TABLE application_channel_set_source DROP COLUMN record_key")
+        prior.execute("ALTER TABLE application_navigation_state DROP COLUMN publisher_channels_ready")
+        prior.execute("ALTER TABLE application_navigation_state DROP COLUMN publisher_channel_generation")
+        prior.commit()
+    assert r.nav.work_state() == "unprepared"
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions is None
+    assert r.nav.rebuild(r.store, only_if_unprepared=True)["status"] == "ready"
+    assert r.nav.lifecycle_runtime_cut((app_id,), include_publisher_channels=True).publisher_channel_revisions == {
+        app_id: former["revision"],
+    }
+    with r.nav._read() as con:
+        assert con.execute("SELECT record_key FROM application_channel_set_source").fetchone()[0] == r.store._channel_path(app_id).stem
+
+
+def _commit_runtime_channel_from_older_owner(channel, snapshot):
+    with closing(sqlite3.connect(channel.path)) as con, con:
+        con.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(snapshot),))
+    return channel.path.read_bytes()
+
+
+def test_runtime_channel_watch_rejects_replay_and_recovers_an_interrupted_projection(registry, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_runtime_channel_watch import RuntimeChannelSourceWatch
+
+    r = registry
+    app_id = r.app.application_id
+    channel = ApplicationRuntimeChannel(r.state, app_id)
+    original = channel.read_snapshot()
+    moved = replace(original.placements[0], webspace_id="legacy-placement-room")
+    replay = replace(original, placements=(moved,), placement_generations=((moved.webspace_id, 1),))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    _commit_runtime_channel_from_older_owner(channel, replay)
+
+    status = RuntimeChannelSourceWatch().observe(r.store, limit=1, budget_s=2)
+    assert status == {"examined": 1, "native_reads": 1, "reconciled": 0, "rejected": 1, "deferred": 0}
+    assert r.nav.selections_for_application(app_id) == original.placements
+
+    current = replace(replay, placements_revision=original.placements_revision + 1)
+    bytes_at_commit = _commit_runtime_channel_from_older_owner(channel, current)
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(ApplicationNavigationProjection, "finish_selection", lambda *_args, **_kwargs: None)
+        status = RuntimeChannelSourceWatch().observe(r.store, limit=1, budget_s=2)
+    assert status["deferred"] == 1 and status["reconciled"] == 0
+    assert r.nav.diagnostics()["pending_intents"] == 1
+    assert r.nav.recover_pending(r.store, older_than_seconds=0) == {"examined": 1, "recovered": 1, "pending": 0}
+    assert r.nav.selections_for_application(app_id) == current.placements
+    assert channel.path.read_bytes() == bytes_at_commit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+async def test_native_runtime_channel_notification_projects_one_legacy_placement(registry, monkeypatch, journal_mode):
+    from watchdog.observers import Observer
+    from adaos.services import runtime_identity
+    from adaos.services.applications.registry_installation_watch import observe_application_source_notifications
+
+    r = registry
+    app_id = r.app.application_id
+    channel = ApplicationRuntimeChannel(r.state, app_id)
+    previous = channel.read_snapshot()
+    moved = replace(previous.placements[0], webspace_id="legacy-placement-room")
+    updated = replace(previous, placements=(moved,), placements_revision=previous.placements_revision + 1,
+                      placement_generations=((moved.webspace_id, previous.placements_revision + 1),))
+    neighbor = r.store.save_application(application("neighbor", "neighbor_screen"), expected_revision=0)
+    sibling = r.store.put_release(release(neighbor, "neighbor_screen"))
+    neighbor_selection = r.store.save_runtime_selection(selection(sibling), expected_revision=0)
+    checkpoint = r.nav.catalog_changes(after=0, limit=100).next_sequence
+    started = asyncio.Event()
+    schedule = Observer.schedule
+
+    def record_schedule(observer, handler, path, **options):
+        result = schedule(observer, handler, path, **options)
+        if Path(path) == channel.path.parent:
+            started.set()
+        return result
+
+    async def current_placement():
+        while True:
+            try:
+                if await asyncio.to_thread(r.nav.selections_for_application, app_id) == updated.placements:
+                    return
+            except NavigationProjectionUnavailable:
+                pass
+            await asyncio.sleep(.05)
+
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    monkeypatch.setattr(Observer, "schedule", record_schedule)
+    task = asyncio.create_task(observe_application_source_notifications(r.store))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        with closing(sqlite3.connect(channel.path)) as writer:
+            assert writer.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0] == journal_mode
+            native_before = channel.path.read_bytes()
+            with writer:
+                writer.execute("UPDATE channel SET document=? WHERE id=1", (channel._encode_snapshot(updated),))
+            bytes_at_commit = channel.path.read_bytes()
+            if journal_mode == "wal":
+                assert bytes_at_commit == native_before
+            await asyncio.wait_for(current_placement(), timeout=8)
+            assert channel.path.read_bytes() == bytes_at_commit
+        assert r.nav.selections_for_application(neighbor.application_id) == (neighbor_selection,)
+        changes = r.nav.catalog_changes(after=checkpoint, limit=100)
+        assert [(change.application_id, change.kind) for change in changes.changes] == [(app_id, "upsert")]
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 def test_background_reconciliation_leaves_startup_preparation_with_the_owner(tmp_path, monkeypatch):
@@ -1683,8 +3184,8 @@ def test_startup_prepares_interactive_navigation_before_operation_history(tmp_pa
     projection.start_epoch(runtime_instance_id="starting")
     owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
-    monkeypatch.setattr(ApplicationStore, "authoritative_operation_summaries",
-                        lambda *_: pytest.fail("first-paint preparation scanned operation history"))
+    monkeypatch.setattr(ApplicationStore, "observe_navigation_operation_sources",
+                        lambda *_, **__: pytest.fail("first-paint preparation scanned operation history"))
 
     assert prepare_navigation_projection(owner)["status"] == "ready"
     assert projection.navigation.interactive_navigation_readiness() == "ready"
@@ -1692,3 +3193,32 @@ def test_startup_prepares_interactive_navigation_before_operation_history(tmp_pa
     monkeypatch.setattr(ApplicationStore, "read_navigation_definitions", lambda *_: pytest.fail("repeated authority scan"))
     assert projection.navigation.rebuild(store, only_if_unprepared=True)["reused"] is True
     assert prepare_navigation_projection(owner) == {"status": "ready", "reused": True}
+
+
+@pytest.mark.asyncio
+async def test_committed_startup_navigation_wakes_the_operation_owner(tmp_path, monkeypatch):
+    from adaos.services import runtime_identity
+    from adaos.services.applications.lifecycle_runtime import prepare_navigation_projection, reconcile_navigation_projection
+    from adaos.services.applications.materialization import MaterializationWakeup
+
+    store = ApplicationStore(tmp_path)
+    store.save_application(application(), expected_revision=0)
+    projection = ApplicationRegistryProjection(tmp_path)
+    projection.start_epoch(runtime_instance_id="starting")
+    owner = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(runtime_identity, "runtime_shared_state_write_authorized", lambda: True)
+    wakeup = MaterializationWakeup(tmp_path)
+    wakeup.register()
+    try:
+        wakeup.notify("sample")
+        result = await asyncio.to_thread(prepare_navigation_projection, owner)
+        assert result["status"] == "ready"
+        assert projection.navigation.work_state() == "operations_unprepared"
+        assert await wakeup.wait(0.5) is None
+
+        result = await asyncio.to_thread(reconcile_navigation_projection, owner)
+        assert result["status"] == "ready"
+        assert projection.navigation.work_state() == "ready"
+        assert await wakeup.wait(0.5) == {"sample"}
+    finally:
+        wakeup.close()

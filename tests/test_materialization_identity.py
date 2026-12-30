@@ -35,7 +35,7 @@ def test_builder_owner_derives_fingerprint_from_exact_decorated_content(monkeypa
     from adaos.services.resources.prototype import prototype_webui_digest
     content = {"ui": {"application": {"desktop": {"pageSchema": {"title": "active: reviewed", "_adaos": {"releaseStage": "ALPHA"}}}}}}
     service = WebspaceBuilderPublicationService()
-    monkeypatch.setattr(service, "preview_content_override", lambda *a, **kw: (content, "dev"))
+    monkeypatch.setattr(service, "preview_content_override", lambda *a, **kw: (content, "dev", None))
     state = SimpleNamespace(is_dev=True, source_mode="dev", kind="dev", effective_home_scenario="fixture",
         home_scenario="fixture", current_scenario_overlay="fixture", current_scenario="fixture", ui_overlay={})
     captured = []
@@ -186,10 +186,19 @@ def test_canonical_materialization_identity_separates_mock_and_live_data() -> No
     assert mock["key_hash"] != live["key_hash"]
 
 
-def test_workspace_materialization_identity_tracks_launcher_authority(
-    monkeypatch,
-    tmp_path,
-) -> None:
+@pytest.fixture
+def materialization_cut(monkeypatch):
+    from adaos.services import application_registry_projection
+    from adaos.services.applications.registry_navigation import MaterializationReadCut
+
+    cut = [MaterializationReadCut(1, "epoch", "desktop-cut")]
+    navigation = SimpleNamespace(materialization_cut=lambda **_: cut[0])
+    monkeypatch.setattr(application_registry_projection, "ApplicationRegistryProjection",
+                        lambda _state: SimpleNamespace(navigation=navigation))
+    return cut
+
+
+def test_workspace_materialization_identity_tracks_launcher_authority(monkeypatch, tmp_path, materialization_cut):
     authority = ["first"]
     slow_logs = []
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
@@ -211,11 +220,11 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     )
     monkeypatch.setattr(webspace_runtime, "_elapsed_ms", lambda _started: 300.0)
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_args: None)
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", lambda *_args, **_kwargs: (None, None))
     monkeypatch.setattr(
         runtime_selection,
-        "runtime_authority_fingerprint",
-        lambda _state_dir: authority[0],
+        "addressed_runtime_authority_fingerprint",
+        lambda *_args, **_kwargs: authority[0],
     )
     monkeypatch.setattr(
         webspace_runtime.WebspaceScenarioRuntime,
@@ -243,16 +252,22 @@ def test_workspace_materialization_identity_tracks_launcher_authority(
     assert "timing_sink" not in first
     assert first["dependencies_fingerprint"] != second["dependencies_fingerprint"]
     assert first["key_hash"] != second["key_hash"]
-    assert any("runtime_authority_source=compatibility_global_scan" in item for item in slow_logs)
+    assert any("runtime_authority_source=addressed_profile_no_selection" in item for item in slow_logs)
+    materialization_cut[0] = None
+    monkeypatch.setattr(runtime_selection, "selected_application",
+                        lambda *_args, **_kwargs: pytest.fail("identity used unprepared Application authority"))
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution",
+                        lambda *_args, **_kwargs: pytest.fail("identity looked up a Trial before preparation"))
+    assert webspace_runtime._scenario_switch_materialization_identity(
+        webspace_id="desktop", scenario_id="web_desktop", source_mode="workspace",
+    ) is None
 
 
 def test_prepared_materialization_without_selection_reports_addressed_profile(
     monkeypatch,
     tmp_path,
+    materialization_cut,
 ) -> None:
-    from adaos.services import application_registry_projection
-    from adaos.services.applications.registry_navigation import MaterializationReadCut
-
     slow_logs = []
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(webspace_runtime, "get_ctx", lambda: ctx)
@@ -261,13 +276,6 @@ def test_prepared_materialization_without_selection_reports_addressed_profile(
         webspace_runtime._log,
         "warning",
         lambda message, *args: slow_logs.append(message % args),
-    )
-    monkeypatch.setattr(
-        application_registry_projection,
-        "ApplicationRegistryProjection",
-        lambda _state: SimpleNamespace(
-            navigation=SimpleNamespace(materialization_cut=lambda **_: MaterializationReadCut(1, "epoch", "desktop-cut")),
-        ),
     )
     monkeypatch.setattr(
         webspace_runtime,
@@ -286,17 +294,7 @@ def test_prepared_materialization_without_selection_reports_addressed_profile(
         lambda *_args, **_kwargs: [],
     )
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        runtime_selection,
-        "addressed_runtime_authority_fingerprint",
-        lambda *_args, **_kwargs: "addressed-empty-selection",
-    )
-    monkeypatch.setattr(
-        runtime_selection,
-        "runtime_authority_fingerprint",
-        lambda *_args: pytest.fail("prepared profile used the compatibility scan"),
-    )
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", lambda *_args, **_kwargs: (None, None))
 
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop",
@@ -327,9 +325,10 @@ def test_canonical_materialization_identity_rejects_partial_application_authorit
 
 def test_trial_materialization_uses_selected_package_as_exact_application_authority(
     monkeypatch,
+    materialization_cut,
 ) -> None:
     trial = SimpleNamespace(
-        project_id="web_desktop",
+        project_id="legacy_project_name",
         candidate_id="candidate-42",
         release_digest="sha256:release-42",
     )
@@ -346,9 +345,11 @@ def test_trial_materialization_uses_selected_package_as_exact_application_author
         "_skill_sources_fingerprint_for_materialization",
         lambda *_args, **_kwargs: "skills",
     )
-    monkeypatch.setattr(runtime_selection, "selection_snapshot", lambda *_args: [])
-    monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_args: trial)
+    authority = SimpleNamespace(application_id="web_desktop")
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", lambda *_args, **_kwargs: (trial, authority))
+    monkeypatch.setattr(runtime_selection, "addressed_runtime_authority_fingerprint", lambda *_args, **_kwargs: "trial-authority")
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *_args, **_kwargs: [])
 
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop",
@@ -378,7 +379,7 @@ def test_dev_materialization_does_not_read_production_runtime_selections(
         "_skill_sources_fingerprint_for_materialization",
         lambda *_args, **_kwargs: "dev-skills",
     )
-    monkeypatch.setattr(runtime_selection, "selection_snapshot", unexpected)
+    monkeypatch.setattr(runtime_selection.ApplicationStore, "list_webspace_runtime_selections", unexpected)
     monkeypatch.setattr(runtime_selection, "selected_trial", unexpected)
     monkeypatch.setattr(runtime_selection, "selected_application", unexpected)
 
@@ -396,6 +397,7 @@ def test_dev_materialization_does_not_read_production_runtime_selections(
 
 def test_stable_materialization_resolves_application_once_without_trial_scan(
     monkeypatch,
+    materialization_cut,
 ) -> None:
     stable = runtime_selection.InstalledApplicationAuthority(
         application_id="media_center",
@@ -417,7 +419,9 @@ def test_stable_materialization_resolves_application_once_without_trial_scan(
     def unexpected_trial(*_args, **_kwargs):
         raise AssertionError("stable authority must not scan Trial runtime")
 
-    monkeypatch.setattr(runtime_selection, "selected_trial", unexpected_trial)
+    monkeypatch.setattr(runtime_selection, "indexed_trial_resolution", unexpected_trial)
+    monkeypatch.setattr(runtime_selection, "addressed_runtime_authority_fingerprint", lambda *_args, **_kwargs: "stable-authority")
+    monkeypatch.setattr(webspace_runtime.WebspaceScenarioRuntime, "_list_desktop_scenarios", lambda *_args, **_kwargs: [])
 
     identity = webspace_runtime._scenario_switch_materialization_identity(
         webspace_id="desktop",

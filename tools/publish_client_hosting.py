@@ -53,17 +53,23 @@ def inspect_source(client: Path, branch: str) -> dict:
         problems.append("Client checkout has uncommitted files; preserve or reconcile them before publication")
     return {"source_branch": branch, "source_commit": revision,
             "remote_commit": remote, "project": policy["project"], "sites": sites,
+            "management_origin": policy.get("managementOrigins", {}).get(branch),
             "problems": problems}
 
 
 def build_environment(source: dict, task: Path) -> dict[str, str]:
     env = os.environ.copy()
     development = source["source_branch"] == "dev2027"
+    # Older pinned Clients only declare the Firebase site IDs.
+    app_base = source.get("management_origin") or (
+        f"https://{source['sites']['management']}.web.app" if development else "https://inimatic.com"
+    )
+    if not development:
+        app_base = env.get("PUBLIC_APP_BASE") or app_base
     env.update({
         "SRC_BRANCH": source["source_branch"], "GITHUB_SHA": source["source_commit"],
         "PUBLIC_ROOT_BASE": env.get("PUBLIC_ROOT_BASE") or "https://api.inimatic.com",
-        "PUBLIC_APP_BASE": f"https://{source['sites']['management']}.web.app" if development
-                           else env.get("PUBLIC_APP_BASE") or "https://inimatic.com",
+        "PUBLIC_APP_BASE": app_base,
         "ADAOS_SITE_CLIENT_ORIGIN": f"https://{source['sites']['site-runtime']}.web.app",
         "PUBLIC_ADAOS_BASE": env.get("PUBLIC_ADAOS_BASE", ""),
         "PUBLIC_ADAOS_TOKEN": env.get("PUBLIC_ADAOS_TOKEN", ""),

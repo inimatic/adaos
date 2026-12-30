@@ -17,6 +17,7 @@
       "y": "live"
     },
     "actions": {
+      "callCapability": "request",
       "callHost": "request",
       "callMcp": "request",
       "callSkill": "request",
@@ -36,6 +37,28 @@
       "updateState": "local"
     }
   },
+  "x-adaos-action-availability": {
+    "version": 1,
+    "routes": {
+      "callCapability": "live_reads",
+      "callHost": "accept_commands",
+      "callMcp": "mcp_intent",
+      "callSkill": "accept_mutations",
+      "resourceOperation": "accept_mutations"
+    },
+    "presentation": {
+      "min_grace_ms": 750,
+      "max_grace_ms": 2000
+    },
+    "recovery": {
+      "wait_ms": 10000,
+      "defaults": {
+        "live_reads": "wait",
+        "accept_commands": "reject",
+        "accept_mutations": "reject"
+      }
+    }
+  },
   "type": "object",
   "additionalProperties": true,
   "properties": {
@@ -46,6 +69,12 @@
     "widgets": { "$ref": "#/$defs/catalogWidgets" },
 
     "ui": { "$ref": "#/$defs/uiRoot" },
+    "uiQualification": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "captureLocalNavigation": {"const": true, "description": "In Builder's browser evidence, exercise visible, enabled vertical navigation commands which only switch local page state."}
+      }
+    },
     "registry": { "$ref": "#/$defs/registry" },
     "resources": {
       "$ref": "#/$defs/uiResources",
@@ -202,9 +231,64 @@
     },
     "tableDisplayInputs": {
       "type": "object", "additionalProperties": true,
-      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"}, "columns": {"if": {"type": "array"}, "then": {"items": {
-        "if": {"type": "object"}, "then": {"properties": {"valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"}}}
-      }}}}
+      "properties": {"timedText": {"$ref": "#/$defs/timedTextRows"}, "serverSearch": {"type": "boolean"},
+        "matrix": {
+          "type": "object", "additionalProperties": false,
+          "description": "The first row declares columns [{id,label}]. Plain rows supply cells [{id,label,span,items}]. Grouped rows may provide group {id,label,subtitle,labelInRow?,stackItems?} and a heading item, with sparse cells addressed by column id. A single section row may set labelInRow and stackItems for independent lists in each column. Items and headings can provide a plain-text title that describes the item and may set secondaryAction to false when the secondary action is unavailable. The compact view expands groups or plain rows. Item and heading actions include the selected view context.",
+          "properties": {
+            "rowHeading": {"type": "string"},
+            "itemActionLabel": {"type": "string"},
+            "secondaryActionLabel": {"type": "string"},
+            "headingActionLabel": {"type": "string"},
+            "headingSecondaryActionLabel": {"type": "string"},
+            "activeRowStateKey": {"$ref": "#/$defs/fieldPath"},
+            "viewStateKey": {
+              "$ref": "#/$defs/fieldPath",
+              "description": "Optional page state field containing the matrix action's view object for restoring the selected row, item, and scroll position."
+            },
+            "refreshIdentityStateKey": {"$ref": "#/$defs/fieldPath"},
+            "refreshSource": {
+              "allOf": [{"$ref": "#/$defs/dataSource"}, {"properties": {"kind": {"const": "y"}}}],
+              "description": "Optional stream of {id,revision} records. Refresh the table only when the selected identity's revision changes."
+            }
+          },
+          "dependentRequired": {"refreshSource": ["refreshIdentityStateKey"], "refreshIdentityStateKey": ["refreshSource"]}
+        },
+        "leadingActionRow": {
+          "type": "object", "additionalProperties": false, "required": ["id", "label"],
+          "description": "An interactive row shown before table records. It dispatches click:<id> and stays outside sorting, paging, counts and record selection.",
+          "properties": {
+            "id": { "$ref": "#/$defs/id" },
+            "label": { "type": "string", "minLength": 1 },
+            "label_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+            "ariaLabel": { "type": "string" },
+            "ariaLabel_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+            "icon": { "type": "string" },
+            "visibleIf": { "type": "string", "minLength": 1 }
+          }
+        },
+        "rowDensity": {"enum": ["comfortable", "compact"], "description": "Dense tabular rows retain a larger target on coarse pointers."},
+        "selectionBehavior": {"const": "modifiers"},
+        "selectionDisabledKey": {"$ref": "#/$defs/fieldPath"},
+        "selectionScopePath": {"$ref": "#/$defs/fieldPath"},
+        "columns": {"if": {"type": "array"}, "then": {"items": {
+        "if": {"type": "object"}, "then": {"properties": {
+          "valueLabelI18n": {"$ref": "#/$defs/choiceValueLabelTexts"},
+          "compactVisibility": {"enum": ["hide"], "description": "Hide a supplementary column in compact tables up to 400 CSS px wide."},
+          "iconToneKey": {"type": "string", "minLength": 1, "description": "Record field selecting the theme tone for an icon. Supports primary, secondary, tertiary, success, and medium."}
+        }}
+      }}}},
+      "allOf": [{
+        "if": {"required": ["selectionBehavior"]},
+        "then": {
+          "required": ["selectedStateKey", "selectionIndicator", "rowKey"],
+          "properties": {
+            "selectedStateKey": {"$ref": "#/$defs/fieldPath"},
+            "selectionIndicator": {"const": "checkbox"},
+            "rowKey": {"$ref": "#/$defs/fieldPath"}
+          }
+        }
+      }]
     },
     "timedTextRows": {
       "type": "object", "additionalProperties": false,
@@ -214,7 +298,17 @@
         "speakerKey": {"$ref": "#/$defs/fieldPath"}, "badgeKey": {"$ref": "#/$defs/fieldPath"},
         "startKey": {"$ref": "#/$defs/fieldPath"}, "endKey": {"$ref": "#/$defs/fieldPath"},
         "positionStateKey": {"$ref": "#/$defs/fieldPath"},
-        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"}
+        "scrollTargetKey": {"$ref": "#/$defs/fieldPath"},
+        "comparison": {
+          "type": "object", "additionalProperties": false,
+          "required": ["textKey", "primaryLabel", "sourceLabel"],
+          "properties": {
+            "textKey": {"$ref": "#/$defs/fieldPath"}, "noteKey": {"$ref": "#/$defs/fieldPath"},
+            "primaryLabel": {"type": "string", "minLength": 1}, "sourceLabel": {"type": "string", "minLength": 1},
+            "emptyText": {"type": "string"}
+          },
+          "description": "One time-aligned alternative on each text row. Text remains selectable and the timecode selects the row. The columns stack when the collection itself is narrow."
+        }
       },
       "dependentRequired": { "positionStateKey": ["startKey", "endKey"] }
     },
@@ -971,6 +1065,7 @@
         "children": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/widgetConfig" } },
         "slot": { "enum": ["header", "body", "footer"] },
         "sizing": { "enum": ["content", "fill"] },
+        "visibleAt": { "enum": ["wide", "compact"], "description": "Show this widget only in the given workspace layout. This is presentation only." },
         "inputs": { "type": "object", "additionalProperties": true },
         "actions": { "$ref": "#/$defs/actionList" },
         "load": { "$ref": "#/$defs/loadHint" },
@@ -1386,6 +1481,7 @@
         "contentWidth": {
           "enum": ["fluid", "bounded", "reading"]
         },
+        "appearance": { "enum": ["framed"], "description": "Frame the split workspace bands and mark its active peer." },
         "maxContentWidthPx": { "type": "integer", "minimum": 480, "maximum": 2400 },
         "scroll": { "enum": ["page", "regions"] },
         "regions": {
@@ -1427,6 +1523,7 @@
         },
         "density": { "enum": ["compact", "comfortable", "spacious"] },
         "contentWidth": { "enum": ["fluid", "bounded", "reading"] },
+        "appearance": { "enum": ["framed"] },
         "maxContentWidthPx": { "type": "integer", "minimum": 480, "maximum": 2400 },
         "scroll": { "enum": ["page", "regions"] },
         "regions": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/layoutRegion" } },
@@ -1449,7 +1546,19 @@
           "type": "array", "minItems": 2, "maxItems": 8, "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         },
-        "defaultRegionId": { "type": "string", "minLength": 1 }
+        "defaultRegionId": { "type": "string", "minLength": 1 },
+        "activeStateKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,79}$",
+          "not": { "enum": ["__proto__", "constructor", "prototype"] },
+          "description": "Optional page-local active pane. Peer tabs write only this state; no action is dispatched."
+        },
+        "revealStateKey": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,79}$",
+          "not": { "enum": ["__proto__", "constructor", "prototype"] },
+          "description": "Optional temporary compact peer to reveal without changing the active pane. Clicking a peer clears this override."
+        }
       }
     },
     "layoutRegion": {
@@ -1534,6 +1643,7 @@
         "children": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/widgetConfig" } },
         "slot": { "enum": ["header", "body", "footer"] },
         "sizing": { "enum": ["content", "fill"] },
+        "visibleAt": { "enum": ["wide", "compact"], "description": "Show this widget only in the given workspace layout. This is presentation only." },
         "inputs": { "type": "object", "additionalProperties": true },
         "actions": { "$ref": "#/$defs/actionList" },
         "load": { "$ref": "#/$defs/loadHint" },
@@ -1739,6 +1849,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "justify": { "enum": ["space-between"], "description": "Distribute the children of a row group to opposite edges." },
         "surface": { "enum": ["plain", "outlined", "card", "emphasized", "document"] },
         "headingSize": { "enum": ["compact", "section", "page"] },
         "descriptionPlacement": { "enum": ["body", "header"], "description": "Place short supporting copy under its heading in a shared header." },
@@ -1927,7 +2038,7 @@
         "resultPath": {
           "type": "string",
           "minLength": 1,
-          "description": "Dot path projected from the Root MCP HTTP envelope; defaults to response.result."
+          "description": "Dot path projected from a skill response, a YDoc value, or a Root MCP HTTP envelope. MCP defaults to response.result."
         },
         "prototypeFixture": { "$ref": "#/$defs/prototypeMcpFixture" },
         "cacheTtlMs": {
@@ -2244,6 +2355,7 @@
         "currentKey": { "$ref": "#/$defs/fieldPath" },
         "completedKey": { "$ref": "#/$defs/fieldPath", "description": "Explicit completion fact, independent of the current and selected marks; never inferred from position." },
         "statusKey": { "$ref": "#/$defs/fieldPath", "description": "Inert human-readable state for the steps presentation." },
+        "revisionKey": { "$ref": "#/$defs/fieldPath", "description": "Read-only revision label for list rows and cards. Selection still uses itemIdKey." },
         "disabledKey": { "$ref": "#/$defs/fieldPath" },
         "titleKey": { "$ref": "#/$defs/fieldPath" },
         "subtitleKey": { "$ref": "#/$defs/fieldPath" },
@@ -2713,6 +2825,7 @@
         "subtitleKey": {"$ref": "#/$defs/fieldPath"},
         "badgeKey": {"$ref": "#/$defs/fieldPath"},
         "numbered": {"type": "boolean"},
+        "summaryLayout": {"enum": ["list", "grid"], "description": "Display peer facts in a wrapping grid or an ordered list. Grid cards remain non-interactive."},
         "collectionKey": {"$ref": "#/$defs/fieldPath"},
         "hideTitle": {"type": "boolean"},
         "emptyText": {"type": "string"},
@@ -2782,6 +2895,11 @@
           "description": "Page-state expression controlling whether this command is rendered."
         },
         "enabledIf": { "type": "string", "minLength": 1 },
+        "shortcut": {
+          "type": "string",
+          "pattern": "^F([2-9]|1[0-2])$",
+          "description": "Function key for a declared autoOverflow command within the focused workspace."
+        },
         "value": {},
         "stateKey": { "type": "string", "minLength": 1 },
         "selectedStateKey": {
@@ -2818,6 +2936,10 @@
           "description": "Runtime data source used to populate a menu-style action without materializing options in the page descriptor."
         },
         "fixedOptions": {"type": "array", "items": {"type": "object", "additionalProperties": true}, "description": "Authored options prepended to dynamic menu options; authored identities take precedence."},
+        "trailingOptions": {
+          "type": "array", "items": { "type": "object", "additionalProperties": true },
+          "description": "Authored options appended after dynamic choices. Set menuAction and separatorBefore on a command such as Settings. Authored identities take precedence."
+        },
         "optionLabelPath": { "$ref": "#/$defs/fieldPath" },
         "optionValuePath": { "$ref": "#/$defs/fieldPath" },
         "optionIconPath": { "$ref": "#/$defs/fieldPath" },
@@ -2933,6 +3055,10 @@
               "id": { "type": "string", "minLength": 1 },
               "label": { "type": "string" },
               "label_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+              "icon": { "type": "string", "description": "Optional icon name." },
+              "showLabel": { "type": "boolean", "description": "Hide the visible label when an icon is supplied." },
+              "ariaLabel": { "type": "string" },
+              "ariaLabel_i18n": { "$ref": "#/$defs/i18nTextSpec" },
               "current": { "type": "boolean" },
               "disabled": { "type": "boolean" }
             }
@@ -3114,7 +3240,11 @@
         "mediaSeekStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input with an absolute timestamp in milliseconds, or null. Seeks within the loaded audio timeline locally." },
         "mediaFocusStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state input range {start_ms,end_ms} on the audio timeline. Highlights the selected interval and uses it for repeat." },
         "mediaPositionStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Page-state output for the current position in milliseconds, emitted at 200 ms intervals. Keep this key out of the media read parameters." },
+        "mediaRangeStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Optional boolean state for choosing how the data source supplies audio. Set to false by the viewer if browser Range playback is unavailable." },
         "mediaTransportActions": { "type": "boolean", "description": "Place declared details commands alongside the audio transport controls." },
+        "mediaOnly": { "const": true, "description": "Show an admitted media player and its interaction and read states inside a surrounding composition, without rendering a second card of metadata." },
+        "mediaAutoplay": { "const": true, "description": "Start the audio when the explicitly opened player has loaded and reached its seek position. Provide an ordinary Play control if browser autoplay is blocked." },
+        "mediaNormalizationStateKey": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$", "description": "Boolean page state enabling adaptive playback leveling in the browser. The recording bytes and timeline are unaffected." },
         "imageKey": { "$ref": "#/$defs/fieldPath" },
         "initialsKey": { "$ref": "#/$defs/fieldPath" },
         "imageAltKey": { "$ref": "#/$defs/fieldPath" },
@@ -3125,8 +3255,9 @@
         }
       },
       "allOf": [{ "if": { "required": ["selectionMatch"] }, "then": { "required": ["selectedStateKey"] } },
+        { "if": { "required": ["mediaOnly"] }, "then": { "required": ["mediaKey", "presentation"], "properties": { "presentation": { "const": "media" } } } },
         { "if": { "required": ["mediaTimelineKey"] }, "then": { "required": ["mediaKey"], "properties": { "mediaKey": { "$ref": "#/$defs/fieldPath" } } } },
-        { "if": { "anyOf": [{ "required": ["mediaSeekStateKey"] }, { "required": ["mediaFocusStateKey"] }, { "required": ["mediaPositionStateKey"] }, { "required": ["mediaTransportActions"] }] }, "then": { "required": ["mediaTimelineKey"] } },
+        { "if": { "anyOf": [{ "required": ["mediaSeekStateKey"] }, { "required": ["mediaFocusStateKey"] }, { "required": ["mediaPositionStateKey"] }, { "required": ["mediaTransportActions"] }, { "required": ["mediaAutoplay"] }, { "required": ["mediaNormalizationStateKey"] }] }, "then": { "required": ["mediaTimelineKey"] } },
         {"not": {"required": ["statusStrip", "fieldStack"]}},
         {"if": {"required": ["presentation"], "properties": {"presentation": {"const": "reading"}}},
          "then": {"not": {"anyOf": [{"required": ["statusStrip"]}, {"required": ["fieldStack"]}]}}},
@@ -4000,6 +4131,21 @@
       ]
     },
 
+    "actionAvailability": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "requireFresh": {
+          "enum": ["state_sync", "widget_source"],
+          "description": "Require fresh synchronized state or a ready value from the widget's own data source in addition to the action's inferred route."
+        },
+        "recovery": {
+          "enum": ["reject", "wait"],
+          "description": "Override the pre-dispatch recovery default. Waiting is bounded and cancellable. Writes may wait only for a resourceOperation on an exact record with expected_revision. Execution after dispatch follows the operation's receipt contract."
+        }
+      }
+    },
     "action": {
       "type": "object",
       "additionalProperties": true,
@@ -4051,15 +4197,15 @@
         "resultStateKey": {
           "type": "string",
           "minLength": 1,
-          "description": "Local page-state key that receives the successful callSkill or callMcp result."
+          "description": "Local page-state key that receives the successful callCapability, callSkill, or callMcp result."
         },
         "errorStateKey": {
           "type": "string", "minLength": 1,
-          "description": "Optional local state key receiving callSkill or callMcp failure {message, code, responseReceived}. Cleared before transport. Response receipt alone never proves no effect and never authorizes retry; observe the existing operation."
+          "description": "Optional local state key receiving callCapability, callSkill, or callMcp failure {message, code, responseReceived}. Cleared before transport. Response receipt alone never proves no effect and never authorizes retry; observe the existing operation."
         },
         "pendingStateKey": {
           "type": "string", "minLength": 1,
-          "description": "Local state boolean set during callSkill/callMcp transport and cleared on completion or failure. An already pending call using this key is suppressed. This is request feedback, never evidence of operation completion."
+          "description": "Local state boolean while callCapability, callSkill, or callMcp is in flight. An already pending call using this key is suppressed. This is request feedback, never evidence of operation completion."
         },
         "acceptedResultStatuses": {
           "type": "array",
@@ -4104,10 +4250,13 @@
           "description": "Rebase app-navigation URLs returned by a skill result to the current browser app origin."
         },
         "result_prefer_current_origin": { "type": "boolean" },
+        "availability": {
+          "$ref": "#/$defs/actionAvailability"
+        },
         "allowOffline": {
           "type": "boolean",
           "default": false,
-          "description": "Allow this action to run when the target or client transport is offline. Remote actions are blocked by default; local UI actions are unaffected."
+          "description": "Allow an existing action with its own offline fallback to attempt execution. This does not bypass explicit freshness requirements, server admission, or authorize queuing or replay."
         },
         "feedback": { "$ref": "#/$defs/actionFeedback" },
         "recordAvailabilityKey": {
@@ -4180,6 +4329,23 @@
           }
         },
         {
+          "if": { "properties": { "type": { "const": "callCapability" } } },
+          "then": {
+            "required": ["target", "params"],
+            "properties": {
+              "target": { "type": "string", "pattern": "^capability:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$" },
+              "params": { "$ref": "#/$defs/callCapabilityActionParams" }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["type", "params"],
+            "properties": { "type": { "const": "callCapability" }, "params": { "required": ["locationPreference"] } }
+          },
+          "then": { "properties": { "target": { "const": "capability:workspace.files.read" } } }
+        },
+        {
           "if": { "properties": { "type": { "const": "callMcp" } } },
           "then": {
             "required": ["target"],
@@ -4198,6 +4364,50 @@
           }
         }
       ]
+    },
+
+    "callCapabilityActionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_id"],
+      "description": "Invoke a declared read-only capability from the mounted Application. Core resolves the provider. Arguments may use existing state and event bindings.",
+      "properties": {
+        "operation_id": { "type": "string", "maxLength": 200, "pattern": "^[a-z][a-z0-9_.-]*$" },
+        "requirement_ref": { "type": "string", "pattern": "^requirement:[A-Za-z0-9][A-Za-z0-9._:/-]{0,254}$" },
+        "partition_id": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}|\\$(?:state|event)\\.[A-Za-z0-9_.-]+)$"
+        },
+        "arguments": { "type": "object" },
+        "locationPreference": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["panel"],
+          "description": "Browser-owned location preference for a file panel. After a successful directory.list the host remembers the directory and adds the resolved location fields to the action result. The host consumes the preference before sending the capability call to Core.",
+          "properties": {
+            "panel": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+            "restore": { "type": "boolean", "default": false, "description": "Use the last directory for this source and panel when one is saved." }
+          }
+        }
+      },
+      "allOf": [{
+        "if": { "required": ["locationPreference"] },
+        "then": {
+          "required": ["partition_id", "arguments"],
+          "properties": { "operation_id": { "const": "directory.list" }, "arguments": { "required": ["resource_ref"] } }
+        }
+      }]
+    },
+
+    "fileSourceDirectoryResultLocation": {
+      "type": "object",
+      "description": "Location fields added by the WebUI host to a successful directory.list result when locationPreference is supplied.",
+      "required": ["relative", "partition_id", "resource_ref"],
+      "properties": {
+        "relative": { "type": "string", "maxLength": 1024 },
+        "partition_id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$" },
+        "resource_ref": { "type": "string", "pattern": "^partition:[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$" }
+      }
     },
 
     "resourceOperationActionParams": {
@@ -4400,11 +4610,21 @@
       "additionalProperties": true,
       "properties": {
         "modalId": { "$ref": "#/$defs/id" },
+        "localSourcesModalId": {
+          "$ref": "#/$defs/id",
+          "description": "For adaos-file-source-settings, offer an app-declared local-folder settings modal within the file source settings flow."
+        },
         "id": { "$ref": "#/$defs/id" },
         "route": { "$ref": "#/$defs/id" },
         "view": { "$ref": "#/$defs/id" },
         "to": { "$ref": "#/$defs/id" },
         "address": { "$ref": "#/$defs/modalAddress" },
+        "resultBindings": {
+          "type": "object", "minProperties": 1, "maxProperties": 64,
+          "propertyNames": {"pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$"},
+          "additionalProperties": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,127}$"},
+          "description": "Map a schema modal's explicit select result fields to local state keys in its opening page. Other dismiss roles do not update state."
+        },
         "params": {
           "type": "object",
           "additionalProperties": true

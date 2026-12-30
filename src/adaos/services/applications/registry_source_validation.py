@@ -10,7 +10,7 @@ import re
 import sqlite3
 from typing import Any, Mapping, TYPE_CHECKING
 
-from adaos.domain.application import utc_now
+from adaos.domain.application import APPLICATION_INSTALLATION_SCHEMA, ApplicationInstallation, utc_now
 from adaos.domain.application_access import canonical_payload_digest
 
 if TYPE_CHECKING:
@@ -18,11 +18,43 @@ if TYPE_CHECKING:
 
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+CURRENT_VALIDATION_REPORT_JOIN = """JOIN validation_report r ON r.report_id=(
+    SELECT report_id FROM validation_report WHERE source_id=s.source_id
+    AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
+    ORDER BY rowid DESC LIMIT 1
+)"""
 
 
 class ApplicationRecordFact(StrEnum):
     DEFINITION = "definition"
     INSTALLATION = "installation"
+
+
+@dataclass(frozen=True, slots=True)
+class InstallationProjectionRecord:
+    application_id: str
+    installed_release_digest: str
+    revision: int
+    status: str
+    record_digest: str
+    payload: dict[str, Any] | None
+    source_bytes_digest: str | None = None
+
+    @classmethod
+    def from_installation(
+        cls, value: ApplicationInstallation, source_bytes_digest: str | None = None,
+    ) -> "InstallationProjectionRecord":
+        payload = value.to_dict()
+        return cls(value.application_id, value.installed_release_digest, value.revision, value.status,
+                   canonical_payload_digest(payload), payload if value.status != "removed" else None, source_bytes_digest)
+
+    @property
+    def source_witness(self) -> str:
+        return canonical_payload_digest({
+            "validator": f"{APPLICATION_INSTALLATION_SCHEMA}/1", "source_bytes_digest": self.source_bytes_digest,
+            "application_id": self.application_id, "release_digest": self.installed_release_digest,
+            "revision": self.revision, "status": self.status, "record_digest": self.record_digest,
+        })
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +76,9 @@ class NativeSourceValidation:
 
     def read(self, con: sqlite3.Connection) -> dict[str, Any] | None:
         row = con.execute(
-            """SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
-               FROM projection_source s JOIN validation_report r ON r.report_id=(
-                   SELECT report_id FROM validation_report WHERE source_id=s.source_id
-                   AND checked_at=s.validated_at AND status=s.validation_status AND checked_digest IS s.content_digest
-                   ORDER BY rowid DESC LIMIT 1
-               ) WHERE s.source_id=? AND s.source_kind=?""",
+            f"""SELECT s.payload_json, r.status, r.checked_digest, r.validator_version, r.last_known_good_digest
+                FROM projection_source s {CURRENT_VALIDATION_REPORT_JOIN}
+                WHERE s.source_id=? AND s.source_kind=?""",
             (self.source_id, self.source_kind),
         ).fetchone()
         if row is None:

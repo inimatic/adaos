@@ -66,6 +66,10 @@ def get_work_plan(application_id: str) -> dict[str, Any]:
     return _publisher_plans("applications.develop").board(application_id)
 
 
+def get_ticket_iteration_policy(project_id: str) -> dict[str, Any] | None:
+    return _publisher_plans("applications.develop").ticket_iteration_policy(project_id)
+
+
 def compare_editions(application_id: str, left_release_digest: str, right_release_digest: str,
                      check_ids: list[str]) -> dict[str, Any]:
     return _publisher_plans("applications.develop").compare_editions(
@@ -324,6 +328,7 @@ __all__ = [
     "get_ticket",
     "get_ticket_work_progress",
     "get_work_plan",
+    "get_ticket_iteration_policy",
     "list_planning_applications",
     "compare_editions",
     "read_edition_source",

@@ -963,6 +963,16 @@ def test_build_hub_route_ws_bases_prefers_supervisor_state_over_legacy_env(monke
     ]
 
 
+def test_hub_route_allows_ticket_commits_within_the_root_deadline() -> None:
+    timeout = _hub_route_proxy._hub_route_local_http_timeout
+    for path in ("/api/development-tickets", "/api/development-tickets/dticket.test",
+                 "/api/development-tickets/dticket.test/comment?projection=evidence", "/api/development-tickets/artifacts"):
+        assert timeout(path) == (1.5, 10.0)
+        assert timeout(path, {"X-AdaOS-Timeout-Ms": "60000"}) == (1.5, 55.0)
+        assert timeout(path, {"x-adaos-timeout-ms": "8000"}) == (1.5, 3.0)
+    assert timeout("/api/development-tickets-other") == (1.5, 2.5)
+
+
 def test_hub_route_local_http_timeout_allows_tools_call_to_finish() -> None:
     assert _hub_route_proxy._hub_route_local_http_timeout("/api/tools/call") == (1.5, 55.0)
     assert _hub_route_proxy._hub_route_local_http_timeout("/api/admin/root_mcp/call") == (1.5, 55.0)
@@ -994,6 +1004,16 @@ def test_navigation_admission_budget_preserves_at_most_once_mutation():
         assert not _hub_route_proxy._hub_route_should_retry_http_upstream_error(
             method='POST', path=path, error_kind='ReadTimeout')
     assert _hub_route_proxy._hub_route_local_http_timeout('/api/node/yjs/webspaces/test_cold_room/runtime') == (1.5, 2.5)
+
+
+def test_home_launcher_catalog_route_honors_the_client_budget():
+    path = '/api/node/yjs/webspaces/desktop/catalog/apps'
+    timeout = _hub_route_proxy._hub_route_local_http_timeout
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '25000'}) == (1.5, 20.0)
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '900000'}) == (1.5, 20.0)
+    assert timeout(path, {'X-AdaOS-Timeout-Ms': '10000'}) == (1.5, 5.0)
+    assert timeout(path) == (1.5, 2.5)
+    assert timeout('/api/node/yjs/webspaces/desktop/catalog/widgets', {'X-AdaOS-Timeout-Ms': '25000'}) == (1.5, 2.5)
 
 
 def test_failed_routed_http_mutation_returns_json_with_unknown_outcome():

@@ -9,6 +9,26 @@ from typing import Any
 
 from adaos.domain import Event
 from adaos.domain.node_identity import node_identities_match
+from adaos.services.execution.local import LocalProcessExecutor
+
+
+async def _prepare_boot_environment(service: Any) -> None:
+    """Keep the loop responsive and keep ownership of the native setup."""
+    worker = asyncio.create_task(asyncio.to_thread(service._prepare_environment))
+    cancellation = None
+    while not worker.done():
+        try:
+            await asyncio.wait((worker,))
+        except asyncio.CancelledError as exc:
+            # Schema and Git setup can still be writing. Finish the current
+            # setup before letting another boot or shutdown take ownership.
+            if cancellation is None:
+                cancellation = exc
+    if cancellation is not None:
+        if not worker.cancelled():
+            worker.exception()
+        raise cancellation
+    worker.result()
 
 
 def _service_skills_block_boot() -> bool:
@@ -389,7 +409,7 @@ class BootstrapBootCoordinator:
         _emit_node_status = service._status_watchdog.emit_node_status
 
         _prepare_started = _startup_stage_mark("bootstrap_prepare_environment")
-        service._prepare_environment()
+        await _prepare_boot_environment(service)
         from adaos.services.artifact_pipeline.source_validation import configure_source_validation_process
 
         configure_source_validation_process()
@@ -644,6 +664,18 @@ class BootstrapBootCoordinator:
             await operations.start_scheduler()
         except Exception:
             service._log.warning("failed to start scheduler", exc_info=True)
+
+        execution_provider = getattr(service.ctx, "execution_provider", None)
+        if isinstance(execution_provider, LocalProcessExecutor):
+            async def _reconcile_local_executions() -> None:
+                while True:
+                    try:
+                        await asyncio.to_thread(execution_provider.reconcile_registered_attempts)
+                    except Exception:
+                        service._log.warning("local execution reconciliation failed", exc_info=True)
+                    await asyncio.sleep(10)
+
+            service._start_boot_task_once("adaos-local-execution-reconciliation", _reconcile_local_executions)
 
         try:
             from adaos.services.tool_continuations import start as start_continuations

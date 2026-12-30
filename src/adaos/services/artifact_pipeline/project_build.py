@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import zipfile
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 import yaml
 from packaging.specifiers import SpecifierSet
@@ -242,6 +243,42 @@ def _validate_application_tool_permissions(
                 + ", ".join(missing)
                 + "; declare the tool's precise application_access mapping and permissions"
             )
+
+
+def validate_project_webui_inputs(plan: ReleasePlan, read_archive: Callable[[str], bytes]) -> int:
+    """Validate a newly built or retained immutable release with the current Core."""
+    from .webui_inputs import webui_input_problem, webui_tool_inputs
+
+    dependencies = {(item.consumer, item.dependency): item.package_digest for item in plan.bindings}
+    owned = plan.release.components
+    owned_skills = {item.key: item.digest for item in owned if item.kind == "skill"}
+    manifests: dict[str, dict[str, Any]] = {}
+    problems = []
+    checked = 0
+    for component in owned:
+        with zipfile.ZipFile(io.BytesIO(read_archive(component.digest))) as archive:
+            if "webui.json" not in archive.namelist():
+                continue
+            webui = json.loads(archive.read("webui.json"))
+        for path, target, arguments, unresolved in webui_tool_inputs(webui):
+            skill, separator, tool = target.partition(".")
+            if not separator:
+                continue
+            ref = f"skill:{skill}"
+            digest = dependencies.get((component.key, ref)) or owned_skills.get(ref)
+            if not digest:
+                # Ambient and cross-Project operations have no component
+                # declaration in this exact closure.
+                continue
+            if digest not in manifests:
+                with zipfile.ZipFile(io.BytesIO(read_archive(digest))) as archive:
+                    manifests[digest] = yaml.safe_load(archive.read("skill.yaml")) or {}
+            checked += 1
+            if problem := webui_input_problem(manifests[digest], tool, arguments, unresolved):
+                problems.append(f"{component.key} webui.json {path} → {target}: {problem}")
+    if problems:
+        raise ProjectReleaseBuildError("Packaged WebUI tool inputs are incompatible:\n" + "\n".join(problems))
+    return checked
 
 
 def _component_manifest_id(root: Path, kind: str) -> str:
@@ -673,6 +710,10 @@ def build_workspace_project_release(
         project_definition=definition,
         project_dependency_locks=project_dependency_locks,
     )
+    release_digest = plan.release.release_digest or plan.release.computed_digest()
+    if not release_repository.release_path(project_id, release_digest).is_file():
+        archives = {item.ref.digest: item.archive_bytes for item in built_by_ref.values()}
+        validate_project_webui_inputs(plan, lambda digest: archives[digest] if digest in archives else package_store.read(digest))
     selected = {item.digest for item in plan.packages}
     package_paths: list[Path] = []
     for built in sorted(built_by_ref.values(), key=lambda item: item.ref.key):
@@ -695,5 +736,6 @@ __all__ = [
     "build_workspace_project_release",
     "project_release_build_evidence",
     "project_source_snapshot",
+    "validate_project_webui_inputs",
     "review_project_composition",
 ]

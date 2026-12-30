@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from adaos.sdk.web import (
     diagnostic_catalog,
@@ -31,6 +33,50 @@ from adaos.services.webui_contract import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_builder_file_mount_contract_projects_an_admitted_webui_action():
+    from adaos.sdk.core.exporter import export
+    from adaos.services.webui_interaction import webui_interaction_policy
+
+    abi = json.loads((REPO_ROOT / "src/adaos/abi/webui.v1.schema.json").read_text(encoding="utf-8"))
+    validator = Draft202012Validator({"$defs": abi["$defs"], "$ref": "#/$defs/action"})
+    exports = export(query="adaos.sdk.providers.file_mounts")["tools"]
+    directory = next(row for row in exports if row["name"] == "adaos.sdk.providers.file_mounts.list_directory")
+    runtime = directory["contract"]["runtime_support"]
+    action = {
+        "type": runtime["webui_action"], "target": runtime["webui_target"],
+        "params": {
+            "operation_id": runtime["operation_id"], "partition_id": "$state.mount.partition_id",
+            "arguments": {"resource_ref": "$state.mount.resource_ref", "relative": "$event.relative"},
+            "locationPreference": {"panel": "left", "restore": True},
+        },
+        "resultStateKey": "directory",
+    }
+    validator.validate(action)
+    assert webui_interaction_policy()["actions"][action["type"]] == "request"
+    assert not validator.is_valid({**action, "target": "adaos_drive_file_provider.list_directory"})
+    assert not validator.is_valid({**action, "target": "capability:unrelated"})
+    assert not validator.is_valid({**action, "params": {**action["params"], "target_node_id": "some-node"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "intent": "mutation"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "operation_id": "file.read"}})
+    assert not validator.is_valid({**action, "params": {**action["params"], "locationPreference": {"panel": "../left"}}})
+
+
+def test_builder_describes_the_browser_file_location_separately_from_the_provider():
+    from adaos.services.skill_factory_worker import _exported_implementation_functions, _webui_capability_call_contract
+
+    contract = _webui_capability_call_contract(_exported_implementation_functions())
+    operation = contract["operations"]["capability:workspace.files.read"]["directory.list"]
+    Draft202012Validator(contract["params_schema"]).validate(contract["example"]["params"])
+    provider_page = {"items": [], "next_after": None}
+    browser_page = {**provider_page, "relative": "Archive", "partition_id": "studio", "resource_ref": "partition:studio"}
+    provider = Draft202012Validator(operation["output_schema"])
+    browser = Draft202012Validator(operation["host_result_schema"])
+    provider.validate(provider_page)
+    browser.validate(browser_page)
+    assert not provider.is_valid(browser_page)
+    assert not browser.is_valid(provider_page)
+
+
 def _local_modal_application(params):
     return {"interfaces": {"sample": {"views": {"sample.edit": {}}}},
         "desktop": {"pageSchema": {"widgets": [{"id": "open", "actions": [
@@ -47,6 +93,28 @@ def _local_modal_application(params):
 ])
 def test_application_actions_can_open_and_address_a_declared_local_modal(params):
     assert validate_application_ui_contract(_local_modal_application(params)) == []
+
+
+def test_system_file_source_picker_opens_without_an_application_modal():
+    params = {"modalId": "adaos-file-sources", "resultBindings": {"file_source": "source"}}
+    app = _local_modal_application(params)
+    app.pop("modals")
+    assert validate_application_ui_contract(app) == []
+    assert local_modal_opener_target({"type": "navigateModal", "params": params}) is None
+    params["address"] = {"route": "edit"}
+    assert [issue.code for issue in validate_application_ui_contract(app)] == [
+        "webui.action.navigate_system_picker_route",
+    ]
+
+
+def test_source_settings_hosts_only_a_declared_local_folder_modal():
+    params = {"modalId": "adaos-file-source-settings", "localSourcesModalId": "editor"}
+    app = _local_modal_application(params)
+    assert not validate_application_ui_contract(app)
+    params["localSourcesModalId"] = "nonexistent"
+    assert [issue.code for issue in validate_application_ui_contract(app)] == [
+        "webui.action.navigate_modal_unknown_target",
+    ]
 
 
 @pytest.mark.parametrize(('params', 'code'), [

@@ -64,6 +64,7 @@ from .registry import (
     get_descriptor_set,
     list_descriptor_sets,
     plane_registry_payload,
+    project_abi_overviews,
     scoped_plane_registry_descriptor,
 )
 from .reports import control_report_registry_summary, list_control_reports
@@ -2984,7 +2985,7 @@ def foundation_snapshot(*, discovery_context: Mapping[str, Any] | None = None,
 
 
 def list_descriptor_registry() -> list[dict[str, Any]]:
-    return list_descriptor_sets()
+    return project_abi_overviews(list_descriptor_sets())
 
 
 def get_descriptor(
@@ -3252,8 +3253,8 @@ def _handle_list_descriptor_sets(
 ) -> dict[str, Any]:
     limit = max(1, min(int(arguments.get("limit") or 8), 64))
     offset = max(0, min(int(arguments.get("offset") or 0), 1_000_000))
-    descriptors = list_descriptor_registry()
-    page = descriptors[offset : offset + limit]
+    descriptors = list_descriptor_sets()
+    page = project_abi_overviews(descriptors[offset : offset + limit])
     has_more = offset + len(page) < len(descriptors)
     return {
         "descriptors": page,

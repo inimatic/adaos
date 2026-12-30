@@ -14,12 +14,15 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence
 
 from adaos.domain.application import (
     RuntimeSelection, SelectedRuntimeEdition, SELECTED_RUNTIME_EDITION_SCHEMA, utc_now,
 )
 from adaos.domain.application_access import canonical_payload_digest
+
+if TYPE_CHECKING:
+    from .registry_runtime_channel_sources import RuntimeChannelCatalogPreparation
 
 
 class RuntimeChannelConflict(RuntimeError):
@@ -302,10 +305,12 @@ class ApplicationRuntimeChannel:
                            "selections": [item.to_dict() for item in snapshot.placements]}, ensure_ascii=False)
 
     @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _connection(self, *, create: bool = True) -> Iterator[sqlite3.Connection]:
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         # Do not queue a cutover behind unbounded application work.
-        connection = sqlite3.connect(self.path, timeout=0.25, isolation_level=None)
+        address = self.path if create else self.path.absolute().as_uri() + "?mode=rw"
+        connection = sqlite3.connect(address, uri=not create, timeout=0.25, isolation_level=None)
         try:
             yield connection
         except sqlite3.OperationalError as exc:
@@ -389,23 +394,51 @@ class ApplicationRuntimeChannel:
 
     def observe_snapshot(self, *, include_pending: bool = True) -> RuntimeChannelObservation:
         """Observe the exact channel and recovery fence in the same SQLite cut."""
-        if not self.path.is_file():
-            return RuntimeChannelObservation(None)
-        with self._connection() as connection:
-            connection.execute("BEGIN")
-            tables = {row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')"
-            )}
-            pending = (self._pending_transitions(connection)
-                       if include_pending and "transitions" in tables else ())
-            if "channel" not in tables:
-                if pending:
-                    raise RuntimeChannelConflict("Application transition has no native source channel")
+        try:
+            with self._connection(create=False) as connection:
+                connection.execute("BEGIN")
+                return self._observe_transaction(connection, include_pending=include_pending)
+        except sqlite3.OperationalError as exc:
+            code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code == sqlite3.SQLITE_CANTOPEN and not self.path.is_file():
                 return RuntimeChannelObservation(None)
-            row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
-            if row is None:
-                raise RuntimeChannelConflict("Application channel record is missing")
-            return RuntimeChannelObservation(self._decode_snapshot(row[0]), pending)
+            raise
+
+    def _observe_transaction(self, connection: sqlite3.Connection, *, include_pending: bool) -> RuntimeChannelObservation:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')"
+        )}
+        pending = self._pending_transitions(connection) if include_pending and "transitions" in tables else ()
+        if "channel" not in tables:
+            if pending:
+                raise RuntimeChannelConflict("Application transition has no native source channel")
+            return RuntimeChannelObservation(None)
+        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+        if row is None:
+            raise RuntimeChannelConflict("Application channel record is missing")
+        return RuntimeChannelObservation(self._decode_snapshot(row[0]), pending)
+
+    def reconcile_committed_projection(self, *, cancelled: Callable[[], bool] = lambda: False) -> str:
+        """Settle a discovered current channel without changing its native document."""
+        from adaos.services.application_launcher_events import publish_application_dashboard_changed
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
+        projection = ApplicationRegistryProjection(self.state_dir).navigation
+        with self._connection(create=False) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = self._observe_transaction(connection, include_pending=True)
+            if cancelled():
+                return "deferred"
+            outcome = projection.runtime_channel_observation_status(current.snapshot, transition_pending=current.transition_pending)
+            if outcome != "changed":
+                return outcome
+            assert current.snapshot is not None
+            self._commit_snapshot(connection, current.snapshot, write_document=False)
+            settled = projection.runtime_channel_observation_status(current.snapshot, transition_pending=current.transition_pending)
+        if settled == "unchanged":
+            publish_application_dashboard_changed(self.state_dir, self.application_id)
+            return "reconciled"
+        return "deferred"
 
     def read_snapshot(self) -> RuntimeChannelSnapshot | None:
         return self.observe_snapshot(include_pending=False).snapshot
@@ -430,6 +463,7 @@ class ApplicationRuntimeChannel:
         pending_application_ids: set[str] | None = None,
         channel_snapshots: dict[str, RuntimeChannelSnapshot] | None = None,
         record_keys: set[str] | None = None,
+        preparation: RuntimeChannelCatalogPreparation | None = None,
     ) -> tuple[tuple[RuntimeSelection, ...], tuple[RuntimeSelection | SelectedRuntimeEdition, ...], frozenset[str]]:
         """Read selections, transition targets and empty-channel identities once.
 
@@ -443,6 +477,16 @@ class ApplicationRuntimeChannel:
             pending_application_ids.clear()
         if channel_snapshots is not None:
             channel_snapshots.clear()
+        if preparation is not None:
+            from .registry_runtime_channel_sources import (
+                capture_runtime_channel_source, channel_file_identity, observe_unchanged_channel_bytes,
+            )
+
+            if include_pending or pending_application_ids is None or channel_snapshots is None:
+                raise ValueError("Registry channel preparation requires the current edition and transition fence")
+            preparation.current_sources.clear()
+            preparation.reused.clear()
+            preparation.validated = 0
         # The channel root is local authority, not an untrusted path.  Resolve
         # it lexically once; resolving every SQLite file performs avoidable
         # filesystem realpath work and was visible as an owner-loop stall.
@@ -450,31 +494,54 @@ class ApplicationRuntimeChannel:
         if record_keys is not None:
             if not all(is_runtime_channel_record_key(key) for key in record_keys):
                 raise ValueError("Invalid native channel record key")
-            # When the requested keys cover the native catalog, retain the
-            # existing inventory walk and avoid probing missing named files.
-            if not any(path.stem not in record_keys for path in root.glob("*.sqlite3")):
-                record_keys = None
         if record_keys is None:
             paths = root.glob("*.sqlite3")
         else:
             paths = (root / f"{key}.sqlite3" for key in sorted(record_keys))
+        if preparation is not None and preparation.preferred_keys:
+            paths = sorted(paths, key=lambda path: path.stem not in preparation.preferred_keys)
+        read_pending = include_pending or pending_application_ids is not None
+        read_channel = ("""SELECT document, EXISTS(SELECT 1 FROM sqlite_master
+                              WHERE type='table' AND name='transitions') FROM channel WHERE id=1"""
+                        if read_pending
+                        else "SELECT document, 0 FROM channel WHERE id=1")
         for path in paths:
+            file_identity = None
+            if preparation is not None:
+                key = path.stem
+                previous = preparation.prepared_sources.get(key)
+                digest = None
+                if previous is not None:
+                    observed = preparation.observed_digests.get(key)
+                    digest = "sha256:" + observed if observed is not None else observe_unchanged_channel_bytes(path)
+                if previous is not None and digest == previous.content_digest:
+                    snapshot = previous.snapshot
+                    identity = snapshot.application_id
+                    values.extend(snapshot.placements)
+                    channel_snapshots[identity] = snapshot
+                    identities.add(identity)
+                    if previous.transition_pending:
+                        pending_application_ids.add(identity)
+                    preparation.current_sources[key] = previous
+                    preparation.reused.add(identity)
+                    continue
+                file_identity = channel_file_identity(path)
             try:
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as connection:
                     connection.execute("BEGIN")
-                    if record_keys is None and not connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
-                    ).fetchone():
-                        continue
                     try:
-                        row = connection.execute("SELECT document FROM channel WHERE id=1").fetchone()
+                        row = connection.execute(read_channel).fetchone()
                     except sqlite3.OperationalError as exc:
-                        if (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
-                                and not connection.execute(
-                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel'"
-                                ).fetchone()):
-                            continue
-                        raise
+                        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                            raise
+                        tables = {name for (name,) in connection.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('channel','transitions')",
+                        )}
+                        if "channel" in tables:
+                            raise
+                        if read_pending and "transitions" in tables and cls._pending_transitions(connection):
+                            raise RuntimeChannelConflict("Application transition has no native source channel") from exc
+                        continue
                     if row is None:
                         raise RuntimeChannelConflict("Application channel record is missing")
                     try:
@@ -492,9 +559,7 @@ class ApplicationRuntimeChannel:
                     if channel_snapshots is not None:
                         channel_snapshots[identity] = snapshot
                     identities.add(identity)
-                    if (include_pending or pending_application_ids is not None) and connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
-                    ).fetchone():
+                    if row[1]:
                         pending_records = cls._pending_transitions(connection)
                         if pending_records and pending_application_ids is not None:
                             # A retirement/restoration without a target still
@@ -515,6 +580,13 @@ class ApplicationRuntimeChannel:
                             if target.application_id != identity:
                                 raise RuntimeChannelConflict("Transition target owner differs from its channel")
                             targets.append(target)
+                    if preparation is not None:
+                        preparation.validated += 1
+                        observed = capture_runtime_channel_source(
+                            path, file_identity, connection, snapshot, transition_pending=identity in pending_application_ids,
+                        )
+                        if observed is not None:
+                            preparation.current_sources[key] = observed
             except sqlite3.OperationalError as exc:
                 code = getattr(exc, "sqlite_errorcode", None)
                 if (record_keys is not None and code == sqlite3.SQLITE_CANTOPEN

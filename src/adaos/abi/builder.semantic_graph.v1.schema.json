@@ -74,6 +74,7 @@
             "workspace_group",
             "workspace_mode",
             "workspace_compact_peers",
+            "workspace_browsing", "workspace_operation", "workspace_command_bar",
             "activity_experience", "activity_moment",
             "resource",
             "field",

@@ -1,0 +1,3191 @@
+{
+  "schema": "adaos.webui.v1",
+  "ui": {
+    "version": "0.1.5",
+    "manifest": "webui.json",
+    "application": {
+      "desktop": {
+        "pageSchema": {
+          "id": "drive_composition_reference",
+          "title": "AdaOS Drive",
+          "surfaceClass": "workspace",
+          "layout": {
+            "version": 2,
+            "pattern": "workbench",
+            "density": "compact",
+            "appearance": "framed",
+            "contentWidth": "fluid",
+            "scroll": "page",
+            "regions": [
+              {
+                "id": "toolbar",
+                "role": "toolbar",
+                "priority": 100,
+                "scroll": "none",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                },
+                "size": {
+                  "grow": 0
+                }
+              },
+              {
+                "id": "left",
+                "role": "collection",
+                "priority": 100,
+                "scroll": "region",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                },
+                "size": {
+                  "minPx": 284,
+                  "preferredPx": 480,
+                  "maxPx": 2400,
+                  "grow": 1
+                },
+                "label": "Левая"
+              },
+              {
+                "id": "right",
+                "role": "detail",
+                "priority": 100,
+                "scroll": "region",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                },
+                "size": {
+                  "minPx": 284,
+                  "preferredPx": 480,
+                  "maxPx": 2400,
+                  "grow": 1
+                },
+                "label": "Правая"
+              },
+              {
+                "id": "commands",
+                "role": "commands",
+                "priority": 100,
+                "scroll": "none",
+                "presentation": {
+                  "wide": "pane",
+                  "compact": "stack"
+                },
+                "size": {
+                  "grow": 0
+                }
+              }
+            ],
+            "compactPeers": {
+              "id": "drive-peers",
+              "regionIds": [
+                "left",
+                "right"
+              ],
+              "defaultRegionId": "left",
+              "activeStateKey": "activePane",
+              "revealStateKey": "revealedPane"
+            }
+          },
+          "initialState": {
+            "locations": {
+              "work": {
+                "source": "work",
+                "parent": "work",
+                "crumbs": [
+                  {
+                    "id": "work",
+                    "label": "Рабочие файлы"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "projects",
+                    "name": "Проекты",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "projects"
+                  }
+                ],
+                "count": 1,
+                "path": "Рабочие файлы"
+              },
+              "projects": {
+                "source": "work",
+                "parent": "work",
+                "crumbs": [
+                  {
+                    "id": "work",
+                    "label": "Рабочие файлы"
+                  },
+                  {
+                    "id": "projects",
+                    "label": "Проекты"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "meetings",
+                    "name": "Встречи",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "meetings"
+                  }
+                ],
+                "count": 1,
+                "path": "Рабочие файлы / Проекты"
+              },
+              "meetings": {
+                "source": "work",
+                "parent": "projects",
+                "crumbs": [
+                  {
+                    "id": "work",
+                    "label": "Рабочие файлы"
+                  },
+                  {
+                    "id": "projects",
+                    "label": "Проекты"
+                  },
+                  {
+                    "id": "meetings",
+                    "label": "Встречи"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "audio",
+                    "name": "Записи",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "audio"
+                  },
+                  {
+                    "id": "transcripts",
+                    "name": "Стенограммы",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "transcripts"
+                  },
+                  {
+                    "id": "demo",
+                    "name": "Демо 12 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "1,2 ГБ",
+                    "date": "12.12.26",
+                    "note": null,
+                    "folder": ""
+                  },
+                  {
+                    "id": "summary",
+                    "name": "Итоги планёрки.md",
+                    "kind": "text",
+                    "type": "Документ",
+                    "icon": "document-text-outline",
+                    "tone": "medium",
+                    "size": "24,8 КБ",
+                    "date": "18.12.26",
+                    "note": "**Итоги встречи**\n\n- Уточнить сроки передачи материалов.\n- Подготовить черновик плана.",
+                    "folder": ""
+                  },
+                  {
+                    "id": "tags",
+                    "name": "Метки.json",
+                    "kind": "data",
+                    "type": "Файл данных",
+                    "icon": "code-outline",
+                    "tone": "secondary",
+                    "size": "1,6 КБ",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": ""
+                  },
+                  {
+                    "id": "meeting",
+                    "name": "Планёрка 18 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "4,8 ГБ",
+                    "date": "18.12.26",
+                    "note": "**Расшифровка встреч**\n\nПланёрка 18 декабря\n\nВ архиве: стенограммы, записи и таймкоды.",
+                    "folder": ""
+                  },
+                  {
+                    "id": "agenda",
+                    "name": "Повестка.md",
+                    "kind": "text",
+                    "type": "Документ",
+                    "icon": "document-text-outline",
+                    "tone": "medium",
+                    "size": "6,3 КБ",
+                    "date": "17.12.26",
+                    "note": null,
+                    "folder": ""
+                  },
+                  {
+                    "id": "timestamps",
+                    "name": "Таймкоды.csv",
+                    "kind": "data",
+                    "type": "Файл данных",
+                    "icon": "code-outline",
+                    "tone": "success",
+                    "size": "12 КБ",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 8,
+                "path": "Рабочие файлы / Проекты / Встречи"
+              },
+              "audio": {
+                "source": "work",
+                "parent": "meetings",
+                "crumbs": [
+                  {
+                    "id": "work",
+                    "label": "Рабочие файлы"
+                  },
+                  {
+                    "id": "projects",
+                    "label": "Проекты"
+                  },
+                  {
+                    "id": "meetings",
+                    "label": "Встречи"
+                  },
+                  {
+                    "id": "audio",
+                    "label": "Записи"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "recording",
+                    "name": "Запись встречи.wav",
+                    "kind": "data",
+                    "type": "Файл данных",
+                    "icon": "code-outline",
+                    "tone": "secondary",
+                    "size": "164 МБ",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 1,
+                "path": "Рабочие файлы / Проекты / Встречи / Записи"
+              },
+              "transcripts": {
+                "source": "work",
+                "parent": "meetings",
+                "crumbs": [
+                  {
+                    "id": "work",
+                    "label": "Рабочие файлы"
+                  },
+                  {
+                    "id": "projects",
+                    "label": "Проекты"
+                  },
+                  {
+                    "id": "meetings",
+                    "label": "Встречи"
+                  },
+                  {
+                    "id": "transcripts",
+                    "label": "Стенограммы"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "summary",
+                    "name": "Итоги планёрки.md",
+                    "kind": "text",
+                    "type": "Документ",
+                    "icon": "document-text-outline",
+                    "tone": "medium",
+                    "size": "24,8 КБ",
+                    "date": "18.12.26",
+                    "note": "**Итоги встречи**\n\n- Уточнить сроки передачи материалов.\n- Подготовить черновик плана.",
+                    "folder": ""
+                  },
+                  {
+                    "id": "timestamps",
+                    "name": "Таймкоды.csv",
+                    "kind": "data",
+                    "type": "Файл данных",
+                    "icon": "code-outline",
+                    "tone": "success",
+                    "size": "12 КБ",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 2,
+                "path": "Рабочие файлы / Проекты / Встречи / Стенограммы"
+              },
+              "google": {
+                "source": "google",
+                "parent": "google",
+                "crumbs": [
+                  {
+                    "id": "google",
+                    "label": "Google Drive"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "backups",
+                    "name": "Резервные копии",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "backups"
+                  }
+                ],
+                "count": 1,
+                "path": "Google Drive"
+              },
+              "backups": {
+                "source": "google",
+                "parent": "google",
+                "crumbs": [
+                  {
+                    "id": "google",
+                    "label": "Google Drive"
+                  },
+                  {
+                    "id": "backups",
+                    "label": "Резервные копии"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "cloud",
+                    "name": "Встречи",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": "cloud"
+                  }
+                ],
+                "count": 1,
+                "path": "Google Drive / Резервные копии"
+              },
+              "cloud": {
+                "source": "google",
+                "parent": "backups",
+                "crumbs": [
+                  {
+                    "id": "google",
+                    "label": "Google Drive"
+                  },
+                  {
+                    "id": "backups",
+                    "label": "Резервные копии"
+                  },
+                  {
+                    "id": "cloud",
+                    "label": "Встречи"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "weekly",
+                    "name": "Еженедельные",
+                    "kind": "folder",
+                    "type": "Папка",
+                    "icon": "folder-outline",
+                    "tone": "warning",
+                    "size": "",
+                    "date": "12.12.26",
+                    "note": null,
+                    "folder": "weekly"
+                  },
+                  {
+                    "id": "contents",
+                    "name": "Оглавление.md",
+                    "kind": "text",
+                    "type": "Документ",
+                    "icon": "document-text-outline",
+                    "tone": "medium",
+                    "size": "4 КБ",
+                    "date": "11.12.26",
+                    "note": "Резервные копии встреч.",
+                    "folder": ""
+                  },
+                  {
+                    "id": "meeting11",
+                    "name": "Планёрка 11 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "2,7 ГБ",
+                    "date": "11.12.26",
+                    "note": null,
+                    "folder": ""
+                  },
+                  {
+                    "id": "status04",
+                    "name": "Статус 04 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "860 МБ",
+                    "date": "04.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 4,
+                "path": "Google Drive / Резервные копии / Встречи"
+              },
+              "weekly": {
+                "source": "google",
+                "parent": "cloud",
+                "crumbs": [
+                  {
+                    "id": "google",
+                    "label": "Google Drive"
+                  },
+                  {
+                    "id": "backups",
+                    "label": "Резервные копии"
+                  },
+                  {
+                    "id": "cloud",
+                    "label": "Встречи"
+                  },
+                  {
+                    "id": "weekly",
+                    "label": "Еженедельные"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "meeting11",
+                    "name": "Планёрка 11 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "2,7 ГБ",
+                    "date": "11.12.26",
+                    "note": null,
+                    "folder": ""
+                  },
+                  {
+                    "id": "status04",
+                    "name": "Статус 04 дек.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "860 МБ",
+                    "date": "04.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 2,
+                "path": "Google Drive / Резервные копии / Встречи / Еженедельные"
+              },
+              "yandex": {
+                "source": "yandex",
+                "parent": "yandex",
+                "crumbs": [
+                  {
+                    "id": "yandex",
+                    "label": "Яндекс Диск"
+                  }
+                ],
+                "entries": [
+                  {
+                    "id": "yandex-copy",
+                    "name": "Архив встреч.adaosproj",
+                    "kind": "project",
+                    "type": "Проект AdaOS",
+                    "icon": "document-outline",
+                    "tone": "tertiary",
+                    "size": "1,9 ГБ",
+                    "date": "18.12.26",
+                    "note": null,
+                    "folder": ""
+                  }
+                ],
+                "count": 1,
+                "path": "Яндекс Диск"
+              }
+            },
+            "activePane": "left",
+            "previewPane": "",
+            "revealedPane": "",
+            "leftFolder": {
+              "source": "work",
+              "parent": "projects",
+              "crumbs": [
+                {
+                  "id": "work",
+                  "label": "Рабочие файлы"
+                },
+                {
+                  "id": "projects",
+                  "label": "Проекты"
+                },
+                {
+                  "id": "meetings",
+                  "label": "Встречи"
+                }
+              ],
+              "entries": [
+                {
+                  "id": "audio",
+                  "name": "Записи",
+                  "kind": "folder",
+                  "type": "Папка",
+                  "icon": "folder-outline",
+                  "tone": "warning",
+                  "size": "",
+                  "date": "18.12.26",
+                  "note": null,
+                  "folder": "audio"
+                },
+                {
+                  "id": "transcripts",
+                  "name": "Стенограммы",
+                  "kind": "folder",
+                  "type": "Папка",
+                  "icon": "folder-outline",
+                  "tone": "warning",
+                  "size": "",
+                  "date": "18.12.26",
+                  "note": null,
+                  "folder": "transcripts"
+                },
+                {
+                  "id": "demo",
+                  "name": "Демо 12 дек.adaosproj",
+                  "kind": "project",
+                  "type": "Проект AdaOS",
+                  "icon": "document-outline",
+                  "tone": "tertiary",
+                  "size": "1,2 ГБ",
+                  "date": "12.12.26",
+                  "note": null,
+                  "folder": ""
+                },
+                {
+                  "id": "summary",
+                  "name": "Итоги планёрки.md",
+                  "kind": "text",
+                  "type": "Документ",
+                  "icon": "document-text-outline",
+                  "tone": "medium",
+                  "size": "24,8 КБ",
+                  "date": "18.12.26",
+                  "note": "**Итоги встречи**\n\n- Уточнить сроки передачи материалов.\n- Подготовить черновик плана.",
+                  "folder": ""
+                },
+                {
+                  "id": "tags",
+                  "name": "Метки.json",
+                  "kind": "data",
+                  "type": "Файл данных",
+                  "icon": "code-outline",
+                  "tone": "secondary",
+                  "size": "1,6 КБ",
+                  "date": "18.12.26",
+                  "note": null,
+                  "folder": ""
+                },
+                {
+                  "id": "meeting",
+                  "name": "Планёрка 18 дек.adaosproj",
+                  "kind": "project",
+                  "type": "Проект AdaOS",
+                  "icon": "document-outline",
+                  "tone": "tertiary",
+                  "size": "4,8 ГБ",
+                  "date": "18.12.26",
+                  "note": "**Расшифровка встреч**\n\nПланёрка 18 декабря\n\nВ архиве: стенограммы, записи и таймкоды.",
+                  "folder": ""
+                },
+                {
+                  "id": "agenda",
+                  "name": "Повестка.md",
+                  "kind": "text",
+                  "type": "Документ",
+                  "icon": "document-text-outline",
+                  "tone": "medium",
+                  "size": "6,3 КБ",
+                  "date": "17.12.26",
+                  "note": null,
+                  "folder": ""
+                },
+                {
+                  "id": "timestamps",
+                  "name": "Таймкоды.csv",
+                  "kind": "data",
+                  "type": "Файл данных",
+                  "icon": "code-outline",
+                  "tone": "success",
+                  "size": "12 КБ",
+                  "date": "18.12.26",
+                  "note": null,
+                  "folder": ""
+                }
+              ],
+              "count": 8,
+              "path": "Рабочие файлы / Проекты / Встречи"
+            },
+            "rightFolder": {
+              "source": "google",
+              "parent": "backups",
+              "crumbs": [
+                {
+                  "id": "google",
+                  "label": "Google Drive"
+                },
+                {
+                  "id": "backups",
+                  "label": "Резервные копии"
+                },
+                {
+                  "id": "cloud",
+                  "label": "Встречи"
+                }
+              ],
+              "entries": [
+                {
+                  "id": "weekly",
+                  "name": "Еженедельные",
+                  "kind": "folder",
+                  "type": "Папка",
+                  "icon": "folder-outline",
+                  "tone": "warning",
+                  "size": "",
+                  "date": "12.12.26",
+                  "note": null,
+                  "folder": "weekly"
+                },
+                {
+                  "id": "contents",
+                  "name": "Оглавление.md",
+                  "kind": "text",
+                  "type": "Документ",
+                  "icon": "document-text-outline",
+                  "tone": "medium",
+                  "size": "4 КБ",
+                  "date": "11.12.26",
+                  "note": "Резервные копии встреч.",
+                  "folder": ""
+                },
+                {
+                  "id": "meeting11",
+                  "name": "Планёрка 11 дек.adaosproj",
+                  "kind": "project",
+                  "type": "Проект AdaOS",
+                  "icon": "document-outline",
+                  "tone": "tertiary",
+                  "size": "2,7 ГБ",
+                  "date": "11.12.26",
+                  "note": null,
+                  "folder": ""
+                },
+                {
+                  "id": "status04",
+                  "name": "Статус 04 дек.adaosproj",
+                  "kind": "project",
+                  "type": "Проект AdaOS",
+                  "icon": "document-outline",
+                  "tone": "tertiary",
+                  "size": "860 МБ",
+                  "date": "04.12.26",
+                  "note": null,
+                  "folder": ""
+                }
+              ],
+              "count": 4,
+              "path": "Google Drive / Резервные копии / Встречи"
+            },
+            "leftSource": "work",
+            "rightSource": "google",
+            "leftSelection": [
+              "meeting"
+            ],
+            "rightSelection": [],
+            "leftSelectedCount": 1,
+            "rightSelectedCount": 0,
+            "leftCursor": {
+              "id": "meeting",
+              "name": "Планёрка 18 дек.adaosproj",
+              "kind": "project",
+              "type": "Проект AdaOS",
+              "icon": "document-outline",
+              "tone": "tertiary",
+              "size": "4,8 ГБ",
+              "date": "18.12.26",
+              "note": "**Расшифровка встреч**\n\nПланёрка 18 декабря\n\nВ архиве: стенограммы, записи и таймкоды.",
+              "folder": ""
+            },
+            "rightCursor": {
+              "id": "contents",
+              "name": "Оглавление.md",
+              "kind": "text",
+              "type": "Документ",
+              "icon": "document-text-outline",
+              "tone": "medium",
+              "size": "4 КБ",
+              "date": "11.12.26",
+              "note": "Резервные копии встреч.",
+              "folder": ""
+            },
+            "queueOpen": false,
+            "jobs": []
+          },
+          "widgets": [
+            {
+              "id": "header",
+              "type": "layout.group",
+              "area": "toolbar",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between"
+              },
+              "children": [
+                {
+                  "id": "main-navigation",
+                  "type": "layout.group",
+                  "area": "toolbar",
+                  "inputs": {
+                    "layout": "row",
+                    "gap": "sm"
+                  },
+                  "children": [
+                    {
+                      "id": "brand",
+                      "type": "layout.group",
+                      "area": "toolbar",
+                      "title": "AdaOS Drive",
+                      "inputs": {
+                        "layout": "row",
+                        "gap": "xs",
+                        "headingLevel": 1,
+                        "headingSize": "section",
+                        "surface": "plain"
+                      },
+                      "children": []
+                    },
+                    {
+                      "id": "main-menu",
+                      "type": "input.commandBar",
+                      "area": "toolbar",
+                      "inputs": {
+                        "variant": "autoOverflow",
+                        "size": "default",
+                        "buttons": [
+                          {
+                            "id": "file",
+                            "label": "Файл",
+                            "options": [
+                              {
+                                "id": "upload",
+                                "label": "Загрузить файлы…",
+                                "icon": "cloud-upload-outline"
+                              },
+                              {
+                                "id": "download",
+                                "label": "Скачать",
+                                "icon": "download-outline"
+                              },
+                              {
+                                "id": "mkdir",
+                                "label": "Новая папка",
+                                "icon": "add-outline"
+                              }
+                            ],
+                            "overflow": "never"
+                          },
+                          {
+                            "id": "selection",
+                            "label": "Выделение",
+                            "options": [
+                              {
+                                "id": "clear",
+                                "label": "Снять выделение"
+                              }
+                            ],
+                            "overflow": "never"
+                          },
+                          {
+                            "id": "view",
+                            "label": "Вид",
+                            "options": [
+                              {
+                                "id": "preview",
+                                "label": "Предпросмотр",
+                                "icon": "eye-outline"
+                              }
+                            ],
+                            "overflow": "never"
+                          },
+                          {
+                            "id": "storage",
+                            "label": "Хранилища",
+                            "icon": "folder-open-outline",
+                            "overflow": "never"
+                          }
+                        ],
+                        "appearance": "quiet"
+                      },
+                      "actions": [
+                        {
+                          "on": "select:file:upload",
+                          "type": "navigateModal",
+                          "params": {
+                            "modalId": "reference-upload"
+                          }
+                        },
+                        {
+                          "on": "select:file:download",
+                          "type": "navigateModal",
+                          "params": {
+                            "modalId": "reference-download"
+                          }
+                        },
+                        {
+                          "on": "select:file:mkdir",
+                          "type": "navigateModal",
+                          "params": {
+                            "modalId": "reference-new-folder"
+                          }
+                        },
+                        {
+                          "on": "click:storage",
+                          "type": "navigateModal",
+                          "params": {
+                            "modalId": "reference-storage"
+                          }
+                        },
+                        {
+                          "on": "select:selection:clear",
+                          "type": "updateState",
+                          "params": {
+                            "leftSelection": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                [],
+                                "$state.leftSelection"
+                              ]
+                            },
+                            "rightSelection": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                "$state.rightSelection",
+                                []
+                              ]
+                            },
+                            "leftSelectedCount": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                0,
+                                "$state.leftSelectedCount"
+                              ]
+                            },
+                            "rightSelectedCount": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                "$state.rightSelectedCount",
+                                0
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "on": "select:view:preview",
+                          "type": "updateState",
+                          "params": {
+                            "previewPane": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                "right",
+                                "left"
+                              ]
+                            },
+                            "revealedPane": {
+                              "kind": "expression",
+                              "op": "if",
+                              "args": [
+                                {
+                                  "kind": "expression",
+                                  "op": "equals",
+                                  "args": [
+                                    "$state.activePane",
+                                    "left"
+                                  ]
+                                },
+                                "right",
+                                "left"
+                              ]
+                            }
+                          }
+                        }
+                      ],
+                      "visibleAt": "wide"
+                    }
+                  ]
+                },
+                {
+                  "id": "caller",
+                  "type": "input.commandBar",
+                  "area": "toolbar",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "caller",
+                        "label": "Вызов из приложения",
+                        "options": [
+                          {
+                            "id": "file",
+                            "label": "Выбрать файл"
+                          },
+                          {
+                            "id": "folder",
+                            "label": "Выбрать папку"
+                          }
+                        ]
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "select:caller:file",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-picker"
+                      }
+                    },
+                    {
+                      "on": "select:caller:folder",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-picker"
+                      }
+                    }
+                  ],
+                  "visibleAt": "wide"
+                },
+                {
+                  "id": "mobile-menu",
+                  "type": "input.commandBar",
+                  "area": "toolbar",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "menu",
+                        "label": "Меню",
+                        "options": [
+                          {
+                            "id": "upload",
+                            "label": "Загрузить файлы…",
+                            "icon": "cloud-upload-outline"
+                          },
+                          {
+                            "id": "mkdir",
+                            "label": "Новая папка",
+                            "icon": "add-outline"
+                          },
+                          {
+                            "id": "storage",
+                            "label": "Хранилища",
+                            "icon": "folder-open-outline"
+                          },
+                          {
+                            "id": "clear",
+                            "label": "Снять выделение"
+                          },
+                          {
+                            "id": "picker",
+                            "label": "Выбрать файл или папку"
+                          }
+                        ],
+                        "overflow": "never"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "select:menu:upload",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-upload"
+                      }
+                    },
+                    {
+                      "on": "select:menu:mkdir",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-new-folder"
+                      }
+                    },
+                    {
+                      "on": "select:menu:storage",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-storage"
+                      }
+                    },
+                    {
+                      "on": "select:menu:picker",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-picker"
+                      }
+                    },
+                    {
+                      "on": "select:menu:clear",
+                      "type": "updateState",
+                      "params": {
+                        "leftSelection": {
+                          "kind": "expression",
+                          "op": "if",
+                          "args": [
+                            {
+                              "kind": "expression",
+                              "op": "equals",
+                              "args": [
+                                "$state.activePane",
+                                "left"
+                              ]
+                            },
+                            [],
+                            "$state.leftSelection"
+                          ]
+                        },
+                        "rightSelection": {
+                          "kind": "expression",
+                          "op": "if",
+                          "args": [
+                            {
+                              "kind": "expression",
+                              "op": "equals",
+                              "args": [
+                                "$state.activePane",
+                                "left"
+                              ]
+                            },
+                            "$state.rightSelection",
+                            []
+                          ]
+                        },
+                        "leftSelectedCount": {
+                          "kind": "expression",
+                          "op": "if",
+                          "args": [
+                            {
+                              "kind": "expression",
+                              "op": "equals",
+                              "args": [
+                                "$state.activePane",
+                                "left"
+                              ]
+                            },
+                            0,
+                            "$state.leftSelectedCount"
+                          ]
+                        },
+                        "rightSelectedCount": {
+                          "kind": "expression",
+                          "op": "if",
+                          "args": [
+                            {
+                              "kind": "expression",
+                              "op": "equals",
+                              "args": [
+                                "$state.activePane",
+                                "left"
+                              ]
+                            },
+                            "$state.rightSelectedCount",
+                            0
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "visibleAt": "compact"
+                }
+              ]
+            },
+            {
+              "id": "left-header",
+              "type": "layout.group",
+              "area": "left",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between",
+                "wrap": false
+              },
+              "visibleIf": "$state.previewPane !== \"left\"",
+              "children": [
+                {
+                  "id": "left-storage",
+                  "type": "input.commandBar",
+                  "area": "left",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "mount",
+                        "label": "Выбрать хранилище",
+                        "icon": "folder-open-outline",
+                        "options": [
+                          {
+                            "id": "work",
+                            "label": "Рабочие файлы"
+                          },
+                          {
+                            "id": "google",
+                            "label": "Google Drive"
+                          },
+                          {
+                            "id": "yandex",
+                            "label": "Яндекс Диск"
+                          }
+                        ],
+                        "selectedStateKey": "leftSource"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "select:mount",
+                      "type": "updateState",
+                      "params": {
+                        "leftFolder": "$state.locations.$event.value",
+                        "leftSelection": [],
+                        "leftSelectedCount": 0,
+                        "leftCursor": null,
+                        "activePane": "left",
+                        "previewPane": "",
+                        "revealedPane": "",
+                        "leftSource": "$event.value"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "left-up",
+                  "type": "input.commandBar",
+                  "area": "left",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "up",
+                        "label": "На уровень выше",
+                        "icon": "arrow-up-outline",
+                        "showLabel": false
+                      }
+                    ]
+                  },
+                  "actions": [
+                    {
+                      "on": "click:up",
+                      "type": "updateState",
+                      "params": {
+                        "leftFolder": "$state.locations.$data.parentFolderId",
+                        "leftSelection": [],
+                        "leftSelectedCount": 0,
+                        "leftCursor": null,
+                        "activePane": "left",
+                        "previewPane": "",
+                        "revealedPane": "",
+                        "parentFolderId": "$state.leftFolder.parent"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "left-path",
+              "type": "navigation.breadcrumbs",
+              "area": "left",
+              "title": "Путь к папке",
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.leftFolder.crumbs"
+              },
+              "actions": [
+                {
+                  "on": "click",
+                  "type": "updateState",
+                  "params": {
+                    "leftFolder": "$state.locations.$event.id",
+                    "leftSelection": [],
+                    "leftSelectedCount": 0,
+                    "leftCursor": null,
+                    "activePane": "left",
+                    "previewPane": "",
+                    "revealedPane": ""
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane !== \"left\""
+            },
+            {
+              "id": "left-files",
+              "type": "ui.table",
+              "area": "left",
+              "inputs": {
+                "columns": [
+                  {
+                    "key": "icon",
+                    "label": " ",
+                    "width": "26px",
+                    "kind": "icon",
+                    "tooltipKey": "type",
+                    "iconToneKey": "tone"
+                  },
+                  {
+                    "key": "name",
+                    "label": "Имя",
+                    "sortable": true,
+                    "overflow": "truncate"
+                  },
+                  {
+                    "key": "size",
+                    "label": "Размер",
+                    "width": "72px",
+                    "align": "end",
+                    "sortable": true
+                  },
+                  {
+                    "key": "date",
+                    "label": "Дата",
+                    "width": "80px",
+                    "align": "end",
+                    "sortable": true,
+                    "compactVisibility": "hide"
+                  }
+                ],
+                "paginate": false,
+                "rowKey": "id",
+                "selectedStateKey": "leftSelection",
+                "rowDensity": "compact",
+                "selectionIndicator": "checkbox",
+                "selectionBehavior": "modifiers",
+                "emptyText": "Папка пуста"
+              },
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.leftFolder.entries"
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "leftSelection": "$event.selectedIds",
+                    "leftSelectedCount": {
+                      "kind": "expression",
+                      "op": "count",
+                      "args": [
+                        "$event.selectedIds"
+                      ]
+                    },
+                    "leftCursor": "$event",
+                    "activePane": "left"
+                  }
+                },
+                {
+                  "on": "activate",
+                  "type": "updateState",
+                  "params": {
+                    "leftFolder": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "$state.locations.$event.folder",
+                        "$state.leftFolder"
+                      ]
+                    },
+                    "leftSelection": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        [],
+                        "$state.leftSelection"
+                      ]
+                    },
+                    "leftSelectedCount": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        0,
+                        "$state.leftSelectedCount"
+                      ]
+                    },
+                    "leftCursor": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        null,
+                        "$event"
+                      ]
+                    },
+                    "activePane": "left",
+                    "previewPane": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "",
+                        "right"
+                      ]
+                    },
+                    "revealedPane": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "",
+                        "right"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane !== \"left\"",
+              "sizing": "fill"
+            },
+            {
+              "id": "left-status",
+              "type": "layout.group",
+              "area": "left",
+              "inputs": {
+                "layout": "stack",
+                "gap": "xs",
+                "surface": "plain",
+                "descriptionPlacement": "header",
+                "description_i18n": {
+                  "translations": {
+                    "ru": "Объектов {total}  ·  Выделено {selected}",
+                    "en": "Items {total}  ·  Selected {selected}"
+                  },
+                  "dataParams": {
+                    "total": {
+                      "source": "state",
+                      "path": "leftFolder.count",
+                      "fallback": 0
+                    },
+                    "selected": {
+                      "source": "state",
+                      "path": "leftSelectedCount",
+                      "fallback": 0
+                    }
+                  }
+                }
+              },
+              "visibleIf": "$state.previewPane !== \"left\"",
+              "children": []
+            },
+            {
+              "id": "left-preview-header",
+              "type": "input.commandBar",
+              "area": "left",
+              "inputs": {
+                "variant": "autoOverflow",
+                "size": "small",
+                "buttons": [
+                  {
+                    "id": "close",
+                    "label": "Закрыть предпросмотр",
+                    "icon": "close-outline"
+                  }
+                ],
+                "appearance": "quiet"
+              },
+              "actions": [
+                {
+                  "on": "click:close",
+                  "type": "updateState",
+                  "params": {
+                    "previewPane": "",
+                    "revealedPane": ""
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane === \"left\""
+            },
+            {
+              "id": "left-preview",
+              "type": "item.details",
+              "area": "left",
+              "title": "{name}",
+              "inputs": {
+                "presentation": "reading",
+                "fields": [
+                  {
+                    "id": "type",
+                    "label": "Тип"
+                  },
+                  {
+                    "id": "size",
+                    "label": "Размер"
+                  },
+                  {
+                    "id": "date",
+                    "label": "Изменён"
+                  },
+                  {
+                    "id": "note",
+                    "label": "",
+                    "kind": "markdown"
+                  }
+                ]
+              },
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.rightCursor"
+              },
+              "visibleIf": "$state.previewPane === \"left\""
+            },
+            {
+              "id": "right-header",
+              "type": "layout.group",
+              "area": "right",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between",
+                "wrap": false
+              },
+              "visibleIf": "$state.previewPane !== \"right\"",
+              "children": [
+                {
+                  "id": "right-storage",
+                  "type": "input.commandBar",
+                  "area": "right",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "mount",
+                        "label": "Выбрать хранилище",
+                        "icon": "folder-open-outline",
+                        "options": [
+                          {
+                            "id": "work",
+                            "label": "Рабочие файлы"
+                          },
+                          {
+                            "id": "google",
+                            "label": "Google Drive"
+                          },
+                          {
+                            "id": "yandex",
+                            "label": "Яндекс Диск"
+                          }
+                        ],
+                        "selectedStateKey": "rightSource"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "select:mount",
+                      "type": "updateState",
+                      "params": {
+                        "rightFolder": "$state.locations.$event.value",
+                        "rightSelection": [],
+                        "rightSelectedCount": 0,
+                        "rightCursor": null,
+                        "activePane": "right",
+                        "previewPane": "",
+                        "revealedPane": "",
+                        "rightSource": "$event.value"
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "right-up",
+                  "type": "input.commandBar",
+                  "area": "right",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "up",
+                        "label": "На уровень выше",
+                        "icon": "arrow-up-outline",
+                        "showLabel": false
+                      }
+                    ]
+                  },
+                  "actions": [
+                    {
+                      "on": "click:up",
+                      "type": "updateState",
+                      "params": {
+                        "rightFolder": "$state.locations.$data.parentFolderId",
+                        "rightSelection": [],
+                        "rightSelectedCount": 0,
+                        "rightCursor": null,
+                        "activePane": "right",
+                        "previewPane": "",
+                        "revealedPane": "",
+                        "parentFolderId": "$state.rightFolder.parent"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "right-path",
+              "type": "navigation.breadcrumbs",
+              "area": "right",
+              "title": "Путь к папке",
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.rightFolder.crumbs"
+              },
+              "actions": [
+                {
+                  "on": "click",
+                  "type": "updateState",
+                  "params": {
+                    "rightFolder": "$state.locations.$event.id",
+                    "rightSelection": [],
+                    "rightSelectedCount": 0,
+                    "rightCursor": null,
+                    "activePane": "right",
+                    "previewPane": "",
+                    "revealedPane": ""
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane !== \"right\""
+            },
+            {
+              "id": "right-files",
+              "type": "ui.table",
+              "area": "right",
+              "inputs": {
+                "columns": [
+                  {
+                    "key": "icon",
+                    "label": " ",
+                    "width": "26px",
+                    "kind": "icon",
+                    "tooltipKey": "type",
+                    "iconToneKey": "tone"
+                  },
+                  {
+                    "key": "name",
+                    "label": "Имя",
+                    "sortable": true,
+                    "overflow": "truncate"
+                  },
+                  {
+                    "key": "size",
+                    "label": "Размер",
+                    "width": "72px",
+                    "align": "end",
+                    "sortable": true
+                  },
+                  {
+                    "key": "date",
+                    "label": "Дата",
+                    "width": "80px",
+                    "align": "end",
+                    "sortable": true,
+                    "compactVisibility": "hide"
+                  }
+                ],
+                "paginate": false,
+                "rowKey": "id",
+                "selectedStateKey": "rightSelection",
+                "rowDensity": "compact",
+                "selectionIndicator": "checkbox",
+                "selectionBehavior": "modifiers",
+                "emptyText": "Папка пуста"
+              },
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.rightFolder.entries"
+              },
+              "actions": [
+                {
+                  "on": "select",
+                  "type": "updateState",
+                  "params": {
+                    "rightSelection": "$event.selectedIds",
+                    "rightSelectedCount": {
+                      "kind": "expression",
+                      "op": "count",
+                      "args": [
+                        "$event.selectedIds"
+                      ]
+                    },
+                    "rightCursor": "$event",
+                    "activePane": "right"
+                  }
+                },
+                {
+                  "on": "activate",
+                  "type": "updateState",
+                  "params": {
+                    "rightFolder": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "$state.locations.$event.folder",
+                        "$state.rightFolder"
+                      ]
+                    },
+                    "rightSelection": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        [],
+                        "$state.rightSelection"
+                      ]
+                    },
+                    "rightSelectedCount": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        0,
+                        "$state.rightSelectedCount"
+                      ]
+                    },
+                    "rightCursor": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        null,
+                        "$event"
+                      ]
+                    },
+                    "activePane": "right",
+                    "previewPane": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "",
+                        "left"
+                      ]
+                    },
+                    "revealedPane": {
+                      "kind": "expression",
+                      "op": "if",
+                      "args": [
+                        {
+                          "kind": "expression",
+                          "op": "equals",
+                          "args": [
+                            "$event.kind",
+                            "folder"
+                          ]
+                        },
+                        "",
+                        "left"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane !== \"right\"",
+              "sizing": "fill"
+            },
+            {
+              "id": "right-status",
+              "type": "layout.group",
+              "area": "right",
+              "inputs": {
+                "layout": "stack",
+                "gap": "xs",
+                "surface": "plain",
+                "descriptionPlacement": "header",
+                "description_i18n": {
+                  "translations": {
+                    "ru": "Объектов {total}  ·  Выделено {selected}",
+                    "en": "Items {total}  ·  Selected {selected}"
+                  },
+                  "dataParams": {
+                    "total": {
+                      "source": "state",
+                      "path": "rightFolder.count",
+                      "fallback": 0
+                    },
+                    "selected": {
+                      "source": "state",
+                      "path": "rightSelectedCount",
+                      "fallback": 0
+                    }
+                  }
+                }
+              },
+              "visibleIf": "$state.previewPane !== \"right\"",
+              "children": []
+            },
+            {
+              "id": "right-preview-header",
+              "type": "input.commandBar",
+              "area": "right",
+              "inputs": {
+                "variant": "autoOverflow",
+                "size": "small",
+                "buttons": [
+                  {
+                    "id": "close",
+                    "label": "Закрыть предпросмотр",
+                    "icon": "close-outline"
+                  }
+                ],
+                "appearance": "quiet"
+              },
+              "actions": [
+                {
+                  "on": "click:close",
+                  "type": "updateState",
+                  "params": {
+                    "previewPane": "",
+                    "revealedPane": ""
+                  }
+                }
+              ],
+              "visibleIf": "$state.previewPane === \"right\""
+            },
+            {
+              "id": "right-preview",
+              "type": "item.details",
+              "area": "right",
+              "title": "{name}",
+              "inputs": {
+                "presentation": "reading",
+                "fields": [
+                  {
+                    "id": "type",
+                    "label": "Тип"
+                  },
+                  {
+                    "id": "size",
+                    "label": "Размер"
+                  },
+                  {
+                    "id": "date",
+                    "label": "Изменён"
+                  },
+                  {
+                    "id": "note",
+                    "label": "",
+                    "kind": "markdown"
+                  }
+                ]
+              },
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.leftCursor"
+              },
+              "visibleIf": "$state.previewPane === \"right\""
+            },
+            {
+              "id": "left-selection-context",
+              "type": "layout.group",
+              "area": "commands",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between"
+              },
+              "visibleIf": "$state.activePane === \"left\"",
+              "children": [
+                {
+                  "id": "left-current",
+                  "type": "layout.group",
+                  "area": "commands",
+                  "inputs": {
+                    "layout": "row",
+                    "gap": "xs",
+                    "surface": "plain",
+                    "descriptionPlacement": "header",
+                    "description_i18n": {
+                      "translations": {
+                        "ru": "{name}  {size}",
+                        "en": "{name}  {size}"
+                      },
+                      "dataParams": {
+                        "name": {
+                          "source": "state",
+                          "path": "leftCursor.name",
+                          "fallback": "Выберите файл или папку"
+                        },
+                        "size": {
+                          "source": "state",
+                          "path": "leftCursor.size",
+                          "fallback": ""
+                        }
+                      }
+                    }
+                  },
+                  "children": []
+                },
+                {
+                  "id": "left-destination",
+                  "type": "layout.group",
+                  "area": "commands",
+                  "inputs": {
+                    "layout": "row",
+                    "gap": "xs",
+                    "surface": "plain",
+                    "descriptionPlacement": "header",
+                    "description_i18n": {
+                      "translations": {
+                        "ru": "Назначение · {path}",
+                        "en": "Destination · {path}"
+                      },
+                      "dataParams": {
+                        "path": {
+                          "source": "state",
+                          "path": "rightFolder.path",
+                          "fallback": ""
+                        }
+                      }
+                    }
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "right-selection-context",
+              "type": "layout.group",
+              "area": "commands",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between"
+              },
+              "visibleIf": "$state.activePane === \"right\"",
+              "children": [
+                {
+                  "id": "right-current",
+                  "type": "layout.group",
+                  "area": "commands",
+                  "inputs": {
+                    "layout": "row",
+                    "gap": "xs",
+                    "surface": "plain",
+                    "descriptionPlacement": "header",
+                    "description_i18n": {
+                      "translations": {
+                        "ru": "{name}  {size}",
+                        "en": "{name}  {size}"
+                      },
+                      "dataParams": {
+                        "name": {
+                          "source": "state",
+                          "path": "rightCursor.name",
+                          "fallback": "Выберите файл или папку"
+                        },
+                        "size": {
+                          "source": "state",
+                          "path": "rightCursor.size",
+                          "fallback": ""
+                        }
+                      }
+                    }
+                  },
+                  "children": []
+                },
+                {
+                  "id": "right-destination",
+                  "type": "layout.group",
+                  "area": "commands",
+                  "inputs": {
+                    "layout": "row",
+                    "gap": "xs",
+                    "surface": "plain",
+                    "descriptionPlacement": "header",
+                    "description_i18n": {
+                      "translations": {
+                        "ru": "Назначение · {path}",
+                        "en": "Destination · {path}"
+                      },
+                      "dataParams": {
+                        "path": {
+                          "source": "state",
+                          "path": "leftFolder.path",
+                          "fallback": ""
+                        }
+                      }
+                    }
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "id": "footer",
+              "type": "layout.group",
+              "area": "commands",
+              "inputs": {
+                "layout": "row",
+                "gap": "xs",
+                "justify": "space-between"
+              },
+              "children": [
+                {
+                  "id": "footer-keys",
+                  "type": "input.commandBar",
+                  "area": "commands",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "rename",
+                        "label": "Переименовать",
+                        "icon": "create-outline",
+                        "shortcut": "F2",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "preview-left",
+                        "label": "Предпросмотр",
+                        "icon": "eye-outline",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.activePane === \"left\" && $state.previewPane === \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "preview-right",
+                        "label": "Предпросмотр",
+                        "icon": "eye-outline",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.activePane === \"right\" && $state.previewPane === \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "close-preview",
+                        "label": "Закрыть просмотр",
+                        "icon": "close-outline",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.previewPane !== \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "copy",
+                        "label": "Копировать",
+                        "icon": "copy-outline",
+                        "shortcut": "F5",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "mkdir",
+                        "label": "Новая папка",
+                        "icon": "add-outline",
+                        "shortcut": "F7",
+                        "overflow": "never"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "click:rename",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-rename"
+                      }
+                    },
+                    {
+                      "on": "click:copy",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-copy",
+                        "statePatch": {
+                          "source": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.leftFolder.path",
+                              "$state.rightFolder.path"
+                            ]
+                          },
+                          "destination": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.rightFolder.path",
+                              "$state.leftFolder.path"
+                            ]
+                          },
+                          "count": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.leftSelectedCount",
+                              "$state.rightSelectedCount"
+                            ]
+                          }
+                        },
+                        "resultBindings": {
+                          "jobs": "jobs",
+                          "queueOpen": "queueOpen"
+                        }
+                      }
+                    },
+                    {
+                      "on": "click:mkdir",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-new-folder"
+                      }
+                    },
+                    {
+                      "on": "click:close-preview",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "",
+                        "revealedPane": ""
+                      }
+                    },
+                    {
+                      "on": "click:preview-left",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "right",
+                        "revealedPane": "right"
+                      }
+                    },
+                    {
+                      "on": "click:preview-right",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "left",
+                        "revealedPane": "left"
+                      }
+                    }
+                  ],
+                  "visibleAt": "wide"
+                },
+                {
+                  "id": "mobile-keys",
+                  "type": "input.commandBar",
+                  "area": "commands",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "preview-left",
+                        "label": "Просмотр",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.activePane === \"left\" && $state.previewPane === \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "preview-right",
+                        "label": "Просмотр",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.activePane === \"right\" && $state.previewPane === \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "close-preview",
+                        "label": "Закрыть",
+                        "shortcut": "F3",
+                        "visibleIf": "$state.previewPane !== \"\"",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "copy",
+                        "label": "Копия",
+                        "shortcut": "F5",
+                        "overflow": "never"
+                      },
+                      {
+                        "id": "download",
+                        "label": "Скачать",
+                        "overflow": "never"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "click:rename",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-rename"
+                      }
+                    },
+                    {
+                      "on": "click:copy",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-copy",
+                        "statePatch": {
+                          "source": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.leftFolder.path",
+                              "$state.rightFolder.path"
+                            ]
+                          },
+                          "destination": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.rightFolder.path",
+                              "$state.leftFolder.path"
+                            ]
+                          },
+                          "count": {
+                            "kind": "expression",
+                            "op": "if",
+                            "args": [
+                              {
+                                "kind": "expression",
+                                "op": "equals",
+                                "args": [
+                                  "$state.activePane",
+                                  "left"
+                                ]
+                              },
+                              "$state.leftSelectedCount",
+                              "$state.rightSelectedCount"
+                            ]
+                          }
+                        },
+                        "resultBindings": {
+                          "jobs": "jobs",
+                          "queueOpen": "queueOpen"
+                        }
+                      }
+                    },
+                    {
+                      "on": "click:mkdir",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-new-folder"
+                      }
+                    },
+                    {
+                      "on": "click:close-preview",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "",
+                        "revealedPane": ""
+                      }
+                    },
+                    {
+                      "on": "click:preview-left",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "right",
+                        "revealedPane": "right"
+                      }
+                    },
+                    {
+                      "on": "click:preview-right",
+                      "type": "updateState",
+                      "params": {
+                        "previewPane": "left",
+                        "revealedPane": "left"
+                      }
+                    },
+                    {
+                      "on": "click:download",
+                      "type": "navigateModal",
+                      "params": {
+                        "modalId": "reference-download"
+                      }
+                    }
+                  ],
+                  "visibleAt": "compact"
+                },
+                {
+                  "id": "queue",
+                  "type": "input.commandBar",
+                  "area": "commands",
+                  "inputs": {
+                    "variant": "autoOverflow",
+                    "size": "small",
+                    "buttons": [
+                      {
+                        "id": "queue",
+                        "label": "Передачи",
+                        "icon": "swap-horizontal-outline"
+                      }
+                    ],
+                    "appearance": "quiet"
+                  },
+                  "actions": [
+                    {
+                      "on": "click:queue",
+                      "type": "mutateState",
+                      "params": {
+                        "operations": [
+                          {
+                            "op": "toggle",
+                            "path": "queueOpen"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "id": "transfer-queue",
+              "type": "ui.table",
+              "area": "commands",
+              "title": "Передачи",
+              "inputs": {
+                "columns": [
+                  {
+                    "key": "job",
+                    "label": "Операция"
+                  },
+                  {
+                    "key": "destination",
+                    "label": "Назначение"
+                  },
+                  {
+                    "key": "status",
+                    "label": "Состояние"
+                  }
+                ],
+                "rowDensity": "compact",
+                "emptyText": "Нет активных передач",
+                "paginate": false
+              },
+              "dataSource": {
+                "kind": "static",
+                "value": "$state.jobs"
+              },
+              "visibleIf": "$state.queueOpen"
+            }
+          ]
+        }
+      },
+      "modals": {
+        "reference-storage": {
+          "id": "reference-storage",
+          "title": "Хранилища",
+          "size": "md",
+          "schema": {
+            "id": "reference-storage-page",
+            "title": "Хранилища",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-storage-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Источники в тестовом наборе."
+                },
+                "children": [
+                  {
+                    "id": "reference-mount-list",
+                    "type": "ui.table",
+                    "area": "main",
+                    "inputs": {
+                      "columns": [
+                        {
+                          "key": "label",
+                          "label": "Хранилище"
+                        }
+                      ],
+                      "paginate": false
+                    },
+                    "dataSource": {
+                      "kind": "static",
+                      "value": [
+                        {
+                          "id": "work",
+                          "label": "Рабочие файлы"
+                        },
+                        {
+                          "id": "google",
+                          "label": "Google Drive"
+                        },
+                        {
+                          "id": "yandex",
+                          "label": "Яндекс Диск"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "reference-storage-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-picker": {
+          "id": "reference-picker",
+          "title": "Выбрать файл или папку",
+          "size": "md",
+          "schema": {
+            "id": "reference-picker-page",
+            "title": "Выбрать файл или папку",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-picker-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Файлы из демонстрационных папок."
+                },
+                "children": [
+                  {
+                    "id": "picker-files",
+                    "type": "ui.table",
+                    "area": "main",
+                    "inputs": {
+                      "columns": [
+                        {
+                          "key": "icon",
+                          "label": " ",
+                          "width": "26px",
+                          "kind": "icon",
+                          "tooltipKey": "type",
+                          "iconToneKey": "tone"
+                        },
+                        {
+                          "key": "name",
+                          "label": "Имя",
+                          "sortable": true,
+                          "overflow": "truncate"
+                        },
+                        {
+                          "key": "size",
+                          "label": "Размер",
+                          "width": "72px",
+                          "align": "end",
+                          "sortable": true
+                        },
+                        {
+                          "key": "date",
+                          "label": "Дата",
+                          "width": "80px",
+                          "align": "end",
+                          "sortable": true,
+                          "compactVisibility": "hide"
+                        }
+                      ],
+                      "paginate": false,
+                      "rowDensity": "compact"
+                    },
+                    "dataSource": {
+                      "kind": "static",
+                      "value": [
+                        {
+                          "id": "audio",
+                          "name": "Записи",
+                          "kind": "folder",
+                          "type": "Папка",
+                          "icon": "folder-outline",
+                          "tone": "warning",
+                          "size": "",
+                          "date": "18.12.26",
+                          "note": null,
+                          "folder": "audio"
+                        },
+                        {
+                          "id": "transcripts",
+                          "name": "Стенограммы",
+                          "kind": "folder",
+                          "type": "Папка",
+                          "icon": "folder-outline",
+                          "tone": "warning",
+                          "size": "",
+                          "date": "18.12.26",
+                          "note": null,
+                          "folder": "transcripts"
+                        },
+                        {
+                          "id": "demo",
+                          "name": "Демо 12 дек.adaosproj",
+                          "kind": "project",
+                          "type": "Проект AdaOS",
+                          "icon": "document-outline",
+                          "tone": "tertiary",
+                          "size": "1,2 ГБ",
+                          "date": "12.12.26",
+                          "note": null,
+                          "folder": ""
+                        },
+                        {
+                          "id": "summary",
+                          "name": "Итоги планёрки.md",
+                          "kind": "text",
+                          "type": "Документ",
+                          "icon": "document-text-outline",
+                          "tone": "medium",
+                          "size": "24,8 КБ",
+                          "date": "18.12.26",
+                          "note": "**Итоги встречи**\n\n- Уточнить сроки передачи материалов.\n- Подготовить черновик плана.",
+                          "folder": ""
+                        },
+                        {
+                          "id": "tags",
+                          "name": "Метки.json",
+                          "kind": "data",
+                          "type": "Файл данных",
+                          "icon": "code-outline",
+                          "tone": "secondary",
+                          "size": "1,6 КБ",
+                          "date": "18.12.26",
+                          "note": null,
+                          "folder": ""
+                        },
+                        {
+                          "id": "meeting",
+                          "name": "Планёрка 18 дек.adaosproj",
+                          "kind": "project",
+                          "type": "Проект AdaOS",
+                          "icon": "document-outline",
+                          "tone": "tertiary",
+                          "size": "4,8 ГБ",
+                          "date": "18.12.26",
+                          "note": "**Расшифровка встреч**\n\nПланёрка 18 декабря\n\nВ архиве: стенограммы, записи и таймкоды.",
+                          "folder": ""
+                        },
+                        {
+                          "id": "agenda",
+                          "name": "Повестка.md",
+                          "kind": "text",
+                          "type": "Документ",
+                          "icon": "document-text-outline",
+                          "tone": "medium",
+                          "size": "6,3 КБ",
+                          "date": "17.12.26",
+                          "note": null,
+                          "folder": ""
+                        },
+                        {
+                          "id": "timestamps",
+                          "name": "Таймкоды.csv",
+                          "kind": "data",
+                          "type": "Файл данных",
+                          "icon": "code-outline",
+                          "tone": "success",
+                          "size": "12 КБ",
+                          "date": "18.12.26",
+                          "note": null,
+                          "folder": ""
+                        }
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "reference-picker-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-copy": {
+          "id": "reference-copy",
+          "title": "Копирование",
+          "size": "md",
+          "schema": {
+            "id": "reference-copy-page",
+            "title": "Копирование",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-copy-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Перенос выбранных объектов в тестовую очередь."
+                },
+                "children": [
+                  {
+                    "id": "copy-details",
+                    "type": "item.details",
+                    "area": "main",
+                    "title": "Параметры копирования",
+                    "inputs": {
+                      "fields": [
+                        {
+                          "id": "source",
+                          "label": "Источник"
+                        },
+                        {
+                          "id": "destination",
+                          "label": "Назначение"
+                        },
+                        {
+                          "id": "count",
+                          "label": "Выделено объектов"
+                        }
+                      ]
+                    },
+                    "dataSource": {
+                      "kind": "static",
+                      "value": {
+                        "source": "$state.source",
+                        "destination": "$state.destination",
+                        "count": "$state.count"
+                      }
+                    }
+                  },
+                  {
+                    "id": "copy-confirm",
+                    "type": "input.commandBar",
+                    "area": "main",
+                    "inputs": {
+                      "variant": "autoOverflow",
+                      "size": "small",
+                      "buttons": [
+                        {
+                          "id": "confirm",
+                          "label": "В очередь",
+                          "icon": "copy-outline"
+                        }
+                      ],
+                      "appearance": "quiet"
+                    },
+                    "actions": [
+                      {
+                        "on": "click:confirm",
+                        "type": "closeModal",
+                        "params": {
+                          "role": "select",
+                          "data": {
+                            "jobs": [
+                              {
+                                "job": "Копирование",
+                                "destination": "$state.destination",
+                                "status": "В очереди · имитация"
+                              }
+                            ],
+                            "queueOpen": true
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "reference-copy-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-rename": {
+          "id": "reference-rename",
+          "title": "Переименовать",
+          "size": "md",
+          "schema": {
+            "id": "reference-rename-page",
+            "title": "Переименовать",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-rename-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Имя выбранного файла."
+                },
+                "children": []
+              },
+              {
+                "id": "reference-rename-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-new-folder": {
+          "id": "reference-new-folder",
+          "title": "Новая папка",
+          "size": "md",
+          "schema": {
+            "id": "reference-new-folder-page",
+            "title": "Новая папка",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-new-folder-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Имя новой папки."
+                },
+                "children": []
+              },
+              {
+                "id": "reference-new-folder-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-upload": {
+          "id": "reference-upload",
+          "title": "Загрузка файлов",
+          "size": "md",
+          "schema": {
+            "id": "reference-upload-page",
+            "title": "Загрузка файлов",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-upload-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Выберите файлы для текущей папки."
+                },
+                "children": []
+              },
+              {
+                "id": "reference-upload-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "reference-download": {
+          "id": "reference-download",
+          "title": "Скачивание",
+          "size": "md",
+          "schema": {
+            "id": "reference-download-page",
+            "title": "Скачивание",
+            "layout": {
+              "version": 2,
+              "pattern": "document",
+              "density": "compact",
+              "regions": [
+                {
+                  "id": "main",
+                  "role": "main",
+                  "priority": 100,
+                  "scroll": "none",
+                  "presentation": {
+                    "wide": "pane",
+                    "compact": "stack"
+                  },
+                  "size": {}
+                }
+              ]
+            },
+            "widgets": [
+              {
+                "id": "reference-download-message",
+                "type": "layout.group",
+                "area": "main",
+                "inputs": {
+                  "layout": "stack",
+                  "gap": "xs",
+                  "description": "Выбранный демонстрационный файл."
+                },
+                "children": []
+              },
+              {
+                "id": "reference-download-buttons",
+                "type": "input.commandBar",
+                "area": "main",
+                "inputs": {
+                  "variant": "autoOverflow",
+                  "size": "small",
+                  "buttons": [
+                    {
+                      "id": "close",
+                      "label": "Закрыть",
+                      "icon": "close-outline"
+                    }
+                  ],
+                  "appearance": "quiet"
+                },
+                "actions": [
+                  {
+                    "on": "click:close",
+                    "type": "closeModal"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

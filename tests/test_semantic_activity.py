@@ -232,7 +232,9 @@ def test_native_admission_retains_exact_activity_design_without_model_calls(name
     Draft202012Validator(wire["format"]["schema"]).validate(strict)
     result = compile_semantic_prototype_candidate(strict, brief=prepared["prototype_brief"])
     assert result["validation"]["ok"]
-    assert result["semantic_document"]["layout"] == strict["layout"]
+    # The strict provider fills optional placement fields with null. Canonical
+    # admission retains the reviewed layout and omits those transport defaults.
+    assert result["semantic_document"]["layout"] == candidate["layout"]
     assert any('"activity"' in message["content"] for message in messages)
 
 
@@ -395,11 +397,21 @@ def test_recipe_preview_is_an_ordinary_local_webui_fixture_not_an_owner_effect()
     assert all(action["type"] == "updateState" for widget in flatten_widgets(page["widgets"]) for action in widget.get("actions", []))
 
 
-def test_historical_view_cannot_silently_attach_an_existing_mutable_resource_command():
+@pytest.mark.parametrize("via_child_group", [False, True])
+def test_historical_view_cannot_silently_attach_an_existing_mutable_resource_command(via_child_group):
     from adaos.services.builder.semantic_activity import activity_layout_findings
     candidate, _ = activity_reference(ROOT, "builder")
     layout = copy.deepcopy(candidate["layout"])
-    layout["activity"]["moments"][0]["focal_refs"].append("view:historical")
+    historical = "view:historical"
+    if via_child_group:
+        workspace = layout.setdefault("workspace", {"groups": [], "mode_switcher": None, "compact_peers": None})
+        frame = {"region_ref": "result", "title": None, "layout": "stack", "gap": "sm", "columns": None, "expanded": None}
+        workspace["groups"].extend([
+            {**frame, "id": "past-work", "members": [{"ref": "group:past-detail", "slot": "body"}]},
+            {**frame, "id": "past-detail", "members": [{"ref": historical, "slot": "body"}]},
+        ])
+        historical = "group:past-work"
+    layout["activity"]["moments"][0]["focal_refs"].append(historical)
     owners = {f"surface:{row['id']}": row for row in candidate["capability_surfaces"]}
     owners.update({"view:historical": {"region_role": "result", "resource_ref": "records"},
                    "view:editor": {"region_role": "result", "resource_ref": "records", "surface": "modal"}})

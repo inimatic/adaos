@@ -15,7 +15,7 @@ from adaos.ports.resource_registry import MAX_REGISTRY_PAGE_ITEMS, MAX_REGISTRY_
 from adaos.services.artifact_pipeline.storage import atomic_write_bytes, mutation_lock, read_atomic_json
 
 from .federated_components import valid_public_component_summary
-from .federated_permission_profile import valid_public_permission_profile_summary
+from .federated_permission_profile import valid_public_permission_profile_summary, valid_public_role_impact_summary
 from .trusted_metadata import PUBLIC_CATALOG_CHANNELS, TrustedMetadataClient, TrustedMetadataError, VerifiedApplicationTargets
 from .trusted_metadata_delta import CATALOG_DELTA_SCHEMA, CatalogDeltaBaseUnavailable, expand_catalog_delta
 
@@ -28,6 +28,7 @@ _PUBLISHER_REF = re.compile(r"subnet:[a-z0-9][a-z0-9_.-]{0,127}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,127}")
 _RELEASE_FAMILY = "application_release"
+_ROLE_IMPACT_FAMILY = "application_role_impact"
 FEDERATED_RELEASE_RESOURCE_KIND = "federated-application-release"
 FEDERATED_RELEASE_COLLECTION = "applications:federated_releases"
 FEDERATED_RELEASE_STATUSES = ("active", "yanked", "revoked", "emergency_disabled", "publisher_key_revoked")
@@ -41,6 +42,10 @@ def _fact_id(authority: str, application_id: str, release_digest: str) -> str:
     return canonical_payload_digest({
         "authority_ref": authority, "application_id": application_id, "release_digest": release_digest,
     })
+
+
+def _role_impact_fact_id(release_fact_id: str) -> str:
+    return canonical_payload_digest({"release_fact_id": release_fact_id, "fact_family": _ROLE_IMPACT_FAMILY})
 
 
 def _field(pattern: re.Pattern[str], value: Any) -> bool:
@@ -254,6 +259,10 @@ class ApplicationFederationProjection:
             self._retain_catalog_input(client, candidate, bundle)
 
         snapshot = client.verify_catalog(bundle, now=now, prepare=prepare_catalog)
+        role_impacts = {
+            (target["application_id"], target["release_digest"]): target["role_impact_summary"]
+            for target in snapshot.targets if "role_impact_summary" in target
+        }
         metadata_key = _catalog_key(authority)
         receipt = {"bundle_digest": snapshot.bundle_digest, "observed_at": snapshot.observed_at.isoformat(),
                    "expires_at": snapshot.expires_at.isoformat(), "public_release_count": len(releases)}
@@ -266,14 +275,26 @@ class ApplicationFederationProjection:
                     old, _ = previous
                     if all(old[key] == receipt[key] for key in ("bundle_digest", "expires_at", "public_release_count")):
                         if not repair:
-                            return len(releases)
+                            prepared = con.execute(
+                                """SELECT count(*) FROM federated_application_fact
+                                   WHERE authority_ref=? AND fact_family=? AND replay_key=? AND trust_status='verified'""",
+                                (authority, _ROLE_IMPACT_FAMILY, snapshot.bundle_digest),
+                            ).fetchone()[0] if role_impacts else 0
+                            if prepared == len(role_impacts):
+                                return len(releases)
                         receipt = old
-            rows = [(
-                _fact_id(authority, record["application_id"], record["release_digest"]),
-                _RELEASE_FAMILY, record["publisher_ref"], authority, record["application_id"], record["release_digest"],
-                receipt["observed_at"], receipt["expires_at"], "verified", snapshot.bundle_digest,
-                canonical_payload_digest(record), canonical_json_bytes(record).decode("utf-8"),
-            ) for record in releases]
+            rows = []
+            for record in releases:
+                address = (record["application_id"], record["release_digest"])
+                release_id = _fact_id(authority, *address)
+                observation = (record["publisher_ref"], authority, *address, receipt["observed_at"],
+                               receipt["expires_at"], "verified", snapshot.bundle_digest)
+                rows.append((release_id, _RELEASE_FAMILY, *observation,
+                             canonical_payload_digest(record), canonical_json_bytes(record).decode("utf-8")))
+                impact = role_impacts.get(address)
+                if impact is not None:
+                    rows.append((_role_impact_fact_id(release_id), _ROLE_IMPACT_FAMILY, *observation,
+                                 canonical_payload_digest(impact), canonical_json_bytes(impact).decode("utf-8")))
             with self.registry.navigation._write() as con:
                 con.executemany("""
                     INSERT INTO federated_application_fact(
@@ -288,14 +309,15 @@ class ApplicationFederationProjection:
                         payload_digest=excluded.payload_digest,payload_json=excluded.payload_json
                     """, rows)
                 if repair:
-                    con.execute("""DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=?
+                    con.execute("""DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family IN (?,?)
                                    AND fact_id NOT IN (SELECT value FROM json_each(?))""",
-                                (authority, _RELEASE_FAMILY, json.dumps([row[0] for row in rows])))
+                                (authority, _RELEASE_FAMILY, _ROLE_IMPACT_FAMILY, json.dumps([row[0] for row in rows])))
                 else:
-                    con.execute("""DELETE FROM federated_application_fact WHERE authority_ref=? AND fact_family=? AND replay_key<>?""",
-                                (authority, _RELEASE_FAMILY, snapshot.bundle_digest))
+                    con.execute("""DELETE FROM federated_application_fact
+                                   WHERE authority_ref=? AND fact_family IN (?,?) AND replay_key<>?""",
+                                (authority, _RELEASE_FAMILY, _ROLE_IMPACT_FAMILY, snapshot.bundle_digest))
                 self.registry._set_meta(con, metadata_key, receipt)
-        return len(rows)
+        return len(releases)
 
     def catalog_diagnostics(self, pinned_root_key_id: str, *, now: datetime | None = None) -> dict[str, Any]:
         """Observe one receiver trust head and its committed catalog generation."""
@@ -371,12 +393,19 @@ class ApplicationFederationProjection:
         if digest is None:
             return {"state": "not_observed"}
         receipt = None
+        release_id = _fact_id(authority, application_id, release_digest)
         with self.registry.navigation._read() as con:
             row = con.execute("""
-                SELECT origin_ref,observed_at,expires_at,payload_digest,payload_json
-                FROM federated_application_fact
-                WHERE fact_id=? AND authority_ref=? AND fact_family=? AND replay_key=? AND trust_status='verified'
-                """, (_fact_id(authority, application_id, release_digest), authority,
+                SELECT r.origin_ref,r.observed_at,r.expires_at,r.payload_digest,r.payload_json,
+                       roles.payload_digest AS role_digest,roles.payload_json AS role_json
+                FROM federated_application_fact r
+                LEFT JOIN federated_application_fact roles ON roles.fact_id=? AND roles.fact_family=?
+                    AND roles.authority_ref=r.authority_ref AND roles.origin_ref=r.origin_ref
+                    AND roles.application_id=r.application_id AND roles.release_digest=r.release_digest
+                    AND roles.observed_at=r.observed_at AND roles.expires_at=r.expires_at
+                    AND roles.replay_key=r.replay_key AND roles.trust_status='verified'
+                WHERE r.fact_id=? AND r.authority_ref=? AND r.fact_family=? AND r.replay_key=? AND r.trust_status='verified'
+                """, (_role_impact_fact_id(release_id), _ROLE_IMPACT_FAMILY, release_id, authority,
                       _RELEASE_FAMILY, digest)).fetchone() if con else None
             if row is None and con is not None:
                 receipt = _catalog_receipt(self.registry._get_meta(con, _catalog_key(authority)))
@@ -401,6 +430,12 @@ class ApplicationFederationProjection:
                 or record["application_id"] != application_id or record["release_digest"] != release_digest
                 or record["publisher_ref"] != row["origin_ref"]):
             raise TrustedMetadataError("federated Application release projection is invalid")
+        if row["role_json"] is not None:
+            impact = json.loads(row["role_json"])
+            if (not valid_public_role_impact_summary(impact, record.get("permission_profile_summary"))
+                    or canonical_payload_digest(impact) != row["role_digest"]):
+                raise TrustedMetadataError("federated Application role impact projection is invalid")
+            record["role_impact_summary"] = impact
         return {
             "state": "current", "origin_ref": row["origin_ref"], "authority_ref": authority,
             "observed_at": row["observed_at"], "expires_at": row["expires_at"],

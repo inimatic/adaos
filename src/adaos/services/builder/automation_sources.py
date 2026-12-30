@@ -6,8 +6,27 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.skill_factory_sources import _copy_source_tree, capture_source_snapshot, source_tree_digest
+
+
+def accepted_automation_form_contract(workflow, object_type, object_id, acceptance, source_root):
+    from .automation_form_contract import compile_form_contract
+    from .prototype_history import PrototypeHistoryService
+
+    if (object_type != "scenario" or not isinstance(acceptance, dict)
+            or acceptance.get("schema") != "adaos.builder.prototype_acceptance.v1"
+            or acceptance.get("decision") != "accepted"):
+        return None
+    try:
+        webui = json.loads((Path(source_root) / "webui.json").read_bytes())
+    except FileNotFoundError:
+        webui = None
+    if webui is None or prototype_webui_digest(webui) != acceptance.get("webui_digest"):
+        snapshot = PrototypeHistoryService(workflow).read(object_type, object_id, acceptance["revision"])
+        webui = snapshot["after_webui"]
+    return compile_form_contract(webui, scenario_id=object_id, acceptance=acceptance)
 
 
 def accepted_legacy_revision_snapshot(source_root, acceptance):
@@ -31,28 +50,75 @@ def accepted_legacy_revision_snapshot(source_root, acceptance):
     return {key: value[key] for key in ("schema", "revision", "scenario_id", "change_id", "after_webui")}
 
 
+def accepted_revision_snapshot(workflow, scenario_id, acceptance):
+    """Prefer the accepted executable over the display revision's historical copy."""
+    from .accepted_prototype_source import read_accepted_source
+
+    if not isinstance(acceptance, dict) or acceptance.get("decision") != "accepted":
+        return None
+    project_type, _, project_id = str(acceptance.get("project_ref") or "").partition(":")
+    if project_type != "project":
+        project_type, project_id = "scenario", scenario_id
+    value = read_accepted_source(workflow, project_type, project_id, acceptance)
+    if value is not None:
+        if value["scenario_id"] != scenario_id:
+            raise ValueError("Accepted source belongs to another scenario")
+        return {
+            "schema": "adaos.builder.ui_revision.v1", "scenario_id": scenario_id,
+            "revision": acceptance["revision"], "change_id": acceptance["change_id"],
+            "after_webui": value["after_webui"],
+        }
+    return accepted_legacy_revision_snapshot(workflow.dev_scenarios_root / scenario_id, acceptance)
+
+
 def materialized_automation_matches_acceptance(*, state_dir, runs_root, factory, object_type, object_id, acceptance):
     """Recognize a trusted implemented base from this accepted design lineage."""
     if object_type != 'scenario' or not isinstance(acceptance, dict):
         return False
+    basis = retained_automation_ui(state_dir=state_dir, runs_root=runs_root, factory=factory,
+                                   object_type=object_type, object_id=object_id)
+    if basis is None or not acceptance.get('revision') or not acceptance.get('webui_digest'):
+        return False
+    return all(basis["acceptance"].get(key) == acceptance[key] for key in ('revision', 'webui_digest'))
+
+
+def retained_automation_ui(*, state_dir, runs_root, factory, object_type, object_id):
+    """Read WebUI and its accepted design from the same completed Automation task."""
+    from .automation_snapshot import snapshot_lock_path
+
+    if object_type != "scenario":
+        return None
     root = Path(state_dir) / 'builder/workflow_snapshots' / object_type / object_id / 'automation'
+    if not (root / "snapshot.json").is_file():
+        return None
     try:
-        snapshot = json.loads((root / 'snapshot.json').read_text(encoding='utf-8'))
-        task_id = str(snapshot['task_id'])
-        if (snapshot.get('schema') != 'adaos.builder.automation_snapshot.v2'
-                or snapshot.get('object_type') != object_type or snapshot.get('object_id') != object_id
-                or not task_id or Path(task_id).name != task_id):
-            return False
+        with mutation_lock(snapshot_lock_path(root)):
+            snapshot = json.loads((root / 'snapshot.json').read_text(encoding='utf-8'))
+            task_id = snapshot['task_id']
+            if (snapshot.get('schema') != 'adaos.builder.automation_snapshot.v2'
+                    or snapshot.get('object_type') != object_type or snapshot.get('object_id') != object_id
+                    or not isinstance(task_id, str) or not task_id or task_id in {'.', '..'}
+                    or Path(task_id).name != task_id):
+                return None
+            webui_path = root / 'webui.json'
+            if webui_path.is_symlink() or webui_path.stat().st_size > 32 * 1024 * 1024:
+                return None
+            raw = webui_path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != snapshot['file_digests']['webui.json']:
+                return None
         assignment = json.loads((Path(runs_root) / task_id / 'input/assignment.json').read_text(encoding='utf-8'))
         prior = assignment['realize_request']['artifacts']['prototype_acceptance']
-        return (factory.read_task(task_id).get('status') == 'completed'
-                and assignment.get('target', {}).get('type') == object_type
-                and assignment.get('target', {}).get('id') == object_id
-                and all(prior.get(key) == acceptance.get(key) for key in ('revision', 'webui_digest'))
-                and bool(acceptance.get('revision')) and bool(acceptance.get('webui_digest'))
-                and hashlib.sha256((root / 'webui.json').read_bytes()).hexdigest() == snapshot['file_digests']['webui.json'])
+        if (factory.read_task(task_id).get('status') != 'completed'
+                or assignment.get('target', {}).get('type') != object_type
+                or assignment.get('target', {}).get('id') != object_id
+                or not isinstance(prior, dict)):
+            return None
+        return {
+            "task_id": task_id, "webui_bytes": raw, "acceptance": prior,
+            "revision_snapshot": assignment['realize_request']['artifacts'].get('accepted_prototype_revision_snapshot'),
+        }
     except (OSError, ValueError, KeyError, TypeError):
-        return False
+        return None
 
 
 def capture_automation_sources(*, workflow, object_type, object_id, acceptance,

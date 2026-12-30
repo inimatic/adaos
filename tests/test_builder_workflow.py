@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -42,6 +43,32 @@ def _apply_evidence(*, draft_id: str = "draft.recipes") -> dict[str, object]:
 
 def _confirmed(metadata: dict[str, object] | None = None) -> dict[str, object]:
     return {**dict(metadata or {}), "confirmed": True}
+
+
+def test_review_read_explains_a_stale_review_form(workflow_project):
+    from adaos.services.builder.human_review import review_plan
+
+    service, _ = workflow_project
+    observed = review_plan(service, "scenario", "recipes", include_blockers=True)
+    assert observed["status"] == "blocked"
+    assert observed["reason"] == "prototype_review_not_pending"
+    assert observed["checks"][0]["id"] == "review.not_pending"
+    assert "digest" not in observed
+    with pytest.raises(BuilderWorkflowError, match="no Prototype waiting for review"):
+        review_plan(service, "scenario", "recipes")
+
+
+def test_cancelled_prototype_launch_does_not_expose_a_review_digest():
+    from adaos.services.builder.human_review import review_plan
+
+    service = SimpleNamespace(describe=lambda *_: {
+        "active_phase": "prototype", "prototype": {"head_revision": "005", "status": "working"},
+        "change": {"status": "rejected"}, "governed": {"state": "cancelled"},
+    })
+    observed = review_plan(service, "scenario", "recipes", include_blockers=True)
+    assert observed["revision"] == "005"
+    assert observed["status"] == "blocked"
+    assert "digest" not in observed
 
 
 def test_prototype_acceptance_request_is_scoped_to_user_facing_prototype_criteria() -> (
@@ -169,6 +196,30 @@ def workflow_project(tmp_path: Path) -> tuple[BuilderWorkflowService, Path]:
 def _write_json_yaml(path: Path, value: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_confirmed_prototype_edit_keeps_its_change_when_legacy_intake_requests_a_new_plan(workflow_project):
+    from adaos.services.builder.semantic_request_scope import confirmed_decision, matches_reviewed_edit_intake
+
+    service, _ = workflow_project
+    issue = {"issue_id": "browse", "title": "Browse files", "lane": "prototype", "acceptance_criteria": ["Open a folder"]}
+    service.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CH-browse", "request": "Build the prototype", "issues": [issue],
+    })
+    before = service.describe("scenario", "recipes")
+    text = "Keep the folder tree and add a shortcut."
+    with confirmed_decision({"operation": "builder.prototype.edit", "project_ref": "scenario:recipes",
+                             "change_ref": "change:CH-browse", "input_text": text,
+                             "source_message_id": "m.author", "response_id": "response.signed"}):
+        result = service.transition("scenario", "recipes", "plan_change_set", actor="builder.prototype_intake", metadata={
+            "change_set_id": "legacy-derived", "supersedes_change_set_id": "CH-browse", "request": text,
+            "issues": [issue], "source_message_ids": ["response.signed", "m.author"],
+        })
+        assert not matches_reviewed_edit_intake("scenario:recipes", "change:CH-browse", ["response.signed", "m.other"], text)
+
+    assert result["duplicate"]
+    assert result["workflow"]["generation"] == before["generation"]
+    assert result["workflow"]["change"] == before["change"]
 
 
 def test_component_acceptance_resolves_owning_project_domain_packs(
@@ -1995,6 +2046,9 @@ def test_optional_prototype_acceptance_is_preserved_for_automation(
     admitted = service.require_current_prototype_acceptance("scenario", "recipes")
     assert admitted is not None
     assert admitted["digest"] == accepted["acceptance"]["digest"]
+    from adaos.services.builder.accepted_prototype_source import read_accepted_source
+
+    assert read_accepted_source(service, "scenario", "recipes", admitted)["after_webui"] == webui
 
 
 def test_automation_followup_reuses_immutable_acceptance_after_source_changes(
@@ -3558,10 +3612,19 @@ def test_invalid_cross_phase_transition_is_rejected(
         )
 
 
+@pytest.mark.parametrize("legacy_controller", [False, True])
 def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliation(
     workflow_project: tuple[BuilderWorkflowService, Path],
+    legacy_controller: bool,
 ) -> None:
     service, root = workflow_project
+    package_digest = "sha256:" + "a" * 64
+    trial_key = (
+        {"run_id": "candidate:recipes:activate",
+         "idempotency_key": f"candidate:recipes:activate:{package_digest}"}
+        if legacy_controller
+        else {"idempotency_key": "trial:stable-release-digest"}
+    )
     service.transition(
         "scenario",
         "recipes",
@@ -3599,7 +3662,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "change_id": "checkpoint-trial-recovery",
-                "package_digest": "sha256:" + "a" * 64,
+                "package_digest": package_digest,
                 "source_revision": "a" * 40,
             }
         ),
@@ -3611,7 +3674,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "activity_attempt_id": "trial-attempt:unknown",
-                "idempotency_key": "trial:stable-release-digest",
+                **trial_key,
             }
         ),
     )
@@ -3643,7 +3706,7 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
         metadata=_confirmed(
             {
                 "change_id": "checkpoint-trial-recovery",
-                "package_digest": "sha256:" + "a" * 64,
+                "package_digest": package_digest,
                 "source_revision": "a" * 40,
             }
         ),
@@ -3655,23 +3718,31 @@ def test_unknown_trial_outcome_is_not_projected_as_retryable_before_reconciliati
 
     before_generation = readmitted["generation"]
     before_project_generation = readmitted["project"]["generation"]
-    duplicate = service.transition(
+    retried = service.transition(
         "scenario",
         "recipes",
         "candidate_preparation_started",
         metadata=_confirmed(
             {
                 "activity_attempt_id": "trial-attempt:retried-after-reconciliation",
-                "idempotency_key": "trial:stable-release-digest",
+                **trial_key,
             }
         ),
     )
 
-    assert duplicate["duplicate"] is True
-    assert duplicate["workflow"]["generation"] == before_generation
-    assert duplicate["workflow"]["project"]["generation"] == before_project_generation
-    assert duplicate["workflow"]["delivery"]["status"] == "checkpoint"
-    assert duplicate["workflow"]["governed"]["state"] == "trial_ready"
+    if legacy_controller:
+        assert retried["workflow"]["delivery"]["status"] == "activating"
+        assert retried["workflow"]["governed"]["state"] == "trial_waiting"
+        with pytest.raises(BuilderWorkflowError, match="already in progress"):
+            service.transition("scenario", "recipes", "candidate_preparation_started",
+                               metadata=_confirmed(trial_key))
+        return
+
+    assert retried["duplicate"] is True
+    assert retried["workflow"]["generation"] == before_generation
+    assert retried["workflow"]["project"]["generation"] == before_project_generation
+    assert retried["workflow"]["delivery"]["status"] == "checkpoint"
+    assert retried["workflow"]["governed"]["state"] == "trial_ready"
 
     # A pre-fix process could persist only the compatibility half of that
     # duplicate transition. Re-admitting an already observed external result
@@ -3958,6 +4029,82 @@ def test_current_source_review_preserves_failed_parallel_change_and_pins_exact_b
     assert prototype_webui_digest(recorded["after_webui"]) == digest
     assert (root / "webui.json").read_bytes() == original
     assert (root / "ui_revisions" / "001.json").exists()
+
+
+def test_reviewed_prototype_preserves_the_change_waiting_for_core(workflow_project, monkeypatch):
+    from adaos.services.builder import automation
+    from adaos.services.builder.conversation_turn import turn_view
+    from adaos.services.builder.dialogue import DialogueTools
+    from adaos.services.builder.prototype_history import PrototypeHistoryService
+    from adaos.services.builder.workflow import prepare_sdk_invocation
+
+    service, root = workflow_project
+    target = ("scenario", "recipes")
+    implementation = [{"title": "Earlier implementation", "lane": "automation",
+                       "acceptance_criteria": ["Complete earlier work."]}]
+    design = [{"title": "Explore another interface", "lane": "prototype",
+               "acceptance_criteria": ["The interface is ready for review."]}]
+    service.transition(*target, "plan_change_set", metadata={
+        "change_set_id": "CH-earlier", "request": "Earlier implementation", "issues": implementation,
+    })
+    service.transition(*target, "automation_started", metadata=_confirmed({"task_id": "task.earlier"}))
+    owner_session = {"current_task_id": "task.earlier", "status": "running"}
+
+    def observe(*_args):
+        return automation.SavedAutomationObservation("current", {"session": dict(owner_session)})
+
+    monkeypatch.setattr(automation, "observe_saved_automation_status", observe)
+
+    def offered(requirements):
+        interaction = service.conversation_interaction(
+            *target, conversation_id="conversation.test", principal_id="skill:builder_skill",
+            command_context_id="thread.test", persist=False,
+            reviewed_requirements={"builder.change.plan": requirements},
+        )
+        return [action["command"] for action in interaction["actions"] if action["value"] == "builder.change.plan"]
+
+    assert offered(design) == []
+    owner_session.update(status="waiting_for_core", current_task_id="task.other")
+    assert offered(design) == []
+    assert not turn_view(service.interaction_frame(*target))["process"].get("can_plan_parallel_prototype")
+    owner_session["current_task_id"] = "task.earlier"
+    assert offered(implementation) == []
+    assert offered(design) == ["plan_prototype_change"]
+    read = DialogueTools(turn_view(service.interaction_frame(*target)), {"available": False, "messages": []}).execute(
+        "read_builder_context", {"sections": ["process", "actions"]},
+    )
+    assert read["process"]["can_plan_parallel_prototype"] is True
+    assert any(action["command"] == "builder.change.plan" for action in read["actions"])
+    governed = service.describe(*target)["governed"]
+    invocation = prepare_sdk_invocation(
+        workflow_type=governed["workflow_type"],
+        instance_ref={"schema": "adaos.workflow.ref.v1", "kind": "workflow", "id": governed["instance_id"],
+                      "version": governed["definition_version"], "generation": governed["generation"],
+                      "digest": governed["definition_digest"]},
+        actor_id="user:owner", command_id="plan_prototype_change", expected_generation=governed["generation"],
+        idempotency_key="test-separate-design", risk="local_reversible", confirmation_required=False,
+        input_value={"change_set_id": "CH-design", "request": "Explore another interface", "issues": design,
+                     "prototype_acceptance_required": True},
+        target_ref={"schema": "adaos.workflow.ref.v1", "kind": "project", "id": "recipes"},
+        context_ref={"schema": "adaos.workflow.ref.v1", "kind": "command_context", "id": "test:design"},
+    )
+    (root / "ui_revisions" / "current.txt").unlink()
+    result = service._invoke_prepared_command(*target, invocation, actor="user:owner")["workflow"]
+    earlier = result["change_portfolio"]["CH-earlier"]
+    assert earlier["automation"]["head_task_id"] == "task.earlier"
+    assert earlier["change"]["status"] == "in_progress"
+    assert next(item for item in result["project"]["changes"]
+                if item["change_id"] == "CH-earlier")["mutation_status"] == "idle"
+    assert result["change"]["change_id"] == "CH-design"
+    assert result["active_phase"] == "prototype"
+    source = (root / "webui.json").read_bytes()
+    revision = PrototypeHistoryService(service).initialize_canvas("recipes", change_id="CH-design", actor="user:owner")
+    assert revision == "002"
+    stored = json.loads((root / "ui_revisions" / f"{revision}.json").read_bytes())
+    assert stored["after_webui"] == json.loads(source)
+    assert stored["patch"]["operation"] == "capture_current_source_for_review"
+    assert (root / "webui.json").read_bytes() == source
+    assert owner_session == {"current_task_id": "task.earlier", "status": "waiting_for_core"}
 
 
 def test_return_to_prototype_marks_checkpoint_delivery_stale(
@@ -4478,6 +4625,58 @@ def test_automation_snapshot_uses_project_owned_skill_ui_when_scenario_has_none(
     assert (
         snapshot / "components" / "skills" / "metrics_skill" / "webui.json"
     ).is_file()
+
+
+def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_path: Path) -> None:
+    from adaos.services.builder.automation_snapshot import (
+        bind_application_checkpoint, read_accepted_application, read_automation_application, read_automation_ui,
+    )
+
+    scenarios = tmp_path / "scenarios"
+    projects = tmp_path / "projects"
+    scenario = scenarios / "drive_view"
+    project = projects / "drive"
+    scenario.mkdir(parents=True)
+    project.mkdir(parents=True)
+    (scenario / "scenario.yaml").write_text("id: drive_view\nversion: 0.1.18\n", encoding="utf-8")
+    service = BuilderWorkflowService(
+        dev_skills_root=tmp_path / "skills", dev_scenarios_root=scenarios,
+        dev_projects_root=projects, state_dir=tmp_path / "state",
+    )
+    snapshots = {"task.old": "0.1.24", "task.new": "0.1.25"}
+    for task, version in snapshots.items():
+        (project / "project.yaml").write_text(f"id: drive\nversion: {version}\n", encoding="utf-8")
+        (scenario / "webui.json").write_text(json.dumps({"ui": {"application": {"title": task}}}), encoding="utf-8")
+        captured = service.snapshot_current_automation("scenario", "drive_view", task_id=task, project_ref="project:drive")
+        assert captured["application"] == {"id": "drive", "version": version, "stage": "alpha"}
+        assert captured["version"] == "0.1.18"
+
+    (project / "project.yaml").write_text("id: drive\nversion: 0.1.26\n", encoding="utf-8")
+    root = service.automation_snapshot_root("scenario", "drive_view")
+    for task, version in snapshots.items():
+        assert read_automation_application(root, "drive_view", task)["version"] == version
+        assert read_automation_ui(root, "drive_view", task)["ui"]["application"]["title"] == task
+    checkpoint = {
+        "schema": "adaos.builder.project_composition_checkpoint.v1",
+        "status": "applied",
+        "project_ref": "project:drive",
+        "task_id": "task.new",
+        "previous_version": "0.1.25",
+        "version": "0.1.26",
+        "manifest_digest": "sha256:" + "a" * 64,
+    }
+    with pytest.raises(ValueError, match="this Automation task"):
+        bind_application_checkpoint(root, "drive_view", "task.old", checkpoint)
+    frozen_metadata = (root / "snapshot.json").read_bytes()
+    bind_application_checkpoint(root, "drive_view", "task.new", checkpoint)
+    assert (root / "snapshot.json").read_bytes() == frozen_metadata
+    assert read_automation_application(root, "drive_view", "task.old")["version"] == "0.1.24"
+    assert read_automation_application(root, "drive_view", "task.new")["version"] == "0.1.26"
+    assert read_automation_ui(root, "drive_view", "task.new")["ui"]["application"]["title"] == "task.new"
+    (scenario / "webui.json").write_text(json.dumps({"ui": {"application": {"title": "candidate"}}}), encoding="utf-8")
+    service.snapshot_current_automation("scenario", "drive_view", task_id="task.candidate", project_ref="project:drive")
+    assert read_accepted_application(root, "drive_view")["task_id"] == "task.new"
+    assert read_automation_ui(root, "drive_view", "task.new")["ui"]["application"]["title"] == "task.new"
 
 
 def test_automation_snapshot_rejects_descriptorless_scenario_without_owned_ui(

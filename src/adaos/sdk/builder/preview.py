@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from adaos.domain.project_events import BUILDER_CONTEXT_SELECTED, BUILDER_PREVIEW_DESIRED
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL
+from adaos.sdk.navigation import public_app_base
 
 
 def _service():
@@ -829,6 +829,7 @@ def select_target(
     automation_state = _plain(workflow.get("automation"))
     target_revision = str(revision or "").strip()
     display_revision = ""
+    application = None
     if stage_token == "prototype" and not target_revision:
         target_revision = str(prototype.get("head_revision") or "").strip()
         display_revision = f"UI {target_revision}" if target_revision else "current"
@@ -844,10 +845,19 @@ def select_target(
             for value in (current_automation, current_automation_version)
             if value
         }
-        if target_revision and target_revision not in accepted_automation_revisions:
-            raise ValueError("only the current Automation result can be shown in Preview")
-        target_revision = current_automation
-        display_revision = current_automation_version or "current"
+        requested_history = target_revision and target_revision not in accepted_automation_revisions
+        if requested_history:
+            from adaos.services.builder.automation_snapshot import automation_snapshot_root, read_automation_application
+            from adaos.services.runtime_paths import current_state_dir
+
+            application = read_automation_application(
+                automation_snapshot_root(current_state_dir(), scenario_id), scenario_id, target_revision,
+            )
+        else:
+            target_revision = current_automation
+        display_revision = (application or {}).get("version") or (
+            target_revision if requested_history else current_automation_version or "current"
+        )
     if navigation is not None and not target_revision:
         raise ValueError("Preview navigation requires an exact revision")
     delivery_timings["resolve_identity"] = round((time.perf_counter() - delivery_started) * 1000, 3)
@@ -923,6 +933,9 @@ def select_target(
     ):
         return {"ok": False, "reason": "preview_operation_unconfirmed",
                 "materialization": materialized, "preview_webspace_id": preview_id}
+    applied_preview = _plain(_plain(materialized.get("materialization_identity")).get("preview"))
+    if applied_preview.get("stage") == stage_token:
+        application = applied_preview.get("application")
     target = {
         "schema": "adaos.builder.preview_target.v1",
         "object_type": kind,
@@ -932,6 +945,7 @@ def select_target(
         "revision": target_revision or None,
         "label": label,
         "follow_active": bool(follow_active),
+        **({"application": application} if applied_preview or application else {}),
     }
     stage_started = time.perf_counter()
     binding = _plain(_service().set_preview_target(source_webspace_id=source, target=target))
@@ -1095,7 +1109,8 @@ def deliver_generation_publication(
             webspace_id=preview_id, scenario_id=scenario_id, revision=revision,
             preview_stage="prototype", preview_label=_plain(refreshed.get("target")).get("label"),
             event_payload={"source": "sdk.builder.preview.deliver_generation_publication",
-                           "source_webspace_id": source, "exact_preview_operation": True},
+                           "source_webspace_id": source, "exact_preview_operation": True,
+                           "visual_review_publication_ref": publication_ref},
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return {**result, "error": "preview_owner_delivery_unconfirmed", "error_type": type(exc).__name__}
@@ -1126,17 +1141,6 @@ def deliver_generation_publication(
 def open_workspace(source_webspace_id: str | None = None, *, base_url: str | None = None) -> dict[str, Any]:
     source = canonical_source_webspace_id(source_webspace_id)
     return _plain(_service().open_dev_webspace(source, base_url=base_url))
-
-
-def public_app_base() -> str:
-    """Return the configured public AdaOS application origin for deep links."""
-
-    try:
-        from adaos.services.agent_context import get_ctx
-
-        return str(get_ctx().settings.app_base or DEFAULT_PUBLIC_APP_BASE_URL).strip().rstrip("/")
-    except Exception:
-        return DEFAULT_PUBLIC_APP_BASE_URL
 
 
 def request_prototype_review(scenario_id: str, revision: str, *, source_webspace_id: str) -> dict[str, Any]:
@@ -1661,6 +1665,8 @@ def materialize_revision_via_owner(
     }
     if source_event.get("exact_preview_operation") is True:
         body["exact_preview_operation"] = True
+    if source_event.get("visual_review_publication_ref"):
+        body["visual_review_publication_ref"] = str(source_event["visual_review_publication_ref"])
     _require_owner_materialization_access(webspace_id, body)
     base_url = resolve_control_base_url(prefer_local=True)
     token = resolve_control_token(base_url=base_url)
@@ -1731,7 +1737,15 @@ def materialize_revision_via_owner(
             return None
 
         if exact_automation:
-            retained = observe_automation(90.0)
+            try:
+                retained = observe_automation(90.0)
+            except requests.ReadTimeout:
+                retry_budget = observation_budget(30.0)
+                if retry_budget <= 0:
+                    raise
+                # The initial request only observes the owner's receipt.
+                # Require a fresh answer before sending any apply request.
+                retained = observe_automation(retry_budget)
             if retained is not None:
                 if retained.get("status") == "pending":
                     retained = await_automation_observation(120.0)

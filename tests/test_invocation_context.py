@@ -70,7 +70,8 @@ def world(tmp_path, request):
 
 
 def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logical_output=False,
-                           resource_bundles=None, durable_tool=False):
+                           resource_bundles=None, durable_tool=False, partition_reads=False, file_mount_tools=False,
+                           roleless=False, optional_mount_read=False):
     state = tmp_path / "state"
     store = ApplicationStore(state)
     host, host_release = add_selected(store, "desktop-host", presentation="web_desktop", room="desktop")
@@ -121,6 +122,9 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
             "type": "object", "properties": {"value": {}, "require_other": {"type": "boolean"}},
             "additionalProperties": False,
         }
+        if partition_reads:
+            tools[0]["input_schema"]["properties"]["resource_ref"] = {"type": "string"}
+            tools[0]["application_access"]["resource_argument"] = "resource_ref"
         tools[0]["output_schema"] = {
             "type": "object", "required": ["value", "application", "invocation_id"],
         }
@@ -128,18 +132,37 @@ def build_invocation_world(tmp_path, *, logical_operations=False, invalid_logica
             "type": "object", "required": ["count", "value", "invocation_id"],
             "properties": {"count": {"type": "string" if invalid_logical_output else "integer"}},
         }
+        operations = [{"operation_id": "value.read", "tool": "read", "errors": ["permission_denied"]},
+                      {"operation_id": "value.write", "tool": "write", "errors": ["permission_denied"]}]
+        capability_ref = "capability:fixture.worker.operations"
+        if file_mount_tools:
+            from adaos.services.storage.file_mounts import FILES_CAPABILITY
+
+            capability_ref = FILES_CAPABILITY
+            operations = []
+            for operation, tool, required_result in (
+                ("directory.list", "mount_list", "items"), ("file.read", "mount_read", "data_base64"),
+            ):
+                operations.append({"operation_id": operation, "tool": tool, "errors": ["permission_denied"]})
+                tools.append({
+                    "name": tool, "entry": f"handlers.main:{tool}", "side_effects": "read_only",
+                    "permissions": ["workspace.read"],
+                    "application_access": {"permission": "workspace.read", "capability": "app.view",
+                                           "resource_argument": "resource_ref"},
+                    "input_schema": {"type": "object", "required": ["resource_ref", "relative"],
+                        "properties": {"resource_ref": {"type": "string"}, "relative": {"type": "string"}},
+                        "additionalProperties": False},
+                    "output_schema": {"type": "object", "required": [required_result]},
+                })
         contracts = root / "contracts"
         contracts.mkdir()
         (contracts / "provider.cbs.yaml").write_text(json.dumps({
             "schema": "adaos.cbs.provider_authoring.v1",
             "authorship": {"origin": "human_authored"},
             "capability": {
-                "ref": "capability:fixture.worker.operations", "version": "1.0.0",
+                "ref": capability_ref, "version": "1.0.0",
                 "title": "Fixture worker operations",
-                "operations": [
-                    {"operation_id": "value.read", "tool": "read", "errors": ["permission_denied"]},
-                    {"operation_id": "value.write", "tool": "write", "errors": ["permission_denied"]},
-                ],
+                "operations": operations,
                 "authority_requirements": ["workspace.read", "workspace.write"],
                 "conformance_refs": ["test:logical_invocation"],
             },
@@ -182,7 +205,7 @@ from adaos.sdk.data import blob
 from adaos.services.agent_context import get_ctx
 import time
 
-def read(value=None, require_other=False):
+def read(value=None, require_other=False, resource_ref=None):
     access.require("workspace.read")
     if require_other:
         access.require("workspace.write")
@@ -211,6 +234,17 @@ def read_attachment(ref):
     blob.read_bytes(ref)
     return {"ok": True, "ref": ref}
 """, encoding="utf-8")
+    if file_mount_tools:
+        with (handlers / "main.py").open("a", encoding="utf-8") as stream:
+            stream.write("""
+from adaos.sdk.providers import file_mounts
+
+def mount_list(resource_ref, relative):
+    return file_mounts.list_directory(relative)
+
+def mount_read(resource_ref, relative):
+    return file_mounts.read_range(relative)
+""")
     if durable_tool:
         with (handlers / "main.py").open("a", encoding="utf-8") as stream:
             stream.write("""
@@ -280,6 +314,11 @@ def resource_write(resource_type, record_id, title, expected_revision, direct=Fa
         compatibility={}, lifecycle={},
     )
     profile = operation_profile()
+    if optional_mount_read:
+        declaration = profile.to_dict()
+        declaration["required"] = [item for item in declaration["required"] if item["id"] != "workspace.read"]
+        declaration["optional"] = [{"id": "workspace.read", "purpose": "Read a connected folder", "approval_policy": "ask_in_context"}]
+        profile = ApplicationPermissionProfile.from_mapping(declaration)
     project = ProjectRelease(
         project_id=app.legacy_project_id, version=package.version, source_ref=source,
         components=(package,), composition_lock=lock, permissions=profile.flat_permissions,
@@ -288,7 +327,7 @@ def resource_write(resource_type, record_id, title, expected_revision, direct=Fa
         application_id=app.application_id, publisher_ref=app.publisher_ref,
         project_release=project, accepted_candidate_id="modal-candidate",
         acceptance_evidence=({"status": "passed"},), provenance_refs=(project.release_digest,),
-        permission_profile=profile, application_roles=operation_roles(profile),
+        permission_profile=profile, application_roles=() if roleless else operation_roles(profile),
     )
     store.save_application(app, expected_revision=0)
     store.put_release(release)
@@ -555,9 +594,9 @@ def test_page_runtime_qualification_reuses_the_launch_authority_reads(world, mon
     counts = Counter()
 
     @contextmanager
-    def channel_connection(owner):
+    def channel_connection(owner, **options):
         counts["native_channel"] += 1
-        with original_connection(owner) as con:
+        with original_connection(owner, **options) as con:
             yield con
 
     def release_read(store, application_id, release_digest):
@@ -785,12 +824,16 @@ async def test_live_profile_is_prepared_off_owner_and_matches_following_native_a
     nav = world.service.authority.navigation
     with nav._write() as con:
         con.execute("UPDATE application_navigation_state SET epoch_id='live-profile-epoch' WHERE singleton=1")
+    world.store.save_runtime_selection(
+        selection(world.host_release, room="neighbor", trial=False), expected_revision=0,
+    )
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: world.state))
     monkeypatch.setattr(runtime_module, "get_ctx", lambda: ctx)
     monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
     observed = runtime_selection.addressed_scenario_release_observation(
         ctx, "desktop", "web_desktop", observe_admission=True)
     assert observed.component_cut is not None and observed.admission_fact["admission"] == "admitted"
+    assert observed.component_cut[0] != nav.current_generation()
     identity = canonical_materialization_identity(
         webspace_id="desktop", scenario_id="web_desktop", user_id="guest",
         application_id=world.host.application_id, application_release_digest=world.host_release.release_digest,
@@ -815,6 +858,10 @@ async def test_live_profile_is_prepared_off_owner_and_matches_following_native_a
         assert cut == observed.component_cut
         if changed_cut:
             world.store.save_application(application("unrelated_owner", "other_screen"), expected_revision=0)
+        else:
+            world.store.save_runtime_selection(
+                selection(world.host_release, room="second_neighbor", trial=False), expected_revision=0,
+            )
         return profile, cut
     monkeypatch.setattr(ApplicationNavigationProjection, "observe_invocation_launch_profile", observe_profile)
     profile = await runtime_module.require_current_navigation_release(
@@ -947,6 +994,8 @@ def test_authenticated_context_http_is_not_shared_snapshot_cache(
         "ingress", "authentication-queue", "authentication",
         "control-queue", "principal", "authority", "total",
         "principal-store", "principal-facts", "principal-desktop", "principal-subject",
+        "launch-surface", "launch-surface-recheck", "native-channel", "launcher-package",
+        "release-source", "release-interface", "runtime-admission",
     }
     assert attachments == ["desktop", "desktop"]
     assert result.json()["application_id"] == "modal-app"
@@ -1016,13 +1065,18 @@ def test_http_context_waits_for_the_exact_staged_navigation(
     timings = dict(item.split(";dur=", 1) for item in result.headers["server-timing"].split(", "))
     assert float(timings["publication-wait"]) >= 0
     assert float(timings["total"]) >= float(timings["publication-wait"])
+    assert float(timings["launch-surface"]) >= 0
     if outcome == "published":
         assert result.status_code == 200, result.json()
         assert result.json()["projection_generation"] == "g2"
         assert result.json()["application_id"] == world.host.application_id
+        assert {"launch-surface-recheck", "native-channel", "release-source", "release-interface",
+                "runtime-admission"} <= timings.keys()
+        assert "launcher-package" not in timings
     else:
         assert result.status_code == (403 if outcome == "revoked" else 409)
         assert "invocation_context_ref" not in result.json()
+        assert "native-channel" not in timings
 
 
 @pytest.mark.asyncio

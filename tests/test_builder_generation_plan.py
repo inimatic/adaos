@@ -158,6 +158,43 @@ def test_generation_keeps_the_selected_design_reference_without_changing_the_bri
         assert references[0]['execution'] == 'never'
 
 
+def test_screenshot_must_be_delivered_as_the_pinned_image_input(tmp_path):
+    from adaos.sdk.builder import prototype
+    from adaos.sdk.llm.media import image_input
+    from adaos.services.builder.reference_artifacts import BuilderReferenceArtifacts, model_reference_inputs
+    from adaos.services.builder_context import digest
+
+    intent, task, proposal = prepared()
+    task, brief = admit_interpretation(task, proposal, intent)
+    store = BuilderReferenceArtifacts(state_dir=tmp_path)
+    screenshot = image_input(b'\x89PNG\r\n\x1a\nknown screenshot', media_type='image/png')
+    artifact = store.add(project_ref='scenario:review', name='desktop.png', media_type='image/png',
+                         text=screenshot['data_url'])
+    references, parts = model_reference_inputs(store.resolve(project_ref='scenario:review', receipts=[artifact]))
+    assert 'text' not in references[0] and parts[-1]['image_url'] == screenshot['data_url']
+    plan = compile_generation_plan(task, model='exact', transport='personal',
+                                   reference_artifacts_digest=digest(references))
+    request = {
+        'instruction': intent['statement'], 'task_spec_ref': task['task_spec_id'],
+        'generation_plan_ref': plan['generation_plan_id'], 'prototype_brief': prototype.model_context(brief, compact=True),
+        'reference_artifacts': references,
+    }
+    messages = [
+        {'role': 'user', 'content': json.dumps({'stable_builder_context': {
+            'semantic_invariants': prototype.semantic_generation_guidance()}})},
+        {'role': 'user', 'content': json.dumps({'builder_request': request})},
+        {'role': 'user', 'content': parts},
+    ]
+    output = {'format': {'type': 'json_schema', 'strict': True, 'schema':
+        prototype.semantic_provider_contract(version='v2', brief=brief)}}
+    assert admit_generation_input(messages, model='exact', text=output, transport='personal', plan=plan)
+    with pytest.raises(GenerationInputRejected, match='context.design_image_conflict'):
+        admit_generation_input(messages[:-1], model='exact', text=output, transport='personal', plan=plan)
+    parts[-1]['image_url'] += 'AAAA'
+    with pytest.raises(GenerationInputRejected, match='context.design_image_conflict'):
+        admit_generation_input(messages, model='exact', text=output, transport='personal', plan=plan)
+
+
 def test_wire_receipt_tracks_actual_units_without_copying_credentials():
     receipt = context_receipt([{'role': 'system', 'content': 'policy'},
         {'role': 'user', 'content': json.dumps({'builder_request': {'instruction': 'show'}})}],

@@ -7,8 +7,8 @@ from adaos.services.builder.task_interpretation import admit_interpretation
 from test_builder_task_interpretation import prepared
 
 
-def fixture(extra_transition=None):
-    intent, task, proposal = prepared()
+def fixture(extra_transition=None, *, prepared_task=None):
+    intent, task, proposal = prepared_task or prepared()
     if extra_transition:
         from adaos.services.builder_intent import capture_intent, compile_prototype_brief
         from adaos.services.builder.task_spec import compile_task_spec
@@ -246,6 +246,26 @@ def test_another_language_cannot_prove_the_requested_visible_section_title():
     brief,doc=fixture()
     doc['views'][0]['section']['label']={'en':'Копии','ru':'Другое'}
     assert any(row['code']=='task.section_title_mismatch' for row in task_candidate_findings(doc,brief))
+
+
+def test_an_unqualified_navigation_name_can_match_an_actual_command_menu():
+    explicit_brief, doc = fixture()
+    brief, _ = fixture(prepared_task=prepared('Покажи «Копии».'))
+    constraint = next(row for row in brief['task_contract']['constraints'] if row['kind'] == 'section_title')
+    doc['views'][0].pop('section')
+    menu = {'id': 'backups', 'label': {'ru': constraint['values'][0]}, 'operation_refs': ['show_backups']}
+    doc['layout'] = {'workspace': {'browsing': {'command_bars': [{'menus': [menu]}]}}}
+
+    def needs_section_title(task_brief):
+        return any(row['code'] == 'task.section_title_mismatch' for row in task_candidate_findings(doc, task_brief))
+
+    assert needs_section_title(explicit_brief)
+    assert not needs_section_title(brief)
+    menu['label'] = {'en': constraint['values'][0], 'ru': constraint['values'][0] + '…'}
+    assert needs_section_title(brief)
+    menu['label']['ru'] = constraint['values'][0]
+    menu['operation_refs'] = []
+    assert needs_section_title(brief)
 
 
 def test_disclosure_in_metadata_is_not_a_visible_ui_explanation():

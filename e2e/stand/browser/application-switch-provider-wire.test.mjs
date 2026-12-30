@@ -34,7 +34,9 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   page.emit('request', readyIssue)
   page.emit('response', response(readyIssue, 200, {}, {
     'server-timing':'control-queue;dur=2, principal;dur=8.5, principal-store;dur=1, principal-facts;dur=2, ' +
-      'principal-desktop;dur=3, principal-subject;dur=1.5, authority;dur=26, publication-wait;dur=67, total;dur=104',
+      'principal-desktop;dur=3, principal-subject;dur=1.5, authority;dur=26, publication-wait;dur=67, ' +
+      'launch-surface;dur=1.2, launch-surface-recheck;dur=0.3, native-channel;dur=2, launcher-package;dur=1.1, ' +
+      'release-source;dur=2.2, release-interface;dur=11, runtime-admission;dur=2.1, private-source;dur=7, total;dur=104',
   }))
   page.emit('request', unbound)
   page.emit('response', response(unbound, 403, {detail:{
@@ -45,6 +47,11 @@ test('wire observations distinguish exact pending issues and unbound calls witho
     'x-adaos-invocation-id':'private-invocation',
     'server-timing':'runtime-selection;dur=40, selection-worker-queue;dur=2, selection-desktop-principal;dur=2.1, ' +
       'selection-launch;dur=8.9, selection-component;dur=9, selection-runtime;dur=6, selection-prepare-binding;dur=7.8, ' +
+      'application-projection;dur=2.2, invocation-setup;dur=9.1, dispatch-queue;dur=2, local-execution;dur=30.2, result-settlement;dur=2, ' +
+      'worker-runtime;dur=29.1, worker-release-authority;dur=7.2, worker-slot-verification;dur=2.1, ' +
+      'worker-access-verification;dur=5.8, worker-access-desktop;dur=2.4, worker-access-grant-set;dur=2.9, ' +
+      'worker-acceptance;dur=0.1, worker-provider-call;dur=3, ' +
+      'worker-result-resolution;dur=0.5, ' +
       'skill-dispatch;dur=34.2, secret;desc="private", total;dur=88.3',
   }))
   const report = await finish([{index:7, target:expected.scenario_id, generation:'current', ready:true}])
@@ -55,7 +62,9 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   assert.equal(waiting.code,'context_stale')
   assert.deepEqual(waiting.serverTimingMs,{ingress:47,attachment:10,'publication-wait':450,total:500})
   assert.deepEqual(ready.serverTimingMs,{'control-queue':2,principal:8.5,'principal-store':1,'principal-facts':2,
-    'principal-desktop':3,'principal-subject':1.5,authority:26,'publication-wait':67,total:104})
+    'principal-desktop':3,'principal-subject':1.5,authority:26,'publication-wait':67,'launch-surface':1.2,
+    'launch-surface-recheck':0.3,'native-channel':2,'launcher-package':1.1,'release-source':2.2,'release-interface':11,
+    'runtime-admission':2.1,total:104})
   assert.equal(denied.sampleIndex,null)
   assert.equal(denied.appClaim,'different')
   assert.equal(denied.hasBodyLaunchReference,false)
@@ -66,7 +75,11 @@ test('wire observations distinguish exact pending issues and unbound calls witho
   assert.equal(applied.hasInvocationReceipt,true)
   assert.deepEqual(applied.serverTimingMs,{'runtime-selection':40,'selection-worker-queue':2,
     'selection-desktop-principal':2.1,'selection-launch':8.9,'selection-component':9,'selection-runtime':6,
-    'selection-prepare-binding':7.8,'skill-dispatch':34.2,total:88.3})
+    'selection-prepare-binding':7.8,'application-projection':2.2,'invocation-setup':9.1,'dispatch-queue':2,'local-execution':30.2,
+    'result-settlement':2,'worker-runtime':29.1,'worker-release-authority':7.2,'worker-slot-verification':2.1,
+    'worker-access-verification':5.8,'worker-access-desktop':2.4,'worker-access-grant-set':2.9,
+    'worker-acceptance':0.1,'worker-provider-call':3,'worker-result-resolution':0.5,
+    'skill-dispatch':34.2,total:88.3})
   assert.doesNotMatch(JSON.stringify(report),/private|another-app/)
   assert.equal(page.listenerCount('request'),0)
 })

@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 
-from adaos.domain.application import Application, utc_now
+from adaos.domain.application import Application, allows_public_application_release, utc_now
 from adaos.sdk.core._ctx import require_ctx
 from adaos.sdk.core.authoring import _authoring_context
 from adaos.sdk.developer import compositions, projects
@@ -23,6 +23,7 @@ from adaos.services.applications import (
     compile_setup_contract,
     get_application_distribution_service,
     get_application_service,
+    get_development_report_service,
     get_stable_source_publisher,
 )
 from adaos.services.applications.distribution import read_candidate_release_projection
@@ -1731,6 +1732,13 @@ def _complete_prerelease_publication(application_id: str, result: Mapping[str, A
     return completed
 
 
+def list_publication_reports(application_id: str) -> list[dict[str, Any]]:
+    from adaos.sdk.applications import _admit_active_skill_capability
+
+    _admit_active_skill_capability("applications.publish")
+    return get_development_report_service().publication_reports(application_id)
+
+
 def _publish_trial(
     application_id: str,
     candidate_id: str,
@@ -2285,10 +2293,8 @@ def _promote_stable_effect(
             application_id,
             candidate_id,
             publisher_ref=subnet_ref,
-            mode="prerelease" if channels.get("stable") and application.visibility == "public" else "link_only",
-            expected_prerelease_digest=(
-                str(channels.get("prerelease") or "").strip() or None
-            ),
+            mode="link_only",
+            for_stabilization=True,
         )
         runtime_reconciliation = _reconcile_promoted_project_runtime(
             distribution,
@@ -2346,30 +2352,18 @@ def _promote_stable_effect(
             f"Candidate: {project_status or project_publication.get('error')}"
         )
 
-    mode = "prerelease" if channels.get("stable") and application.visibility == "public" else "link_only"
-    trial_publication = (
-        recovery_trial_publication
-        or distribution.publish_trial(
-            application_id,
-            candidate_id,
-            publisher_ref=subnet_ref,
-            mode=mode,
-            expected_prerelease_digest=(
-                str(channels.get("prerelease") or "").strip() or None
-            ),
-        )
-    )
     promoted = distribution.promote_stable(
         application_id,
         candidate_id,
         publisher_ref=subnet_ref,
         expected_stable_digest=expected_stable_digest,
+        local_stabilization=True,
     )
     return {
         **dict(promoted),
         "publication_verification": dict(publication_verification),
         "project_publication": dict(project_publication),
-        "trial_publication": dict(trial_publication),
+        "trial_publication": recovery_trial_publication,
         "visibility_transition": None,
         "runtime_reconciliation": runtime_reconciliation,
         "access_verification_recovery": access_verification_recovery,
@@ -2465,6 +2459,8 @@ def _publish_to_registry_effect(
     channels = service.store.get_channels(application_id).get("channels") or {}
     if channels.get("stable") != release_digest:
         raise ValueError("source projection requires the exact current stable release")
+    if not allows_public_application_release(application_id, application.legacy_project_id):
+        raise ValueError("This Application is private-only")
     release = service.store.get_release(application_id, release_digest)
     if release.project_release.project_id != application.legacy_project_id:
         raise ValueError("exact Application release does not match Application identity")
@@ -2536,7 +2532,8 @@ def publish_to_registry(
     queue: bool = False,
 ) -> dict[str, Any]:
     """Publish one exact stable Application and its portable CBS projection."""
-
+    if not allows_public_application_release(application_id):
+        raise ValueError("This Application is private-only")
     if len(str(release_notes)) > 20_000:
         raise ValueError("release_notes exceeds 20000 characters")
     intent = {"release_digest": release_digest, "release_notes": str(release_notes)}
@@ -2906,6 +2903,7 @@ __all__ = [
     "promote_stable",
     "publish_link_trial",
     "publish_prerelease",
+    "list_publication_reports",
     "publish_to_registry",
     "publish_stable_source",
     "publisher_context",

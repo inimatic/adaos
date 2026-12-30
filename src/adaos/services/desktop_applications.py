@@ -33,10 +33,10 @@ def _home_application_store() -> ApplicationStore:
 
 
 def _home_application_entry(store: ApplicationStore, installation: ApplicationInstallation) -> dict | None:
-    from adaos.services.applications.presentation import effective_release_entrypoints, primary_scenario_entrypoint
+    from adaos.services.applications.presentation import HOME_INSTALLATION_STATUSES, installed_home_entry
     from adaos.services.applications.store import ApplicationStoreError
 
-    if installation.status not in {'active', 'updating', 'degraded'}:
+    if installation.status not in HOME_INSTALLATION_STATUSES:
         return None
     try:
         app = store.get_application(installation.application_id)
@@ -45,23 +45,24 @@ def _home_application_entry(store: ApplicationStore, installation: ApplicationIn
         )
     except (FileNotFoundError, ApplicationStoreError, ValueError):
         return None
-    entry = primary_scenario_entrypoint(effective_release_entrypoints(
-        app.entrypoints, status=release.get('entrypoint_status', 'legacy'),
-        release_entrypoints=release.get('entrypoints', ()),
-    ))
-    if entry is None:
-        return None
-    scenario_id = entry['presentation_ref'].split(':', 1)[1]
-    if ('scenario', scenario_id) not in release['component_keys']:
-        return None
-    return {'application_id': app.application_id,
-            'title': str((release.get('catalog') or {}).get('title') or app.display.get('title') or app.slug),
-            'scenario_id': scenario_id}
+    return installed_home_entry(app.application_id, app.display.get('title') or app.slug, app.entrypoints, release)
 
 
 def home_applications() -> list[dict]:
-    store = _home_application_store()
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+
+    ctx = get_ctx()
+    owner = getattr(ctx, 'authority_context', None) or ctx
+    navigation = ApplicationRegistryProjection(_application_state_dir(ctx)).navigation
     items = [_CORE_DESKTOP_HOME.copy()]
+    prepared = navigation.home_application_catalog()
+    if prepared is not None:
+        return [*items, *prepared]
+    if getattr(owner, 'application_registry_profile_required', False):
+        raise NavigationProjectionUnavailable('home_application_catalog_preparing')
+
+    store = _home_application_store()
     for installation in sorted(store.list_installations(), key=lambda item: item.application_id):
         entry = _home_application_entry(store, installation)
         if entry is not None:
@@ -412,6 +413,31 @@ def desktop_application_choices(webspace_id: str, principal) -> list[dict]:
     return list(_current_pin_observation(webspace_id, principal).choices)
 
 
+def _present_launcher_layout(launchers: Iterable[tuple[dict, Iterable[str]]], workspace: WebspaceManifest) -> list[dict]:
+    from adaos.services.applications.presentation import is_desktop_icon_media
+
+    layout = workspace.desktop_overlay
+    pins = set(layout.get('pinnedApplications', ()))
+    removed = set(layout.get('installed', {}).get('removedApps', ()))
+    order = {reference: position for position, reference in enumerate(layout.get('iconOrder', ()))}
+    icons = layout.get('iconMediaOverrides', {})
+    rows = []
+    for launcher, aliases in launchers:
+        reference = launcher['id']
+        refs = (reference, *sorted(set(aliases) - {reference}))
+        row = {**launcher, 'pinned': bool(pins.intersection(refs)) if 'pinnedApplications' in layout else reference not in removed}
+        rank = min((order[ref] for ref in refs if ref in order), default=None)
+        if rank is not None:
+            row['icon_order_position'] = rank
+        for ref in refs:
+            icon = icons.get(ref)
+            if is_desktop_icon_media(icon):
+                row['iconMedia'] = icon
+                break
+        rows.append(row)
+    return rows
+
+
 def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict] | None:
     from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications.lifecycle import observe_runtime_admission, trial_launcher_blocker
@@ -446,9 +472,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
             digest = selected.release_digest if selected is not None else installed[application_id].installed_release_digest
             release = inventory.releases.get((application_id, digest))
             display_title = app.display.get('title') or app.slug
-            # Older prepared interfaces substitute the Application id for an
-            # absent release title. Resolve that ambiguity at this exact digest.
-            if release is None or (release['catalog'].get('title') == application_id and display_title != application_id):
+            if release is None:
                 release = store.get_verified_release_projection(application_id, digest, include_components=True)
             entries = effective_release_entrypoints(app.entrypoints, status=release['entrypoint_status'],
                                                     release_entrypoints=release['entrypoints'])
@@ -472,10 +496,7 @@ def _prepared_owner_launchers(webspace_id: str, principal, policy) -> list[dict]
             raise CallerAccessDenied('desktop_access_denied')
         if navigation.desktop_catalog_cut(space='workspace', webspace_id=webspace_id) != inventory.cut:
             raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
-        pins = set(current.pinned_applications_overlay)
-        removed = set((current.installed_overlay or {}).get('removedApps', ()))
-        rows = [{**item, 'pinned': bool(pins & aliases) if current.has_pinned_applications_overlay
-                 else item['id'] not in removed} for item, aliases in visible]
+        rows = _present_launcher_layout(visible, current)
         return sorted(rows, key=lambda row: (row['title'].casefold(), row['application_id']))
     except NavigationProjectionUnavailable as exc:
         raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
@@ -516,9 +537,6 @@ def _observe_application_launchers(webspace_id: str, principal, *, application_i
     current = policy.require_attachment_manifest(principal, webspace_id)
     if current.is_dev or current.effective_source_mode != 'workspace':
         raise DesktopPinChoicesUnavailable('desktop_launcher_scope_changed')
-    installed = current.installed_overlay or {}
-    pins = set(current.pinned_applications_overlay)
-    removed = set(installed.get('removedApps', ()))
     rows = []
     try:
         with policy.access.read_batch():
@@ -534,7 +552,7 @@ def _observe_application_launchers(webspace_id: str, principal, *, application_i
                     require_addressed=observation.prepared_cut is not None,
                 ):
                     continue
-                rows.append({
+                rows.append(({
                     'id': reference,
                     'scenario_id': reference.removeprefix('scenario:'),
                     'application_id': release.application_id,
@@ -545,13 +563,11 @@ def _observe_application_launchers(webspace_id: str, principal, *, application_i
                     'release_stage': ('beta' if candidate.selected is not None
                                       and candidate.selected.source == 'local_trial' else 'stable'),
                     'installed': True,
-                    'pinned': (bool(pins.intersection(item['aliases']))
-                               if current.has_pinned_applications_overlay else reference not in removed),
-                })
+                }, item['aliases']))
     except (NavigationProjectionUnavailable, FileNotFoundError, ApplicationStoreError) as exc:
         raise DesktopPinChoicesUnavailable('desktop_launcher_access_unavailable') from exc
     _current_launcher_cut(observation, webspace_id)
-    return rows
+    return _present_launcher_layout(rows, current)
 
 
 def _current_pin_observation(webspace_id: str, principal, *,
@@ -792,7 +808,14 @@ def _set_desktop_application_pins(requested_by_room: Mapping[str, set[str]], pri
         choices = observation.choices
         if (application_id is not None and not choices) or requested - {item['application_id'] for item in choices}:
             raise CallerAccessDenied('desktop_application_unavailable')
-        observed[room] = (observation, service.get_snapshot(room))
+        workspace = policy.require_attachment_manifest(principal, room)
+        snapshot = service.get_snapshot(room)
+        if not workspace.has_pinned_applications_overlay:
+            snapshot.pinned_applications = list(dict.fromkeys([
+                *snapshot.pinned_applications,
+                *_observe_default_local_pins(room, observation, workspace),
+            ]))
+        observed[room] = (observation, snapshot)
 
     if len({observation.prepared_cut for observation, _ in observed.values()}) > 1:
         raise DesktopPinChoicesUnavailable('desktop_pin_basis_changed')
@@ -820,6 +843,24 @@ def _set_desktop_application_pins(requested_by_room: Mapping[str, set[str]], pri
                for item in observation.choices]
         for room, (observation, _) in observed.items()
     }
+
+
+def _observe_default_local_pins(webspace_id: str, observation: _DesktopPinObservation,
+                                workspace: WebspaceManifest) -> list[str]:
+    from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
+    from adaos.services.scenario.webspace_runtime import WebspaceScenarioRuntime
+
+    try:
+        # A first explicit edit starts from current owner defaults. The shared
+        # Layout intentionally contains only the shared half of those defaults.
+        scenarios = WebspaceScenarioRuntime()._list_desktop_scenarios(
+            'workspace', webspace_id=webspace_id, require_addressed=observation.prepared_cut is not None,
+        )
+    except NavigationProjectionUnavailable as exc:
+        raise DesktopPinChoicesUnavailable(exc.reason_code) from exc
+    removed = set(workspace.installed_overlay.get('removedApps', ()))
+    defaults = [f'scenario:{entry[0]}' for entry in scenarios if len(entry) > 5 and entry[4] and entry[5]]
+    return [reference for reference in defaults if reference not in removed]
 
 
 def authorize_application_pin_refs(webspace_id: str, items: list[str]) -> None:

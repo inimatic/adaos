@@ -61,11 +61,27 @@ def detail_choice_provider_profile(contract, *, enabled, strict):
 
 def detail_choice_findings(document):
     views = {view["id"]: view for view in document["views"]}
+    resource_fields = {
+        resource["id"]: {field["id"]: field for field in resource["fields"]}
+        for resource in document["resources"]
+    }
     decision_views = _decision_views(document)
     primary_details = set()
     findings = []
     initial_view = None
     for view in views.values():
+        if selection := view.get("draft_selection_field_ref"):
+            field = resource_fields.get(view["resource_ref"], {}).get(selection, {})
+            selected_update = any(command["view_ref"] == view["id"] and command["kind"] == "update"
+                                  and selection in command["input_field_refs"]
+                                  and selection not in command.get("fixed_values", {}) for command in document["commands"])
+            if (view["role"] != "editor" or selection not in view["field_refs"] or not field.get("editable")
+                    or field.get("value_type") != "long_text" or not selected_update):
+                findings.append({
+                    "code": "semantic.draft_selection_invalid",
+                    "path": f"$.views.@{view['id']}.draft_selection_field_ref",
+                    "detail": "Select an editable long-text field in an editor with a selected-record update.",
+                })
         if view.get("detail_presentation") is not None and view["role"] != "details":
             findings.append({"code": "semantic.details_presentation_invalid", "path": f"$.views.@{view['id']}.detail_presentation",
                              "detail": "Reading and status presentations apply to a single-record details view."})

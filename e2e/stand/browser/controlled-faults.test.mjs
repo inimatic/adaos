@@ -47,7 +47,8 @@ test('a refused or reset owned read is expected only during the declared restart
 
 test('only bounded read-only loopback discovery may use an alternate authority', () => {
   for (const host of ['localhost', '127.0.0.1']) for (const port of [8777, 8778]) {
-    for (const path of ['/api/ping', '/api/node/status?profile=probe']) {
+    for (const path of ['/api/ping', '/api/ping?realtime_ingress=1', '/api/node/status?profile=probe',
+      '/api/node/status?profile=probe&realtime_ingress=1']) {
       const url = `http://${host}:${port}${path}`
       assert.equal(discovery({url, method: 'GET'}), true)
       for (const method of ['POST', 'PUT', 'DELETE']) assert.equal(discovery({url, method}), false)
@@ -58,6 +59,7 @@ test('only bounded read-only loopback discovery may use an alternate authority',
     'http://localhost:8777/api/tools/call', 'http://localhost:8778/api/photos',
     'http://localhost:8777/api/node/status', 'http://localhost:8777/api/node/status?profile=full',
     'http://localhost:8777/api/node/status?profile=probe&extra=1',
+    'http://localhost:8777/api/node/status?profile=probe&realtime_ingress=1&extra=1',
     'http://localhost:8777/api/ping?token=secret', 'http://user@localhost:8777/api/ping', 'invalid']) {
     assert.equal(discovery({url, method: 'GET'}), false, url)
   }

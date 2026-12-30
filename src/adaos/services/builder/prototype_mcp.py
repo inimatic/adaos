@@ -26,6 +26,7 @@ _LEASES: dict[str, dict[str, Any]] = {}
 _READ_WHEN = {
     "relationships": "Link records across resources or author a relationship selector.",
     "selection_links": "A selected row affects another view, child collection or details.",
+    "selection_scope": "Collections of the same resource need independent selection or distinct initial records.",
     "view_roles": "Choose collection, details or editor ownership and activation.",
     "coverage": "Bind an accepted Brief requirement to executable or visible evidence.",
     "query_filters": "Author search, user filters or collection-only query controls.",
@@ -60,6 +61,7 @@ _KEYWORDS = {
     "coverage": "requirement refs gaps coverage requirements требования",
     "view_roles": "collection details editor activation роли редактор",
     "selection_links": "selected parent filter linked history состав история",
+    "selection_scope": "independent panels same resource initial selection cursor",
     "state_proofs": "empty waiting pending observable state proof пустой ожидание",
     "state_rules": "conditions transition guards state rules состояния переходы",
     "query_filters": "category search filter deficit numeric comparisons фильтр дефицит",

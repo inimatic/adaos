@@ -7,45 +7,103 @@
   "additionalProperties": false,
   "properties": {
     "schema": {"const": "adaos.builder.semantic_inspector.v1"},
-    "project_ref": {"type": "string", "pattern": "^scenario:[A-Za-z0-9_.-]{1,160}$"},
+    "project_ref": {"type": "string", "pattern": "^(scenario|skill):[A-Za-z0-9_.-]{1,160}$"},
     "status": {"enum": ["source_missing", "blocked", "verified"]},
     "status_label": {"type": "string", "maxLength": 240},
     "source_revision": {"type": "string", "maxLength": 80},
-    "source_authority": {"const": "immutable_prototype_publication"},
+    "source_authority": {"enum": ["immutable_prototype_publication", "current_webui", "current_skill_modal_webui"]},
     "publication_ref": {"$ref": "#/$defs/publicationRef"},
     "base_hash": {"$ref": "#/$defs/digest"},
     "ref_count": {"type": "integer", "minimum": 0, "maximum": 1024},
     "write_count": {"type": "integer", "minimum": 0, "maximum": 16},
-    "read_scope": {"const": "full_semantic_source_and_effective_compiled_ui"},
-    "inventory_scope": {"enum": ["resources_fields_views_relationships_commands", "resources_fields_views_relationships_commands_surfaces"]},
-    "supported_operations": {"type": "array", "items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]}, "maxItems": 5, "uniqueItems": true},
+    "read_scope": {"type": "string"},
+    "inventory_scope": {"type": "string"},
+    "supported_operations": {"type": "array", "maxItems": 5, "uniqueItems": true},
     "supported_operations_text": {"type": "string", "maxLength": 240},
-    "read_refs": {"$ref": "#/$defs/refs"},
+    "read_refs": {"type": "array", "maxItems": 1024, "uniqueItems": true},
     "dependency_refs": {"$ref": "#/$defs/refs"},
     "admitted_write_refs": {"$ref": "#/$defs/refs"},
     "transaction_id": {"type": "string", "maxLength": 160},
     "transaction_source_revision": {"type": "string", "maxLength": 80},
     "block_reason": {"type": "string", "maxLength": 80},
     "block_detail": {"type": "string", "maxLength": 240},
+    "source_migration_ref": {"type": "string", "pattern": "^contract_migration_receipt:sha256:[a-f0-9]{64}$"},
+    "source_diagnostic": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "brief_ref", "brief_digest"],
+      "properties": {
+        "code": {"const": "prototype_brief_unavailable"},
+        "brief_ref": {"$ref": "#/$defs/briefRef"},
+        "brief_digest": {"$ref": "#/$defs/digest"}
+      }
+    },
     "refs": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/node"}},
     "write_set": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/write"}},
     "transaction": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/transaction"}]}
   },
-  "dependentRequired": {"source_authority": ["publication_ref"], "publication_ref": ["source_authority"]},
+  "dependentRequired": {"publication_ref": ["source_authority"]},
+  "allOf": [
+    {
+      "if": {"required": ["source_authority"], "properties": {"source_authority": {"const": "current_webui"}}},
+      "then": {
+        "required": ["base_hash"],
+        "properties": {
+          "status": {"const": "verified"}, "publication_ref": false,
+          "read_scope": {"const": "current_executable_webui"},
+          "inventory_scope": {"const": "webui_actions_and_fields"},
+          "supported_operations": {"items": {"enum": ["label.set", "command.menu.group"]}},
+          "read_refs": {"items": {"$ref": "#/$defs/webuiRef"}},
+          "refs": {"items": {"properties": {
+            "ref": {"$ref": "#/$defs/webuiRef"}, "kind": {"enum": ["field", "command"]},
+            "dependencies": {"items": {"$ref": "#/$defs/webuiRef"}}
+          }}},
+          "transaction": {"type": "null"}, "write_set": {"maxItems": 0}, "admitted_write_refs": {"maxItems": 0}
+        }
+      },
+      "else": {
+        "if": {"required": ["source_authority"], "properties": {"source_authority": {"const": "current_skill_modal_webui"}}},
+        "then": {
+          "required": ["base_hash"],
+          "properties": {
+            "project_ref": {"pattern": "^skill:"}, "status": {"enum": ["verified", "source_missing"]},
+            "publication_ref": false, "source_diagnostic": false,
+            "read_scope": {"const": "declared_skill_modal_source"},
+            "inventory_scope": {"const": "skill_modal_surfaces"},
+            "supported_operations": {"maxItems": 0}, "read_refs": {"$ref": "#/$defs/refs"},
+            "refs": {"items": {"properties": {"kind": {"const": "surface"}, "supported_writes": {"maxItems": 0}}}},
+            "transaction": {"type": "null"}, "write_set": {"maxItems": 0}, "admitted_write_refs": {"maxItems": 0}
+          }
+        },
+        "else": {
+        "dependentRequired": {"source_authority": ["publication_ref"]},
+        "properties": {
+          "source_diagnostic": false,
+          "read_scope": {"const": "full_semantic_source_and_effective_compiled_ui"},
+          "inventory_scope": {"enum": ["resources_fields_views_relationships_commands", "resources_fields_views_relationships_commands_surfaces"]},
+          "supported_operations": {"items": {"enum": ["label.set", "view.fields.reorder", "view.scope.value.set", "command.guard.value.set", "surface.inspection.selection.set"]}},
+          "read_refs": {"$ref": "#/$defs/refs"},
+          "refs": {"items": {"properties": {"ref": {"$ref": "#/$defs/ref"}, "dependencies": {"$ref": "#/$defs/refs"}}}}
+        }
+        }
+      }
+    }
+  ],
   "$defs": {
     "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
     "ref": {"type": "string", "pattern": "^((resource|field|view|relationship|command|surface):[A-Za-z0-9_.-]+|moment:[a-z][a-z0-9_-]{0,63})$", "maxLength": 250},
+    "webuiRef": {"type": "string", "pattern": "^(widget:[A-Za-z0-9_.-]+|(button|field):[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+)$", "maxLength": 250},
     "refs": {"type": "array", "maxItems": 1024, "uniqueItems": true, "items": {"$ref": "#/$defs/ref"}},
     "property": {"anyOf": [{"enum": ["title.en", "title.ru", "label.en", "label.ru", "field_refs", "guard.when.value", "fixture.initial_selection_ref", "focal_refs", "supporting_refs", "advice.en", "advice.ru"]}, {"type": "string", "pattern": "^scope_filters\\.[A-Za-z0-9_.-]+\\.value$"}]},
     "node": {
       "type": "object", "additionalProperties": false,
       "required": ["ref", "kind", "label_en", "label_ru", "dependencies", "supported_writes", "dependencies_text", "writes_text"],
       "properties": {
-        "ref": {"$ref": "#/$defs/ref"},
+        "ref": {"anyOf": [{"$ref": "#/$defs/ref"}, {"$ref": "#/$defs/webuiRef"}]},
         "kind": {"enum": ["resource", "field", "identity_field", "view", "relationship", "command", "surface", "activity_moment"]},
         "label_en": {"type": "string", "maxLength": 240},
         "label_ru": {"type": "string", "maxLength": 240},
-        "dependencies": {"$ref": "#/$defs/refs"},
+        "dependencies": {"type": "array", "maxItems": 1024, "uniqueItems": true,
+          "items": {"anyOf": [{"$ref": "#/$defs/ref"}, {"$ref": "#/$defs/webuiRef"}]}},
         "presentation_dependents": {
           "type": "array", "maxItems": 1024, "uniqueItems": true,
           "description": "Read-only references to localized display messages; no authority to edit their templates, data bindings or moments.",

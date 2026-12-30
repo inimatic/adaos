@@ -1,4 +1,5 @@
 """Current resource-registry provider and its actual trusted MCP consumer."""
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -53,6 +54,81 @@ def reader(catalog, monkeypatch):
 def page(r, **request):
     return r.provider.query({"limit": 1, **request}, actor=r.actor, scope=r.scope,
                             read=RegistryReadConstraint())
+
+
+@pytest.mark.asyncio
+async def test_installed_browser_coalesces_only_waiting_reads_of_the_same_owner_page(reader, authority, monkeypatch):
+    import asyncio
+    from threading import Event
+
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+
+    room, path = "catalog-room", "/api/node/yjs/webspaces/catalog-room/application-registry/catalog"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(workspace_index, "workspace_exists", lambda ident: ident == room)
+    node_headers = {"X-AdaOS-Token": "owner-node-secret"}
+    paired_headers = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    first_started, followers_admitted, release_first = asyncio.Event(), asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    node_reads = []
+    admitted = 0
+    original_read = api._read
+    coalesce = api.coalesce_owner_observation
+
+    def observe(principal, webspace_id, **kwargs):
+        page = original_read(principal, webspace_id, **kwargs)
+        if principal.session_id is None and kwargs["query"]["limit"] == 1:
+            node_reads.append(page)
+            if len(node_reads) == 1:
+                loop.call_soon_threadsafe(first_started.set)
+                assert release_first.wait(10)
+        return page
+
+    async def record_admission(request, webspace_id, principal, scope, read, dispatch):
+        nonlocal admitted
+        if principal.session_id is None and scope[1] == 1:
+            admitted += 1
+            if admitted == 5:
+                followers_admitted.set()
+        return await coalesce(request, webspace_id, principal, scope, read, dispatch)
+
+    monkeypatch.setattr(api, "_read", observe)
+    monkeypatch.setattr(api, "coalesce_owner_observation", record_admission)
+    app = FastAPI()
+    mount_runtime_routers(app)
+
+    def first_title(response):
+        assert response.status_code == 200, response.text
+        return response.json()["items"][0]["application"]["display"]["title"]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        first = asyncio.create_task(client.get(path, headers=node_headers, params={"limit": 1}))
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            followers = [asyncio.create_task(client.get(path, headers=node_headers, params={"limit": 1}))
+                         for _ in range(4)]
+            await asyncio.wait_for(followers_admitted.wait(), 5)
+            assert len(node_reads) == 1
+            alpha = reader.store.get_application("alpha")
+            reader.store.save_application(replace(alpha, revision=alpha.revision + 1, display={"title": "Updated"}),
+                                          expected_revision=alpha.revision)
+            paired = await client.get(path, headers=paired_headers, params={"limit": 1})
+            assert first_title(paired) == "Updated"
+            larger = await client.get(path, headers=node_headers, params={"limit": 2})
+            assert larger.status_code == 200 and len(larger.json()["items"]) == 2
+        finally:
+            release_first.set()
+        assert first_title(await first) == "Straße alpha"
+        assert [first_title(response) for response in await asyncio.gather(*followers)] == ["Updated"] * 4
+        assert len(node_reads) == 2
+        assert first_title(await client.get(path, headers=node_headers, params={"limit": 1})) == "Updated"
+        assert len(node_reads) == 3
+        assert app.state.desktop_owner_observations == {}
 
 
 def test_marketplace_order_and_filters_precede_hydration_of_the_current_page(reader, monkeypatch):
@@ -239,6 +315,9 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
     assert continued.status_code == 200 and continued.json() == second_page
     retained_market_page = client.get(url, headers=owner_headers, params=market_next)
     assert retained_market_page.status_code == 200 and retained_market_page.json() == market_second.json()
+    empty = client.post(url + "/changes", headers=owner_headers, json={"after": checkpoint, "limit": 1})
+    assert empty.status_code == 200 and empty.json()["changes"] == []
+    assert empty.json()["has_more"] is False and empty.json()["next_cut"] != checkpoint
     alpha = reader.store.get_application("alpha")
     reader.store.save_application(replace(alpha, visibility="private", revision=2), expected_revision=1)
     args = {"after": checkpoint, "limit": 1}
@@ -250,12 +329,7 @@ def test_paired_desktop_resumes_a_complete_aggregate_catalog_snapshot(reader, au
 
     with monkeypatch.context() as changes_only:
         changes_only.setattr(sdk, "_indexed_summary_page", lambda **_: pytest.fail("change read hydrated a catalog page"))
-        empty = client.post(url + "/changes", headers=owner_headers, json=args)
-        assert empty.status_code == 200
-        assert empty.json()["changes"] == [] and empty.json()["has_more"] is True
-        resumed = empty.json()["next_cut"]
-        assert resumed != checkpoint
-        removal = client.post(url + "/changes", headers=owner_headers, json={"after": resumed, "limit": 1})
+        removal = client.post(url + "/changes", headers=owner_headers, json=args)
         assert removal.status_code == 200 and removal.headers["Cache-Control"] == "private, no-store"
     comparison = reader.provider.changes(after=reference.cut, actor=reader.actor, scope=reader.scope, limit=2)
     event, = comparison.changes
@@ -368,7 +442,10 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
     from fastapi.testclient import TestClient
     from adaos.apps.api import desktop_application_registry as api
     from adaos.apps.api.router_registry import mount_runtime_routers
+    from adaos.ports.resource_registry import MAX_REGISTRY_CHANGE_BATCH_ITEMS
     from adaos.sdk.developer import compositions
+    from adaos.services.application_registry_projection import WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND
+    from adaos.services.applications.registry_changes import CatalogHeaderWitness, append_catalog_change
     from adaos.services.workspaces import index
     from test_application_registry_projection import _project, _write_project
 
@@ -400,21 +477,56 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         reader.store.save_application(replace(outside, revision=2, display={"title": "Updated elsewhere"}), expected_revision=1)
         retained = client.get(route, headers=paired, params=continuation)
         assert retained.status_code == 200 and retained.json() == original_page.json()
+
+        # A burst of commits outside Installed still has continuous journal
+        # evidence, even when it exceeds one change response's row limit.
+        with reader.projection.navigation._write() as con:
+            sequence = con.execute("SELECT card_change_sequence FROM application_navigation_state").fetchone()[0]
+            before = CatalogHeaderWitness("before", 2, False, False)
+            for revision in range(3, 4 + MAX_REGISTRY_CHANGE_BATCH_ITEMS):
+                after = CatalogHeaderWitness(str(revision), revision, False, False)
+                append_catalog_change(con, "beta", before, after)
+                before = after
+        retained = client.get(route, headers=paired, params=continuation)
+        assert retained.status_code == 200 and retained.json() == original_page.json()
+
+        with reader.projection.navigation._write() as con:
+            lost = con.execute("DELETE FROM application_catalog_card_change WHERE sequence=? RETURNING *",
+                               (sequence + 1,)).fetchone()
+        assert client.get(route, headers=paired, params=continuation).status_code == 409
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change VALUES(?,?,?,?,?,?,?)", tuple(lost))
+
         empty = client.post(route + "/changes", headers=paired, json={"after": observation})
         assert empty.status_code == 200 and empty.json()["changes"] == []
         assert empty.json()["next_cut"] != observation
 
+        location = tmp_path / "projects"
+        claimed = _project("alpha", "scenario:alpha")
+        claimed["catalog"]["title"] = "A Project already represented by its installed Application"
+        _write_project(location, claimed)
+        reader.projection.refresh_workspace_manifest(location / "alpha" / "project.yaml",
+            parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+        retained = client.get(route, headers=paired, params=continuation)
+        assert retained.status_code == 200 and retained.json() == original_page.json()
+        no_compatibility_change = client.post(route + "/changes", headers=paired,
+                                              json={"after": empty.json()["next_cut"]})
+        assert no_compatibility_change.status_code == 200 and no_compatibility_change.json()["changes"] == []
+
         entry = _project("legacy_a", "scenario:legacy_a")
         entry["catalog"]["title"] = "A compatibility edition"
-        location = tmp_path / "projects"
         _write_project(location, entry)
         reader.projection.refresh_workspace_manifest(location / "legacy_a" / "project.yaml",
             parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
         rejected = client.get(route, headers=paired, params=continuation)
         assert rejected.status_code == 409
         assert rejected.json()["detail"]["reason_code"] == "registry_workspace_project_cut_changed"
-        stale_observation = client.post(route + "/changes", headers=paired, json={"after": empty.json()["next_cut"]})
-        assert stale_observation.status_code == 409 and stale_observation.json()["detail"]["status"] == "resync_required"
+        project_change = client.post(route + "/changes", headers=paired, json={"after": empty.json()["next_cut"]})
+        assert project_change.status_code == 200
+        workspace_projects = {row["id"]: row for row in reader.projection.list_workspace_projects()}
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in project_change.json()["changes"]] == [
+            ("project:legacy_a", "upsert", workspace_projects["legacy_a"]["manifest_digest"]),
+        ]
         fresh = client.get(route, headers=paired, params={**query, "observe_changes": True})
         assert fresh.status_code == 200 and fresh.json()["items"][0]["application"]["application_id"] == "legacy_a"
         next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
@@ -426,9 +538,131 @@ def test_paired_installed_cursor_tracks_workspace_compatibility_and_installed_me
         batch = client.post(route + "/changes", headers=paired, json={"after": fresh.json()["observation_cut"]})
         assert batch.status_code == 200
         assert [(change["resource_ref"], change["revision"]) for change in batch.json()["changes"]] == [("application:alpha", 2)]
+
+        beta = reader.store.get_installation("beta")
+        installed_beta = reader.store.save_installation(
+            replace(beta, revision=beta.revision + 1, status="active"), expected_revision=beta.revision,
+        )
+        beta_event = client.post(route + "/changes", headers=paired,
+                                 json={"after": batch.json()["next_cut"], "limit": 1})
+        assert beta_event.status_code == 200 and beta_event.json()["has_more"]
+        assert [change["resource_ref"] for change in beta_event.json()["changes"]] == ["application:beta"]
+        claimed = client.post(route + "/changes", headers=paired, json={"after": beta_event.json()["next_cut"]})
+        assert claimed.status_code == 200 and not claimed.json()["has_more"]
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in claimed.json()["changes"]] == [
+            ("project:claimed_legacy", "remove", None),
+        ]
+
+        reader.store.save_installation(replace(installed_beta, revision=installed_beta.revision + 1, status="removed"),
+                                       expected_revision=installed_beta.revision)
+        exposed = client.post(route + "/changes", headers=paired, json={"after": claimed.json()["next_cut"]})
+        assert exposed.status_code == 200
+        assert [(change["resource_ref"], change["kind"], change["revision"]) for change in exposed.json()["changes"]] == [
+            ("application:beta", "remove", 2),
+            ("project:claimed_legacy", "upsert", workspace_projects["claimed_legacy"]["manifest_digest"]),
+        ]
+        with reader.projection.navigation._write() as con:
+            missing = con.execute("""DELETE FROM application_catalog_card_change_project
+                                      WHERE sequence=(SELECT max(sequence) FROM application_catalog_card_change)
+                                      RETURNING *""").fetchone()
+        gap = client.post(route + "/changes", headers=paired, json={"after": claimed.json()["next_cut"]})
+        assert gap.status_code == 409 and gap.json()["detail"]["reason_code"] == "registry_change_gap"
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change_project VALUES(?,?)", tuple(missing))
+            generation = reader.projection._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+            reader.projection._set_meta(con, f"project_source_generation:{WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND}", generation + 1)
+        old_writer = client.post(route + "/changes", headers=paired, json={"after": exposed.json()["next_cut"]})
+        assert old_writer.status_code == 409 and old_writer.json()["detail"]["reason_code"] == "registry_change_epoch_changed"
+
         authority.access.revoke_session("session-" + owner.id, actor=owner)
-        denied = client.post(route + "/changes", headers=paired, json={"after": batch.json()["next_cut"]})
+        denied = client.post(route + "/changes", headers=paired, json={"after": exposed.json()["next_cut"]})
         assert denied.status_code == 403 and "changes" not in denied.json()
+
+
+@pytest.mark.parametrize("view", ["installed", "marketplace"])
+def test_paired_title_cursor_observes_entries_and_departures_from_search(reader, authority, monkeypatch, tmp_path, view):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from adaos.apps.api import desktop_application_registry as api
+    from adaos.apps.api.router_registry import mount_runtime_routers
+    from test_application_registry_navigation import installation, release
+
+    room = "catalog-title-room"
+    monkeypatch.setattr(api, "load_config", lambda: SimpleNamespace(role="hub"))
+    monkeypatch.setattr(api, "current_subnet_id", lambda: "subnet")
+    monkeypatch.setattr(workspace_index, "workspace_exists", lambda ident: ident == room)
+    for app_id, title in (("focus_a", "Focus A"), ("focus_b", "Focus B"), ("outside", "Other")):
+        value = reader.store.save_application(
+            replace(application(app_id, app_id), display={"title": title}, visibility="public"), expected_revision=0,
+        )
+        published = reader.store.put_release(release(value, app_id))
+        reader.store.set_channel(app_id, "stable", published.release_digest, expected_release_digest=None)
+        reader.store.save_installation(installation(published), expected_revision=0)
+
+    def rename(title):
+        value = reader.store.get_application("outside")
+        reader.store.save_application(
+            replace(value, revision=value.revision + 1, display={"title": title}), expected_revision=value.revision,
+        )
+
+    app = FastAPI()
+    mount_runtime_routers(app)
+    route = f"/api/node/yjs/webspaces/{room}/application-registry/catalog"
+    headers = {"X-AdaOS-Desktop-Credential": credential(authority, authority.access.owner)}
+    query = {"view": view, "title": "FOCUS", "sort": "application", "limit": 1}
+    with TestClient(app) as client:
+        first = client.get(route, params=query, headers=headers)
+        assert first.status_code == 200 and first.json()["items"][0]["application"]["application_id"] == "focus_a"
+        next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+        second = client.get(route, params=next_query, headers=headers)
+        assert second.status_code == 200 and second.json()["items"][0]["application"]["application_id"] == "focus_b"
+
+        rename("Still outside the search")
+        retained = client.get(route, params=next_query, headers=headers)
+        assert retained.status_code == 200 and retained.json() == second.json()
+        with reader.projection.navigation._write() as con:
+            legacy = con.execute("""DELETE FROM application_catalog_card_change_title
+                                    WHERE sequence=(SELECT max(sequence) FROM application_catalog_card_change)
+                                    RETURNING *""").fetchone()
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        with reader.projection.navigation._write() as con:
+            con.execute("INSERT INTO application_catalog_card_change_title VALUES(?,?,?)", tuple(legacy))
+
+        with reader.projection.navigation._write() as con:
+            con.execute("DROP TABLE application_catalog_card_change_title")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        fresh = client.get(route, params=query, headers=headers)
+        next_query = {**query, "cursor": fresh.json()["pagination"]["next_cursor"]}
+        rename("Another unrelated title")
+        assert client.get(route, params=next_query, headers=headers).status_code == 200
+
+        rename("Focus newcomer")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+        first = client.get(route, params=query, headers=headers)
+        assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+        next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+        rename("Left the search")
+        assert client.get(route, params=next_query, headers=headers).status_code == 409
+
+        if view == "installed":
+            from adaos.sdk.developer import compositions
+            from test_application_registry_projection import _project, _write_project
+
+            project = _project("outside", "scenario:outside")
+            project["catalog"]["title"] = "Focus compatibility"
+            projects = tmp_path / "compatibility"
+            _write_project(projects, project)
+            reader.projection.refresh_workspace_manifest(projects / "outside" / "project.yaml",
+                parser=compositions._parse_project, schema_bytes=compositions._schema_path().read_bytes())
+            first = client.get(route, params=query, headers=headers)
+            assert first.status_code == 200 and first.json()["pagination"]["has_more"]
+            next_query = {**query, "cursor": first.json()["pagination"]["next_cursor"]}
+            installed = reader.store.get_installation("outside")
+            reader.store.save_installation(
+                replace(installed, revision=installed.revision + 1, status="removed"),
+                expected_revision=installed.revision,
+            )
+            assert client.get(route, params=next_query, headers=headers).status_code == 409
 
 
 def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader, authority, monkeypatch):
@@ -526,7 +760,10 @@ def test_catalog_home_observation_tracks_only_the_current_workspace_pins(reader,
     assert denied.status_code == 403 and "changes" not in denied.json()
 
 
-def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits(reader, authority, monkeypatch):
+@pytest.mark.parametrize("recover_projection", (False, True), ids=("settled", "recovered"))
+def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits(
+    reader, authority, monkeypatch, recover_projection,
+):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from adaos.apps.api import desktop_application_registry as api
@@ -598,7 +835,12 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
 
         args, kwargs = pending.pop()
         assert kwargs["placement_webspace_id"] == neighbor
-        finish(*args, **kwargs)
+        if recover_projection:
+            assert navigation.recover_pending(store, older_than_seconds=0) == {
+                "examined": 1, "recovered": 1, "pending": 0,
+            }
+        else:
+            finish(*args, **kwargs)
         assert store.get_runtime_selection(neighbor, "alpha").release_digest == current.release_digest
         assert_cards_current()
         assert wakes == []
@@ -627,6 +869,43 @@ def test_desktop_card_observation_and_cursor_ignore_placement_only_owner_commits
             assert [item["resource_ref"] for item in response.json()["changes"]] == ["application:alpha"]
             assert page_at(view, cursor=baseline["pagination"]["next_cursor"]).status_code == 409
             assert page_at(view).json()["items"][0]["marketplace_release"]["version"] == "2.0.0"
+
+
+def test_installed_card_changes_page_only_its_members_and_resync_on_a_gap(reader):
+    store = reader.store
+    navigation = reader.projection.navigation
+    beta = store.get_application("beta")
+    beta = store.save_application(replace(beta, visibility="public", revision=2), expected_revision=1)
+    public = store.get_installation("beta").installed_release_digest
+    store.set_channel("beta", "stable", public, expected_release_digest=None)
+    start = navigation.diagnostics()["card_change_sequence"]
+
+    for edit in range(5):
+        beta = store.save_application(replace(beta, revision=beta.revision + 1, display={"title": f"Beta {edit}"}),
+                                      expected_revision=beta.revision)
+    assert navigation.diagnostics()["card_change_sequence"] == start + 5
+
+    def installed_changes(after):
+        return navigation.catalog_changes(after=after, limit=1, installed_only=True, catalog_cards_only=True)
+
+    ignored = installed_changes(start)
+    assert not ignored.resync_required and not ignored.has_more
+    assert ignored.changes == () and ignored.next_sequence == start + 5
+
+    alpha = store.get_application("alpha")
+    for edit in range(2):
+        alpha = store.save_application(replace(alpha, revision=alpha.revision + 1, display={"title": f"Alpha {edit}"}),
+                                       expected_revision=alpha.revision)
+    page = installed_changes(start)
+    assert page.has_more and page.next_sequence == start + 6
+    assert [(item.application_id, item.revision) for item in page.changes] == [("alpha", alpha.revision - 1)]
+    following = installed_changes(page.next_sequence)
+    assert not following.has_more and following.next_sequence == start + 7
+    assert [(item.application_id, item.revision) for item in following.changes] == [("alpha", alpha.revision)]
+
+    with reader.projection._connect() as con:
+        con.execute("DELETE FROM application_catalog_card_change WHERE sequence=?", (start + 2,))
+    assert installed_changes(start).resync_required
 
 
 def test_browser_dashboard_exports_exact_versions_and_status_without_control_authority(reader, authority, monkeypatch):
@@ -778,7 +1057,9 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     from adaos.services.root_mcp import tokens
     from adaos.apps.api import root_endpoints
     from adaos.services.applications.registry_read import application_registry_read_profile
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
     from test_application_trusted_metadata import _authority, _records, _target
+    from test_application_registry_navigation import release_with_tool, tool_package
 
     store, projection, _service = catalog
     # The shared candidate fixture deliberately bypasses model enrichment.
@@ -804,7 +1085,9 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     tools = {item["name"]: item for item in listed.json()["result"]["tools"]}
     assert set(tools) == {"applications.list", "applications.show", "applications.changes",
                           "applications.observe_federated_release", "applications.observe_cbs",
-                          "applications.list_cbs_requirements", "applications.list_package_impact",
+                          "applications.observe_tool_interface",
+                          "applications.list_cbs_requirements", "applications.list_cbs_requirement_contracts",
+                          "applications.list_package_impact",
                           "applications.list_cbs_dependency_impact"}
     for name, definition in tools.items():
         assert definition["inputSchema"] == mcp_service.get_tool_contract(name).input_schema
@@ -851,11 +1134,24 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert remote["observation"]["release"]["publisher_ref"] == application.publisher_ref
     assert remote["registry"]["cut"]["collection_ref"] == "applications:federated_releases"
 
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services.applications.cbs import ApplicationCBSService
+    from test_application_cbs_admission import _compilation
+
+    compilation = _compilation()
+    compilation["application_ref"] = "application:alpha"
+    compilation.pop("compilation_digest")
+    compilation["compilation_digest"] = canonical_payload_digest(compilation)
+    cbs = ApplicationCBSService(store.state_dir)
+    cbs.register(compilation)
     monkeypatch.setattr(sdk, "require_ctx", lambda *_: SimpleNamespace(paths=SimpleNamespace(workspace_dir=lambda: tmp_path)))
     semantic = read("applications.observe_cbs", {"application_id": "alpha"})
     assert semantic["summary"]["stages"]["requirement"] == {"status": "not_compiled", "count": 0}
     assert semantic["summary"]["stages"]["activation"] == {"status": "active"}
     semantic_cut = semantic["registry"]["cut"]
+    unrelated = cbs.semantic_sources_root / "records" / "unrelated.json"
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    unrelated.write_text("{", encoding="utf-8")
     exact_semantic = read("applications.observe_cbs", {"application_id": "alpha",
                           "read": {"mode": "exact", "cut": semantic_cut}})
     assert exact_semantic["summary"] == semantic["summary"]
@@ -873,6 +1169,15 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     })
     assert dependency["applications"] == [] and dependency["page"]["has_more"] is False
     assert dependency["page"]["cut"]["collection_ref"] == "applications:installed_cbs_dependency_impact"
+    built = tool_package(tmp_path / "jsonrpc-skill")
+    ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages").put(built.archive_bytes)
+    exact_release = store.put_release(release_with_tool(store.get_application("alpha"), built.ref))
+    interface = read("applications.observe_tool_interface", {
+        "application_id": exact_release.application_id, "release_digest": exact_release.release_digest,
+        "component_ref": built.ref.key, "tool_name": "inspect",
+    })
+    assert interface["observation"]["package_digest"] == built.ref.digest
+    assert interface["registry"]["cut"]["collection_ref"] == "applications:release_tool_interface"
 
     arguments = {"application_id": "absent", "view": "summary", "read": {"mode": "current"}}
     absent_rpc = client.post("/v1/root/mcp", headers=auth, json={
@@ -892,7 +1197,7 @@ def test_native_application_reads_share_canonical_jsonrpc_contract_and_current_c
     assert error["details"] == {
         "reason_code": "application_not_found", "read_status": "not_found", "retryable": False,
     }
-    assert len(calls) == 10 and all(call[1] == "/v1/root/mcp/call" for call in calls)
+    assert len(calls) == 11 and all(call[1] == "/v1/root/mcp/call" for call in calls)
 
 
 def test_package_impact_pages_only_current_installed_exact_package_relationships(reader, monkeypatch):
@@ -1012,7 +1317,16 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     first = call_http(tool_id, arguments=request)["response"]["result"]
     candidate, = first["requirements"]
     assert candidate["status"] == "candidate" and candidate["basis"] == "release_admission"
+    candidate_requirement = next(row for row in compilation["requirements"]
+                                 if row["requirement_digest"] == candidate["requirement_digest"])
+    assert candidate["declaration"] == {name: candidate_requirement[name] for name in ("requirement_ref", "contract_range")}
     source_resolution, = admission["resolutions"]
+    selected_contract, = [contract for contract in source_resolution["selected_contracts"]
+                          if contract["kind"] == "capability" and contract["ref"] == candidate["capability_ref"]]
+    assert candidate["selected_capability_contract"] == {
+        "capability_ref": selected_contract["ref"], "version": selected_contract["version"],
+        "digest": selected_contract["digest"],
+    }
     assert candidate["provenance"] == {
         "resolution_digest": source_resolution["resolution_digest"], "plan_digest": admission["plans"][0]["plan_digest"],
         "binding_definition_digest": source_resolution["binding_definition"]["digest"],
@@ -1029,20 +1343,122 @@ def test_native_cbs_requirement_pages_are_exact_and_do_not_disclose_binding_payl
     assert second["ok"] and capabilities == ["applications.read"]
     rejected, = second["result"]["requirements"]
     assert rejected["status"] == "rejected" and "unmet_requirement" in rejected["reasons"]
+    assert "selected_capability_contract" not in rejected
     assert all(value is None for value in rejected["provenance"].values())
     assert second["result"]["page"]["offset"] == 1 and not second["result"]["page"]["has_more"]
     assert second["result"]["page"]["cut"] == exact["cut"]
+    same_candidate = sdk.list_application_cbs_requirements(**request, read=exact)
+    assert same_candidate["ok"]
+    assert same_candidate["result"]["requirements"] == [candidate]
+    assert same_candidate["result"]["page"]["cut"] == exact["cut"]
     primary = release.project_release.components[0]
     impact = sdk.list_application_package_impact(primary.key, primary.digest, limit=1)
-    assert impact["ok"] and capabilities == ["applications.read", "applications.read"]
+    assert impact["ok"] and capabilities == ["applications.read"] * 3
     assert impact["result"]["applications"] == [{"application_id": app.application_id, "release_digest": release.release_digest,
                                                   "installation_revision": installed.revision, "relation": "component"}]
+
+    contracts_tool = "applications.list_cbs_requirement_contracts"
+    chosen = {**request, "requirement_digest": candidate["requirement_digest"]}
+    contracts_page = call_http(contracts_tool, arguments=chosen)["response"]["result"]
+    binding, = contracts_page["contracts"]
+    assert binding == {
+        "kind": "binding_definition", **source_resolution["binding_definition"], "version": None,
+        "resolution_digest": source_resolution["resolution_digest"], "basis": "release_admission",
+    }
+    contract_read = {"mode": "exact", "cut": contracts_page["page"]["cut"]}
+    contract_next = {**chosen, "cursor": contracts_page["page"]["next_cursor"], "read": contract_read}
+    contract_sdk = sdk.list_application_cbs_requirement_contracts(**contract_next)
+    assert contract_sdk["ok"] and capabilities == ["applications.read"] * 4
+    portable, = contract_sdk["result"]["contracts"]
+    assert portable == {
+        **selected_contract, "kind": "capability_contract",
+        "resolution_digest": source_resolution["resolution_digest"], "basis": "release_admission",
+    }
+    assert contract_sdk["result"]["page"]["cut"] == contract_read["cut"]
+    rejected_address = {**chosen, "requirement_digest": rejected["requirement_digest"]}
+    empty = call_http(contracts_tool, arguments=rejected_address)["response"]
+    assert empty["ok"] and empty["result"]["contracts"] == []
+    wrong_cursor = call_http(contracts_tool, arguments={**contract_next, **rejected_address})["response"]
+    assert wrong_cursor["error"]["code"] == "registry_resync_required"
+    absent = call_http(contracts_tool, arguments={**chosen, "requirement_digest": "sha256:" + "8" * 64})["response"]
+    assert absent["error"]["details"]["reason_code"] == "cbs_requirement_not_found"
+
+    from fastapi import FastAPI
+    from adaos.apps.api import hosted_application_registry as hosted_api
+    from adaos.services.root.client import RootHttpClient, RootHttpError
+    from adaos.services.root_mcp import sessions
+
+    hosted = FastAPI()
+    hosted.include_router(hosted_api.router)
+    hosted_client = TestClient(hosted)
+    config = SimpleNamespace(role="hub", zone_id="ru", subnet_id="publisher")
+    monkeypatch.setattr(hosted_api, "get_ctx", lambda: SimpleNamespace(config=config))
+    root_client = RootHttpClient(base_url="https://root.registry.test", cert=("hub.cert", "hub.key"))
+    monkeypatch.setattr(RootHttpClient, "from_hub_config", classmethod(lambda _, conf: root_client))
+    monkeypatch.setattr(sessions, "get_mcp_session_lease_record", lambda *_: pytest.fail("used the local lease issuer"))
+    handoff = {
+        "schema": "adaos.root.mcp.registry_read.v1", "tool_id": contracts_tool,
+        "session_id": "mcp_sess_aaaaaaaaaaaaaaaa", "arguments": chosen,
+        "target_id": "hub:publisher", "subnet_id": "publisher", "zone": "ru",
+        "audience": "paired-reader", "capability_profile": "ApplicationsCatalogReader",
+    }
+    active_ticket = "x" * 43
+    resolver_calls = 0
+    revoke_on_resolution = None
+
+    def resolve(self, ticket):
+        nonlocal resolver_calls
+        assert self is root_client
+        resolver_calls += 1
+        if ticket != active_ticket or resolver_calls == revoke_on_resolution:
+            raise RootHttpError("registry_read_scope_forbidden", status_code=403)
+        return handoff
+
+    monkeypatch.setattr(RootHttpClient, "resolve_mcp_registry_read", resolve)
+    endpoint = "/api/application-registry/hosted-mcp/read"
+
+    def read_hosted(ticket=active_ticket):
+        return hosted_client.post(endpoint, json={"ticket": ticket})
+
+    first_hosted = read_hosted()
+    assert first_hosted.status_code == 200 and first_hosted.headers["cache-control"] == "private, no-store"
+    first_result = first_hosted.json()["result"]
+    assert first_result["contracts"] == [binding]
+    hosted_cut = first_result["page"]["cut"]
+    assert {key: value for key, value in hosted_cut.items() if key != "token"} == {
+        key: value for key, value in contracts_page["page"]["cut"].items() if key != "token"
+    }
+    assert resolver_calls >= 2
+    remote_cursor = first_result["page"]["next_cursor"]
+    assert isinstance(remote_cursor, str) and remote_cursor
+    handoff["arguments"] = {**chosen, "cursor": remote_cursor, "read": {"mode": "exact", "cut": hosted_cut}}
+    resumed_hosted = read_hosted()
+    assert resumed_hosted.json()["result"]["contracts"] == contract_sdk["result"]["contracts"]
+    assert resumed_hosted.json()["result"]["page"]["cut"] == hosted_cut
+
+    handoff["session_id"] = "mcp_sess_bbbbbbbbbbbbbbbb"
+    denied_cursor = read_hosted()
+    assert denied_cursor.json()["error"]["code"] == "registry_resync_required"
+    assert not denied_cursor.json().get("result")
+    handoff["arguments"] = chosen
+    assert read_hosted().json()["result"]["contracts"] == [binding]
+    handoff["zone"] = "us"
+    assert read_hosted().status_code == 403
+    handoff["zone"] = "ru"
+    assert read_hosted("z" * 43).status_code == 403
+    misplaced = hosted_client.post(endpoint, json={"ticket": active_ticket, "zone": "ru"})
+    assert misplaced.status_code == 422 and active_ticket not in misplaced.text
+    revoke_on_resolution = resolver_calls + 3
+    revoked = read_hosted()
+    assert revoked.status_code == 403 and not revoked.json().get("result")
 
     now[0] += timedelta(seconds=30)
     requalified = native.admit(**(facts | {"workspace_ref": "trial:mail-client-requalified"}))
     assert requalified["admission_digest"] != admission["admission_digest"]
     stale = call_http(tool_id, arguments=next_page)["response"]
     assert stale["error"]["code"] == "registry_resync_required" and not stale.get("result")
+    stale_contract = call_http(contracts_tool, arguments=contract_next)["response"]
+    assert stale_contract["error"]["code"] == "registry_resync_required" and not stale_contract.get("result")
     store.save_installation(replace(installed, revision=2, status="removed"), expected_revision=1)
     changed = call_http(tool_id, arguments=request)["response"]
     assert changed["error"]["details"]["reason_code"] == "cbs_selected_release_changed" and not changed.get("result")
@@ -1113,6 +1529,136 @@ def test_published_application_change_snapshot_query_is_the_actual_supported_pro
     assert first.cut.collection_ref == profile["changes"]["collection_ref"]
     batch = reader.provider.changes(after=first.cut, actor=reader.actor, scope=reader.scope, limit=10)
     assert batch.status == "ready"
+
+
+def test_development_cbs_reads_revisioned_project_and_reverse_capability_through_local_sdk(catalog, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+
+    from adaos.apps.api import server as api_server
+    from adaos.sdk.developer import compositions
+    from adaos.services import runtime_executor
+    from adaos.services.applications import registry_development_cbs
+    from adaos.services.applications.registry_read import DEVELOPMENT_CBS_TOOL
+    from test_application_registry_projection import _project, _rebuild, _write_project
+
+    _mcp_fixture(catalog, monkeypatch)
+    store, projection, _ = catalog
+    installed = store.list_installations()
+    projects = tmp_path / "projects"
+    monkeypatch.setattr(compositions, "_root_parent", lambda: projects)
+    monkeypatch.setattr(compositions, "_registry_projection", lambda: projection)
+    alpha = _project("alpha")
+    capability = "capability:metrics.manage"
+    alpha["compatibility"] = {"required_contracts": [f"{capability}@^1.0.0"]}
+    beta = _project("beta") | {"compatibility": alpha["compatibility"]}
+    unrelated = _project("other")
+    for project in (alpha, beta, unrelated):
+        _write_project(projects, project)
+
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    context = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="builder")))
+    monkeypatch.setattr(sdk, "require_ctx", lambda *_args: context)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    client = TestClient(api_server.app)
+
+    def call_http(tool_id, *, arguments, capability_profile="BuilderDeveloper", actor="skill:builder", **options):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+            "tool_id": tool_id, "arguments": dict(arguments), "capability_profile": capability_profile, "actor": actor,
+            "scope": options.get("scope", {}),
+        })
+        assert response.status_code == 200, response.text
+        assert response.headers["Cache-Control"] == "no-store"
+        body = response.json()
+        Draft202012Validator(mcp_service.get_tool_contract(tool_id).output_schema).validate(body["response"])
+        return body
+
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    assert sdk.list_development_cbs_requirements(project_id="alpha")["error"]["code"] == "application_registry_unavailable"
+    assert not projection.prepare_development_cbs(projects)
+    assert _rebuild(projection, projects)["status"] == "completed"
+    # Emulate an accepted DEV projection written before the CBS profile existed.
+    with projection._connect() as con:
+        con.execute("DELETE FROM projection_meta WHERE key=?", (registry_development_cbs.DEVELOPMENT_CBS_PROFILE_KEY,))
+        con.execute("DROP TABLE development_cbs_requirement")
+        con.execute("DROP TABLE development_cbs_project")
+        con.execute("DROP TABLE development_cbs_capability_cut")
+    assert sdk.list_development_cbs_requirements(capability_ref=capability)["error"]["code"] == "application_registry_unavailable"
+    remaining = iter((False, False, True))
+    assert not projection.prepare_development_cbs(projects, cancelled=lambda: next(remaining))
+    with closing(projection._open_snapshot_reader()) as con:
+        assert con.execute("SELECT 1 FROM sqlite_schema WHERE name='development_cbs_project'").fetchone() is None
+    with monkeypatch.context() as migration:
+        migration.setattr(Path, "read_bytes", lambda *_args: pytest.fail("CBS migration reopened an accepted source"))
+        assert projection.prepare_development_cbs(projects)
+    read_bytes = Path.read_bytes
+
+    def read_addressed_source(path):
+        if path.name == "project.yaml" and path.parent.name != "alpha":
+            pytest.fail("addressed DEV read opened an unrelated Project")
+        return read_bytes(path)
+
+    with monkeypatch.context() as checks:
+        checks.setattr(Path, "read_bytes", read_addressed_source)
+        checks.setattr(registry_development_cbs, "compile_project_cbs",
+                       lambda *_args: pytest.fail("registry read compiled a DEV source"))
+        forward = sdk.list_development_cbs_requirements(project_id="alpha")["result"]
+        reverse = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"]
+    declared, = [item for item in forward["requirements"] if item["capability_ref"] == capability]
+    assert declared == reverse["requirements"][0]
+    assert declared["project_id"] == "alpha" and declared["contract_range"] == "^1.0.0"
+    assert capabilities == ["applications.develop"] * 4 and reverse["page"]["has_more"]
+    cursor = reverse["page"]["next_cursor"]
+
+    unrelated["catalog"]["title"] = "Updated unrelated project"
+    _write_project(projects, unrelated)
+    assert _rebuild(projection, projects)["status"] == "completed"
+    continuation = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1, cursor=cursor)["result"]
+    assert continuation["page"]["cut"] == reverse["page"]["cut"]
+    assert [item["project_id"] for item in continuation["requirements"]] == ["beta"]
+
+    changed = alpha | {"compatibility": {"required_contracts": [f"{capability}@^2.0.0"]}}
+    _write_project(projects, changed)
+    assert sdk.list_development_cbs_requirements(project_id="alpha")["error"]["code"] == "application_registry_unavailable"
+    assert sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"] == reverse
+
+    projection.refresh_development_manifest(projects / "alpha" / "project.yaml", parser=compositions._parse_project,
+                                            schema_bytes=compositions._schema_path().read_bytes())
+    old = sdk.list_development_cbs_requirements(project_id="alpha", source_digest=declared["source_digest"])
+    assert old["error"]["code"] == "registry_resync_required"
+    assert sdk.list_development_cbs_requirements(capability_ref=capability, limit=1, cursor=cursor)["error"]["code"] == "registry_resync_required"
+    current = sdk.list_development_cbs_requirements(capability_ref=capability, limit=1)["result"]["requirements"][0]
+    assert current["contract_range"] == "^2.0.0" and current["requirement_digest"] != declared["requirement_digest"]
+    assert current["source_digest"] != declared["source_digest"]
+    projection.remove_development_project("alpha")
+    remaining = sdk.list_development_cbs_requirements(capability_ref=capability)["result"]["requirements"]
+    assert [item["project_id"] for item in remaining] == ["beta"]
+    assert store.list_installations() == installed
+
+    remote = mcp_service.invoke_tool(
+        DEVELOPMENT_CBS_TOOL, arguments={"capability_ref": capability}, actor="owner:fixture", auth_method="owner_token",
+        auth_context={"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture", "capabilities": ["*"]},
+        scope={"subnet_id": "publisher"},
+    ).to_dict()
+    assert remote["error"]["code"] == "forbidden"
+    wrong_scope = call_http(DEVELOPMENT_CBS_TOOL, arguments={"capability_ref": capability},
+                            scope={"subnet_id": "foreign"})["response"]
+    assert wrong_scope["error"]["code"] == "forbidden"
+    ordinary = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+        "tool_id": DEVELOPMENT_CBS_TOOL, "arguments": {"capability_ref": capability},
+        "capability_profile": "ApplicationsCatalogReader", "actor": "skill:registry_reader",
+    })
+    assert ordinary.status_code == 403
 
 
 def test_verified_ingress_only_binds_the_matching_registry_owner(monkeypatch):
@@ -1384,9 +1930,12 @@ def test_installed_aggregate_changes_remove_uninstalled_apps_and_keep_local_beta
                               actor=r.actor, scope=r.scope, limit=1).status == "resync_required"
 
     beta = r.store.get_application("beta")
-    r.store.save_application(replace(beta, revision=2), expected_revision=1)
+    for _ in range(5):
+        beta = r.store.save_application(replace(beta, revision=beta.revision + 1), expected_revision=beta.revision)
     alpha_installation = r.store.get_installation("alpha")
     r.store.save_installation(replace(alpha_installation, status="removed", revision=2), expected_revision=1)
+    managed = r.store.get_application("managed")
+    r.store.save_application(replace(managed, revision=2), expected_revision=1)
     beta_installation = r.store.get_installation("beta")
     r.store.save_installation(replace(beta_installation, status="active", revision=2), expected_revision=1)
 
@@ -1396,14 +1945,13 @@ def test_installed_aggregate_changes_remove_uninstalled_apps_and_keep_local_beta
     with monkeypatch.context() as patch:
         patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("incremental changes hydrated a snapshot"))
         first = changes(installed.cut)
-        assert first.status == "ready" and first.has_more and not first.changes and first.next_cut != installed.cut
+        assert first.status == "ready" and first.has_more and first.next_cut != installed.cut
+        assert [(row.resource_ref, row.kind) for row in first.changes] == [("application:alpha", "remove")]
         second = changes(first.next_cut)
-        assert [(row.resource_ref, row.kind) for row in second.changes] == [("application:alpha", "remove")]
-        third = changes(second.next_cut)
-        assert [(row.resource_ref, row.kind) for row in third.changes] == [("application:beta", "upsert")]
-        assert not third.has_more
+        assert [(row.resource_ref, row.kind) for row in second.changes] == [("application:beta", "upsert")]
+        assert not second.has_more
     current = aggregate_page(r, installed_only=True, read=RegistryReadConstraint("at_least", installed.cut))
-    assert current.cut == third.next_cut
+    assert current.cut == second.next_cut
     assert {record.resource_ref for record in current.records} == {"application:beta", "application:trial_app"}
     assert "application:alpha" in {record.resource_ref for record in aggregate_page(r).records}
     r.policy["revision"] = "new-visibility"
@@ -1434,9 +1982,8 @@ def test_public_aggregate_changes_follow_confirmed_catalog_membership(reader, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(r.provider, "read_page", lambda **_: pytest.fail("incremental changes hydrated a snapshot"))
-        empty = changes(snapshot.cut)
-        assert empty.status == "ready" and empty.has_more and not empty.changes and empty.next_cut != snapshot.cut
-        joined = changes(empty.next_cut)
+        joined = changes(snapshot.cut)
+        assert joined.status == "ready" and joined.has_more and joined.next_cut != snapshot.cut
         assert [(row.resource_ref, row.kind, row.revision) for row in joined.changes] == [
             ("application:beta", "upsert", 2),
         ]
@@ -1458,21 +2005,32 @@ def test_public_aggregate_changes_follow_confirmed_catalog_membership(reader, mo
     ("installed_only", "application_catalog_installed_membership"),
     ("catalog_only", "application_catalog_public_membership"),
 ])
-def test_change_gap_after_old_writer_requires_resync_only_for_that_profile(reader, membership_filter, membership_table):
+@pytest.mark.parametrize("missing_table", (False, True), ids=("missing-row", "missing-table"))
+def test_change_gap_after_old_writer_requires_resync_only_for_that_profile(
+    reader, membership_filter, membership_table, missing_table,
+):
     import sqlite3
 
     r = reader
     scoped = aggregate_page(r, **{membership_filter: True})
     complete = aggregate_page(r)
+    managed = r.store.get_application("managed")
+    r.store.save_application(replace(managed, revision=2), expected_revision=1)
+    unrelated_sequence = r.projection.navigation.diagnostics()["change_sequence"]
     alpha = r.store.get_application("alpha")
     r.store.save_application(replace(alpha, revision=2), expected_revision=1)
     # An older writer preserves the aggregate event and has no scoped membership witness.
     with sqlite3.connect(r.projection.db_path) as con:
-        con.execute(f"DROP TABLE {membership_table}")
+        if missing_table:
+            con.execute(f"DROP TABLE {membership_table}")
+        else:
+            con.execute(f"DELETE FROM {membership_table} WHERE sequence=?", (unrelated_sequence,))
     missing = r.provider.changes(after=scoped.cut, actor=r.actor, scope=r.scope, limit=4)
     assert missing.status == "resync_required" and not missing.changes and missing.next_cut is None
     aggregate = r.provider.changes(after=complete.cut, actor=r.actor, scope=r.scope, limit=4)
-    assert [(row.resource_ref, row.kind) for row in aggregate.changes] == [("application:alpha", "upsert")]
+    assert [(row.resource_ref, row.kind) for row in aggregate.changes] == [
+        ("application:managed", "upsert"), ("application:alpha", "upsert"),
+    ]
 
     fresh = aggregate_page(r, **{membership_filter: True})
     assert r.provider.changes(after=fresh.cut, actor=r.actor, scope=r.scope, limit=4).status == "ready"
@@ -1966,6 +2524,12 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
     }[membership_filter]
     assert snapshot_ids == expected_ids
 
+    if membership_filter is not None:
+        managed = store.get_application("managed")
+        for _ in range(3):
+            managed = store.save_application(
+                replace(managed, revision=managed.revision + 1), expected_revision=managed.revision,
+            )
     if installed_only:
         installation = store.get_installation("alpha")
         store.save_installation(replace(installation, status="removed", revision=2), expected_revision=1)
@@ -1978,12 +2542,13 @@ def test_sdk_application_read_crosses_local_http_and_root_dispatcher(
         alpha = store.get_application("alpha")
         store.save_application(replace(alpha, revision=2), expected_revision=1)
         expected_change = ("application:alpha", "upsert", 2)
-    changes = sdk.read_application_catalog_changes(snapshot_cut, limit=10)
+    changes = sdk.read_application_catalog_changes(snapshot_cut, limit=1)
     assert changes["ok"] is True
     assert [
         (item["resource_ref"], item["kind"], item["revision"])
         for item in changes["result"]["changes"]
     ] == [expected_change]
+    assert changes["result"]["has_more"] is False
     assert requests[-1] == (
         "applications.changes",
         "ApplicationsCatalogReader",
@@ -2129,6 +2694,102 @@ def test_federated_release_read_uses_authenticated_mcp_and_sdk(catalog, tmp_path
                          json={"tool_id": tool_id, "arguments": arguments,
                                "capability_profile": "ApplicationsCatalogReader"})
     assert denied.status_code == 401
+
+
+@pytest.mark.parametrize("operation_id", (None, "metric.inspect"))
+def test_root_and_sdk_read_one_release_tool_through_the_verified_registry(catalog, tmp_path, monkeypatch, operation_id):
+    from fastapi.testclient import TestClient
+    from jsonschema import Draft202012Validator
+    from adaos.apps.api import server as api_server
+    from adaos.domain.artifact_release import canonical_payload_digest
+    from adaos.services import runtime_executor
+    from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
+    from adaos.services.root_mcp.applications_plane import contracts
+    from test_application_registry_navigation import release_with_tool, tool_package
+
+    _mcp_fixture(catalog, monkeypatch)
+    store, _, _ = catalog
+    built = tool_package(tmp_path / "qualified_skill", operation_id=operation_id)
+    ContentAddressedPackageStore(store.state_dir / "artifact_pipeline" / "packages").put(built.archive_bytes)
+    sealed = store.put_release(release_with_tool(store.get_application("alpha"), built.ref))
+    arguments = {"application_id": sealed.application_id, "release_digest": sealed.release_digest,
+                 "component_ref": built.ref.key, "tool_name": "inspect"}
+    tool_id = "applications.observe_tool_interface"
+    auth = {"method": "owner_token", "actor": "owner:fixture", "owner_id": "fixture"}
+
+    def invoke(tool=tool_id, *, args=arguments, scope="publisher", owner=auth):
+        return mcp_service.invoke_tool(tool, actor=owner["actor"], auth_method=owner["method"], auth_context=owner,
+                                       scope={"subnet_id": scope}, arguments=args).to_dict()
+
+    current = invoke()
+    assert current["ok"], current
+    contract = next(item for item in contracts() if item.id == tool_id)
+    Draft202012Validator(contract.output_schema).validate(current)
+    observation = current["result"]["observation"]
+    assert observation["package_digest"] == built.ref.digest
+    assert observation["output_schema_digest"] == canonical_payload_digest({"type": "integer"})
+    assert observation["read_only"] and "policy" not in observation and "input_schema" not in observation
+    if operation_id:
+        assert observation["logical_operation"]["operation_id"] == operation_id
+        assert observation["logical_operation"]["capability_ref"] == "capability:metrics.manage"
+        assert observation["logical_operation"]["binding_delivery_digest"] == built.binding_deliveries[0].digest
+    else:
+        assert "logical_operation" not in observation
+    assert invoke(scope="another_subnet")["error"]["code"] == "forbidden"
+    assert invoke(args=arguments | {"tool_name": "absent"})["error"]["code"] == "not_found"
+    assert invoke(args=arguments | {"release_digest": "sha256:" + "b" * 64})["error"]["code"] == "not_found"
+
+    sdk_scope = SimpleNamespace(skill_ctx=SimpleNamespace(get=lambda: SimpleNamespace(name="mail_reader")),
+                                paths=SimpleNamespace(workspace_dir=lambda: tmp_path))
+    monkeypatch.setenv("ADAOS_TOKEN", "fixture-local-token")
+    monkeypatch.setattr(api_server, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(subnet_id="publisher")))
+    monkeypatch.setattr(api_server, "invoke_root_mcp_tool", mcp_service.invoke_tool)
+
+    async def dispatch(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_executor, "run_runtime_interactive", dispatch)
+    client = TestClient(api_server.app)
+
+    def call_http(tool, *, arguments, capability_profile, actor, **options):
+        response = client.post("/api/admin/root_mcp/call", headers={"X-AdaOS-Token": "fixture-local-token"}, json={
+            "tool_id": tool, "arguments": dict(arguments), "capability_profile": capability_profile, "actor": actor,
+        })
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    http = call_http(tool_id, arguments=arguments, capability_profile="ApplicationsCatalogReader", actor="skill:mail_reader")
+    assert http["ok"] and http["response"]["result"]["observation"] == observation
+    cut = http["response"]["result"]["registry"]["cut"]
+    assert cut != current["result"]["registry"]["cut"]
+    monkeypatch.setattr(sdk, "require_ctx", lambda *args: sdk_scope)
+    capabilities = []
+    monkeypatch.setattr(sdk, "require_skill_capability", lambda _ctx, capability: capabilities.append(capability))
+    monkeypatch.setattr(sdk_root_mcp, "call_local_root_mcp_tool", call_http)
+    exact = sdk.read_application_tool_interface(**arguments, read={"mode": "exact", "cut": cut})
+    assert exact["ok"] and exact["result"]["observation"] == observation
+    assert exact["result"]["registry"]["cut"] == cut and capabilities == ["applications.read"]
+
+    expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    from adaos.services.root_mcp import tokens
+
+    issued = {"token_id": "fixture-token", "status": "active", "capabilities": ["applications.read"],
+              "expires_at": expires, "subnet_id": "publisher", "zone": "lo", "target_ids": []}
+    monkeypatch.setattr(tokens, "get_access_token_record", lambda _: dict(issued))
+    delegated = {"method": "mcp_access_token", "actor": "mcp_access_token:fixture-token", "verified": True,
+                 "access_token_id": "fixture-token", "capabilities": ["applications.read"], "subnet_id": "publisher",
+                 "zone": "lo", "grant_source": "issued_access_token"}
+    original = sdk._get_application_tool_interface
+
+    def revoke_during_read(address):
+        result = original(address)
+        issued["status"] = "revoked"
+        return result
+
+    monkeypatch.setattr(sdk, "_get_application_tool_interface", revoke_during_read)
+    denied = invoke(owner=delegated)
+    assert not denied["ok"] and denied["error"]["code"] == "forbidden" and not denied.get("result")
+    assert issued["status"] == "revoked"
 
 
 @pytest.mark.parametrize("tool_id,read_owner,arguments", [

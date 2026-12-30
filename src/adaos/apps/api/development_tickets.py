@@ -5,30 +5,75 @@ import binascii
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
+import anyio
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
 from adaos.apps.api.auth import require_token
+from adaos.services.applications.runtime_channel import RuntimeChannelConflict
 from adaos.services.builder.repair import BuilderRepairService
 from adaos.services.builder.workspace import BuilderSourceRecoveryRequired
 from adaos.services.development_tickets import (
     TERMINAL_TICKET_STATES,
     DevelopmentTicketService,
+    _default_builder_prototype_status_reader,
+    _default_builder_prototype_submitter,
     development_source_options,
     project_development_ticket_summary,
 )
 from adaos.services.id_gen import new_id
 
 
-router = APIRouter(tags=["development-tickets"], dependencies=[Depends(require_token)])
 _LOG = logging.getLogger("adaos.development_tickets")
+# Keep the package waiter out of the thread capacity used by Tool Bridge execution.
+_PACKAGE_WORKERS = anyio.CapacityLimiter(4)
+
+
+class _TicketRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+        if not self.methods.intersection({"POST", "PATCH"}):
+            return handle
+
+        async def observed(request: Request):
+            trace = request.headers.get("x-adaos-trace-id", "")
+            trace = trace if re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", trace) else "-"
+            started = time.monotonic()
+            _LOG.info("Dev Ticket intake received operation=%s trace_id=%s", self.name, trace)
+            code = 500
+            try:
+                response = await handle(request)
+                code = response.status_code
+                return response
+            except HTTPException as exc:
+                code = exc.status_code
+                raise
+            except RequestValidationError:
+                code = 422
+                raise
+            finally:
+                _LOG.log(
+                    logging.WARNING if code >= 400 else logging.INFO,
+                    "Dev Ticket intake result operation=%s trace_id=%s status=%s committed_ticket_id=%s duration_ms=%.0f",
+                    self.name, trace, code, getattr(request.state, "committed_ticket_id", "-"),
+                    (time.monotonic() - started) * 1000,
+                )
+
+        return observed
+
+
+router = APIRouter(tags=["development-tickets"], dependencies=[Depends(require_token)], route_class=_TicketRoute)
 _REPORT_SYNC_LOCK = threading.Lock()
 _REPORT_SYNC_SCHEDULE_LOCK = threading.Lock()
 _REPORT_SYNC_THREAD: threading.Thread | None = None
@@ -180,64 +225,69 @@ def _resolve_ticket_application(
     return ranked[0][2]
 
 
-def _forward_ticket_to_application_publisher(
-    service: DevelopmentTicketService,
-    ticket_id: str,
+def _forward_ticket_development_reports(
+    requests: Iterable[tuple[str, DevelopmentTicketService]],
     *,
     reports: Any | None = None,
-    applications: Any | None = None,
 ) -> None:
-    """Best-effort local-to-publisher bridge; the report outbox remains durable."""
-
-    ticket = service.get_ticket(ticket_id)
-    if not ticket or str(ticket.get("source") or "") not in {
-        "client_feedback",
-        "ui_feedback",
-    }:
-        return
-    if not _development_ticket_application_identity_weights(ticket):
+    """Resolve current publisher candidates for the batch before forwarding."""
+    pending = []
+    identities: set[str] = set()
+    for ticket_id, service in requests:
+        ticket = service.get_ticket(ticket_id)
+        if not ticket or ticket.get("source") not in {"client_feedback", "ui_feedback"}:
+            continue
+        weights = _development_ticket_application_identity_weights(ticket)
+        if weights:
+            pending.append((ticket_id, service, ticket))
+            identities.update(weights)
+    if not pending:
         return
     try:
         from adaos.services.applications import get_development_report_service
 
         reports = reports or get_development_report_service()
-        # The Application registry can contain hundreds of current.json files.
-        # Re-reading the whole registry once per ticket made a single status
-        # reconciliation perform O(tickets * applications) filesystem work and
-        # starve first-paint API calls on Windows. Callers reconciling a batch
-        # pass one immutable snapshot; one-off forwarding resolves it here.
-        if applications is None:
-            applications = reports.application_store.list_applications()
+        applications = reports.application_store.application_definitions_for_identities(identities)
+    except Exception as exc:
+        _LOG.debug("Development Report candidate lookup deferred error=%s", type(exc).__name__, exc_info=True)
+        return
+
+    for ticket_id, service, ticket in pending:
         application = _resolve_ticket_application(ticket, applications)
         if application is None or application.publisher_ref == reports.subnet_ref:
-            return
-        created = reports.create_report(
-            application_id=application.application_id,
-            summary=str(ticket.get("summary") or "")[:500],
-            details=json.dumps(
-                {
-                    "ticket_id": ticket_id,
-                    "target_scope": ticket.get("target_scope") or {},
-                    "origin_scope": ticket.get("origin_scope") or {},
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            )[:8_000],
-            idempotency_key=f"dev-ticket:{ticket_id}",
-        )
-        service.link_development_report(
-            ticket_id,
-            report=created["report"],
-            relay=created.get("relay") if isinstance(created, Mapping) else None,
-        )
-    except Exception as exc:
-        _LOG.warning(
-            "Development Report forwarding deferred ticket_id=%s error=%s",
-            ticket_id,
-            type(exc).__name__,
-            exc_info=True,
-        )
+            continue
+        origin = dict(ticket.get("origin_scope") or {})
+        reporter = origin.pop("verified_reporter_ref", None)
+        addressed = {"reporter_ref": reporter} if isinstance(reporter, str) and reporter.startswith("user:") else {}
+        try:
+            created = reports.create_report(
+                application_id=application.application_id,
+                summary=str(ticket.get("summary") or "")[:500],
+                details=json.dumps(
+                    {
+                        "ticket_id": ticket_id,
+                        "target_scope": ticket.get("target_scope") or {},
+                        "origin_scope": origin,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                )[:8_000],
+                idempotency_key=f"dev-ticket:{ticket_id}",
+                **addressed,
+            )
+            service.link_development_report(
+                ticket_id,
+                report=created["report"],
+                relay=created.get("relay") if isinstance(created, Mapping) else None,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "Development Report forwarding deferred ticket_id=%s error=%s",
+                ticket_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
 
 
 def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
@@ -255,7 +305,7 @@ def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
 
         reports = get_development_report_service()
         tickets = service.list_report_sync_candidates(limit=1000)
-        applications = reports.application_store.list_applications()
+        pending = []
         for ticket in tickets:
             linked = (
                 ticket.get("metadata", {}).get("development_report", {})
@@ -263,12 +313,8 @@ def _sync_ticket_development_reports(service: DevelopmentTicketService) -> None:
                 else {}
             )
             if not str(linked.get("report_id") or "").strip():
-                _forward_ticket_to_application_publisher(
-                    service,
-                    str(ticket.get("ticket_id") or ""),
-                    reports=reports,
-                    applications=applications,
-                )
+                pending.append((str(ticket.get("ticket_id") or ""), service))
+        _forward_ticket_development_reports(pending, reports=reports)
         reports.flush_outbox(limit=50)
         reports.receive(limit=50)
         for ticket in service.list_report_sync_candidates(limit=1000):
@@ -335,26 +381,7 @@ def _schedule_ticket_development_report_sync(
                     with _REPORT_SYNC_SCHEDULE_LOCK:
                         pending = list(_REPORT_FORWARD_PENDING.items())
                         _REPORT_FORWARD_PENDING.clear()
-                    pending_reports = None
-                    pending_applications = None
-                    if pending:
-                        try:
-                            from adaos.services.applications import get_development_report_service
-
-                            pending_reports = get_development_report_service()
-                            pending_applications = (
-                                pending_reports.application_store.list_applications()
-                            )
-                        except Exception:
-                            pending_reports = None
-                            pending_applications = None
-                    for pending_ticket_id, pending_service in pending:
-                        _forward_ticket_to_application_publisher(
-                            pending_service,
-                            pending_ticket_id,
-                            reports=pending_reports,
-                            applications=pending_applications,
-                        )
+                    _forward_ticket_development_reports(pending)
                     _sync_ticket_development_reports(service)
                     with _REPORT_SYNC_SCHEDULE_LOCK:
                         if not _REPORT_FORWARD_PENDING:
@@ -563,6 +590,7 @@ class DevTicketClaimRequest(BaseModel):
 
 class DevTicketCommentRequest(BaseModel):
     body: str = Field(..., min_length=1)
+    request_id: str | None = Field(default=None, min_length=1, max_length=200)
     actor: str = "ui"
     evidence_refs: list[dict[str, Any]] = Field(default_factory=list)
     expected_revision: int | None = Field(default=None, ge=1)
@@ -810,6 +838,25 @@ def _ticket_detail(service: DevelopmentTicketService, ticket: dict[str, Any]) ->
         "builder_work_items": work_stream["builder_work_items"],
         "development_work_items": work_stream["development_work_items"],
     }
+
+
+def _ticket_evidence_detail(service: DevelopmentTicketService, ticket: dict[str, Any]) -> dict[str, Any]:
+    # Feedback acknowledgements and previews do not require Builder or source qualification.
+    signals = [signal for ref in ticket.get("signal_ids") or [] if (signal := service.get_signal(str(ref)))]
+    return {"projection": "evidence", "ticket": ticket, "signals": signals, "evidence": _evidence_view(ticket, signals)}
+
+
+def _create_ticket_response(service: DevelopmentTicketService, result: dict[str, Any], projection: str) -> dict[str, Any]:
+    ticket = result["ticket"]
+    if projection == "evidence":
+        return {
+            "ok": True,
+            **_ticket_evidence_detail(service, ticket),
+            "request_replayed": result["request_replayed"],
+            "signal_duplicate": result["signal_duplicate"],
+            "ticket_duplicate": result["ticket_duplicate"],
+        }
+    return {"ok": True, **result, "detail": _ticket_detail(service, ticket)}
 
 
 def _ticket_list_item(ticket: Mapping[str, Any]) -> dict[str, Any]:
@@ -1558,6 +1605,7 @@ def list_tickets(
     search: str | None = None,
     projection: str = Query(default="full", pattern="^(full|summary)$"),
     envelope: str = Query(default="both", pattern="^(both|items)$"),
+    include_application_counts: bool = False,
     limit: int | None = Query(default=None, ge=0, le=1000),
     service: DevelopmentTicketService = Depends(_get_service),
 ) -> dict[str, Any]:
@@ -1586,6 +1634,7 @@ def list_tickets(
         scoped_tokens.update(_query_filter_tokens(request, name))
     for value in (scenario_id, skill_id, modal_id, component):
         _append_filter_tokens(scoped_tokens, value)
+    active_by_application: dict[str, int] | None = {} if include_application_counts else None
     tickets = service.list_tickets(
         status=status_filter,
         status_group=status_group,
@@ -1607,6 +1656,7 @@ def list_tickets(
         search=search,
         limit=limit,
         projection=projection,
+        active_by_application=active_by_application,
     )
     items = tickets
     result = {
@@ -1617,27 +1667,25 @@ def list_tickets(
     }
     if envelope != "items":
         result["tickets"] = items
+    if active_by_application is not None:
+        result["active_by_application"] = active_by_application
     return result
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_ticket(
     body: DevTicketCreateRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     try:
         replay = service.replay_create_ticket_request(body.request_id)
         if replay:
-            ticket = replay["ticket"]
-            return {
-                "ok": True,
-                "signal": replay["signal"],
-                "ticket": ticket,
-                "detail": _ticket_detail(service, ticket),
-                "signal_duplicate": True,
-                "ticket_duplicate": True,
-                "request_replayed": True,
-            }
+            request.state.committed_ticket_id = replay["ticket"]["ticket_id"]
+            return _create_ticket_response(
+                service, {**replay, "request_replayed": True, "signal_duplicate": True, "ticket_duplicate": True}, projection,
+            )
         ticket_kind = _ticket_kind_for_create(body.kind, body.ticket_kind)
         signal_kind = _signal_kind_for_create(body.kind, body.signal_kind, ticket_kind)
         evidence = list(body.evidence_refs)
@@ -1677,11 +1725,16 @@ def create_ticket(
                                           ("source_webspace_id", "preview_webspace_id", "scenario_id", "stage", "revision", "ui_digest")}
             if dedup_key:
                 dedup_key = canonical_payload_digest([dedup_key, metadata["reviewed_alpha"]])
-        signal_result = service.capture_signal(
+        origin = dict(body.origin_scope or {"type": "ui", "surface": "development_tickets"})
+        origin.pop("verified_reporter_ref", None)
+        principal = getattr(request.state, "adaos_verified_caller", None)
+        if principal is not None and principal.kind == "user" and body.source in {"client_feedback", "ui_feedback"}:
+            origin["verified_reporter_ref"] = principal.ref()
+        signal_fields = dict(
             kind=signal_kind,
             summary=body.summary,
             owner_scope=body.owner_scope or {"type": "workspace", "id": "local"},
-            origin_scope=body.origin_scope or {"type": "ui", "surface": "development_tickets"},
+            origin_scope=origin,
             target_scope=body.target_scope,
             severity=body.severity,
             blocking=body.blocking,
@@ -1696,8 +1749,7 @@ def create_ticket(
             web_component=body.web_component,
             relation_refs=body.relation_refs,
         )
-        ticket_result = service.ensure_ticket_for_signal(
-            signal_result["signal"],
+        ticket_fields = dict(
             kind=ticket_kind,
             status=body.status,
             priority=body.priority,
@@ -1710,28 +1762,26 @@ def create_ticket(
             web_component=body.web_component,
             relation_refs=body.relation_refs,
         )
-        ticket = ticket_result["ticket"]
-        service.record_create_ticket_request(
-            body.request_id,
-            signal_id=str(signal_result["signal"].get("signal_id") or ""),
-            ticket_id=str(ticket.get("ticket_id") or ""),
-        )
-        if not ticket_result.get("duplicate"):
+        result = service.capture_ticket(body.request_id, signal_fields=signal_fields, ticket_fields=ticket_fields)
+        ticket = result["ticket"]
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        if not result["ticket_duplicate"]:
             _schedule_ticket_development_report_sync(
                 service,
                 ticket_id=str(ticket.get("ticket_id") or ""),
             )
-        return {
-            "ok": True,
-            "signal": signal_result["signal"],
-            "ticket": ticket,
-            "detail": _ticket_detail(service, ticket),
-            "signal_duplicate": bool(signal_result.get("duplicate")),
-            "ticket_duplicate": bool(ticket_result.get("duplicate")),
-            "request_replayed": False,
-        }
+        return _create_ticket_response(service, result, projection)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/requests/{request_id}")
+def get_create_receipt(request_id: str, response: Response, service: DevelopmentTicketService = Depends(_get_service)) -> dict[str, Any]:
+    replay = service.replay_create_ticket_request(request_id)
+    if not replay:
+        raise HTTPException(status_code=404, detail="create_receipt_not_found", headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, **_ticket_evidence_detail(service, replay["ticket"])}
 
 
 @router.get("/events")
@@ -1947,14 +1997,53 @@ def change_work_plan(application_id: str, track: str, body: WorkPlanCommand) -> 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _package_tool_runner(request: Request, service: DevelopmentTicketService):
+    from adaos.apps.api.tool_bridge import ToolCall, call_tool
+    from adaos.services.agent_context import get_ctx
+
+    def run_tool(skill, tool, arguments, *, timeout):
+        webspace = arguments["webspace_id"]
+        app_id = "adaos_builder"
+        try:
+            selection = service.application_store.get_runtime_selection(webspace, app_id)
+        except FileNotFoundError as exc:
+            raise RuntimeChannelConflict("Open Builder in the requested Webspace before starting a package") from exc
+        mutating = tool == "update_current_scenario"
+        call = ToolCall(
+            tool=f"{skill}:{tool}", arguments=arguments, timeout=timeout,
+            intent="mutation" if mutating else "read",
+            idempotency_key=arguments["_meta"]["message_id"] if mutating else None,
+            context={"webspace_id": webspace, "application_id": app_id, "scenario_id": "builder",
+                     "current_scenario_id": "builder", "application_release_digest": selection.release_digest},
+        )
+
+        async def execute():
+            # The package route already authenticated an owner credential.
+            # The bridge still admits this exact tool and its Application access.
+            reply = await call_tool(call, request, Response(), get_ctx())
+            if isinstance(reply, Response):
+                reply = json.loads(reply.body)
+            result = reply.get("result") if isinstance(reply, Mapping) else None
+            if not isinstance(result, Mapping):
+                raise HTTPException(status_code=502, detail="Builder tool returned no execution receipt")
+            return result
+
+        return anyio.from_thread.run(execute)
+
+    return run_tool
+
+
 @router.post("/builder-packages/{package_id}/start")
-def start_builder_package(
+async def start_builder_package(
     package_id: str,
     body: DevTicketPackageStartRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
 ) -> dict[str, Any]:
+    run_tool = _package_tool_runner(request, service)
     try:
-        return service.start_autonomous_package(
+        execute = partial(
+            service.start_autonomous_package,
             package_id,
             actor=body.actor,
             repair_service=_repair_service_for(service),
@@ -1965,9 +2054,20 @@ def start_builder_package(
             source_strategy=body.source_strategy,
             agent_profile=body.agent_profile,
             mcp=body.mcp,
+            prototype_submitter=partial(_default_builder_prototype_submitter, tool_runner=run_tool),
+            prototype_status_reader=partial(_default_builder_prototype_status_reader, tool_runner=run_tool),
         )
+        return await anyio.to_thread.run_sync(execute, limiter=_PACKAGE_WORKERS)
     except BuilderSourceRecoveryRequired as exc:
         raise _source_recovery_required(exc) from exc
+    except RuntimeChannelConflict as exc:
+        _LOG.warning("Builder package runtime conflict package=%s webspace=%s", package_id, body.webspace_id,
+                     exc_info=True)
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "builder_runtime_channel_conflict",
+            "package_id": package_id,
+            "message": str(exc),
+        }) from exc
     except KeyError as exc:
         missing_id = str(exc).strip("'")
         raise HTTPException(
@@ -2160,12 +2260,7 @@ def get_ticket(
     if not ticket:
         raise _not_found(ticket_id)
     if projection == "evidence":
-        # Preview is a read, not Builder/source qualification. In particular,
-        # do not materialize an entire project or reconcile trials here.
-        signals = [signal for ref in ticket.get("signal_ids") or []
-                   if (signal := service.get_signal(str(ref)))]
-        return {"ok": True, "projection": "evidence", "ticket": ticket,
-                "signals": signals, "evidence": _evidence_view(ticket, signals)}
+        return {"ok": True, **_ticket_evidence_detail(service, ticket)}
     return {"ok": True, **_ticket_detail(service, ticket)}
 
 
@@ -2173,7 +2268,9 @@ def get_ticket(
 def update_ticket(
     ticket_id: str,
     body: DevTicketUpdateRequest,
+    request: Request,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     if body.summary is None and body.priority is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="summary or priority is required")
@@ -2195,7 +2292,9 @@ def update_ticket(
                 actor=body.actor,
                 expected_revision=int(ticket.get("revision") or 1) if body.summary is not None else body.expected_revision,
             )
-        return {"ok": True, **_ticket_detail(service, ticket)}
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        detail = _ticket_evidence_detail if projection == "evidence" else _ticket_detail
+        return {"ok": True, **detail(service, ticket)}
     except KeyError as exc:
         raise _not_found(ticket_id) from exc
     except ValueError as exc:
@@ -2336,33 +2435,39 @@ def start_ticket(
 def comment_ticket(
     ticket_id: str,
     body: DevTicketCommentRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     service: DevelopmentTicketService = Depends(_get_service),
+    projection: Literal["full", "evidence"] = "full",
 ) -> dict[str, Any]:
     try:
-        ticket = service.comment_ticket(
+        ticket, comment, added = service.record_ticket_comment(
             ticket_id,
             body=body.body,
             actor=body.actor,
             evidence_refs=body.evidence_refs,
             expected_revision=body.expected_revision,
             assistant_requested=body.assist,
+            request_id=body.request_id,
         )
-        comments = ticket.get("comments") if isinstance(ticket, Mapping) else []
-        comment = comments[-1] if isinstance(comments, list) and comments else {}
-        comment_id = str(comment.get("id") or "") if isinstance(comment, Mapping) else ""
-        if body.assist and comment_id:
+        request.state.committed_ticket_id = ticket["ticket_id"]
+        comment_id = comment["id"]
+        assistant_pending = comment.get("assistant_status") == "pending"
+        if added and assistant_pending:
             background_tasks.add_task(
                 service.assist_ticket_comment,
                 ticket_id,
                 comment_id=comment_id,
             )
+        if projection == "evidence":
+            return {"ok": True, **_ticket_evidence_detail(service, ticket),
+                    "assistant_pending": assistant_pending, "comment_id": comment_id}
         return {
             "ok": True,
             "ticket": ticket,
             "detail": _ticket_detail(service, ticket),
-            "assistant_pending": bool(body.assist and comment_id),
-            "comment_id": comment_id or None,
+            "assistant_pending": assistant_pending,
+            "comment_id": comment_id,
         }
     except KeyError as exc:
         raise _not_found(ticket_id) from exc

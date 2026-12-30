@@ -28,9 +28,14 @@ def _repo_root() -> Path:
 
 def _git(*args: str) -> str | None:
     try:
+        root = _repo_root()
+        # Installed packages can live inside a checkout's venv. Their build
+        # identity must not follow Git discovery into that parent checkout.
+        if not (root / ".git").exists():
+            return None
         completed = subprocess.run(
             ("git", *args),
-            cwd=_repo_root(),
+            cwd=root,
             check=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

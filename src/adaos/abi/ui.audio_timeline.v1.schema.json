@@ -5,16 +5,34 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["start_ms", "end_ms", "peaks"],
+  "dependentRequired": { "media_start_ms": ["media_end_ms"], "media_end_ms": ["media_start_ms"] },
+  "allOf": [{
+    "if": { "not": { "required": ["media_start_ms"] } },
+    "then": { "properties": { "peaks": { "minItems": 1 } } }
+  }],
   "properties": {
     "start_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
     "end_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+    "media_start_ms": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "media_end_ms": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
     "peaks": {
       "description": "Normalized absolute amplitude in successive equal subdivisions of this source interval.",
-      "type": "array", "minItems": 1, "maxItems": 2048,
+      "type": "array", "maxItems": 2048,
       "items": { "type": "number", "minimum": 0, "maximum": 1 }
     },
     "markers": {
       "description": "Marked ranges in the same absolute clock as start_ms and end_ms.",
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+        "properties": {
+          "start_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 },
+          "end_ms": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991 }
+        }
+      }
+    },
+    "breaks": {
+      "description": "Breaks on the same display clock as start_ms and end_ms.",
       "type": "array", "maxItems": 256,
       "items": {
         "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],

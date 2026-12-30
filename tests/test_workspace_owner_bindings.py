@@ -70,7 +70,8 @@ def test_ordinary_automation_source_replaces_only_exact_owner_observation_and_pr
     rows = activity_snapshot(state, operation.application_id, SCOPE.webspace_id)["items"]
     assert [(row["task"]["id"], row["task"]["status"], row["task"]["revision"]) for row in rows] == [(operation.operation_id,"failed",2)]
     assert store.get_operation(operation.operation_id) == updated
-    assert activity_snapshot(state, operation.application_id, "other-desktop")["items"] == []
+    assert activity_snapshot(state, operation.application_id, "other-desktop")["items"] == rows
+    assert activity_snapshot(state, "other-application", SCOPE.webspace_id)["items"] == []
     assert widget["inputs"]["observedTaskId"] == updated.operation_id
 
 

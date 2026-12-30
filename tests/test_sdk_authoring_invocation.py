@@ -31,6 +31,7 @@ from adaos.services.applications.invocation_attempt import LocalInvocationAttemp
 from adaos.services.applications.invocation_authority import ApplicationInvocationAuthority
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications.trial_runtime import NativeTrialRuntime
+from adaos.services.node_config import load_node
 from adaos.services.personalization_runtime import personalization_access_service
 from adaos.services.policy.caller import CallerAccessDenied, verified_caller
 from adaos.services.policy.invocation import (
@@ -42,12 +43,12 @@ from test_application_registry_navigation import application, digest, installati
 
 
 @pytest.fixture
-def authoring_case(tmp_path):
+def authoring_case(tmp_path, monkeypatch):
     def create(
         *, capability_in_tool=True, capability_in_release=True,
         capability_in_grant=True, explicit_deny=False, role_denies=False,
         constraints=None, approval_policy="owner_only", authorization_details=None,
-        subject_is_owner=True, effect="none", primary="workspace.read",
+        subject_is_owner=True, effect="none", primary="workspace.read", trial_selection=False,
     ):
         current = get_ctx()
         owner = replace(current, paths=PathProvider(current.settings))
@@ -86,8 +87,13 @@ def authoring_case(tmp_path):
         store.save_application(app, expected_revision=0)
         store.put_release(published)
         store.save_installation(installation(published), expected_revision=0)
-        store.save_runtime_selection(selection(published, trial=False), expected_revision=0)
+        store.save_runtime_selection(selection(published, trial=trial_selection), expected_revision=0)
         ApplicationRegistryProjection(state).navigation.rebuild(store)
+        if trial_selection:
+            monkeypatch.setattr(
+                "adaos.services.applications.invocation_authority.observe_runtime_admission",
+                lambda *_args, **_kwargs: {"admission": "admitted"},
+            )
         authority = ApplicationInvocationAuthority(state, store=store)
         chosen = authority.selected("desktop", app.application_id)
         provider = authority.component(chosen, "skill:worker")
@@ -99,12 +105,15 @@ def authoring_case(tmp_path):
             value for value in profile.flat_permissions
             if value != "applications.develop" or capability_in_grant and not explicit_deny
         )
+        grant_constraints = dict(constraints or {})
+        if trial_selection:
+            grant_constraints["runtime_root_ref"] = chosen.identity.runtime_root_ref
         grant = ApplicationAccessGrant(
             grant_id="grant:authoring-fixture", subject_ref=subject.ref(),
             application_id=app.application_id, application_roles=("viewer",) if role_denies else (),
             permission_ceiling=ceiling,
             explicit_denies=("applications.develop",) if explicit_deny else (),
-            constraints=constraints or {}, issuer_ref=personalization_access_service(owner).owner.ref(),
+            constraints=grant_constraints, issuer_ref=personalization_access_service(owner).owner.ref(),
             reviewed_permission_profile_digest=profile.digest,
         )
         contract = tool_contract_from_manifest({
@@ -181,7 +190,7 @@ def accepted(case, *, ctx=None, bind=True, contract=None, grant=None):
 
 @pytest.mark.parametrize("stable", [False, True])
 def test_qualified_authoring_read_keeps_primary_gate_and_context(authoring_case, stable):
-    case = authoring_case()
+    case = authoring_case(trial_selection=not stable)
     ctx = case.owner if stable else case.trial
     with accepted(case, ctx=ctx):
         result = projects.read_file("scenario", "fixture", "scenario.yaml")
@@ -197,7 +206,7 @@ def test_qualified_authoring_read_keeps_primary_gate_and_context(authoring_case,
 
 
 def test_trial_workbench_can_read_activity_projections(authoring_case):
-    case = authoring_case()
+    case = authoring_case(trial_selection=True)
     state = {
         "object_id": "fixture", "generation": 7, "active_phase": "prototype",
         "change": {"change_id": "CH-7", "request": "Review the design", "status": "in_progress"},
@@ -419,6 +428,35 @@ def test_reviewed_local_write_keeps_exact_capability_and_unclassified_effect_gat
             with authoring.development_context("unclassified-bridge"):
                 pytest.fail("writer acquired a mixed-effect operation")
     assert case.fixture_file.read_text(encoding="utf-8") == "id: fixture-updated"
+
+
+def test_legacy_builder_create_project_scaffolds_in_owner_workspace(authoring_case):
+    case = authoring_case(effect="local_write", primary="workspace.write")
+    case.owner.paths.subnet_id = load_node(case.owner).subnet_id
+    with accepted(case):
+        result = compositions.create_with_primary_component(
+            "video_marketing", kind="scenario", template="scenario_default", title="Video Marketing",
+        )
+        assert get_ctx() is case.trial
+
+    assert result["project"]["id"] == "video_marketing"
+    assert (case.owner.paths.dev_projects_dir() / "video_marketing" / "project.yaml").is_file()
+    assert (case.owner.paths.dev_scenarios_dir() / "video_marketing" / "scenario.yaml").is_file()
+
+
+@pytest.mark.parametrize(("effect", "primary", "has_develop", "reason"), [
+    ("none", "workspace.read", True, "effect_ceiling"),
+    ("local_write", "workspace.write", False, "access_denied"),
+])
+def test_create_project_requires_write_effect_and_development_grant(
+    authoring_case, effect, primary, has_develop, reason,
+):
+    case = authoring_case(effect=effect, primary=primary, capability_in_grant=has_develop)
+    with accepted(case), pytest.raises(CallerAccessDenied, match=reason):
+        compositions.create_with_primary_component("denied", kind="scenario", title="Denied")
+
+    assert not (case.owner.paths.dev_projects_dir() / "denied").exists()
+    assert not (case.owner.paths.dev_scenarios_dir() / "denied").exists()
 
 
 def test_explicit_primary_authoring_still_has_a_separate_effect_boundary(authoring_case):

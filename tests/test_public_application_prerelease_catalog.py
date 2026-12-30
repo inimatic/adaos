@@ -60,14 +60,22 @@ def test_public_beta_round_trip_preserves_stable_and_creates_no_installation(cat
 
 
 def test_finalize_same_release_uses_a_separate_immutable_catalog_record(catalog, tmp_path):
+    from adaos.services.applications.public_editions import read_public_stable
+
     projection, app, stable, beta = catalog
+    def public_stable():
+        return read_public_stable(app.to_dict(), stable.project_release.source_branch,
+            read_file=lambda path: (projection.registry_root / path).read_text(encoding="utf-8"))
+
     projection.prepare_public_application(app,stable)
     projection.prepare_public_application(app,beta,channel='prerelease')
+    assert public_stable()["release_digest"] == stable.release_digest
     beta_path = projection._public_application_release_path(app.application_id,beta.release_digest,channel='prerelease')
     beta_bytes = beta_path.read_bytes()
     store = ApplicationStore(tmp_path/'consumer')
     projection.import_public_applications(application_store=store,local_publisher_ref='subnet:receiver')
     projection.prepare_public_application(app,beta)
+    assert public_stable()["release_digest"] == beta.release_digest
     assert beta_path.read_bytes() == beta_bytes
     projection.import_public_applications(application_store=store,local_publisher_ref='subnet:receiver')
     assert store.get_channels(app.application_id)['channels'] == {'stable':beta.release_digest}

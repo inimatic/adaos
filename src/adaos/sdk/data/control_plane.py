@@ -145,6 +145,35 @@ def list_device_objects(
     ]
 
 
+def read_desktop_device_inventory(
+    *, status: str | None = None, limit: int = 160,
+) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]], list[dict[str, Any]]]:
+    """Return the bounded device inventory and browser enrichment from the node."""
+    from adaos.sdk.data.access_links import list_browser_links
+    from adaos.services.agent_context import use_ctx
+    from adaos.services.desktop_access import require_sdk_desktop
+    from adaos.services.policy.caller import current_caller
+
+    active = require_ctx("sdk.data.control_plane")
+    owner = getattr(active, "authority_context", None) or active
+    with use_ctx(owner):
+        # A published application has its own SQL store. The node-wide view
+        # uses the same administrator policy as global device event delivery.
+        if owner is not active or current_caller() is not None:
+            require_sdk_desktop(None, administer=True)
+        options = dict(status=status, include_detached=status == "offline", limit=limit)
+        devices = list_device_objects(**options)
+        # Browser history sorts first in the inventory. Reserve a bounded
+        # read for native endpoints so browser rows cannot crowd them out.
+        devices.extend(list_device_objects(kind="redevice", **options))
+        sessions = list_browser_session_objects()
+        try:
+            links = list_browser_links(include_parent_policy=True)
+        except Exception:
+            links = []
+        return devices, sessions, links
+
+
 def get_local_capacity_model():
     require_ctx("sdk.data.control_plane")
     from adaos.services.system_model.service import current_node_object

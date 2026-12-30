@@ -142,6 +142,8 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
 
     monkeypatch.setattr(store, "get_application", observe_application)
     monkeypatch.setattr(store, "_release_record_bytes", observe_release)
+    monkeypatch.setattr(store, "get_channels", prohibit_scan)
+    monkeypatch.setattr(store, "get_release_link_stage", prohibit_scan)
 
     selected = authority.selected("desktop", app.application_id)
     assert selected.identity.release_digest == value.release_digest
@@ -153,6 +155,7 @@ def test_workspace_invocation_checks_definition_and_release_once_per_observation
     prefix = "invocation.application.invocation_release_authority."
     assert timings[prefix + "total"] >= timings[prefix + "release_interface"] >= 0
     assert timings[prefix + "thread_cpu.runtime_admission"] >= 0
+    assert timings[prefix + "workspace_application_definition"] >= 0
 
     store._current_path("definitions", app.application_id).unlink()
     with pytest.raises(InvocationAdmissionError, match="owner_read_unavailable"):
@@ -196,9 +199,9 @@ def test_scoped_and_logical_invocation_share_the_native_channel_and_transition_c
     connection = ApplicationRuntimeChannel._connection
 
     @contextmanager
-    def observe_connection(owner):
+    def observe_connection(owner, **options):
         calls.append(owner.application_id)
-        with connection(owner) as con:
+        with connection(owner, **options) as con:
             yield con
 
     def scoped():
@@ -269,12 +272,20 @@ def test_committed_dependency_binding_does_not_depend_on_provider_placement(grap
     # Unrelated committed lock revisions must not invalidate this address.
     other = provider_release.project_release.components[0]
     revision = replace(closure, lock_revision=2, previous_lock_revision=1,
-                       components=(*closure.components, other))
+                       components=(*closure.components, other),
+                       bindings=(*closure.bindings, DependencyBinding(other.key, worker.key, worker.digest)))
     atomic_write_json(path, revision.to_dict())
     assert authority.component(host, "skill:worker", workspace_root=root) == requirement
     # A real package without a dependency edge is not a binding.
-    atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2, bindings=()).to_dict())
+    atomic_write_json(path, replace(revision, lock_revision=3, previous_lock_revision=2,
+                                   bindings=revision.bindings[1:]).to_dict())
     with pytest.raises(InvocationAdmissionError, match="runtime_closure_dependency_unbound"):
+        authority.component(host, "skill:worker", workspace_root=root)
+
+    duplicate = replace(closure.slots[0], slot_id="another_host_slot")
+    atomic_write_json(path, replace(revision, lock_revision=4, previous_lock_revision=3,
+                                   slots=(*revision.slots, duplicate)).to_dict())
+    with pytest.raises(InvocationAdmissionError, match="runtime_closure_release_changed"):
         authority.component(host, "skill:worker", workspace_root=root)
 
 
@@ -292,6 +303,43 @@ def test_logical_provider_can_be_unplaced_without_changing_caller_authority(grap
     with pytest.raises(InvocationAdmissionError, match="selection_missing"):
         authority.selected("desktop", provider.application_id, release_digest=provider_release.release_digest)
     assert channel.read() == ()
+
+
+@pytest.mark.parametrize("change", ["another_placement", "unrelated_definition", "another_provider", "provider_installation"])
+def test_logical_provider_rechecks_the_current_component_membership(graph, monkeypatch, change):
+    store, authority, app, _, _, provider_release = graph
+    host = authority.selected("desktop", app.application_id)
+    original = authority.component(host, "skill:worker")
+    selected_edition = authority.selected_edition
+    changed = False
+
+    def observe_provider(*args, **kwargs):
+        nonlocal changed
+        observed = selected_edition(*args, **kwargs)
+        if changed:
+            return observed
+        changed = True
+        if change == "another_placement":
+            store.save_runtime_selection(selection(provider_release, room="another-desktop", trial=False),
+                                         expected_revision=0)
+        elif change == "unrelated_definition":
+            store.save_application(application("unrelated", "another_screen"), expected_revision=0)
+        elif change == "provider_installation":
+            store.save_installation(installation(provider_release, revision=2), expected_revision=1)
+        else:
+            add_selected(store, "another_provider", presentation="another_screen", supporting=("skill:worker",),
+                         room="another-desktop")
+        return observed
+
+    monkeypatch.setattr(authority, "selected_edition", observe_provider)
+    if change == "another_provider":
+        with pytest.raises(InvocationAdmissionError, match="provider_index_changed"):
+            authority.component(host, "skill:worker")
+    elif change == "provider_installation":
+        with pytest.raises(InvocationAdmissionError, match="application_edition_changed"):
+            authority.component(host, "skill:worker")
+    else:
+        assert authority.component(host, "skill:worker") == original
 
 
 def test_logical_provider_revision_rejects_same_identity_cutover_aba(graph):
@@ -478,9 +526,9 @@ def test_owned_tool_reuses_the_current_channel_under_its_execution_lease(
     connection = ApplicationRuntimeChannel._connection
 
     @contextmanager
-    def observe_connection(owner):
+    def observe_connection(owner, **options):
         connections.append(owner.application_id)
-        with connection(owner) as con:
+        with connection(owner, **options) as con:
             yield con
 
     monkeypatch.setattr(ApplicationRuntimeChannel, "_connection", observe_connection)

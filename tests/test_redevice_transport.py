@@ -2,10 +2,58 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from threading import Event, Thread
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from adaos.sdk.redevice import choose_endpoint, current_endpoint_records, endpoint_id, select_transport, with_local_content_route
+
+
+def test_registry_refresh_is_deferred_and_coalesces_root_reads(monkeypatch) -> None:
+    from adaos.sdk import redevice
+    from adaos.services import agent_context
+
+    entered, finish = Event(), Event()
+    workers: list[Thread] = []
+    requests, applied = [], []
+    endpoints = [{"endpoint_id": "desktop-demo"}]
+
+    def fetch(**options):
+        requests.append(options)
+        entered.set()
+        if not finish.wait(5):
+            raise RuntimeError("test fetch was not released")
+        return {"remote": {"ok": True}, "endpoints": endpoints}
+
+    def create_worker(**options):
+        worker = Thread(**options)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace())
+    monkeypatch.setattr(redevice, "_local_scope", lambda: ("local-hub", "local-owner"))
+    monkeypatch.setattr(redevice, "_root_base", lambda: "http://127.0.0.1:8765")
+    monkeypatch.setattr(redevice, "Thread", create_worker)
+    monkeypatch.setattr(redevice, "_registry_refresh_completed", None)
+    monkeypatch.setattr(redevice, "_registry_refresh_running", False)
+    monkeypatch.setattr(redevice, "bridge", lambda _: SimpleNamespace(
+        fetch_endpoint_snapshot=fetch, sync_local_registry=applied.append,
+    ))
+
+    try:
+        assert redevice.request_registry_refresh() is True
+        assert entered.wait(1)
+        assert redevice.request_registry_refresh() is False
+        assert applied == []
+    finally:
+        finish.set()
+        for worker in workers:
+            worker.join(timeout=5)
+
+    assert requests == [{"sync_registry": False, "hub_id": "local-hub", "owner_id": "local-owner"}]
+    assert applied == [endpoints]
+    assert redevice.request_registry_refresh() is False
 
 
 def test_redevice_audio_capture_transport_uses_audio_in_direction() -> None:

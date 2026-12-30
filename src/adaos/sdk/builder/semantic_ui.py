@@ -79,6 +79,20 @@ def describe_patch_target(document, target_ref, property_path, *, expected_diges
     return describe(document, target_ref, property_path, expected_digest=expected_digest)
 
 
+def import_webui_commands(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the command graph of a supplied WebUI artifact."""
+    from adaos.services.builder.webui_command_graph import import_commands
+
+    return import_commands(document)
+
+
+def preview_webui_command_menu(document: Mapping[str, Any], graph: Mapping[str, Any], *, menu=None) -> dict[str, Any]:
+    """Compile a local navigation menu on the exact imported WebUI."""
+    from adaos.services.builder.webui_command_graph import compile_presentation
+
+    return compile_presentation(document, graph, menu=menu)
+
+
 def validate_tool_arguments(arguments, input_schema) -> dict[str, Any]:
     """Validate concrete arguments using the exact tool input schema, no call."""
     from adaos.services.builder.ui_patch_validation import validate_tool_arguments as validate
@@ -223,4 +237,5 @@ __all__ = ["apply", "replay", "project_graph", "validate_graph", "graph_dependen
            "verify_source", "recognizes_label_request", "prepare_label_request",
            "recognizes_request", "prepare_request", "inspect", "record_turn_timing", "admit", "prepare_proposal",
            "present_options", "present_model_decision", "propose", "proposal_observation",
-           "patch_contract", "describe_patch_target", "validate_patch", "validate_tool_arguments"]
+           "patch_contract", "describe_patch_target", "validate_patch", "validate_tool_arguments",
+           "import_webui_commands", "preview_webui_command_menu"]

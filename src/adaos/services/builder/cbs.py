@@ -15,13 +15,17 @@ from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import ApplicationRequirement
 
 from .cbs_intent import validate_cbs_intent
+from .errors import BuilderWorkflowError
 from .prototype_acceptance import admit_prototype_acceptance
-from .workflow import BuilderWorkflowError
 
 
 BUILDER_CBS_COMPILATION_SCHEMA = "adaos.builder.cbs_compilation.v1"
 BUILDER_CBS_COMPILER_VERSION = "1.3.1"
 BUILDER_CBS_COMPILER_VIEW_SCHEMA = "adaos.builder.cbs_compiler_view.v1"
+
+
+class ProjectWithoutCBSRequirements(BuilderWorkflowError):
+    """A valid presentation declares no portable CBS requirements."""
 
 
 @lru_cache(maxsize=1)
@@ -467,7 +471,7 @@ def compile_project_cbs(
         )
         authored += 1
     if not requirements:
-        raise BuilderWorkflowError("Project has no compilable CBS requirements")
+        raise ProjectWithoutCBSRequirements("Project has no compilable CBS requirements")
 
     source_digest = canonical_payload_digest(
         {

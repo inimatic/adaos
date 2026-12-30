@@ -114,6 +114,30 @@ def test_terminal_or_paused_jobs_are_never_restarted(prepared, monkeypatch):
     assert service.migrations.snapshot()[0]["execution_status"] == "cancelled"
 
 
+def test_worker_finishes_approved_quarantine_without_another_request(prepared):
+    from adaos.services import storage_hygiene
+
+    service, _, _, migration_job = prepared
+    service.migrations.cancel(migration_job["job_id"])
+    base, workspace = service.locations.base, service.locations.workspace
+    run = base / "tmp/completed"
+    run.mkdir(parents=True)
+    for index in range(12):
+        (run / f"{index}.txt").write_text("old artifact", encoding="utf-8")
+    storage_hygiene.write_storage_manifest(run, owner="test", status="complete", retain_seconds=0)
+    plan = storage_hygiene.plan_storage_cleanup(workspace_root=workspace, base_dir=base)
+    job = storage_hygiene.apply_storage_cleanup_plan(
+        plan["plan_digest"], workspace_root=workspace, base_dir=base, max_entries=1,
+    )
+    assert job["status"] == "running"
+
+    ensure_worker(service)
+    wait_until(lambda: storage_hygiene.list_storage_cleanup_jobs(
+        workspace_root=workspace, base_dir=base,
+    )["jobs"][0]["status"] == "complete")
+    assert not run.exists()
+
+
 def test_stale_heartbeat_is_not_running_execution(prepared):
     service, _, _, _ = prepared
     service.locations.state.mkdir(parents=True, exist_ok=True)

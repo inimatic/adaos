@@ -82,8 +82,9 @@ def _role_coverage_findings(proposal, role_map):
 
 
 class TaskInterpretationRejected(ValueError):
-    def __init__(self, findings):
+    def __init__(self, findings, *, questions=()):
         self.findings = findings
+        self.questions = tuple(questions)
         super().__init__("; ".join(item["detail"] for item in findings))
 
 
@@ -225,7 +226,8 @@ def interpretation_contract(*, provider=False, task=None, previous_brief=None, s
             'For view_title use the exact source-owned collection/details/editor view identity; existing targets resolve to view:<id>. '
             'For field_order use an exact collection identity/title or a resource identity with one owned collection; '
             'search_fields names its exact collection. Empty is valid only when one relevant collection is unambiguous. '
-            'Do not use a grammatical noun such as records/table. view_title renames an actual collection, section_title names a navigation tab/group, '
+            'Do not use a grammatical noun such as records/table. view_title renames an actual collection. '
+            'section_title names a navigation group, including an established command menu when the source leaves its surface open. A requested tab remains a tab. '
             'field_label renames a field, visible_text is explanatory text on a view. field_order lists the exact source fields in relative display order.')
         constraint['properties']['values']['description'] = ('Retain exact source literals. A viewport may use a canonical integer from its pixel token. '
             'For search_fields, the bounded EN constructor <ASCII_identifier>-only search grounds that identifier '
@@ -609,7 +611,10 @@ def admit_interpretation(task, proposal, intent, *, previous_brief=None):
     if proposal["questions"]:
         add("task.clarification_required", "Material questions require answers before candidate generation")
     if findings:
-        raise TaskInterpretationRejected(findings)
+        questions = (row["question"] for row in proposal["questions"]) if all(
+            finding["code"] == "task.clarification_required" for finding in findings
+        ) else ()
+        raise TaskInterpretationRejected(findings, questions=questions)
 
     normalized_constraints = copy.deepcopy(proposal["constraints"])
     from .semantic_ui_constraints import derived_constraints as display_constraints

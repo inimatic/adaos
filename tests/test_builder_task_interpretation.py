@@ -15,8 +15,8 @@ TEXT = ('Покажи сервер RU: CPU 92, disk 78.\n'
         'Раздел «Копии». Проверь ширину 390 px.')
 
 
-def prepared():
-    intent = capture_intent(TEXT, project_ref='project:qualification')
+def prepared(section_request='Раздел «Копии».'):
+    intent = capture_intent(TEXT.replace('Раздел «Копии».', section_request), project_ref='project:qualification')
     task = compile_task_spec(intent, compile_prototype_brief(intent))
     proposal = {
         'schema': 'adaos.builder.task_interpretation.v1', 'source_digest': intent['digest'],
@@ -29,7 +29,7 @@ def prepared():
              'kind': 'behavior', 'operation': 'transition', 'verification_family': 'transition', 'supersedes': []},
             {'id': 'policy', 'clause_ids': ['clause:003'], 'statement': 'Без внешних вызовов и device_control.',
              'kind': 'policy', 'operation': None, 'verification_family': 'policy', 'supersedes': []},
-            {'id': 'copies', 'clause_ids': ['clause:004'], 'statement': 'Раздел «Копии».',
+            {'id': 'copies', 'clause_ids': ['clause:004'], 'statement': section_request,
              'kind': 'ui', 'operation': None, 'verification_family': 'layout', 'supersedes': []}],
         'facts': [{'clause_ids': ['clause:001'], 'subject': 'RU', 'field': 'CPU', 'source_field': 'CPU', 'value': 92,
                    'record_evidence': 'Покажи сервер RU: CPU 92, disk 78.', 'field_evidence': 'CPU 92'},
@@ -93,6 +93,8 @@ def test_bad_interpretation_blocks_before_candidate_generation(fault, code):
     with pytest.raises(TaskInterpretationRejected) as raised:
         admit_interpretation(task, proposal, intent)
     assert any(code in row['code'] for row in raised.value.findings)
+    questions = tuple(row['question'] for row in proposal['questions']) if fault == 'question' else ()
+    assert raised.value.questions == questions
 
 
 def test_interpreted_history_cannot_be_silently_unioned_with_raw_extraction():

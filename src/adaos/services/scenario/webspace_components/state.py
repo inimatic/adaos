@@ -15,7 +15,6 @@ class WebspaceTaskState:
 
     SCENARIO_SWITCH = "scenario_switch"
     SKILL_RUNTIME = "skill_runtime"
-    WEBSPACE_LISTING = "webspace_listing"
     WORKFLOW_SYNC = "workflow_sync"
     LIVE_ROOM_REFRESH = "live_room_refresh"
     BUILDER_YSTORE_BACKUP = "builder_ystore_backup"
@@ -40,7 +39,6 @@ class WebspaceTaskState:
             for name in (
                 self.SCENARIO_SWITCH,
                 self.SKILL_RUNTIME,
-                self.WEBSPACE_LISTING,
                 self.WORKFLOW_SYNC,
                 self.LIVE_ROOM_REFRESH,
                 self.BUILDER_YSTORE_BACKUP,

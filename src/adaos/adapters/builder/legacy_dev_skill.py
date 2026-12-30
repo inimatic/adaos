@@ -14,7 +14,9 @@ from typing import Any
 _PROTOTYPE_ENTRIES = ("prototype_execute", "chat")
 
 
-def observe_prototype_attempt(project_root: Path, scenario_id: str, attempt_id: str) -> dict[str, Any]:
+def observe_prototype_attempt(
+    project_root: Path, scenario_id: str, attempt_id: str, *, owner_journal: Path | None = None,
+) -> dict[str, Any]:
     """Compatibility result port for one admitted Prototype execution.
 
     A provider's completed response alone does not establish that Builder
@@ -24,8 +26,8 @@ def observe_prototype_attempt(project_root: Path, scenario_id: str, attempt_id: 
     result = {"attempt_id": attempt_id, "status": "submitted"}
     if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,149}", attempt_id or ""):
         return {**result, "status": "observation_unavailable"}
-    directory = (project_root / "llm_jobs").resolve()
-    if directory.parent != project_root.resolve():
+    directory = owner_journal if owner_journal is not None else (project_root / "llm_jobs").resolve()
+    if owner_journal is None and directory.parent != project_root.resolve():
         return {**result, "status": "observation_unavailable"}
     path = directory / (attempt_id + ".json")
     if not path.is_file():
@@ -115,19 +117,38 @@ class LegacyDevSkillPrototypeExecution:
 
 
 class WorkspaceSkillPrototypeExecution(LegacyDevSkillPrototypeExecution):
-    """Execute the admitted opt-in route in the active Workspace package.
-
-    The separate legacy DEV slot is not an attestation of the installed Builder.
-    No fallback to another package is permitted after an installed-route failure.
-    """
+    """Execute the route owned by the active Builder package."""
     adapter_id = "workspace_skill.v1"
 
+    def _invoke(self, tool, payload, *, timeout_seconds):
+        from adaos.services.skill.manager import executing_dev_tool
+
+        manager = self._manager()
+        # A reviewed chat action can be handled by the actual Builder DEV
+        # executor. Keep its nested call on that channel. Other invocations
+        # retain the selected Workspace or Trial package and its fence.
+        execute = manager.run_dev_tool if executing_dev_tool("builder_skill") else manager.run_tool
+        return execute("builder_skill", tool, dict(payload), timeout=timeout_seconds)
+
     def submit_turn(self, payload: Mapping[str, Any], *, timeout_seconds: float) -> Mapping[str, Any]:
-        return self._manager().run_tool("builder_skill", _PROTOTYPE_ENTRIES, dict(payload), timeout=timeout_seconds)
+        from adaos.services.builder.semantic_request_scope import current_target
+
+        metadata = payload.get("_meta") or {}
+        target = current_target()
+        if (target and target.startswith("scenario:") and metadata.get("reviewed_native_edit") is True
+                and metadata.get("builder_semantic_edit_mode") in (None, "full_candidate")):
+            # A signed Prototype edit has its own ingress and scope. The chat
+            # tool would try to admit this as a second author turn.
+            arguments = dict(payload)
+            arguments["instruction"] = arguments.pop("text")
+            arguments["scenario_id"] = target.removeprefix("scenario:")
+            arguments["_meta"] = {**metadata, "builder_chat_owns_result_emit": True}
+            return self._invoke("update_current_scenario", arguments, timeout_seconds=timeout_seconds)
+        return self._invoke(_PROTOTYPE_ENTRIES, payload, timeout_seconds=timeout_seconds)
 
     def get_session(self, session_id: str, *, webspace_id: str, timeout_seconds: float) -> Mapping[str, Any]:
-        return self._manager().run_tool("builder_skill", "get_session",
-            {"session_id": session_id, "webspace_id": webspace_id}, timeout=timeout_seconds)
+        return self._invoke("get_session", {"session_id": session_id, "webspace_id": webspace_id},
+                            timeout_seconds=timeout_seconds)
 
 
 class PersonalChatGPTPrototypeExecution(WorkspaceSkillPrototypeExecution):
@@ -135,8 +156,7 @@ class PersonalChatGPTPrototypeExecution(WorkspaceSkillPrototypeExecution):
     adapter_id = 'personal_chatgpt_prototype.v1'
 
     def submit_turn(self, payload: Mapping[str, Any], *, timeout_seconds: float) -> Mapping[str, Any]:
-        return self._manager().run_tool('builder_skill', 'prototype_chatgpt_edit',
-            dict(payload), timeout=timeout_seconds)
+        return self._invoke('prototype_chatgpt_edit', payload, timeout_seconds=timeout_seconds)
 
 
 __all__ = ['LegacyDevSkillPrototypeExecution', 'WorkspaceSkillPrototypeExecution',

@@ -19,7 +19,9 @@ def field_ref(resource_id: str, identity: str) -> str:
     return 'field:' + (identity if identity.startswith(resource_id + '.') else f'{resource_id}.{identity}')
 
 
-def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
+def semantic_refs(
+    document: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     from .semantic_graph import INSPECTION_PROPERTY, supports_field_order, scope_property
     from .semantic_surfaces import document_workspace_contract
     from .semantic_graph_model import semantic_document_to_graph
@@ -114,7 +116,7 @@ def semantic_refs(document: Mapping[str, Any]) -> list[dict[str, Any]]:
     # graph used by compilation and reduction.  Graph-only nodes (layout,
     # state, query and capability facts) stay available through the graph SDK
     # without silently widening the existing model packet.
-    graph = semantic_document_to_graph(document)
+    graph = semantic_document_to_graph(document, brief=brief)
     visible = {item['ref'] for item in nodes}
     graph_dependencies: dict[str, set[str]] = {ref: set() for ref in visible}
     copy_dependents: dict[str, list[dict[str, Any]]] = {}

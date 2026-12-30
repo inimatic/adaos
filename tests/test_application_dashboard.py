@@ -100,6 +100,25 @@ def test_paired_dashboard_publishes_review_failure_code_without_internal_details
     assert project_application_dashboard(model, local_subnet_ref="subnet:owner")["operation"] is None
 
 
+def test_paired_dashboard_shows_stable_preflight_failure_without_runtime_file_details():
+    from adaos.services.applications.dashboard_browser import browser_application_dashboard
+
+    model = dashboard_model()
+    model["lifecycle"].pop("transition")
+    model["lifecycle"]["operation"] = {
+        "operation_id": "appop.finalize", "action": "promote_stable", "status": "failed",
+        "execution_status": "blocked", "execution_effects_started": False, "preflight_check": "data_inventory",
+        "execution_failure": {"stage": "preflight", "code": "StableAdoptionInputsRejected",
+                              "component_ref": "skill:private_component", "runtime_side": "previous_stable"},
+        "target_version": "0.1.48", "release_digest": "local-beta",
+    }
+    model["dashboard"] = project_application_dashboard(model, local_subnet_ref="subnet:owner")
+    progress = browser_application_dashboard(model)["dashboard"]["operation"]
+    assert progress["reason_code"] == "StableAdoptionInputsRejected"
+    assert progress["task"]["error"].startswith("Check Stable and Beta data.")
+    assert "private_component" not in str(progress) and "appop.finalize" not in str(progress)
+
+
 def test_paired_dashboard_reports_install_access_review_for_a_completed_update():
     from adaos.services.applications.dashboard_browser import browser_application_dashboard
     from adaos.services.applications.transition_observation import operation_task
@@ -460,10 +479,9 @@ def test_public_beta_can_be_the_same_release_as_private_stable_before_marketplac
     value = project_application_dashboard(model, local_subnet_ref='subnet:owner',
                                          public_stable=model['marketplace_release'])
     positions = {p['id']: p for p in value['positions']}
-    assert 'private_stable' not in positions
-    assert positions['public_beta']['version'] == '0.1.48'
+    assert positions['private_stable']['version'] == positions['public_beta']['version'] == '0.1.48'
     assert positions['public_stable']['version'] == '0.1.44'
-    assert value['active_position_id'] == 'public_beta'
+    assert value['active_position_id'] == 'private_stable'
 
 
 def test_selected_local_trial_keeps_finalize_when_the_same_beta_is_public():
@@ -635,7 +653,7 @@ def test_finalize_does_not_replace_the_retired_beta_row_with_an_older_retained_b
     assert next(row for row in selected['positions'] if row['id'] == 'private_beta')['active']
 
 
-def test_already_offered_public_beta_is_not_a_new_publication_action():
+def test_stabilized_public_beta_can_only_be_published_from_private_stable():
     model = dashboard_model()
     model['lifecycle'].pop('transition')
     model['lifecycle']['stable_candidate'] = {'release_digest': 'stable'}
@@ -643,10 +661,27 @@ def test_already_offered_public_beta_is_not_a_new_publication_action():
     model['prerelease_release'] = model['marketplace_release']
     projection = project_application_dashboard(model, local_subnet_ref='subnet:owner',
                                                public_stable=release('0.1.40', 'older-public'))
-    assert not any(row['id']=='private_stable' for row in projection['positions'])
-    beta = next(row for row in projection['positions'] if row['id']=='public_beta')
-    assert 'publish_beta' not in beta['actions']
-    assert beta['actions']['promote_public_stable']['eligible']
+    rows = {row["id"]: row for row in projection["positions"]}
+    assert rows["public_stable"]["release_digest"] == "older-public"
+    assert rows["public_beta"]["release_digest"] == rows["private_stable"]["release_digest"]
+    assert rows["private_stable"]["actions"]["publish_initial_stable"]["eligible"]
+    assert "promote_public_stable" not in rows["public_beta"]["actions"]
+
+
+def test_root_management_stable_stays_private():
+    model = dashboard_model()
+    model["application"].update(application_id="root_mgmnt", visibility="private")
+    model["lifecycle"].pop("transition")
+    model["lifecycle"]["stable_candidate"] = {"release_digest": "stable"}
+    model["lifecycle"]["runtime"].update(source="stable_installation", release_digest="stable")
+    projected = project_application_dashboard(model, local_subnet_ref="subnet:owner", public_channels={
+        "stable": {"state": "published", "release": model["marketplace_release"]},
+        "prerelease": {"state": "absent"},
+    })
+    rows = {row["id"]: row for row in projected["positions"]}
+    assert projected["active_position_id"] == "private_stable"
+    assert "public_stable" not in rows
+    assert "publish_initial_stable" not in rows["private_stable"]["actions"]
 
 
 def test_ineligible_open_has_no_executable_mode_for_adaptive_controls():
@@ -722,3 +757,21 @@ def test_beta_row_names_the_stable_acceptance_blocker():
     beta = next(row for row in value['positions'] if row['id'] == 'private_beta')
     assert not beta['actions']['finalize']['eligible']
     assert beta['finalization_blocker'] == 'TrialPackageUnavailable'
+
+
+def test_expired_beta_offers_exact_stable_repair_when_the_fallback_has_drift():
+    model = dashboard_model()
+    model['lifecycle'].pop('transition')
+    model['installed_release'] = release('0.1.44', 'stable')
+    model['lifecycle']['runtime'].update(admission='expired', reason='TrialExpired')
+    model['runtime_revisions']['stable'] = {
+        'release_digest': 'stable', 'status': 'drift',
+        'components': [{'component_ref': 'skill:shared', 'status': 'drift', 'reasons': ['package_digest_mismatch']}],
+    }
+    value = project_application_dashboard(model, local_subnet_ref='subnet:owner')
+    positions = {row['id']: row for row in value['positions']}
+    assert positions['private_beta']['availability'] == 'expired'
+    stable = next(row for row in positions.values() if row['stage'] == 'stable' and row['release_digest'] == 'stable')
+    assert stable['availability'] == 'unavailable'
+    assert stable['actions']['open']['reason'] == 'StableSourceChanged'
+    assert value['actions']['review_repair']['arguments']['release_digest'] == 'stable'

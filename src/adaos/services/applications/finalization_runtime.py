@@ -7,6 +7,7 @@ from adaos.services.runtime_lifecycle import admit_runtime_work, is_draining
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.root.client import RootHttpError
 from .lifecycle_operations import ApplicationLifecycleOperations, PLAN_SCHEMA
+from .registry_navigation import NavigationProjectionUnavailable
 
 _LOG = logging.getLogger(__name__)
 
@@ -87,11 +88,21 @@ def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = Non
     from .publication_followup import reconcile_test_followups
 
     budget = max(1, min(limit, 10))
-    results = reconcile_test_followups(operations, limit=budget)
-    if len(results) >= budget:
+    require_addressed = bool(getattr(operations.owner, "application_registry_profile_required", False))
+    results = []
+    try:
+        results = reconcile_test_followups(operations, limit=budget, require_addressed=require_addressed)
+        if len(results) >= budget:
+            return results
+        pending = operations.store.list_operations(statuses={'applying', 'reconciling', 'unknown'},
+            actions={'promote_stable'}, require_addressed=require_addressed)
+    except NavigationProjectionUnavailable as exc:
+        if not require_addressed:
+            raise
+        _LOG.info('Application finalization observation deferred reason=%s', exc.reason_code)
         return results
     observed = now or datetime.now(timezone.utc)
-    for op in operations.store.list_operations(statuses={'applying', 'reconciling', 'unknown'}, actions={'promote_stable'}):
+    for op in pending:
         confirmation = op.result.get('confirmation') or {}
         execution = op.result.get('execution') or {}
         if (op.plan.get('schema') != PLAN_SCHEMA or op.plan.get('action') != 'promote_stable'
@@ -124,6 +135,15 @@ def reconcile_finalizations(owner, *, limit: int = 2, now: datetime | None = Non
                     actor_ref=op.actor_ref, subnet_ref=op.subnet_ref,
                     capability='applications.publish', recover=True)
             results.append({'operation_id': op.operation_id, 'status': result['status']})
+            if result['status'] == 'succeeded':
+                try:
+                    from adaos.services.builder.stable_acceptance import reconcile_stable_acceptance
+                    from adaos.services.builder.workflow import BuilderWorkflowService
+
+                    reconcile_stable_acceptance(BuilderWorkflowService.from_context(), operations.store, op.application_id)
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    _LOG.warning('Stable acceptance is committed; Builder projection deferred operation=%s',
+                                 op.operation_id, exc_info=True)
         except MutationLockTimeout:
             continue  # The foreground or another Core slot still owns this intent.
         except Exception:

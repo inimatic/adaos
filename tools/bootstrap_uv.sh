@@ -372,6 +372,8 @@ print_autostart_diagnostics() {
 }
 
 print_next_steps() {
+  local client_base
+  client_base="$("$ADAOS_PY" -c 'from adaos.services.settings import Settings; print(Settings.from_sources().app_base.rstrip("/"))')"
   local serve_host="$1"
   local serve_port="$2"
   local role="$3"
@@ -403,14 +405,14 @@ print_next_steps() {
     show_qr_if_available "${owner_url}"
   else
     echo "     ${ADAOS_PY} -m adaos dev root login"
-    echo "     Then open https://inimatic.com/?mode=registration and enter the code."
+    echo "     Then open ${client_base}/?intent=connect.register and enter the code."
   fi
   echo "  3) Start/stop/restart AdaOS API:"
   echo "     Start (foreground): ${ADAOS_PY} -m adaos start --foreground --host ${serve_host} --port ${serve_port}"
   echo "     Stop:              ${ADAOS_PY} -m adaos api stop"
   echo "     Restart:           ${ADAOS_PY} -m adaos api restart"
   echo "  4) Web UI:"
-  echo "     Open https://inimatic.web.app/ or https://inimatic.com/ and connect to your local node (ports 8777/8778)."
+  echo "     Open ${client_base}/ and connect to your local node (ports 8777/8778)."
   if [[ "${role:-}" == "member" ]]; then
     echo "  5) Member → hub connectivity:"
     echo "     connected_to_hub=${connected_to_hub:-unknown}"
@@ -753,14 +755,15 @@ fi
 
 # 4) .env
 if [[ ! -f .env ]]; then
-  if [[ -f .env.example ]]; then
-    cp .env.example .env
-    ok ".env created from .env.example"
-  elif [[ -f .env.prod.sample ]]; then
-    cp .env.prod.sample .env
-    ok ".env created from .env.prod.sample"
+  env_template=.env.prod.sample
+  if [[ "${DEV_MODE:-0}" == 1 || "${ENV_TYPE:-}" == dev ]]; then
+    env_template=.env.example
+  fi
+  if [[ -f "$env_template" ]]; then
+    cp "$env_template" .env
+    ok ".env created from $env_template"
   else
-    warn "No .env found and no .env.example/.env.prod.sample present"
+    warn "No .env or $env_template found"
   fi
 fi
 if [[ -n "${ZONE_ID:-}" ]]; then

@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import re
 import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping
 
 from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.domain.capability_binding_state import (
@@ -29,11 +30,14 @@ from adaos.domain.capability_binding_state import (
     EnvironmentProfile,
     EvidenceAssessment,
     EvidenceClaim,
+    ExternalDependencyObservation,
     StateContract,
 )
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.releases import ReleasePlan
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.capability_binding_state.evidence import EvidenceAssessmentService
+from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
 from adaos.services.skill.tool_contract import PreparedSkillToolPolicy
 from adaos.services.capability_binding_state import (
     PortableContractCatalog,
@@ -42,9 +46,13 @@ from adaos.services.capability_binding_state import (
     SemanticResolver,
 )
 
+if TYPE_CHECKING:
+    from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
+
 
 CBS_ADMISSION_SCHEMA = "adaos.application.cbs_admission.v1"
 CBS_ADMISSION_POINTER_SCHEMA = "adaos.application.cbs_admission_pointer.v1"
+_log = logging.getLogger(__name__)
 
 
 class NativeApplicationCBSAdmissionError(ValueError):
@@ -299,12 +307,17 @@ class NativeApplicationCBSAdmissionService:
         expected = acceptance.get("digest")
         change = workflow.get("change") or {}
         route = change.get("route") or (workflow.get("change_set") or {}).get("route")
-        admission = None
+        compilation = None
         if route == "automation_direct" and not acceptance and not prototype.get("acceptance_required") and release_digest:
             # A refinement may inherit an old presentation revision with no
             # accepted Prototype. Root has already checked the Project closure.
-            admission = self.find_by_project_release(release_digest, application_ref=f"application:{project_id}")
-        if admission is None:
+            application_ref = f"application:{project_id}"
+            source_admission = self.find_by_project_release(release_digest, application_ref=application_ref)
+            if source_admission is not None:
+                compilation = ApplicationCBSService(self.state_dir).inspect_digest(
+                    application_ref, source_admission["compilation_digest"],
+                )
+        if compilation is None:
             application_ref = f"scenario:{object_id}"
             compilation = ApplicationCBSService(self.state_dir).inspect(application_ref)
             if compilation is None and not prototype.get("acceptance_required"):
@@ -316,15 +329,15 @@ class NativeApplicationCBSAdmissionService:
                         "Builder Trial CBS compilation does not match the accepted Prototype; "
                         "recompile the exact accepted revision before Trial"
                     )
-            if not release_digest:
-                raise NativeApplicationCBSAdmissionError("Builder Trial has no exact release digest for CBS admission")
-            artifacts = Path(self.state_dir) / "artifact_pipeline"
-            plan = ReleaseRepository(artifacts / "release-cache").get_release(project_id, release_digest)
-            admission = self.admit(
-                application_ref=application_ref, compilation=compilation, release_plan=plan,
-                package_store=ContentAddressedPackageStore(artifacts / "packages"), workspace_ref=f"trial:{candidate_id}",
-                evidence_context={"candidate_id": candidate_id, "task_id": task_id, "source": source},
-            )
+        if not release_digest:
+            raise NativeApplicationCBSAdmissionError("Builder Trial has no exact release digest for CBS admission")
+        artifacts = Path(self.state_dir) / "artifact_pipeline"
+        plan = ReleaseRepository(artifacts / "release-cache").get_release(project_id, release_digest)
+        admission = self.admit(
+            application_ref=application_ref, compilation=compilation, release_plan=plan,
+            package_store=ContentAddressedPackageStore(artifacts / "packages"), workspace_ref=f"trial:{candidate_id}",
+            evidence_context={"candidate_id": candidate_id, "task_id": task_id, "source": source},
+        )
         if admission["status"] != "admitted":
             missing = ", ".join(item["requirement_ref"] for item in admission.get("unresolved") or [])
             raise NativeApplicationCBSAdmissionError(
@@ -335,6 +348,21 @@ class NativeApplicationCBSAdmissionService:
     def inspect(self, application_ref: str) -> dict[str, Any] | None:
         pointer = self._admission_pointer(application_ref)
         return self._pointed_admission(application_ref, pointer) if pointer is not None else None
+
+    def _trial_pointer_path(self, workspace_ref: str) -> Path:
+        return self.root / "trial-addresses" / f"{_key(workspace_ref)}.json"
+
+    def inspect_trial(self, workspace_ref: str) -> dict[str, Any] | None:
+        try:
+            pointer = json.loads(self._trial_pointer_path(workspace_ref).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        if not isinstance(pointer, dict) or pointer.get("schema") != CBS_ADMISSION_POINTER_SCHEMA:
+            raise NativeApplicationCBSAdmissionError("invalid Trial CBS admission pointer")
+        record = self._pointed_admission(pointer["application_ref"], pointer)
+        if record["workspace_ref"] != workspace_ref:
+            raise NativeApplicationCBSAdmissionError("Trial CBS admission belongs to another runtime scope")
+        return record
 
     def _admission_pointer(self, application_ref: str) -> dict[str, Any] | None:
         directory = self.root / _key(application_ref)
@@ -367,6 +395,111 @@ class NativeApplicationCBSAdmissionService:
         Content identity alone is not activation or execution authority.
         """
         return self.read_verified(application_ref, admission_digest).record
+
+    @staticmethod
+    def _selected_evidence_links(admission: Mapping[str, Any]) -> dict[str, str]:
+        return {
+            entry["assessment_digest"]: entry["claim_digest"]
+            for resolution in admission["resolutions"] for entry in resolution["evidence"]
+        }
+
+    def observe_evidence_reviews(
+        self, application_ref: str, admission_digest: str, *, offset: int, limit: int,
+    ) -> dict[str, Any]:
+        admission = self.get_exact(application_ref, admission_digest)
+        links = self._selected_evidence_links(admission)
+        sources = {item["assessment_digest"]: item for item in admission["evidence_assessments"]}
+        keys = sorted(links)[offset:offset + limit]
+        current = EvidenceReviewStore(self.state_dir).observe_current(links[key] for key in keys)
+        items = []
+        for key in keys:
+            claim_digest = links[key]
+            review = current.get(claim_digest)
+            assessment = review["assessment"] if review is not None else sources[key]
+            items.append({
+                "claim_digest": claim_digest, "source_assessment_digest": key,
+                "status": assessment["status"], "evaluated_at": assessment["evaluated_at"],
+                "current_review_digest": review["review_digest"] if review is not None else None,
+            })
+        return {"items": items, "total": len(links), "offset": offset}
+
+    def review_evidence(
+        self,
+        application_ref: str,
+        admission_digest: str,
+        *,
+        source_assessment_digest: str,
+        action: str,
+        reason: str,
+        actor_ref: str,
+        expected_review_digest: str | None,
+        workspace_root: Path,
+    ) -> dict[str, Any]:
+        from adaos.services.artifact_pipeline.activation import WorkspaceActivationManager
+
+        admission = self.get_exact(application_ref, admission_digest)
+        claim_digest = self._selected_evidence_links(admission).get(source_assessment_digest)
+        if claim_digest is None:
+            raise KeyError("Evidence assessment is absent from the exact Application admission")
+        claim = next(EvidenceClaim.from_mapping(item) for item in admission["evidence"]
+                     if item["claim_digest"] == claim_digest)
+        claim_record = claim.to_dict()
+        activation = WorkspaceActivationManager(
+            workspace_root=workspace_root,
+            package_store=ContentAddressedPackageStore(self.state_dir / "artifact_pipeline" / "packages"),
+        )
+        observations = (
+            self._observe_project_release_evidence(claim_record, admission["project_release_digest"], activation)
+            if action == "reassess" else {}
+        )
+        assessment = EvidenceAssessmentService(now=self.now).assess(
+            claim,
+            policy={
+                "purpose": "production",
+                "policy_ref": "evidence-policy:application-release-cbs-admission-v1",
+                "trusted_issuers": ("adaos:application-release-admission",),
+                "trusted_dependency_domains": ("application-release",),
+            },
+            environment_profile_digest=admission["environment_profile"]["profile_digest"],
+            subject_digests={item["ref"]: item["digest"] for item in claim_record["subjects"]},
+            dependency_observations=observations,
+            revoked_claim_digests=(claim.digest,) if action == "revoke" else (),
+        ).assessment
+        with mutation_lock(activation.writer_lock_path):
+            return EvidenceReviewStore(self.state_dir).record_review(
+                assessment, source_assessment_digest=source_assessment_digest, actor_ref=actor_ref,
+                action=action, reason=reason, expected_review_digest=expected_review_digest,
+            )
+
+    def _observe_project_release_evidence(
+        self, claim: Mapping[str, Any], project_release_digest: str, activation: "WorkspaceActivationManager",
+    ) -> dict[str, ExternalDependencyObservation]:
+        from adaos.services.artifact_pipeline.channels import ReleaseRepository
+
+        repository = ReleaseRepository(self.state_dir / "artifact_pipeline" / "release-cache")
+        observed_at = self.now().astimezone(UTC).isoformat()
+        result = {}
+        for dependency in claim["dependencies"]:
+            reference = dependency["ref"]
+            if not reference.startswith("project-release:"):
+                continue
+            project_id = reference.removeprefix("project-release:")
+            try:
+                release = repository.get_release(project_id, project_release_digest).release
+            except FileNotFoundError:
+                release = activation._load_release(project_release_digest)
+                if release is None:
+                    raise
+            if release.project_id != project_id:
+                raise NativeApplicationCBSAdmissionError("Evidence dependency addresses another Project")
+            result[reference] = ExternalDependencyObservation.create(
+                observation_ref=f"external-observation:project-release/{_key(reference)[:24]}",
+                dependency_ref=reference, observed_at=observed_at, observed_version=release.version,
+                fingerprint=release.release_digest or release.computed_digest(), trust_domain="application-release",
+                source={"kind": "registry", "ref": reference},
+                provenance={"observer": "adaos:application-release-admission"},
+            )
+        return result
 
     def read_verified(self, application_ref: str, admission_digest: str) -> VerifiedApplicationCBSAdmission:
         """Return the exact admission and the models verified from those bytes."""
@@ -485,6 +618,21 @@ class NativeApplicationCBSAdmissionService:
             )
         return matches[0] if matches else None
 
+    def preflight_portable_skill_source(self, skill_root: Path) -> None:
+        """Check the compiled source of an authored provider before DEV activation."""
+        from adaos.services.artifact_pipeline.cbs_authoring import CBS_PROVIDER_AUTHORING_PATH, CBSProviderCompilation
+        from adaos.services.artifact_pipeline.packages import artifact_source_snapshot
+
+        if not (skill_root / CBS_PROVIDER_AUTHORING_PATH).is_file():
+            return
+
+        def check(compilation: CBSProviderCompilation) -> None:
+            self.portable_catalog.validate_many((
+                compilation.capability, compilation.binding, *compilation.state_contracts,
+            ))
+
+        artifact_source_snapshot(skill_root, check_cbs_provider=check)
+
     def preflight_portable_contracts(
         self, release_plan: ReleasePlan, package_store: ContentAddressedPackageStore
     ) -> None:
@@ -520,9 +668,10 @@ class NativeApplicationCBSAdmissionService:
             release_plan.release.release_digest
             or release_plan.release.computed_digest()
         )
-        current = self.inspect(application_ref)
+        current = self.inspect_trial(workspace_ref) if workspace_ref.startswith("trial:") else self.inspect(application_ref)
         if (
             current is not None
+            and current.get("application_ref") == application_ref
             and current.get("compilation_digest") == compilation.get("compilation_digest")
             and current.get("project_release_digest") == release_digest
             and current.get("workspace_ref") == workspace_ref
@@ -534,6 +683,17 @@ class NativeApplicationCBSAdmissionService:
             # from the same verified package closure.
             return current
 
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from .registry_navigation import NavigationProjectionUnavailable
+        from .release_tool_interfaces import prepare_skill_package_interface
+
+        navigation = ApplicationRegistryProjection(self.state_dir).navigation
+        skill_digests = tuple(package.digest for package in release_plan.packages if package.kind == "skill")
+        try:
+            prepared_packages = navigation.prepared_skill_package_digests(skill_digests)
+        except NavigationProjectionUnavailable:
+            prepared_packages = frozenset()
+        prepared_interfaces = []
         contracts: list[CapabilityContract] = []
         bindings: list[BindingDefinition] = []
         state_contracts: list[StateContract] = []
@@ -545,11 +705,16 @@ class NativeApplicationCBSAdmissionService:
         logical_ui_packages = []
         presentation_ref = str(compilation.get("presentation_ref") or "").strip()
         for package in release_plan.packages:
-            archive_bytes, verified = package_store.read_verified(package.digest)
+            prepare_tool_interface = package.kind == "skill" and package.digest not in prepared_packages
+            manifest_options = {"include_skill_tool_manifest": True} if prepare_tool_interface else {}
+            archive_bytes, verified = package_store.read_verified(package.digest, **manifest_options)
             if verified.ref != package:
                 raise NativeApplicationCBSAdmissionError(
                     f"verified package identity changed: {package.key}"
                 )
+            if prepare_tool_interface:
+                if (interface := prepare_skill_package_interface(verified)) is not None:
+                    prepared_interfaces.append(interface)
             if package.kind == "scenario" and "webui.json" in verified.file_names:
                 scenario_packages.append(package)
             if presentation_ref and ":" not in presentation_ref and "webui.json" in verified.file_names:
@@ -896,6 +1061,11 @@ class NativeApplicationCBSAdmissionService:
         record["admission_digest"] = canonical_payload_digest(record)
         validated = self._validate_record(record, application_ref=application_ref)
         self._put(validated)
+        try:
+            navigation.put_skill_package_interfaces(prepared_interfaces)
+        except (OSError, NavigationProjectionUnavailable) as exc:
+            _log.warning("CBS tool interface projection unavailable application=%s error_type=%s",
+                         application_ref, type(exc).__name__)
         return validated
 
     def _put(self, record: Mapping[str, Any]) -> None:
@@ -903,6 +1073,7 @@ class NativeApplicationCBSAdmissionService:
         digest = str(record["admission_digest"])
         directory = self.root / _key(application_ref)
         record_path = directory / "records" / f"{digest.removeprefix('sha256:')}.json"
+        trial_scope = str(record["workspace_ref"]).startswith("trial:")
         pointer_path = directory / "latest.json"
         with mutation_lock(self.writer_lock_path):
             pointer = {
@@ -928,6 +1099,12 @@ class NativeApplicationCBSAdmissionService:
             # The immutable record precedes the one owner publication of both
             # the latest selection and its historical lookup addresses.
             atomic_write_json(pointer_path, pointer)
+            if trial_scope:
+                # Runtime dispatch addresses this Candidate even after another
+                # admission advances the Application's inspection pointer.
+                atomic_write_json(self._trial_pointer_path(record["workspace_ref"]), {
+                    key: value for key, value in pointer.items() if not key.startswith("release_addresses")
+                })
 
     def _prepare_release_addresses(self, application_ref: str) -> dict[str, str | None] | None:
         try:

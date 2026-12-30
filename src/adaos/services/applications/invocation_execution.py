@@ -131,7 +131,10 @@ def validate_component_input(
     validate_operation_input((tool.get("schema") or {}).get("input"), payload)
 
 
-def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
+def validate_operation_input(
+    schema: Any, payload: Mapping[str, Any], *,
+    unresolved: frozenset[tuple[str | int, ...]] = frozenset(),
+) -> None:
     """Apply the same input rule to an exact prepared or actual declaration."""
     from jsonschema.exceptions import SchemaError
     from referencing.exceptions import Unresolvable
@@ -152,11 +155,35 @@ def validate_operation_input(schema: Any, payload: Mapping[str, Any]) -> None:
             key: value for key, value in payload.items()
             if key not in _TRANSPORT_INPUT_FIELDS or key in declared
         }
-        error = next(validator.iter_errors(arguments), None)
+        errors = validator.iter_errors(arguments)
+        error = next((error for error in errors if _input_error_is_definite(error, unresolved)), None)
     except (SchemaError, Unresolvable, TypeError, ValueError, RecursionError) as exc:
         raise InvocationAdmissionError("binding_unavailable", "input_schema_invalid") from exc
     if error is not None:
         raise InvocationAdmissionError("invalid_input", _input_validation_reason(error))
+
+
+def _input_error_is_definite(error: Any, unresolved: frozenset[tuple[str | int, ...]]) -> bool:
+    if not unresolved:
+        return True
+    path = tuple(error.absolute_path)
+    if any(path[:len(unknown)] == unknown for unknown in unresolved):
+        return False
+    if any(keyword in error.absolute_schema_path for keyword in ("then", "else", "dependentSchemas")):
+        return False
+    if error.validator in {"additionalProperties", "required"}:
+        return True
+    # A value-dependent error on a container can change when a binding inside
+    # it resolves. Sibling literal fields still have a definite result.
+    return not any(unknown[:len(path)] == path for unknown in unresolved)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedComponentRuntime:
+    binding: ComponentBinding
+    contract: dict[str, Any]
+    status: dict[str, Any]
+    manifest: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +202,7 @@ class PreparedInvocation:
     request: InvocationRequest
     logical_address: LogicalOperationAddress | None = None
     logical_binding: ActiveApplicationBindingObservation | None = None
+    component_runtime: PreparedComponentRuntime | None = None
 
 
 def _validate_logical_output_schema(schema: Any) -> None:
@@ -193,7 +221,7 @@ def prepare_semantic_operation_contract(
     """Project exact CBS policy for actor admission, without a local slot."""
     if logical_binding.package != requirement.package or logical_binding.operation_tool != public_tool:
         raise InvocationAdmissionError("binding_mismatch", "logical_operation_contract_changed")
-    if requirement.provider.identity.runtime_root_ref != "workspace" or logical_binding.operation_policy is None:
+    if logical_binding.operation_policy is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_operation_policy_unavailable")
     contract = logical_binding.operation_policy.runtime_contract()
     if not contract["side_effects"]:
@@ -270,6 +298,15 @@ def prepare_component_binding(
     manager: Any, requirement: ComponentRequirement, public_tool: str, *,
     logical_binding: ActiveApplicationBindingObservation | None = None,
 ) -> tuple[ComponentBinding, dict[str, Any]]:
+    prepared = prepare_component_runtime(manager, requirement, public_tool, logical_binding=logical_binding)
+    return prepared.binding, prepared.contract
+
+
+def prepare_component_runtime(
+    manager: Any, requirement: ComponentRequirement, public_tool: str, *,
+    logical_binding: ActiveApplicationBindingObservation | None = None,
+) -> PreparedComponentRuntime:
+    """Keep the verified slot declaration with its exact request binding."""
     skill_name = requirement.component_ref.removeprefix("skill:")
     package = requirement.package
     status, manifest = _active_manifest(manager, skill_name)
@@ -313,7 +350,7 @@ def prepare_component_binding(
         package_manifest_digest=package.manifest_digest,
         resolved_manifest_digest=canonical_payload_digest(manifest),
     )
-    return binding, contract
+    return PreparedComponentRuntime(binding, contract, status, manifest)
 
 
 def validate_logical_output(binding: ActiveApplicationBindingObservation, value: Any) -> None:
@@ -356,6 +393,7 @@ def verify_component_binding(
     manager: Any, binding: ComponentBinding, *,
     status: Mapping[str, Any] | None = None, manifest: dict[str, Any] | None = None,
     resource_binding_sink: list[LocalResourceDeclarationBinding | None] | None = None,
+    executor_runtime_root_ref: str | None = None,
 ) -> dict[str, Any]:
     """Recheck at the receiver/actual execution fence, not a cached allow."""
     skill_name = binding.component_ref.removeprefix("skill:")
@@ -364,7 +402,7 @@ def verify_component_binding(
         status, manifest = _active_manifest(manager, skill_name)
     slot_ref = _verify_runtime_identity(
         manager, skill_name, status=status, manifest=manifest,
-        runtime_root_ref=binding.provider.runtime_root_ref,
+        runtime_root_ref=executor_runtime_root_ref or binding.provider.runtime_root_ref,
         version=binding.package_version, package_digest=binding.package_digest,
         package_manifest_digest=binding.package_manifest_digest,
     )
@@ -426,13 +464,14 @@ def verify_current_invocation_access(ctx: Any, envelope: InvocationEnvelope) -> 
 def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -> ApplicationAccessGrant:
     """Fence the actual acceptance point against changed current policy inputs.
 
-    The original evaluator observed the entire addressed subject grant set,
-    not just a chosen grant id. A later insertion, revocation or review makes
-    that observation stale. This is a recheck of owner facts, not a second
-    permission evaluator or a cached allow.
+    The original evaluator observed the addressed subject grant set for this
+    execution scope. A later insertion, revocation or review in that scope
+    makes the observation stale. Recheck the current owner records.
     """
     from adaos.services.agent_context import use_ctx
-    from adaos.services.applications.access import application_grant_set_digest
+    from adaos.services.applications.access import (
+        application_grant_set_digest, application_grants_for_context, application_intent_digest,
+    )
     from adaos.services.applications.store import ApplicationStore
     from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
     from adaos.services.personalization_runtime import personalization_access_service
@@ -441,6 +480,7 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
     from adaos.services.scenario.webspace_runtime import observe_invocation_materialization
     from .invocation_attempt import ContinuationInvocationAttempt
     from .invocation_authority import ApplicationInvocationAuthority
+    from .read_observation import read_phase
 
     authority_ctx = getattr(ctx, "authority_context", None) or ctx
     state = Path(getattr(ctx, "authority_state_dir", None) or authority_ctx.paths.state_dir())
@@ -459,29 +499,42 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
             )
             if observed.materialization_digest != origin.materialization_digest:
                 raise InvocationAdmissionError("context_stale", "materialization_changed_before_acceptance")
-        with use_ctx(authority_ctx):
+        with read_phase("access_desktop"), use_ctx(authority_ctx):
             access = personalization_access_service(authority_ctx)
             desktop = DesktopAccessService(access=access)
             transport = DesktopPrincipal(principal.actor, session_id)
-            desktop.require_attachment(transport, envelope.origin.webspace_id)
-            subject, session_ref = desktop.invocation_subject(transport)
-            if subject != principal.subject or session_ref != principal.session_ref:
-                raise InvocationAdmissionError("not_authorized", "invocation_subject_changed")
-            if principal.device_trusted and principal.device_ref and (
-                principal.actor != access.owner or session_id is not None
-            ):
-                device_id = principal.device_ref.removeprefix("device:")
-                device = access.store.get_device_key(device_id)
-                session = access.store.get_session(session_id) if session_id else None
-                session_device = (session or {}).get("device_id")
-                if (
-                    not device or str(device.get("status") or "active") != "active"
-                    or device_id != session_device and str(device.get("user_id") or "") != principal.subject.id
+            with access.read_batch():
+                desktop.require_attachment(transport, envelope.origin.webspace_id)
+                subject, session_ref = desktop.invocation_subject(transport)
+                if subject != principal.subject or session_ref != principal.session_ref:
+                    raise InvocationAdmissionError("not_authorized", "invocation_subject_changed")
+                if principal.device_trusted and principal.device_ref and (
+                    principal.actor != access.owner or session_id is not None
                 ):
-                    raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
-        grants = tuple(ApplicationStore(state).list_application_access_grants(
-            envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
-        ))
+                    device_id = principal.device_ref.removeprefix("device:")
+                    device = access.store.get_device_key(device_id)
+                    session = access.store.get_session(session_id) if session_id else None
+                    session_device = (session or {}).get("device_id")
+                    if (
+                        not device or str(device.get("status") or "active") != "active"
+                        or device_id != session_device and str(device.get("user_id") or "") != principal.subject.id
+                    ):
+                        raise InvocationAdmissionError("not_authorized", "invocation_device_changed")
+        with read_phase("access_grant_set"):
+            observed_grants = ApplicationStore(state).list_application_access_grants(
+                envelope.application.application_id, subject_ref=principal.subject.ref(), require_addressed=True,
+            )
+            intent_digest = None
+            if envelope.logical_target is not None and envelope.logical_target.address.resource_ref is not None:
+                skill = envelope.binding.component_ref.removeprefix("skill:")
+                tool = envelope.binding.entry_point.removeprefix(f"{skill}.")
+                intent_digest = application_intent_digest(
+                    launch_id=envelope.origin.launch_id, request_id=envelope.control.request_id,
+                    tool_ref=f"tool:{skill}:{tool}", input_digest=envelope.input_digest,
+                )
+            grants = application_grants_for_context(
+                observed_grants, runtime_root_ref=envelope.application.runtime_root_ref, intent_digest=intent_digest,
+            )
         if application_grant_set_digest(grants) != envelope.grant_set_digest:
             raise InvocationAdmissionError("not_authorized", "application_grant_set_changed")
         grant = next((item for item in grants if item.grant_id == envelope.grant_ref), None)
@@ -492,6 +545,9 @@ def _verify_current_application_access(ctx: Any, envelope: InvocationEnvelope) -
             and datetime.fromisoformat(grant.expires_at.replace("Z", "+00:00")) <= datetime.now(timezone.utc)
         ):
             raise InvocationAdmissionError("not_authorized", "application_grant_no_longer_current")
+        resource_ref = envelope.logical_target.address.resource_ref if envelope.logical_target is not None else None
+        if resource_ref is not None and resource_ref not in grant.partition_scope:
+            raise InvocationAdmissionError("not_authorized", "resource_scope_mismatch")
         return grant
     except InvocationAdmissionError:
         raise

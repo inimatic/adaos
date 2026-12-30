@@ -17,10 +17,13 @@ import tempfile
 import time
 from typing import Any, Mapping
 
+from adaos.services.runtime_topology import (
+    CHECKOUT_SOURCE_MODE as CHECKOUT_SOURCE_MODE,
+    MANAGED_SLOT_SOURCE_MODE as MANAGED_SLOT_SOURCE_MODE,
+    SOURCE_MODE_ENV as SOURCE_MODE_ENV,
+    checkout_mode as checkout_mode,
+)
 
-CHECKOUT_SOURCE_MODE = "checkout"
-MANAGED_SLOT_SOURCE_MODE = "managed_slot"
-SOURCE_MODE_ENV = "ADAOS_SUPERVISOR_SOURCE_MODE"
 _LOG = logging.getLogger("adaos.supervisor")
 
 
@@ -60,10 +63,6 @@ except Exception as exc:
     }))
     raise SystemExit(1)
 """
-
-
-def checkout_mode() -> bool:
-    return os.getenv(SOURCE_MODE_ENV) == CHECKOUT_SOURCE_MODE
 
 
 @dataclass(frozen=True, slots=True)

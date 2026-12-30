@@ -130,7 +130,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
         focus["project_matches"] = list(dict.fromkeys(project_matches))
     status = frame.get("status", {})
     state = _fields(status, ("phase", "workflow_state", "reason", "gate", "change", "delivery", "implementation", "prototype_review",
-                             "development_route", "requirement_count", "open_requirement_count", "omitted_requirement_count",
+                             "development_route", "can_plan_parallel_prototype", "requirement_count", "open_requirement_count", "omitted_requirement_count",
                              "change_brief", "review_feedback", "publication_status",
                              "last_published_version", "prototype_behavior_checks", "prototype_visual_checks"))
     if "requirements" in status:
@@ -140,7 +140,7 @@ def turn_view(frame, *, projects=(), reviews=(), run=None, route=None, reply_to=
                                                                    "started_at", "completed_at"), 4)
     if (run or {}).get("recent_actions"):
         state["recent_actions"] = _rows(run["recent_actions"], (
-            "operation", "status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
+            "operation", "status", "dispatch_status", "receipt_ref", "attempt_id", "reason_code", "requested_input", "change_ref", "base_revision"), 3)
     if (run or {}).get("prototype_attempt"):
         state["prototype_attempt"] = _fields(run["prototype_attempt"], ("attempt_id", "status", "finished_at", "detail", "source"))
     if (run or {}).get("recovery"):
@@ -233,9 +233,12 @@ class TurnTools:
                               projects=view["projects"], reviews=view["reviews"],
                               run=view["process"], route=view["project"].get("route"), reply_to=view["project"],
                               project_matches=view["project"].get("project_matches"))
-        raw = json.dumps(self.view, ensure_ascii=False, sort_keys=True).encode()
-        if len(raw) > 48 * 1024:
+        # The validated discussion has its own budget and is read on demand by the dialogue tool.
+        process = {key: value for key, value in self.view["process"].items() if key != "discussion"}
+        operational_view = {**self.view, "process": process}
+        if len(json.dumps(operational_view, ensure_ascii=False).encode()) > 48 * 1024:
             raise ValueError("Narrow the Builder turn before interpretation")
+        raw = json.dumps(self.view, ensure_ascii=False, sort_keys=True).encode()
         self.digest = "sha256:" + hashlib.sha256(raw).hexdigest()
         # Heartbeats and read-only plans on either track can change independently
         # of the project, workflow or review decision that was offered.

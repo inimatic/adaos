@@ -55,6 +55,28 @@ _DECLARATIONS["google.drive"] = {
     **_DECLARATIONS["google.gmail"],
     "purpose": "Configure the node OAuth client used to connect read-only Google Drive accounts.",
 }
+_DECLARATIONS["yandex.disk"] = {
+    "title": "Yandex Disk OAuth client",
+    "purpose": "Configure the node OAuth client used to connect read-only Yandex Disk sources through Root.",
+    "fields": (
+        {
+            "id": "client_id",
+            "type": "shortText",
+            "label": "Yandex OAuth client ID",
+            "helpText": "Web application client ID registered with the Root callback.",
+            "required": True,
+            "vault_key": "provider:yandex.oauth:client_id",
+        },
+        {
+            "id": "client_secret",
+            "type": "password",
+            "label": "Yandex OAuth client secret",
+            "helpText": "Stored only in the node credential vault.",
+            "required": True,
+            "vault_key": "provider:yandex.oauth:client_secret",
+        },
+    ),
+}
 
 
 class ProviderConfigurationError(ValueError):

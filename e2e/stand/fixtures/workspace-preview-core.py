@@ -55,6 +55,8 @@ parser.add_argument("--bound-decision-witness", action="store_true",
                     help="Render the exact Automation-derived PM decision port through its production scoped read")
 parser.add_argument("--bound-preview-witness", action="store_true",
                     help="Compose the exact materialized Preview with the PM operation and decision owner ports")
+parser.add_argument("--pm-rehearsal", action="store_true",
+                    help="Connect the bound PM workspace to its isolated, persistent brief dialogue")
 parser.add_argument("--native-case-dir", type=Path,
                     help="Retained actual native primary and completed managed follow-up directory")
 parser.add_argument("--native-activity-case-dir", type=Path,
@@ -106,6 +108,8 @@ if args.untitled_structural_group and args.advisory_reference != "pm":
 if args.automation_retry_witness and (not args.builder_packages_dir or args.native_authoring_series
         or args.native_case or args.decision_witness):
     parser.error("Automation retry requires its separate isolated installed Builder")
+if args.pm_rehearsal:
+    args.bound_preview_witness = True
 if args.bound_preview_witness:
     args.bound_decision_witness = True
 if args.bound_decision_witness:
@@ -822,7 +826,7 @@ class DecisionWitness:
         scope = ObservationOwnerScope(self.actor, "subnet:"+SUBNET, "desktop", "cw-preview-node")
         publication, acceptance, profile, surface = setup_decision_reference(
             ROOT / "tests/fixtures/composable_workspaces", state, self.addresses["current"]["address"], scope,
-            preview_fixture=preview_address is not None)
+            preview_fixture=preview_address is not None, nested_analytics=args.pm_rehearsal, result_review=args.pm_rehearsal)
         from adaos.domain.application import ApplicationOperation
         from adaos.services.applications.store import ApplicationStore
         from adaos.services.applications.operation_activity import bind_operation_activity
@@ -835,7 +839,7 @@ class DecisionWitness:
                 ("pm-site-operation","cw-site-demo-executor","applifecycle."+"c"*32,"succeeded")):
             plan = {"webspace_id":scope.webspace_id,"target_version":"0.1.0","action":"update"}
             operation = self.application_store.put_operation(ApplicationOperation(operation_id=operation_id,
-                application_id=application,kind="update",status=status,actor_ref=scope.actor_ref,
+                application_id=application,kind="update",status="unknown" if args.pm_rehearsal else status,actor_ref=scope.actor_ref,
                 subnet_ref=scope.subnet_ref,plan_digest=self.digest(plan),idempotency_key="cw:"+operation_id,
                 expected_revision=1,revision=1,plan=plan))
             self.operations[widget_id]=operation
@@ -871,11 +875,43 @@ class DecisionWitness:
         # rendered as an ordinary Desktop; this is not package delivery.
         shutil.copytree(source,destination)
         assert (destination/"webui.json").read_bytes() == (source/"webui.json").read_bytes()
+        if args.pm_rehearsal:
+            from pm_rehearsal_workbench import SKILL, connect_dialogue
+            import yaml
+
+            # The accepted source and observation receipt remain at the exact
+            # Worker checkpoint. The isolated executable attaches its own tool.
+            executable = connect_dialogue(webui)
+            write_json(destination / "webui.json", executable)
+            manifest_path = destination / "scenario.yaml"
+            manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+            manifest.update(title="Product Manager rehearsal", depends=[SKILL])
+            manifest_path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+            ctx.bus.subscribe("pm_rehearsal.launch_requested", self.start_rehearsal_executors)
         write_json(base/"decision-binding-receipt.json",{"schema":"adaos.e2e.bound_decision.v1",
             "scope":"isolated fixture acceptance, ordinary Automation Worker and exact live Desktop read; not production installation",
             "source_snapshot_digest":source_ref["digest"],"binding":receipt,"widget_id":surface["id"],
             "operations":{key:row.operation_id for key,row in self.operations.items()},
             "before_webui_digest":acceptance["webui_digest"],"after_webui_digest":prototype_webui_digest(webui)})
+
+    async def start_rehearsal_executors(self, event):
+        from dataclasses import replace
+        from adaos.domain.application import utc_now
+        from pm_rehearsal_workbench import SKILL
+
+        payload = event.payload or {}
+        if (event.source != SKILL or payload.get("actor_ref") != self.actor
+                or payload.get("webspace_id") != "desktop" or not payload.get("brief_ref")):
+            return
+        # These are isolated executor adapters. The PM skill only submits the
+        # approved brief, and the adapters own their independent task journals.
+        for widget, status in (("pm-operation", "applying"), ("pm-site-operation", "succeeded")):
+            reserved = self.operations[widget]
+            current = self.application_store.get_operation(reserved.operation_id)
+            if current.revision == reserved.revision and current.status == "unknown":
+                self.application_store.save_operation(replace(
+                    current, revision=current.revision + 1, status=status, updated_at=utc_now(),
+                    result={"rehearsal_brief_ref": payload["brief_ref"]}), expected_revision=current.revision)
 
     async def responded(self,event):
         from adaos.services.builder.semantic_options import execute_response
@@ -915,6 +951,7 @@ class DecisionWitness:
             "next_action":address}
 
     def receipt(self):
+        decisions = self._decisions()
         after=json.loads((self.root / "semantic.webui.json").read_text(encoding="utf-8"))
         expected=copy.deepcopy(self.before)
         selected=next(row for row in after["capability_surfaces"] if row["id"]=="editions")["fixture"]["initial_selection_ref"]
@@ -922,11 +959,12 @@ class DecisionWitness:
         surface["fixture"]["initial_selection_ref"]=surface["proof"]["selected_ref"]=selected
         return {"revision":self.workflow.current_prototype_revision("scenario",self.identity),"semantic_before":self.digest(self.before),
             "semantic_now":self.digest(after),"selection":selected,"only_local_selection_changed":after==expected,
-            **self._decisions()}
+            **decisions}
 
     def _decisions(self):
         from adaos.services import conversation_store
         projections={}
+        dispatches = []
         for kind,identity in self.ids.items():
             interaction=conversation_store.get_interaction(identity)
             # A cancelled decision without response has no valid current
@@ -937,12 +975,17 @@ class DecisionWitness:
             response_id=(interaction.get("metadata") or {}).get("latest_response_id")
             response=conversation_store.get_interaction_response(response_id) if response_id else None
             dispatch=conversation_store.get_interaction_dispatch(response_id=response_id) if response_id else None
+            if args.pm_rehearsal and dispatch is not None:
+                # The durable executor can finish before the rehearsal event callback runs.
+                dispatches.append({"interaction_id": identity, "response_id": response_id, "status": dispatch["status"],
+                                   "dispatch_id": dispatch["dispatch_id"], "outcome": dispatch.get("outcome")})
             projections[kind]={"status":projection["status"],"interaction_status":interaction["status"],
                 "interaction_ref":projection["interaction_ref"],
                 "subject_digest":projection["subject_digest"],"plan_digest":projection["plan_digest"],
                 "response_id":response_id,"actor_id":(response or {}).get("actor_id"),"dispatch_status":(dispatch or {}).get("status"),
                 "dispatch_id":(dispatch or {}).get("dispatch_id"),"attempt_count":(dispatch or {}).get("attempt_count")}
-        return {"projections":projections,"addresses":copy.deepcopy(self.addresses),"dispatches":copy.deepcopy(self.dispatches),
+        return {"projections":projections,"addresses":copy.deepcopy(self.addresses),
+            "dispatches": dispatches if args.pm_rehearsal else copy.deepcopy(self.dispatches),
             "options":{key:[{"option_id":row["option_id"],"description":row["description"],"operation_digest":row["operation_digest"]}
                             for row in val["options"]] for key,val in self.options.items()}}
 
@@ -1426,6 +1469,12 @@ async def materialize(revision: str, *, advertise: bool):
 async def initialize():
     global decision, router_service
     await gateway.start_y_server()
+    if args.pm_rehearsal:
+        from adaos.apps.api.tool_bridge import _skill_manager_for_context
+        from pm_rehearsal_workbench import install_sandbox_skill
+
+        manager = await _skill_manager_for_context(ctx)
+        await asyncio.to_thread(install_sandbox_skill, ctx, manager)
     if args.bound_decision_witness or native_run or retry_witness or args.activity_content_witness or args.activity_layout_installed or evolution:
         from adaos.services.router.service import RouterService
         router_service = RouterService(ctx.bus,base)
@@ -1576,7 +1625,7 @@ if native_resource_binding is not None or native_directory_bindings is not None:
     # response. The copied immutable publication owns these local records.
     from adaos.apps.api import resources
     app.include_router(resources.router,prefix='/api/resources')
-if installed:
+if installed or args.pm_rehearsal:
     from adaos.apps.api import tool_bridge
     app.include_router(tool_bridge.router,prefix='/api')
 if args.activity_content_witness or args.activity_layout_installed or evolution:

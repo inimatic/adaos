@@ -408,3 +408,21 @@ def test_personal_prototype_port_never_calls_an_older_builders_generic_chat():
     with pytest.raises(ValueError, match='Unknown tool'):
         port.submit_turn({'text': 'Edit', '_meta': {}}, timeout_seconds=30)
     assert calls == [('builder_skill', 'prototype_chatgpt_edit')]
+
+
+def test_personal_prototype_port_keeps_the_verified_builder_dev_executor():
+    from adaos.adapters.builder.legacy_dev_skill import PersonalChatGPTPrototypeExecution
+    from adaos.services.skill.manager import _tool_execution_origin
+
+    port = PersonalChatGPTPrototypeExecution()
+    port._skill_manager = SimpleNamespace(
+        run_dev_tool=lambda skill, tool, payload, **kwargs: ('dev', skill, tool),
+        run_tool=lambda skill, tool, payload, **kwargs: ('package', skill, tool),
+    )
+    payload = {'text': 'Edit', '_meta': {'dev': True}}
+    expected = ('builder_skill', 'prototype_chatgpt_edit')
+    with _tool_execution_origin('builder_skill'):
+        assert port.submit_turn(payload, timeout_seconds=30) == ('dev', *expected)
+    with _tool_execution_origin('another_skill'):
+        assert port.submit_turn(payload, timeout_seconds=30) == ('package', *expected)
+    assert port.submit_turn(payload, timeout_seconds=30) == ('package', *expected)

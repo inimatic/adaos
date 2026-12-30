@@ -249,6 +249,7 @@ def _services(
     applications = ApplicationService(ApplicationStore(tmp_path / "state"))
     applications.register(_application())
     release = _release(applications)
+    applications.store._navigation_projection().rebuild(applications.store)
     management = ApplicationAccessManagementService(applications)
     return applications, management, release
 
@@ -387,6 +388,29 @@ def test_access_surface_uses_latest_release_without_installation_or_channel(
 
     assert surface["release"]["release_digest"] == release.release_digest
     assert surface["installation"] is None
+
+
+def test_permission_usage_counts_active_grants_and_denies_at_the_exact_release(tmp_path):
+    from adaos.domain.application_access import ApplicationAccessGrant
+
+    _, management, release = _services(tmp_path)
+    grant = ApplicationAccessGrant(
+        grant_id="grant:current", subject_ref="user:one", application_id=release.application_id,
+        application_roles=("viewer",), permission_ceiling=("workspace.read",), explicit_denies=(),
+        constraints={}, issuer_ref="user:owner", reviewed_permission_profile_digest=release.permission_profile.digest,
+    )
+    denied = replace(grant, grant_id="grant:denied", subject_ref="user:two",
+                     permission_ceiling=(), explicit_denies=("workspace.read",))
+    revoked = replace(grant, grant_id="grant:revoked", subject_ref="user:three", status="revoked")
+    unrelated = replace(grant, grant_id="grant:other", application_id="another")
+    usage = {row["permission_id"]: row for row in management._permission_usage(
+        [grant, denied, revoked, unrelated],
+    )}
+    read = usage["workspace.read"]
+    assert read["application_count"] == 1
+    assert read["active_grant_count"] == 1 and read["explicit_deny_count"] == 1
+    assert read["applications"][0]["access_enabled"] is False
+    assert usage["background.run"]["applications"][0]["requirement"] == "optional"
 
 
 @pytest.mark.parametrize("activity_limit", [1, 50, 200])
@@ -546,7 +570,7 @@ def test_legacy_unscoped_access_does_not_infer_installed_fallback_from_unplaced_
 
 
 @pytest.mark.parametrize("requested_application_id", ("family_tasks", ""))
-def test_runtime_context_cache_reuses_stable_authority_and_invalidates_on_selection(
+def test_runtime_context_observes_committed_placement_without_inventory(
     tmp_path: Path,
     monkeypatch,
     requested_application_id: str,
@@ -563,32 +587,25 @@ def test_runtime_context_cache_reuses_stable_authority_and_invalidates_on_select
         ),
         expected_revision=0,
     )
-    original = management._resolve_runtime_context_uncached
-    calls = 0
+    def forbid_inventory(*args, **kwargs):
+        pytest.fail("runtime access enumerated the Application inventory")
 
-    def tracked(**kwargs):
-        nonlocal calls
-        calls += 1
-        return original(**kwargs)
-
-    monkeypatch.setattr(management, "_resolve_runtime_context_uncached", tracked)
+    for method in ("list_installations", "list_selected_runtime_editions", "list_webspace_runtime_selections"):
+        monkeypatch.setattr(applications.store, method, forbid_inventory)
     query = {
         "skill_name": "family_tasks_skill",
         "requested_application_id": requested_application_id,
         "webspace_id": "desktop",
     }
 
-    assert management.resolve_runtime_context(**query) is not None
-    assert management.resolve_runtime_context(**query) is not None
-    assert calls == 1
-
     current = applications.store.get_runtime_selection("desktop", "family_tasks")
+    observed = management.resolve_runtime_context(**query)
+    assert observed["runtime_selection"] == current.to_dict()
     applications.store.save_runtime_selection(
         RuntimeSelection.from_mapping({**current.to_dict(), "revision": 2}),
         expected_revision=1,
     )
-    assert management.resolve_runtime_context(**query) is not None
-    assert calls == 2
+    assert management.resolve_runtime_context(**query)["runtime_selection"]["revision"] == 2
 
 
 def test_shared_lookup_keeps_distinct_selected_providers_ambiguous(tmp_path: Path) -> None:

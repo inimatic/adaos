@@ -8,6 +8,7 @@ from jsonschema import ValidationError
 
 from adaos.sdk.builder import prototype as prototype_sdk
 from adaos.sdk.developer import prototypes as developer_prototypes
+from adaos.services.builder.interface_locales import INTERFACE_LOCALES
 from adaos.services.builder.semantic_prototype import (
     SemanticPrototypeValidationError,
     compile_semantic_prototype_candidate,
@@ -493,9 +494,11 @@ def test_generation_guidance_exposes_nested_authoring_bounds() -> None:
     }
     for pointer, bounds in constraints.items():
         if pointer == "#/properties/capability_surfaces":
-            # The shared authoring kernel keeps the original eight-surface
-            # budget. The reviewed activity family has its own larger bound.
-            assert bounds["maxItems"] == contract["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            # The shared authoring kernel and the two composed layouts have
+            # distinct surface budgets.
+            non_activity = contract["else"]
+            assert bounds["maxItems"] == non_activity["else"]["properties"]["capability_surfaces"]["maxItems"] == 8
+            assert non_activity["then"]["properties"]["capability_surfaces"]["maxItems"] == 16
             assert contract["properties"]["capability_surfaces"]["maxItems"] == 24
             continue
         node = contract
@@ -1399,22 +1402,48 @@ def _multi_resource_candidate(semantic: dict) -> dict:
 
 
 @pytest.mark.parametrize("version", ["v1", "v2"])
-def test_provider_references_have_no_sibling_keywords(version) -> None:
+def test_provider_references_are_resolvable_and_have_no_sibling_keywords(version) -> None:
+    contract = semantic_prototype_provider_contract(version=version)
+
     def visit(node):
         if isinstance(node, dict):
             if "$ref" in node:
                 assert set(node) == {"$ref"}
+                assert node["$ref"].removeprefix("#/$defs/") in contract["$defs"]
             for value in node.values():
                 visit(value)
         elif isinstance(node, list):
             for value in node:
                 visit(value)
-    visit(semantic_prototype_provider_contract(version=version))
+    visit(contract)
     if version == "v2":
+        assert {"workspaceChartSurface", "workspaceResultSurface", "workspaceDecisionSurface"}.isdisjoint(
+            contract["$defs"]
+        )
         assert semantic_prototype_generation_guidance()["relationships"]
         assert "order_field_ref" in semantic_prototype_provider_contract(
             version="v2"
         )["$defs"]["presentationOptions"]["required"]
+
+
+def test_provider_table_multiselect_survives_candidate_admission_and_compilation():
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    view = next(view for view in candidate['views'] if view['id'] == 'people-list')
+    view.update(
+        selection={'mode': 'multiple', 'indicator': 'checkbox', 'row_activation': 'select'},
+        initial_selection_id='person-1',
+    )
+
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    page = result['webui']['ui']['application']['desktop']['pageSchema']
+    table = next(widget for widget in page['widgets'] if widget['id'] == view['id'])
+    assert table['inputs']['selectionBehavior'] == 'modifiers'
+    assert table['inputs']['selectionIndicator'] == 'checkbox'
+    key = table['inputs']['selectedStateKey']
+    assert page['initialState'][key] == ['person-1']
+    action = next(action for action in table['actions'] if action['on'] == 'select')
+    assert action['params'] == {key: '$event.selectedIds'}
 
 
 @pytest.mark.parametrize("role", ["details", "editor"])
@@ -1495,7 +1524,7 @@ def test_provider_collection_requires_a_presentation_and_inline_surface() -> Non
     view.update(surface="inline", media=None, compact_presentation=None, preview_actions=[],
                 presentation_options=None,
                 field_display=[], section=None, scope_filters=[],
-                selection={"mode": "single", "indicator": "radio", "row_activation": "select"},
+                selection={"mode": "single", "indicator": "radio", "row_activation": "select", "scope": None},
                 selection_filter=None)
     contract = semantic_prototype_provider_contract(version="v2")
     validator = jsonschema.Draft202012Validator({"$ref": "#/$defs/view", "$defs": contract["$defs"]})
@@ -1522,7 +1551,20 @@ def test_semantic_model_contract_is_strict_and_bounded(version) -> None:
             for child in node:
                 assert_strict(child)
 
-    assert_strict(semantic_prototype_provider_contract(version=version))
+    versioned_provider = semantic_prototype_provider_contract(version=version)
+    assert_strict(versioned_provider)
+
+    from jsonschema import Draft202012Validator
+
+    timeline = Draft202012Validator(versioned_provider["$defs"]["audioTimelineValue"])
+    sample = {"start_ms": 91_000, "end_ms": 92_000, "peaks": [], "markers": []}
+    timeline.validate(sample)
+    timeline.validate({**sample, "breaks": []})
+    timeline.validate({**sample, "media_start_ms": 10_000, "media_end_ms": 11_000})
+    timeline.validate({**sample, "media_start_ms": 10_000, "media_end_ms": 11_000, "breaks": []})
+    with pytest.raises(ValidationError):
+        timeline.validate({**sample, "media_start_ms": 10_000})
+
     assert contract["properties"]["resource"]["properties"]["records"][
         "maxItems"
     ] == 12
@@ -1578,7 +1620,8 @@ def test_semantic_model_contract_is_strict_and_bounded(version) -> None:
     ]
     assert "brief_ref" not in contract["properties"]
     assert "brief_digest" not in contract["properties"]
-    assert set(contract["$defs"]["localizedText"]["properties"]) == {"en", "ru"}
+    assert set(contract["$defs"]["localizedText"]["properties"]) == set(INTERFACE_LOCALES)
+    assert set(provider_contract["$defs"]["localizedText"]["properties"]) == {"en", "ru"}
     assert set(contract["$defs"]["record"]["properties"]) == {"id", "values"}
     assert contract["$defs"]["id"]["pattern"]
 
@@ -2839,6 +2882,47 @@ def test_implicit_unknown_region_is_rejected_with_actionable_semantic_finding() 
     }]
 
 
+def test_collections_of_one_resource_keep_independent_view_selection():
+    brief, semantic = _multi_resource_fixture()
+    left = next(view for view in semantic["views"]
+                if view["resource_ref"] == "work_items" and view["role"] == "collection")
+    right = copy.deepcopy(left)
+    right.update(id="other_work_items", region_role="supporting")
+    resource = next(item for item in semantic["resources"] if item["id"] == "work_items")
+    records = resource["records"][:2]
+    for view, record in zip([left, right], records, strict=True):
+        view["selection"] = {"mode": "single", "indicator": "radio", "row_activation": "select", "scope": "view"}
+        view["initial_selection_id"] = record["id"]
+    semantic["views"].append(right)
+    compiled = compile_semantic_prototype(semantic, brief=brief)
+    page = compiled["webui"]["ui"]["application"]["desktop"]["pageSchema"]
+    widgets = {widget["id"]: widget for widget in page["widgets"]}
+    keys = [widgets[view["id"]]["inputs"]["selectedStateKey"] for view in (left, right)]
+    assert keys[0] != keys[1]
+    for view, record, key in zip([left, right], records, keys, strict=True):
+        assert page["initialState"][key] == "::".join(str(record[field]) for field in resource["identity_field_refs"])
+        actions = [item["params"] for item in widgets[view["id"]]["actions"] if item["on"] == "select"]
+        assert any(params.get(key) == "$event.id" for params in actions)
+        assert all(other not in params for params in actions for other in set(keys) - {key})
+    for view in (left, right):
+        view["selection"].pop("scope")
+    with pytest.raises(SemanticPrototypeValidationError, match="conflicting initial selections"):
+        compile_semantic_prototype(semantic, brief=brief)
+
+
+@pytest.mark.parametrize("view_variants", [False, True])
+def test_provider_selection_projection_preserves_the_candidate_scope_contract(view_variants):
+    candidate = semantic_prototype_candidate_contract(version="v2")["$defs"]["selectionPolicy"]
+    provider = semantic_prototype_provider_contract(version="v2", _view_variants=view_variants)
+    wire = provider["$defs"]["selectionPolicy"]
+    scope = candidate["properties"]["scope"]
+
+    assert "scope" not in candidate["required"]
+    for variant in wire.get("anyOf", [wire]):
+        assert variant["properties"]["scope"]["enum"] == scope["enum"]
+        assert "scope" in variant["required"]
+
+
 def test_explicit_workspace_layout_and_initial_selection_compile_to_runtime() -> None:
     _brief, semantic = _multi_resource_fixture()
     candidate = _multi_resource_candidate(semantic)
@@ -2928,7 +3012,10 @@ def test_explicit_workspace_layout_and_initial_selection_compile_to_runtime() ->
         },
     )
 
-    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    provider_candidate = copy.deepcopy(candidate)
+    for region in provider_candidate["layout"]["regions"]:
+        region["placement"] = None
+    compiled = compile_semantic_prototype_candidate(provider_candidate, brief=brief)
 
     semantic_layout = compiled["semantic_document"]["layout"]
     assert semantic_layout == candidate["layout"]
@@ -4322,6 +4409,32 @@ def test_compiled_regions_use_client_placement_roles() -> None:
     assert all(item["role"] in {"collection", "main", "detail", "commands"} for item in regions)
 
 
+def test_settings_section_flows_independently_of_its_workspace_band() -> None:
+    brief, semantic = _multi_resource_fixture()
+    semantic["layout"].update(pattern="workbench", regions=[
+        {"id": "primary", "role": "main", "priority": 100, "scroll": "region",
+         "wide": "pane", "compact": "stack", "placement": {"band": "body", "order": 0},
+         "min_px": None, "preferred_px": None, "max_px": None, "grow": 1},
+        {"id": "supporting", "role": "utility", "priority": 40, "scroll": "region",
+         "wide": "pane", "compact": "stack", "placement": {"band": "bottom", "order": 20},
+         "min_px": None, "preferred_px": None, "max_px": None, "grow": 0},
+    ])
+    people = next(view for view in semantic["views"] if view["id"] == "people-list")
+    people["section"] = {"id": "people", "kind": "settings", "title": _text("people.section", "People", "People")}
+
+    compiled = compile_semantic_prototype(semantic, brief=brief)
+
+    application = compiled["webui"]["ui"]["application"]
+    page = application["desktop"]["pageSchema"]
+    supporting = next(region for region in page["layout"]["regions"] if region["id"] == "supporting")
+    assert supporting["placement"] == {"band": "bottom", "order": 20}
+    modal = application["modals"]["settings-people"]["schema"]
+    assert modal["layout"]["pattern"] == "settings"
+    assert modal["layout"]["regions"][0]["role"] == "main"
+    assert "placement" not in modal["layout"]["regions"][0]
+    assert any(widget["id"] == "people-list" and widget["area"] == "supporting" for widget in modal["widgets"])
+
+
 def test_row_detail_activation_is_typed_and_targets_its_own_details_view() -> None:
     brief, semantic = _multi_resource_fixture()
     collection = next(
@@ -4435,6 +4548,26 @@ def test_media_binding_renders_actual_media_and_resolves_only_explicit_samples()
     assert candidate["resources"][0]["records"][0]["values"][index] == "sample://image"
 
 
+def test_selected_text_editor_lowers_a_scoped_draft_selection():
+    brief, semantic = _multi_resource_fixture()
+    candidate = _multi_resource_candidate(semantic)
+    editor = next(view for view in candidate["views"] if view["role"] == "editor")
+    editor["draft_selection_field_ref"] = "comment"
+    result = compile_semantic_prototype_candidate(candidate, brief=brief)
+    application = result["webui"]["ui"]["application"]
+    widgets = application["desktop"]["pageSchema"]["widgets"] + [
+        item for modal in application.get("modals", {}).values() for item in modal["schema"]["widgets"]
+    ]
+    form = next(widget for widget in widgets if widget["id"] == editor["id"])
+    assert form["inputs"]["draftFields"] == ["comment"]
+    assert form["inputs"]["draftSelectionField"] == "comment"
+    assert form["inputs"]["selectedStateKey"]
+
+    editor["draft_selection_field_ref"] = "result"
+    with pytest.raises(BuilderWorkflowError, match="editable long-text"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+
+
 def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_compilation() -> None:
     brief, semantic = _multi_resource_fixture()
     candidate = _multi_resource_candidate(semantic)
@@ -4457,6 +4590,15 @@ def test_audio_timeline_binding_preserves_source_clock_and_waveform_through_comp
     assert widget["inputs"]["mediaKey"] == "evidence" and widget["inputs"]["mediaTimelineKey"] == "audio-chart"
     assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
 
+    timeline.update(media_start_ms=10_050, media_end_ms=11_046, peaks=[],
+                    breaks=[{"start_ms": 91_500, "end_ms": 91_800}])
+    compiled = compile_semantic_prototype_candidate(candidate, brief=brief)
+    assert compiled["prototype_resources"][0]["records"][0]["audio-chart"] == timeline
+    timeline.pop("media_end_ms")
+    with pytest.raises(BuilderWorkflowError, match="invalid semantic Prototype.*media_start_ms"):
+        compile_semantic_prototype_candidate(candidate, brief=brief)
+
+    timeline.update(media_end_ms=11_046)
     timeline["end_ms"] = timeline["start_ms"]
     with pytest.raises(BuilderWorkflowError, match="invalid audio_timeline"):
         compile_semantic_prototype_candidate(candidate, brief=brief)

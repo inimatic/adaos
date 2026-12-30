@@ -3,9 +3,25 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import threading
+import time
 import pytest
 
 from adaos.services import runtime_executor
+
+
+def test_browser_control_busy_hint_uses_recent_lane_pressure_and_bounds(monkeypatch):
+    lane = "revocation_control"
+    now = time.perf_counter()
+    monkeypatch.setitem(runtime_executor._STATE, f"{lane}_configured_workers", 2)
+    monkeypatch.setitem(runtime_executor._STATE, f"{lane}_pending", 4)
+    monkeypatch.setitem(runtime_executor._CONTROL_NATIVE_TIMINGS, lane, [(now, 150.0, 1300.0)])
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now, 6086.0)])
+
+    assert runtime_executor.browser_control_busy_close_reason(lane) == "browser_control_busy;retry_after_ms=8686"
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now, 45_000.0)])
+    assert runtime_executor.browser_control_busy_close_reason(lane) == "browser_control_busy;retry_after_ms=30000"
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now - 60, 45_000.0)])
+    assert runtime_executor.browser_control_busy_close_reason(lane) == runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON
 
 
 def test_runtime_default_executor_is_fully_started_before_use(monkeypatch) -> None:
@@ -77,6 +93,47 @@ def test_runtime_interactive_executor_reports_queue_pressure(monkeypatch) -> Non
 
     try:
         asyncio.run(_run())
+    finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+def test_switch_observations_leave_capacity_for_navigation_after_waiter_cancellation(monkeypatch) -> None:
+    monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")
+    runtime_executor._reset_runtime_default_executor_for_tests()
+
+    async def run() -> None:
+        await runtime_executor.install_runtime_interactive_executor()
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        next_entered = threading.Event()
+
+        def held_observation() -> None:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+
+        first = asyncio.create_task(runtime_executor.run_runtime_interactive_observation(held_observation))
+        next_read = None
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            next_read = asyncio.create_task(runtime_executor.run_runtime_interactive_observation(next_entered.set))
+            marker = contextvars.ContextVar("navigation_marker", default="missing")
+            marker.set("navigation")
+            current = await asyncio.wait_for(runtime_executor.run_runtime_interactive(marker.get), 2)
+            assert current == "navigation"
+            assert not next_entered.is_set()
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+            if next_read is not None:
+                await asyncio.wait_for(next_read, 2)
+        assert next_entered.is_set()
+
+    try:
+        asyncio.run(run())
     finally:
         runtime_executor._reset_runtime_default_executor_for_tests()
 
@@ -166,6 +223,32 @@ def test_browser_control_pending_capacity_tracks_native_completion_and_cancellat
     try:
         asyncio.run(_run())
     finally:
+        runtime_executor._reset_runtime_default_executor_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_control_delivery_delay_is_observed_separately_from_native_work():
+    runtime_executor._reset_runtime_default_executor_for_tests()
+    await runtime_executor.install_runtime_default_executor()
+    submitted = threading.Event()
+    release = threading.Event()
+
+    def observe():
+        submitted.set()
+        assert release.wait(5)
+        return "observed"
+
+    try:
+        task = asyncio.create_task(runtime_executor.run_runtime_revocation_control(observe))
+        assert await asyncio.to_thread(submitted.wait, 2)
+        release.set()
+        # A completed native invocation has to wait for this event loop turn.
+        time.sleep(0.1)
+        assert await task == "observed"
+        result = runtime_executor.runtime_default_executor_snapshot()
+        assert result["revocation_control_last_delivery_delay_ms"] >= 40
+    finally:
+        release.set()
         runtime_executor._reset_runtime_default_executor_for_tests()
 
 

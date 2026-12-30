@@ -986,15 +986,16 @@ async def test_project_named_entity_registry_stays_pending_without_live_room(mon
     service = named_entities.NamedEntityService(
         static_entities=[
             named_entities.NamedEntityRecord(
-                canonical_ref="skill:browsers_skill",
-                kind="skill",
-                display_name="Browsers Skill",
+                canonical_ref="assistant:test-subnet",
+                kind="assistant",
+                display_name="Test Assistant",
             )
         ],
         device_inventory_service=_FakeDeviceInventory([]),
         lookup_payload_provider=_empty_lookup_provider,
     )
     monkeypatch.setattr(named_entities, "get_named_entity_service", lambda: service)
+    monkeypatch.setattr(named_entity_projection, "_is_shared_workspace", lambda _webspace_id: True)
     named_entity_projection.reset_named_entity_projection_diagnostics()
     named_entity_projection.clear_named_entity_projection_reconciler(webspace_id=webspace_id)
     named_entities.clear_named_entity_registry(webspace_id=webspace_id)
@@ -1010,7 +1011,9 @@ async def test_project_named_entity_registry_stays_pending_without_live_room(mon
 
     payload = await named_entity_projection.project_named_entity_registry(webspace_id=webspace_id)
 
-    assert payload["items"][0]["canonical_ref"] == "skill:browsers_skill"
+    assert {row["canonical_ref"] for row in payload["items"]} == {
+        "assistant:test-subnet", f"webspace:{webspace_id}",
+    }
     reconcile = named_entity_projection.named_entity_projection_reconciler_snapshot(webspace_id=webspace_id)
     assert reconcile["pending_total"] == 1
     assert reconcile["states"][0]["desired_revision"] == 1
@@ -1039,7 +1042,7 @@ async def test_named_entity_projection_defers_background_build_until_room_ready(
         device_inventory_service=_FakeDeviceInventory([]),
         lookup_payload_provider=_empty_lookup_provider,
     )
-    calls = {source: 0 for source in named_entities.REGISTRY_SOURCES}
+    calls = {source: 0 for source in (*named_entities.REGISTRY_SOURCES, "workspace_identity")}
     original = service.list_source_entities
 
     def _counted(source, **kwargs):
@@ -1072,6 +1075,7 @@ async def test_named_entity_projection_defers_background_build_until_room_ready(
 
     monkeypatch.setattr(service, "list_source_entities", _counted)
     monkeypatch.setattr(named_entities, "get_named_entity_service", lambda: service)
+    monkeypatch.setattr(named_entity_projection, "_is_shared_workspace", lambda _webspace_id: True)
     monkeypatch.setattr(named_entity_projection, "_current_live_room_generation", lambda _webspace_id: room_generation)
     monkeypatch.setattr(named_entity_projection, "_apply_snapshot_to_live_room", _applied)
     named_entity_projection.reset_named_entity_projection_diagnostics()
@@ -1094,7 +1098,7 @@ async def test_named_entity_projection_defers_background_build_until_room_ready(
         if isinstance(states, list) and states and states[0].get("last_snapshot_mode") == "deferred_room_not_ready":
             break
 
-    assert calls == {source: 0 for source in named_entities.REGISTRY_SOURCES}
+    assert not any(calls.values())
     assert applied == []
     assert reconcile["pending_total"] == 1
     assert reconcile["states"][0]["last_snapshot_mode"] == "deferred_room_not_ready"
@@ -1109,7 +1113,7 @@ async def test_named_entity_projection_defers_background_build_until_room_ready(
         wait=True,
     )
 
-    assert calls == {"static": 1, "subnet": 1, "devices": 1, "lookups": 1}
+    assert calls == {"static": 1, "subnet": 1, "devices": 1, "lookups": 0, "workspace_identity": 1}
     assert applied == [(1, None)]
     diagnostics = named_entity_projection.named_entity_projection_diagnostics_snapshot()
     assert diagnostics["pending_total"] == 1
@@ -1177,6 +1181,7 @@ async def test_named_entity_projection_skips_applied_fingerprint_until_room_chan
         }
 
     monkeypatch.setattr(named_entities, "get_named_entity_service", lambda: service)
+    monkeypatch.setattr(named_entity_projection, "_is_shared_workspace", lambda _webspace_id: False)
     monkeypatch.setattr(
         named_entity_projection,
         "_current_live_room_generation",
@@ -1331,7 +1336,7 @@ async def test_sys_ready_reuses_warm_named_entity_sources(monkeypatch) -> None:
         device_inventory_service=_FakeDeviceInventory([]),
         lookup_payload_provider=_empty_lookup_provider,
     )
-    calls = {source: 0 for source in named_entities.REGISTRY_SOURCES}
+    calls = {source: 0 for source in (*named_entities.REGISTRY_SOURCES, "workspace_identity")}
     original = service.list_source_entities
 
     def _counted(source, **kwargs):
@@ -1354,6 +1359,7 @@ async def test_sys_ready_reuses_warm_named_entity_sources(monkeypatch) -> None:
 
     monkeypatch.setattr(service, "list_source_entities", _counted)
     monkeypatch.setattr(named_entities, "get_named_entity_service", lambda: service)
+    monkeypatch.setattr(named_entity_projection, "_is_shared_workspace", lambda _webspace_id: True)
     monkeypatch.setattr(named_entity_projection, "_current_live_room_generation", lambda _webspace_id: 1)
     monkeypatch.setattr(named_entity_projection, "_apply_snapshot_to_live_room", _applied)
     named_entity_projection.clear_named_entity_projection_reconciler(webspace_id=webspace_id)
@@ -1365,7 +1371,7 @@ async def test_sys_ready_reuses_warm_named_entity_sources(monkeypatch) -> None:
         refresh=True,
         wait=True,
     )
-    assert calls == {source: 1 for source in named_entities.REGISTRY_SOURCES}
+    assert calls == {"static": 1, "subnet": 1, "devices": 1, "lookups": 0, "workspace_identity": 1}
 
     await named_entity_projection.on_sys_ready(
         SimpleNamespace(type="sys.ready", payload={"webspace_id": webspace_id})
@@ -1377,7 +1383,7 @@ async def test_sys_ready_reuses_warm_named_entity_sources(monkeypatch) -> None:
         wait=True,
     )
 
-    assert calls == {source: 1 for source in named_entities.REGISTRY_SOURCES}
+    assert calls == {"static": 1, "subnet": 1, "devices": 1, "lookups": 0, "workspace_identity": 1}
 
 
 def test_browser_registry_events_only_invalidate_device_entities() -> None:
@@ -1441,7 +1447,7 @@ def test_named_entity_projection_v2_is_keyed_and_idempotent(monkeypatch) -> None
     assert registry.get("named_entities") is None
     rendered = json.loads(v2.to_json())
     assert rendered["meta"]["revision"] == 7
-    assert rendered["meta"]["projection_version"] == 2
+    assert rendered["meta"]["projection_version"] == named_entity_projection.NAMED_ENTITIES_PROJECTION_VERSION
     assert rendered["entities"]["device:member:node-1"]["display_name"] == "Kitchen Display"
     assert rendered["conflicts"]["en:screen"]["locale"] == "en"
 

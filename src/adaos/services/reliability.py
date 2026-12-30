@@ -27,6 +27,7 @@ from adaos.services.incident_registry import (
     record_yjs_thread_affinity_fault,
 )
 from adaos.services.node_display import node_display_from_config, node_display_payload
+from adaos.services.registry.dedicated_member_power import dedicated_member_power_state
 from adaos.services.registry.subnet_member_availability import (
     subnet_member_availability_policy,
     subnet_member_availability_scope,
@@ -4147,7 +4148,6 @@ def _member_access_policy_inventory_map() -> dict[str, dict[str, Any]]:
             display_name
             or (node_names[0] if node_names else "")
             or str(raw.get("hostname") or "").strip()
-            or node_id
         )
         result[node_id] = {
             "ref": f"member:{node_id}",
@@ -4580,8 +4580,10 @@ def hub_member_connection_state_snapshot(
                 connected=False,
                 online=online,
                 last_seen_at=last_seen,
+                dedicated_power_state=dedicated_member_power_state(str(node.get("subnet_id") or ""), known_id),
                 now=now,
             )
+            planned_power = availability["scope"] if availability["scope"] in {"sleeping", "waking"} else None
             label = str(inventory_overlay.get("effective_name") or "").strip() or label
             known_members.append(
                 {
@@ -4597,7 +4599,7 @@ def hub_member_connection_state_snapshot(
                     "node_index": node.get("node_index"),
                     "node_color": node.get("node_color"),
                     "role": "member",
-                    "state": "heartbeat" if online else "offline",
+                    "state": planned_power or ("heartbeat" if online else "offline"),
                     "connected": False,
                     "online": online,
                     "observed_via": "subnet_directory",
@@ -4606,7 +4608,7 @@ def hub_member_connection_state_snapshot(
                     "availability_reason": availability.get("reason"),
                     "runtime_projection_freshness": projection_freshness,
                     "snapshot_state": snapshot_state,
-                    "rollout_state": rollout_state,
+                    "rollout_state": planned_power or rollout_state,
                     "snapshot_ready": bool(runtime_projection.get("ready")),
                     "snapshot_node_state": (
                         str(runtime_projection.get("node_state") or "")
@@ -8607,6 +8609,7 @@ def media_plane_runtime_snapshot(
     role: str,
     route_mode: str | None,
     connected_to_hub: bool | None,
+    inventory_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     role_norm = str(role or "").strip().lower()
     try:
@@ -8627,7 +8630,7 @@ def media_plane_runtime_snapshot(
             },
         }
 
-    runtime = _media_runtime_snapshot()
+    runtime = _media_runtime_snapshot(inventory_items) if inventory_items is not None else _media_runtime_snapshot()
     paths = runtime.get("paths") if isinstance(runtime.get("paths"), dict) else {}
     direct_local = paths.get("direct_local_http") if isinstance(paths.get("direct_local_http"), dict) else {}
     root_routed = paths.get("root_routed_http") if isinstance(paths.get("root_routed_http"), dict) else {}

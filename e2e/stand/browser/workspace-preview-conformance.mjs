@@ -46,6 +46,8 @@ const reviewEvidenceWitness = process.env.ADAOS_CW_OPTION_REVIEW_EVIDENCE === '1
 const decisionOnly = process.env.ADAOS_CW_DECISION_ONLY === '1'
 const boundDecision = process.env.ADAOS_CW_BOUND_DECISION === '1'
 const boundPreview = process.env.ADAOS_CW_BOUND_PREVIEW === '1'
+const pmRehearsal = process.env.ADAOS_CW_PM_REHEARSAL === '1'
+const pmInteractive = process.env.ADAOS_CW_PM_INTERACTIVE === '1'
 const advisoryCase = process.env.ADAOS_CW_ADVISORY_REFERENCE || ''
 const untitledStructuralGroup = process.env.ADAOS_CW_UNTITLED_STRUCTURAL_GROUP === '1'
 const nativeResourceCase=['loan_returns','loan_returns_context'].includes(nativeCase)
@@ -58,6 +60,8 @@ assert.ok(!activityLayoutInstalled||(activityLayoutExperiment&&installed&&!activ
 assert.ok(!installedNative||(!installed&&['builder','pm'].includes(nativeCase)))
 assert.ok(!activityWorkerWitness||automationRetry)
 assert.ok(!nativeOptionReview||(decisionWitness&&nativeCase==='pm'&&!installed&&!boundDecision))
+assert.ok(!pmRehearsal || (boundDecision && boundPreview))
+assert.ok(!pmInteractive || pmRehearsal)
 const pmEvolution=installedActivityOrder||installedActivityAdvice
 assert.ok(!installedEvolution||(installed&&nativeCase===(pmEvolution?'pm':'independent_directories')&&authorityNative&&!installedNative&&!decisionWitness))
 assert.ok(!installedActivityOrder||installedEvolution)
@@ -155,7 +159,7 @@ proxy.on('upgrade',(req,socket,head)=>{
 })
 await new Promise(resolve=>proxy.listen(0,'127.0.0.1',resolve))
 let browser
-try{browser=await chromium.launch({headless:true,proxy:{server:`http://127.0.0.1:${proxy.address().port}`},args:['--proxy-bypass-list=<-loopback>'],
+try{browser=await chromium.launch({headless:!pmInteractive,proxy:{server:`http://127.0.0.1:${proxy.address().port}`},args:['--proxy-bypass-list=<-loopback>'],
 ...(process.env.ADAOS_CHROME_PATH?{executablePath:process.env.ADAOS_CHROME_PATH}:{channel:'chrome'})})}
 catch(error){proxy.close();throw error}
 const checks=[],errors=[],consoleEvents=[]
@@ -852,6 +856,7 @@ const slot=lock=>Object.values(lock.slots).find(row=>row.project_id==='adaos_bui
 async function boundDecisions(){
   const witness=await openPage(1440,960)
   const {context,page}=witness
+  const brief = 'Live captions for the conference in English and Spanish.'
   const initial=await api('/fixture/decision-receipt')
   const bound=await api('/fixture/decision-binding-receipt')
   const owner=bound.binding.bindings[0].owner_address
@@ -867,10 +872,78 @@ async function boundDecisions(){
   assert.deepEqual(observed.next_action,initial.addresses.current)
   const buildTask=page.locator('[data-webui-widget-id="pm-operation"] [data-task-id="'+bound.operations["pm-operation"]+'"]')
   const siteTask=page.locator('[data-webui-widget-id="pm-site-operation"] [data-task-id="'+bound.operations["pm-site-operation"]+'"]')
+  if (pmRehearsal) {
+    await buildTask.and(page.locator('[data-task-status="unknown"]')).waitFor({timeout: 40000})
+    await siteTask.and(page.locator('[data-task-status="unknown"]')).waitFor({timeout: 40000})
+    const dialogue = page.locator('[data-webui-widget-id="pm-dialogue"]')
+    const composer = dialogue.locator('textarea')
+    await composer.fill(brief)
+    await composer.press('Enter')
+    await dialogue.getByText(brief, {exact: true}).waitFor({timeout: 30000})
+    await dialogue.getByText(/Brief saved|Бриф сохранён/).waitFor({timeout: 15000})
+    assert.equal(await buildTask.getAttribute('data-task-status'), 'unknown')
+    assert.equal(await siteTask.getAttribute('data-task-status'), 'unknown')
+    await page.screenshot({path: path.join(output, 'pm-rehearsal-brief.png'), animations: 'disabled'})
+    await dialogue.getByRole('button', {name: /Approve brief and start rehearsal|Согласовать бриф и начать репетицию/}).click()
+    await dialogue.getByText(/Rehearsal requested|Репетиция запрошена/).waitFor({timeout: 15000})
+    checks.push({check: 'pm_rehearsal_saves_and_explicitly_approves_the_presented_brief'})
+  }
   await buildTask.and(page.locator('[data-task-status="running"]')).waitFor({timeout:40000})
   await siteTask.and(page.locator('[data-task-status="completed"]')).waitFor({timeout:40000})
-  await page.locator('[data-focus-ref="executor-site"]').first().click({timeout:15000})
-  await page.locator('[data-webui-widget-id="executors-inspection"]').getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:12000})
+  if (pmRehearsal) {
+    checks.push({check: 'pm_rehearsal_approval_dispatches_two_sandbox_owner_requests'})
+    const results = page.locator('[data-webui-widget-id="workspace-group-results"]')
+    const analytics = results.locator('[data-webui-widget-id="workspace-group-analytics"]')
+    const chart = analytics.locator('[data-webui-widget-id="example-trend"] ada-metric-chart-widget')
+    await chart.getByRole('heading', {name: /Sample trend.*fixture/}).waitFor()
+    assert.equal(await chart.locator('svg.chart circle.dot').count(), 2)
+    const segments = await chart.locator('svg.chart polyline.line').evaluateAll(lines =>
+      lines.map(line => line.getAttribute('points').trim().split(/\s+/).length))
+    assert.deepEqual(segments, [1, 1])
+    await analytics.screenshot({path: path.join(output, 'pm-nested-analytics.png'), animations: 'disabled'})
+    checks.push({check: 'nested_metric_series_uses_the_native_chart_and_preserves_a_missing_slot'})
+    const modes = page.locator('[data-webui-widget-id="workspace-mode-switcher"]')
+    await modes.getByText('Presentation', {exact: true}).click()
+    await page.locator('[data-webui-widget-id="pm-goal"]').waitFor({state: 'visible'})
+    await chart.locator('svg.chart').waitFor({state: 'visible'})
+    assert.equal(await buildTask.getAttribute('data-task-status'), 'running')
+    assert.equal(await siteTask.getAttribute('data-task-status'), 'completed')
+    await page.screenshot({path: path.join(output, 'pm-rehearsal-presentation.png'), animations: 'disabled'})
+    await modes.getByText('Work', {exact: true}).click()
+    await page.locator('[data-webui-widget-id="pm-dialogue"]').getByText(brief, {exact: true}).waitFor()
+    checks.push({check: 'pm_rehearsal_modes_preserve_the_brief_and_independent_owner_observations'})
+  }
+  const selectResult = (target, id) => target.locator(`[data-focus-ref="${id}"]`).first().click({timeout: 15000})
+  const siteResult = page.locator(pmRehearsal ? '[data-webui-widget-id="site-edition-current"]' : '[data-webui-widget-id="executors-inspection"]')
+  if (pmRehearsal) {
+    const viewer = page.locator('[data-webui-widget-id="executors"]')
+    await viewer.locator('[data-focus-ref="executor-site"]').getByText(/^(Revision|Редакция): 02$/).waitFor()
+    await viewer.locator('[data-focus-ref="executor-site-prior"]').getByText(/^(Revision|Редакция): 01$/).waitFor()
+    await siteResult.getByText('site:landing/rev-12', {exact: true}).waitFor({timeout: 12000})
+    await viewer.locator('[data-webui-widget-id="pm-next"]').getByText('Which option should be applied?', {exact: true}).waitFor({timeout: 30000})
+    const staleWithQuestion = await api(exactPath + '?' + new URLSearchParams({
+      node_id: 'cw-preview-node', address: JSON.stringify(initial.addresses.stale.address), include_question: 'true',
+    }))
+    assert.equal(staleWithQuestion.task.message, undefined)
+    assert.equal(staleWithQuestion.next_action, null)
+    await selectResult(page, 'executor-site-prior')
+    const prior = viewer.locator('[data-webui-widget-id="site-edition-prior"]')
+    await prior.getByText('site:landing/rev-11', {exact: true}).waitFor({timeout: 12000})
+    await prior.getByText('Live translation for your conference.', {exact: true}).waitFor()
+    await prior.getByText('Make the request for a pilot visible.', {exact: true}).waitFor()
+    await viewer.locator('[data-webui-widget-id="pm-next"]').waitFor({state: 'hidden'})
+    assert.equal((await api('/fixture/decision-receipt')).projections.current.response_id, null)
+    await selectResult(page, 'executor-site')
+    await siteResult.getByText('site:landing/rev-12', {exact: true}).waitFor({timeout: 12000})
+    await siteResult.getByText("Live captions in each guest's language. Request a pilot for one event.", {exact: true}).waitFor()
+    await siteResult.getByText('Make the request for a pilot visible.', {exact: true}).waitFor()
+    await viewer.locator('[data-webui-widget-id="pm-next"]').getByText('Which option should be applied?', {exact: true}).waitFor()
+    await page.screenshot({path: path.join(output, 'pm-result-and-next-decision.png'), animations: 'disabled'})
+    checks.push({check: 'result_collection_switches_exact_editions_and_exposes_only_the_matching_decision'})
+  } else {
+    await selectResult(page, 'executor-site')
+    await siteResult.getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:12000})
+  }
   assert.equal(await buildTask.getAttribute('data-task-status'),'running')
   const failed=await api('/fixture/bound-operation/fail','POST')
   assert.equal(failed.status,'failed')
@@ -880,6 +953,7 @@ async function boundDecisions(){
     other:bound.operations["pm-site-operation"]})
   let composedPreview, exactPreview, previewRead, previewExpand
   if(boundPreview){
+    if (pmRehearsal) await selectResult(page, 'executor-app')
     const port=bound.binding.bindings.find(binding=>binding.surface_ref==='surface:pm-preview-slot')
     exactPreview=port.owner_address.preview_address
     const previewPath='/api/node/yjs/webspaces/desktop/builder/preview-observation'
@@ -924,6 +998,7 @@ async function boundDecisions(){
       checks.push({check:'expanded_preview_preserves_frame_identity_local_selection_and_focus',revision:childState.revision})
     }
   }
+  if (pmRehearsal) await selectResult(page, 'executor-site')
   const widget=page.locator('[data-webui-widget-id="pm-next"]')
   const review=widget.getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i})
   await review.waitFor({timeout:45000})
@@ -947,7 +1022,7 @@ async function boundDecisions(){
     &&document.activeElement?.tagName==='BUTTON',null,{timeout:8000})
   assert.equal(await draft.inputValue(),'Unsent owner-review draft')
   assert.equal(await siteTask.getAttribute('data-task-status'),'completed')
-  await page.locator('[data-webui-widget-id="executors-inspection"]').getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:10000})
+  await siteResult.getByText('site:landing/rev-12',{exact:true}).waitFor({timeout:10000})
   const dismissed=await api('/fixture/decision-receipt')
   assert.equal(dismissed.semantic_now,initial.semantic_now)
   assert.equal(dismissed.projections.current.response_id,null)
@@ -988,6 +1063,7 @@ async function boundDecisions(){
   await page.screenshot({path:path.join(output,'pm-bound-settled-live.png'),animations:'disabled'})
   checks.push({check:'actual_bound_owner_choice_and_live_terminal_observation',terminal,observation:terminalObservation})
   if(boundPreview){
+    if (pmRehearsal) await selectResult(page, 'executor-app')
     const before=await api('/fixture/receipts')
     if(previewExpand){
       await previewExpand.press('Enter')
@@ -1006,10 +1082,12 @@ async function boundDecisions(){
   }
   await context.close();active=undefined
   const compact=await openPage(390,844)
+  if (pmRehearsal) await selectResult(compact.page, 'executor-site')
   const compactWidget=compact.page.locator('[data-webui-widget-id="pm-next"]')
   await compactWidget.locator('[data-task-status="completed"]').waitFor({timeout:35000})
   assert.equal(await compactWidget.getByRole('button',{name:/Review decision|Рассмотреть решение|Проверить решение/i}).count(),0)
   if(boundPreview){
+    if (pmRehearsal) await selectResult(compact.page, 'executor-app')
     const slot=compact.page.locator('[data-webui-widget-id="pm-preview-slot"]')
     await slot.locator('[data-preview-status="stale"],[data-preview-status="denied"],[data-preview-status="unavailable"],[data-preview-status="not_selected"]').waitFor({timeout:20000})
     assert.equal(await slot.locator('iframe').count(),0)
@@ -1018,6 +1096,13 @@ async function boundDecisions(){
   assert.deepEqual(await api('/fixture/decision-receipt'),terminal)
   await compact.page.screenshot({path:path.join(output,'pm-bound-settled-compact.png'),animations:'disabled'})
   checks.push({check:'reopened_compact_bound_pm_port_retains_terminal_owner_without_replay'})
+  if (pmRehearsal) {
+    await compact.page.locator('[data-region-peer="dialogue"]').click()
+    const dialogue = compact.page.locator('[data-webui-widget-id="pm-dialogue"]')
+    await dialogue.getByText(brief, {exact: true}).waitFor({timeout: 15000})
+    assert.equal(await dialogue.getByText(brief, {exact: true}).count(), 1)
+    checks.push({check: 'pm_rehearsal_reopens_the_same_brief_on_compact'})
+  }
   await compact.context.close();active=undefined
 }
 
@@ -2311,6 +2396,11 @@ try{
     await installedActivityDelivery()
   }else if(installed){
     await installedDelivery()
+  }else if(pmInteractive){
+    const rehearsal = await openPage(1440, 960, {lang: 'ru'})
+    console.log('Product Manager rehearsal is open. Close the window to finish.')
+    if (!rehearsal.page.isClosed()) await rehearsal.page.waitForEvent('close', {timeout: 0})
+    active = undefined
   }else if(boundDecision){
     await boundDecisions()
   }else if(activityNative){
@@ -2364,7 +2454,7 @@ try{
     await decisions(decisionPage)
   }
   }
-  await writeFile(path.join(output,'receipt.json'),JSON.stringify({ok:true,checks,errors,routing:{logical:runtime.origin,isolated:core.origin,observations:proxyReads.filter(row=>row.authority===runtime.host).slice(-60)}},null,2))
+  await writeFile(path.join(output,'receipt.json'),JSON.stringify({ok:true,...(pmInteractive?{interactive:true}:{}),checks,errors,routing:{logical:runtime.origin,isolated:core.origin,observations:proxyReads.filter(row=>row.authority===runtime.host).slice(-60)}},null,2))
   console.log(JSON.stringify({ok:true,checks:checks.length,pageErrors:errors.length}))
 }catch(error){
   let diagnostic={}

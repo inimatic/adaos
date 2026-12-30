@@ -13,7 +13,10 @@ from adaos.services.artifact_pipeline.trial_activation import TrialActivationSto
 
 def finalize_candidate_channel(owner, service, application_id: str, candidate_id: str, *,
                                release_digest: str) -> dict[str, Any]:
-    """Join verified Project publication to its exact Application channel."""
+    """Bind the privately stabilized release to its exact Application channel."""
+    channels = service.store.get_channels(application_id).get("channels") or {}
+    if channels.get("stable") == release_digest:
+        return {"status": "already_finalized", "release_digest": release_digest}
     from .runtime import get_application_distribution_service
     try:
         distribution = get_application_distribution_service()
@@ -24,18 +27,36 @@ def finalize_candidate_channel(owner, service, application_id: str, candidate_id
         configure_default_distributed_runtimes(owner, authoritative=False)
         distribution = get_application_distribution_service()
     application = service.store.get_application(application_id)
-    channels = service.store.get_channels(application_id).get("channels") or {}
-    if channels.get("stable") == release_digest:
-        return {"status": "already_finalized", "release_digest": release_digest}
-    distribution.publish_trial(application_id, candidate_id, publisher_ref=application.publisher_ref,
-        mode="prerelease" if channels.get("stable") and application.visibility == "public" else "link_only",
-        expected_prerelease_digest=channels.get("prerelease") or None)
     result = distribution.promote_stable(application_id, candidate_id,
-        publisher_ref=application.publisher_ref, expected_stable_digest=channels.get("stable"))
+        publisher_ref=application.publisher_ref, expected_stable_digest=channels.get("stable"),
+        local_stabilization=True)
     if (not result.get("ok", True) or result.get("error")
             or service.store.get_channels(application_id).get("channels", {}).get("stable") != release_digest):
         raise ValueError("Exact Application Stable channel is not confirmed; recover this publication")
     return result
+
+
+def finish_committed_candidate(operations, operation, candidate, publication) -> dict[str, Any]:
+    """Complete the Application view of an already committed Workspace release."""
+    from .promotion_reconciliation import reconcile_completed_workspace_promotions
+    from .publication_readiness import PublicationPreconditionFailed
+    from .workspace_adoption import adopt_published_workspace
+
+    application_id = operation.application_id
+    status = "already_finalized"
+    if (operations.store.get_channels(application_id).get("channels") or {}).get("stable") != candidate.release_digest:
+        observed = reconcile_completed_workspace_promotions(operations.owner, application_id=application_id,
+                                                           completing=operation)
+        if not observed:
+            raise PublicationPreconditionFailed("CommittedStablePublicationUnverified")
+        status = "reconciled"
+    placement = adopt_published_workspace(operations.owner, application_id, candidate_id=candidate.candidate_id,
+        package_digest=candidate.package_digest, release_digest=candidate.release_digest,
+        webspace_id=operation.plan["webspace_id"], actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
+    return {**placement, "publication": {"ok": True, "status": "observed_completed_publication",
+                "candidate_id": candidate.candidate_id, "release_digest": candidate.release_digest,
+                "operation_id": publication.get("operation_id")},
+            "stable_promotion": {"status": status, "release_digest": candidate.release_digest}}
 
 
 def accept_selected_candidate(owner, application_id: str, *, webspace_id: str | None,

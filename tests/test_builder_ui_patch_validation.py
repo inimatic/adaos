@@ -46,6 +46,67 @@ def test_ternary_is_rejected_with_the_actual_expression_contract():
     assert 'if' in finding['supported_ops'] and finding['contract_digest']
 
 
+def test_interaction_repair_uses_the_same_abi_identity_as_candidate_validation():
+    from adaos.services.builder.ui_patch_validation import patch_contract
+    from adaos.services.ui_component_contracts import component_contract_findings, project_workspace_component_contract
+
+    source = document()
+    builder = {'interaction_contract': {'version': 1, 'source_digest': 'sha256:' + '0' * 64}}
+    source['ui']['application']['desktop']['pageSchema']['meta'] = {'builder': builder}
+    repair = patch_contract()['interaction']
+    finding, = component_contract_findings(source)
+    assert finding['code'] == 'component.interaction_contract_incompatible'
+    assert finding['path'] == repair['projection_path']
+    assert finding['expected'] == repair['identity']
+    assert repair['policy']['actions']['callCapability'] == 'request'
+    builder['interaction_contract'] = repair['identity']
+    assert component_contract_findings(source) == []
+
+    builder['workspace_component_contract'] = project_workspace_component_contract('1.3.0')['provenance']
+    group = {'id': 'localized-group', 'type': 'layout.group',
+             'inputs': {'layout': 'stack', 'description_i18n': 'drive.member.loading'}}
+    source['ui']['application']['desktop']['pageSchema']['widgets'].append(group)
+    finding, = component_contract_findings(source)
+    assert finding['expected'] == {'type': 'object'}
+    group['inputs']['description_i18n'] = {'key': 'drive.member.loading'}
+    assert component_contract_findings(source) == []
+
+
+def test_retained_workspace_validates_the_owned_shape_across_authoring_grammar_changes():
+    from adaos.services.ui_component_contracts import component_contract_findings, project_workspace_component_contract
+
+    source = document()
+    page = source['ui']['application']['desktop']['pageSchema']
+    provenance = project_workspace_component_contract('1.1.0')['provenance']
+    retained = {**provenance, 'semantic_surface_grammar_digest': 'sha256:' + '0' * 64,
+                'workspace_composition_grammar_digest': 'sha256:' + '1' * 64}
+    page['meta'] = {'builder': {'workspace_component_contract': retained}}
+    page['widgets'].append({'id': 'group', 'type': 'layout.group', 'inputs': {'layout': 'stack'}})
+    baseline = copy.deepcopy(source)
+
+    assert component_contract_findings(source) == []
+    assert source == baseline
+    page['widgets'][-1]['inputs']['layout'] = 1
+    assert [finding['code'] for finding in component_contract_findings(source)] == ['component.input_shape_incompatible']
+
+
+@pytest.mark.parametrize(('version', 'field', 'value'), [
+    ('1.1.0', 'source_digest', 'sha256:' + '2' * 64),
+    ('1.1.0', 'owner', 'other'),
+    ('1.1.0', 'workspace_composition_grammar_digest', 'invalid'),
+    ('1.3.0', 'semantic_surface_grammar_digest', 'sha256:' + '2' * 64),
+])
+def test_retained_workspace_does_not_admit_a_different_component_declaration(version, field, value):
+    from adaos.services.ui_component_contracts import component_contract_findings, project_workspace_component_contract
+
+    source = document()
+    page = source['ui']['application']['desktop']['pageSchema']
+    provenance = project_workspace_component_contract(version)['provenance']
+    page['meta'] = {'builder': {'workspace_component_contract': {**provenance, field: value}}}
+
+    assert [finding['code'] for finding in component_contract_findings(source)] == ['component.workspace_snapshot_incompatible']
+
+
 def test_unsupported_tool_keyword_is_reported_before_any_call():
     schema={'type':'object','properties':{'photo_id':{'type':'string'}},'required':['photo_id'],'additionalProperties':False}
     assert validate_tool_arguments({'photo_id':'one'},schema)['ok']

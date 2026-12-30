@@ -87,12 +87,13 @@ def _fake_cfg(
     )
 
 
-def test_browser_connection_uses_zone_and_public_app_domain(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("client_host", ["https://inimatic.com", "https://dev2027.inimatic.com", "http://localhost:8100"])
+def test_browser_connection_uses_zone_and_public_app_domain(monkeypatch, tmp_path: Path, client_host):
     mod = _load_connection_module()
     calls: list[dict[str, object]] = []
     expires_at = 1_800_000_000
 
-    monkeypatch.setattr(mod, "get_ctx", lambda: _fake_ctx())
+    monkeypatch.setattr(mod, "get_ctx", lambda: _fake_ctx(app_base=client_host))
     monkeypatch.setattr(mod, "load_config", lambda ctx=None: _fake_cfg())
     monkeypatch.setattr(
         mod, "_expand_path", lambda value, fallback: tmp_path / str(value or fallback)
@@ -132,7 +133,8 @@ def test_browser_connection_uses_zone_and_public_app_domain(monkeypatch, tmp_pat
         }
     ]
     assert current["status"] == "ready"
-    assert current["app_base_url"] == "https://inimatic.com"
+    assert current["app_base_url"] == client_host
+    assert current["link"].startswith(client_host + "/?")
     assert current["qr_text"] == current["link"]
     assert current["code"] == "PAIR1234"
     assert current["navigation_destination"] == {

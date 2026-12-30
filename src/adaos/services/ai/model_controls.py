@@ -3,6 +3,8 @@ from __future__ import annotations
 
 
 def reasoning_for_model(model: str | None, effort: str = "low") -> dict[str, str] | None:
+    if effort == "default":
+        return None
     token = str(model or "").strip().lower()
     if token.startswith("gpt-6"):
         supported = {"low", "medium", "high", "xhigh", "max"}

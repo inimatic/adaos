@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import wraps
@@ -81,11 +82,27 @@ from adaos.services.workspace_release_guard import (
 import ast
 
 if TYPE_CHECKING:
+    from adaos.services.applications.invocation_execution import PreparedComponentRuntime
     from adaos.services.artifact_pipeline.packages import VerifiedArtifactPackage
 
 _name_re = re.compile(r"^[a-zA-Z0-9_\-\/]+$")
 _log = logging.getLogger("adaos.skill.manager")
 _SKILL_MANIFEST_NAMES = ("skill.yaml",)
+_DEV_TOOL_SKILL: ContextVar[str | None] = ContextVar("adaos_dev_tool_skill", default=None)
+
+
+def executing_dev_tool(skill_name: str) -> bool:
+    """Observe the Core-selected executor for this call, independent of tool metadata."""
+    return _DEV_TOOL_SKILL.get() == skill_name
+
+
+@contextmanager
+def _tool_execution_origin(dev_skill: str | None):
+    token = _DEV_TOOL_SKILL.set(dev_skill)
+    try:
+        yield
+    finally:
+        _DEV_TOOL_SKILL.reset(token)
 
 
 def _skill_owner_identity(ctx: AgentContext) -> dict[str, str]:
@@ -3680,13 +3697,19 @@ class SkillManager:
         slot: str | None = None,
         bypass_yjs_guard: bool = False,
         on_read_execution_deadline: Callable[[float], None] | None = None,
+        prepared_runtime: PreparedComponentRuntime | None = None,
     ) -> Any:
+        from adaos.services.applications.read_observation import read_phase
         from adaos.services.policy.invocation import (
             bind_accepted_executor_facts, current_envelope, invocation_execution_scope,
             invocation_is_executing, mark_invocation_accepted,
         )
 
         envelope = current_envelope()
+        if prepared_runtime is not None and (
+            envelope is None or on_read_execution_deadline is None or prepared_runtime.binding != envelope.binding
+        ):
+            raise ValueError("a prepared runtime requires the same admitted read binding")
         if on_read_execution_deadline is not None:
             from adaos.services.skill.tool_contract import side_effects_are_read_only
 
@@ -3733,7 +3756,12 @@ class SkillManager:
             else None
         )
         observed_manifest = None
-        if envelope is not None:
+        if prepared_runtime is not None:
+            # The request already verified this exact declaration. Use it for
+            # dispatch preparation, then read the live slot under the actual
+            # worker's lease before accepting or invoking the operation.
+            status, observed_manifest = prepared_runtime.status, prepared_runtime.manifest
+        elif envelope is not None:
             from adaos.services.applications.invocation_execution import _active_manifest
 
             status, observed_manifest = _active_manifest(self, name)
@@ -3804,7 +3832,10 @@ class SkillManager:
                 validate_component_input, verify_component_binding, verify_current_invocation_access,
             )
 
-            verify_component_binding(self, envelope.binding, status=status, manifest=data)
+            verify_component_binding(
+                self, envelope.binding, status=status, manifest=data,
+                executor_runtime_root_ref=envelope.executor_runtime_root_ref,
+            )
         _mark_phase("projections_ms")
         tools = data.get("tools") or {}
         target_tool = _resolve_runtime_tool_name(tool, data.get("default_tool"), tools)
@@ -3918,7 +3949,10 @@ class SkillManager:
             )
             entry_started = time.perf_counter()
             entry_cpu_started = time.thread_time()
-            with use_ctx(ctx), application_execution(ctx, name, timings=call_timings), invocation_execution_scope(), capture_skill_call_timings(call_timings):
+            with (
+                use_ctx(ctx), _tool_execution_origin(None), application_execution(ctx, name, timings=call_timings),
+                invocation_execution_scope(), capture_skill_call_timings(call_timings),
+            ):
                 call_timings["application_entry_ms"] = (time.perf_counter() - entry_started) * 1000.0
                 call_timings["application_entry_cpu_ms"] = (time.thread_time() - entry_cpu_started) * 1000.0
                 # Includes I/O, locks, GIL scheduling and OS preemption; not pure
@@ -3930,18 +3964,23 @@ class SkillManager:
                     # This runs in the actual executing worker under both
                     # Application leases (also after an HTTP timeout).
                     resource_binding_sink = []
-                    execution_contract = verify_component_binding(
-                        self, envelope.binding, resource_binding_sink=resource_binding_sink,
-                    )
-                    execution_grant = verify_current_invocation_access(ctx, envelope)
+                    with read_phase("slot_verification"):
+                        execution_contract = verify_component_binding(
+                            self, envelope.binding, resource_binding_sink=resource_binding_sink,
+                            executor_runtime_root_ref=envelope.executor_runtime_root_ref,
+                        )
+                    with read_phase("access_verification"):
+                        execution_grant = verify_current_invocation_access(ctx, envelope)
                     check_read_execution_deadline()
-                    durable_acceptance = mark_invocation_accepted()
+                    with read_phase("acceptance"):
+                        durable_acceptance = mark_invocation_accepted()
                     if durable_acceptance:
                         # The journal's fsync may have waited behind another
                         # writer. Recheck current policy at the actual effect
                         # boundary rather than treat durable acceptance as
                         # a reusable allow decision.
-                        execution_grant = verify_current_invocation_access(ctx, envelope)
+                        with read_phase("access_verification"):
+                            execution_grant = verify_current_invocation_access(ctx, envelope)
                     if envelope.control.deadline_at is not None and time.time() >= envelope.control.deadline_at:
                         raise InvocationAdmissionError("deadline_exceeded", "deadline_before_handler")
                     check_read_execution_deadline()
@@ -3954,17 +3993,19 @@ class SkillManager:
                     bind_skill_projection_manifest(name, data),
                     bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),
                 ):
-                    result = execute_tool(
-                        skill_dir,
-                        module=module,
-                        attr=attr,
-                        payload=payload,
-                        extra_paths=extra_paths,
-                        source_revision=source_revision,
-                    )
+                    with read_phase("provider_call"):
+                        result = execute_tool(
+                            skill_dir,
+                            module=module,
+                            attr=attr,
+                            payload=payload,
+                            extra_paths=extra_paths,
+                            source_revision=source_revision,
+                        )
                     call_timings["execute_tool_ms"] = (time.perf_counter() - step_started) * 1000.0
                     step_started = time.perf_counter()
-                    result = _resolve_sync_tool_result(result)
+                    with read_phase("result_resolution"):
+                        result = _resolve_sync_tool_result(result)
                 call_timings["resolve_result_ms"] = (time.perf_counter() - step_started) * 1000.0
                 step_started = time.perf_counter()
                 self._persist_skill_env(env, slot)
@@ -4218,7 +4259,7 @@ class SkillManager:
         ctx.secrets = SecretsService(SkillSecretsBackend(slot_data_root / "files" / "secrets.json"), ctx.caps)
 
         def _call_tool() -> Any:
-            with use_ctx(ctx):
+            with use_ctx(ctx), _tool_execution_origin(name):
                 with (
                     bind_skill_projection_manifest(name, data),
                     bind_python_runtime(skill_dir, runtime_info.get("interpreter"), extra_paths, source_revision=source_revision),

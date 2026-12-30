@@ -17,12 +17,15 @@ import time
 from typing import Any, Iterable, Mapping, TYPE_CHECKING
 
 from adaos.domain.invocation import InvocationPrincipal
-from adaos.domain.personalization_access import Grant, GrantConstraint, ScopeRef, SubjectRef
+from adaos.domain.personalization_access import (
+    MAX_DESKTOP_SESSION_SECONDS, DesktopInviteRole, Grant, GrantConstraint, ScopeRef, SubjectRef,
+)
 from adaos.services.application_launcher_events import (
     APPLICATION_ACCESS_CHANGED_TOPIC,
     APPLICATION_CATALOG_CHANGED_TOPICS,
     APPLICATION_LAUNCHER_ACCESS_CHANGED_TOPIC,
-    WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC,
+    WORKSPACE_APPLICATION_LAUNCHER_TOPICS,
+    WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC,
 )
 from adaos.services.application_operation_projection import APPLICATION_DASHBOARD_CHANGED_TOPIC
 from adaos.services.personalization_access import PersonalizationAccessService, PersonalizationAccessError
@@ -239,7 +242,9 @@ class DesktopAccessService:
             invite_id = metadata.get("invite_id")
             if invite_id:
                 invite = self.access.store.get_invite(invite_id)
-                if not invite or invite.get("status") in {"revoked", "expired"}:
+                if not invite or invite.get("status") == "revoked":
+                    continue
+                if invite.get("status") == "expired" and "session_ttl_seconds" not in invite:
                     continue
                 if (invite.get("scope") or {}).get("kind") == "webspace":
                     record["metadata"] = {**metadata, "desktop_participation_only": True}
@@ -318,6 +323,11 @@ class DesktopAccessService:
             roles = {record.get('role') for record in self._records(subjects, None)}
             role = 'owner' if self.access.owner in subjects else next(
                 (value for value in ['co_owner', 'admin', 'member', 'child', 'guest'] if value in roles), 'guest')
+            if role == 'guest' and user is None and any(
+                (record.get('metadata') or {}).get('desktop_role') == 'member'
+                for record in self._records(subjects, None, catalog=True)
+            ):
+                role = 'member'
             session = self.access.store.get_session(principal.session_id or principal.actor.id) or {}
             return {'subject': (user or principal.actor).to_dict(), 'role': role,
                     'session_id': principal.session_id, 'device_id': session.get('device_id')}
@@ -414,12 +424,22 @@ class DesktopAccessService:
         return self.access.revoke_grant(grant_id, actor=actor.actor)
 
     def invite(self, actor: DesktopPrincipal, desktop_id: str, *, ttl_seconds: int = 3600,
-               max_sessions: int = 1) -> dict[str, Any]:
-        self.require(actor, desktop_id, administer=True)
-        return self.access.create_guest_join_link(
-            invite_id=f"desktop-{secrets.token_hex(24)}", scope=ScopeRef("webspace", desktop_id),
-            issued_by=actor.actor, expires_at=time.time() + max(1, min(ttl_seconds, 86400 * 30)),
-            max_sessions=max(1, min(max_sessions, 100)))
+               max_sessions: int = 1, role: DesktopInviteRole = "guest",
+               session_ttl_seconds: int | None = None) -> dict[str, Any]:
+        with self.access.batch():
+            self.require(actor, desktop_id, administer=True)
+            params = {
+                "invite_id": f"desktop-{secrets.token_hex(24)}",
+                "scope": ScopeRef("webspace", desktop_id),
+                "issued_by": actor.actor,
+                "expires_at": time.time() + max(1, min(ttl_seconds, 86400 * 30)),
+                "max_sessions": max(1, min(max_sessions, 100)),
+            }
+            if role == "guest" and session_ttl_seconds is None:
+                return self.access.create_guest_join_link(**params)
+            return self.access.create_desktop_join_link(
+                **params, role=role, session_ttl_seconds=3600 if session_ttl_seconds is None else session_ttl_seconds,
+            )
 
     def issue_credential(self, principal: DesktopPrincipal, *, ttl_seconds: int = 3600,
                          secret: str | None = None) -> dict[str, Any]:
@@ -432,7 +452,8 @@ class DesktopAccessService:
             self._subjects(principal)
             now = time.time()
             record = self.access.store.get_session(principal.session_id) or {}
-            expires_at = min(now + max(1, min(ttl_seconds, 86400)), float(record.get("expires_at") or now + ttl_seconds))
+            expires_at = min(now + max(1, min(ttl_seconds, MAX_DESKTOP_SESSION_SECONDS)),
+                             float(record.get("expires_at") or now + ttl_seconds))
             token = f"{_CREDENTIAL_PREFIX}{principal.session_id}.{secret or secrets.token_urlsafe(32)}"
             self.access.store.update_session(principal.session_id, {"desktop_credential": {
                 "token_hash": hashlib.sha256(token.encode()).hexdigest(), "expires_at": expires_at,
@@ -816,6 +837,7 @@ async def observe_desktop_access(principal: DesktopPrincipal, desktop_id: str | 
 
 
 _DESKTOP_ACCESS_OBSERVATION_SECONDS = 2.0
+_DESKTOP_ACCESS_PAUSE_SECONDS = 2 * _DESKTOP_ACCESS_OBSERVATION_SECONDS
 
 
 async def _watch_desktop_access_once(principal: DesktopPrincipal, desktop_id: str | None, *,
@@ -853,6 +875,7 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
     loop = asyncio.get_running_loop()
     log = logging.getLogger(__name__)
     recheck_now = False
+    paused_until: float | None = None
     while True:
         if not recheck_now:
             await asyncio.sleep(1)
@@ -865,6 +888,8 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
         started_counter = time.perf_counter()
         started_cpu = time.thread_time() if yws_attempt_id else 0.0
         deadline = started + _DESKTOP_ACCESS_OBSERVATION_SECONDS
+        if paused_until is not None:
+            deadline = min(deadline, paused_until)
         attempts = 0
         last_failure = "observation_timeout"
         checked = False
@@ -905,6 +930,7 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 await (close_busy or close)()
                 return
         if checked:
+            paused_until = None
             if access_ready is not None and not access_ready.is_set():
                 access_ready.set()
                 log.info("yws frames resumed after fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
@@ -916,10 +942,12 @@ async def watch_desktop_access(principal: DesktopPrincipal, desktop_id: str | No
                 last_failure, attempts, desktop_id, (finished - started) * 1000, max(0.0, finished - deadline) * 1000,
             )
             if access_ready is not None and access_ready.is_set():
-                # The carrier may wait for one more observation with its data path closed.
+                # Bound how long the carrier can wait with its data path closed.
                 access_ready.clear()
+                paused_until = finished + _DESKTOP_ACCESS_PAUSE_SECONDS
                 log.info("yws frames paused pending fresh access observation webspace=%s runtime=%s attempt=%s client_attempt=%s",
                          desktop_id, runtime_instance_id(), yws_attempt_id, client_attempt_id)
+            if paused_until is not None and finished < paused_until:
                 recheck_now = True
                 continue
             if yws_attempt_id:
@@ -993,10 +1021,15 @@ def desktop_event_allowed(principal: DesktopPrincipal | None, message: Mapping[s
             with policy.access.read_batch():
                 return any(subject.ref() == subject_ref for subject in policy._subjects(principal))
         webspace_id = payload.get("webspace_id") if isinstance(payload, Mapping) else None
-        if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC or (kind == APPLICATION_DASHBOARD_CHANGED_TOPIC and webspace_id is not None):
+        if kind in WORKSPACE_APPLICATION_LAUNCHER_TOPICS or (kind == APPLICATION_DASHBOARD_CHANGED_TOPIC and webspace_id is not None):
             if not isinstance(webspace_id, str) or not webspace_id.strip():
                 return False
-            policy.require_application_catalog_attachment(principal, webspace_id)
+            if kind == WORKSPACE_APPLICATION_LAYOUT_CHANGED_TOPIC:
+                # Home participants receive only a room-scoped wake. The
+                # subsequent launcher read applies the individual grants.
+                policy.require_attachment(principal, webspace_id)
+            else:
+                policy.require_application_catalog_attachment(principal, webspace_id)
             return True
         if kind in (APPLICATION_DASHBOARD_CHANGED_TOPIC, APPLICATION_ACCESS_CHANGED_TOPIC) or kind in APPLICATION_CATALOG_CHANGED_TOPICS.values():
             with policy.access.read_batch():
@@ -1012,7 +1045,7 @@ def desktop_event_message(principal: DesktopPrincipal | None, message: dict[str,
     if not desktop_event_allowed(principal, message):
         return None
     kind = message.get("kind") or message.get("type")
-    if kind == WORKSPACE_APPLICATION_PINS_CHANGED_TOPIC:
+    if kind in WORKSPACE_APPLICATION_LAUNCHER_TOPICS:
         return {**message, "payload": {"webspace_id": message["payload"]["webspace_id"]}}
     if kind in (APPLICATION_DASHBOARD_CHANGED_TOPIC, APPLICATION_ACCESS_CHANGED_TOPIC):
         payload = message.get("payload")

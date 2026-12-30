@@ -119,7 +119,8 @@ def migrate_builder_webui(value: Mapping[str, Any]) -> tuple[dict[str, Any], dic
     page["initialState"]["activityInspectedMoment"] = None
     binding = compile_bound_activity_navigation(
         BUILDER_ACTIVITY_DESIGN, identifier="activity-builder-steps", region="toolbar", owner_state="workbench.activity",
-        inspected_key="activityInspectedMoment", subject_key="selectedProjectRef", generation_key="workflowGeneration")
+        inspected_key="activityInspectedMoment", subject_key="workbench.project_ref", generation_key="workflowGeneration",
+        scope_bindings={"workbench.object_type": "selectedProjectKind", "workbench.object_id": "selectedProjectId"})
     authority, guards, decisions = binding["authority_guard"], binding["moment_guards"], binding["decision_guards"]
     pro = "$state.viewProfile === 'detailed'"
     basic = "$state.viewProfile !== 'detailed'"
@@ -475,7 +476,9 @@ def migrate_builder_scenario_tests(source: str) -> str:
          '''    assert "$state.workbenchView === 'result'" in inline["visibleIf"]
     assert "$state.viewProfile === 'detailed'" in inline["visibleIf"]
     assert "$state.activityInspectedMoment === 'prototype'" in inline["visibleIf"]
-    assert "$state.workbench.activity.subject_ref === $state.selectedProjectRef" in inline["visibleIf"]'''),
+    assert "$state.workbench.activity.subject_ref === $state.workbench.project_ref" in inline["visibleIf"]
+    assert "$state.workbench.object_type === $state.selectedProjectKind" in inline["visibleIf"]
+    assert "$state.workbench.object_id === $state.selectedProjectId" in inline["visibleIf"]'''),
     ])
     return source + '''
 
@@ -497,7 +500,9 @@ def test_purposeful_activity_navigation_retains_exact_owner_and_local_inspection
         assert row["completed"] == owner + ".completed"
         assert row["disabled"] == owner + ".disabled"
         assert "$state.workbench.activity.current_ref === '" + row["id"] + "'" in widgets["activity-builder-question-" + row["id"]]["visibleIf"]
-    assert "$state.workbench.activity.subject_ref === $state.selectedProjectRef" in navigation["visibleIf"]
+    assert "$state.workbench.activity.subject_ref === $state.workbench.project_ref" in navigation["visibleIf"]
+    assert "$state.workbench.object_type === $state.selectedProjectKind" in navigation["visibleIf"]
+    assert "$state.workbench.object_id === $state.selectedProjectId" in navigation["visibleIf"]
     assert "$state.workbench.activity.generation === $state.workflowGeneration" in navigation["visibleIf"]
     variant = next(row for row in page["layout"]["variants"] if row["id"] == "activity-basic")
     regions = {row["id"]: row for row in variant["regions"]}

@@ -78,9 +78,9 @@ def test_native_observation_reads_selection_and_pending_in_one_transaction(tmp_p
     real_connection = ApplicationRuntimeChannel._connection
     opens = []
     @contextmanager
-    def counted(owner):
+    def counted(owner, **options):
         opens.append(owner.application_id)
-        with real_connection(owner) as con:
+        with real_connection(owner, **options) as con:
             yield con
     store = ApplicationStore(tmp_path)
     with monkeypatch.context() as patch:

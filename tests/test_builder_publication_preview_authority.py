@@ -80,7 +80,7 @@ def test_committed_preview_cannot_be_replaced_by_same_revision_legacy_file(commi
     )
     expected = projection["webui"]
     before = (root / "ui_revisions" / (prepared["revision"] + ".json")).read_bytes()
-    rendered, space = preview(prepared, operations)
+    rendered, space, _ = preview(prepared, operations)
     page = rendered["ui"]["application"]["desktop"]["pageSchema"]
     # Runtime-only locale enrichments come from the exact retained
     # publication; canonical choice values and owner bytes stay exact.
@@ -130,7 +130,7 @@ def test_committed_preview_does_not_require_runtime_dev_source_lookup(committed)
         raise FileNotFoundError("controlled unavailable DEV source")
 
     operations.scenarios_loader.scenario_root_for_space = unavailable
-    rendered, space = preview(prepared, operations)
+    rendered, space, _ = preview(prepared, operations)
     assert (
         rendered["ui"]["application"]["desktop"]["pageSchema"]["_adaos"]["releaseStage"]
         == "ALPHA"
@@ -140,7 +140,7 @@ def test_committed_preview_does_not_require_runtime_dev_source_lookup(committed)
 
 def test_unpinned_prototype_preview_resolves_the_committed_current_revision(committed):
     _, _, prepared, operations = committed
-    rendered, space = WebspaceBuilderPublicationService().preview_content_override(
+    rendered, space, _ = WebspaceBuilderPublicationService().preview_content_override(
         "recipes", stage="prototype", revision=None, label=None, operations=operations
     )
     page = rendered["ui"]["application"]["desktop"]["pageSchema"]
@@ -171,7 +171,7 @@ def test_exact_preview_uses_retained_locale_projection_not_mutable_dev_sidecar(c
     title=projection["webui"]["ui"]["application"]["desktop"]["pageSchema"]["title_i18n"]
     (root/"assets/i18n").mkdir(parents=True,exist_ok=True)
     (root/"assets/i18n/ru.json").write_text(json.dumps({title["key"]:"Forged locale"}),encoding="utf-8")
-    content,_=preview(prepared,operations)
+    content, _, _ = preview(prepared, operations)
     actual=content["ui"]["application"]["desktop"]["pageSchema"]["title_i18n"]["translations"]
     expected={locale:dictionary[title["key"]] for locale,dictionary in projection["locale_dictionaries"].items()
               if title["key"] in dictionary}

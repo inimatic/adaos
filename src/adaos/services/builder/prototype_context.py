@@ -515,21 +515,25 @@ def compile_prototype_model_context(brief: Mapping[str, Any], *, compact: bool =
     return context
 
 
-def task_output_locales(brief, baseline=None):
+def task_output_locales(brief, baseline=None, *, preferred=()):
     """Close language requirements over ABI-localized baseline and reviewed design slots.
 
     Record JSON and incidental dictionary keys are not UI language declarations.
     A reviewed composition's exact labels must not be lost in native generation.
     """
     from .semantic_prototype import semantic_prototype_contract
+    from .interface_locales import INTERFACE_LOCALES, default_interface_locales, locale_code, locale_set
     schema = semantic_prototype_contract(version='v2')
     existing = set()
     def visit(value, declaration):
         reference = declaration.get('$ref')
         if reference:
-            if reference in {'#/$defs/localizedText', '#/$defs/workspaceText', '#/$defs/surfaceText'}:
+            if reference in {
+                '#/$defs/localizedText', '#/$defs/workspaceText',
+                '#/$defs/workspaceOperationDescription', '#/$defs/surfaceText',
+            }:
                 if isinstance(value, Mapping):
-                    existing.update(code for code in ('en','ru') if isinstance(value.get(code),str))
+                    existing.update(code for code in INTERFACE_LOCALES if isinstance(value.get(code), str))
                 return
             target = schema
             for part in reference.removeprefix('#/').split('/'):target = target[part]
@@ -546,9 +550,10 @@ def task_output_locales(brief, baseline=None):
     if isinstance(reviewed_layout, Mapping):
         visit(reviewed_layout, schema['$defs']['layout'])
     contract = brief['task_contract']
-    requested = {code for row in contract['constraints'] if row['kind']=='locale' for code in row.get('locale_codes', [])}
-    requested = requested or {contract['source']['locale'].split('-')[0]}
-    selected = tuple(code for code in ('en','ru') if code in requested | existing)
+    requested = {locale_code(code) for row in contract['constraints'] if row['kind']=='locale' for code in row.get('locale_codes', [])}
+    if not requested and not existing:
+        requested = set(locale_set(preferred) if preferred else default_interface_locales(contract['source']['locale']))
+    selected = tuple(code for code in INTERFACE_LOCALES if code in requested | existing)
     if not selected:
         from .task_interpretation import TaskInterpretationRejected
         raise TaskInterpretationRejected([{'code':'task.output_locale_unavailable','gate':'G4',
@@ -559,17 +564,22 @@ def task_output_locales(brief, baseline=None):
 def prototype_output_locales(instruction: str, *, locale: str, existing: list[str] = (),
                             brief: Mapping[str, Any] | None = None) -> tuple[str, ...]:
     """Choose authoring languages without making a translation request implicit."""
+    from .interface_locales import INTERFACE_LOCALES, default_interface_locales, locale_code
+
     admitted = _known_value((brief or {}).get("constraints", {}).get("locale"))
-    language = str(admitted or locale).lower().replace("_", "-").split("-")[0]
-    if language not in {"en", "ru"}:
-        language = "en"
+    language = locale_code(admitted or locale) or "en"
     text = instruction.casefold()
     bilingual = bool(re.search(r"\b(?:en|english|английск\w*)\b", text)
                      and re.search(r"\b(?:ru|russian|русск\w*)\b", text))
-    requested = {language, *(item for item in existing if item in {"en", "ru"})}
+    requested = {item for item in existing if item in INTERFACE_LOCALES}
+    explicit = bool(re.search(r"\b(?:in (?:english|russian)|на (?:русском|английском))\b", text))
+    if explicit:
+        requested.add(language)
+    if not requested:
+        requested.update(default_interface_locales(language))
     if bilingual:
         requested.update(("en", "ru"))
-    return tuple(item for item in ("en", "ru") if item in requested)
+    return tuple(item for item in INTERFACE_LOCALES if item in requested)
 
 
 __all__ = [

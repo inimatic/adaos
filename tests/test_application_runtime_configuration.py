@@ -45,8 +45,9 @@ def setup(tmp_path, monkeypatch):
     release = SimpleNamespace(project_release=ProjectRelease(project_id="sample", version="0.1.0", source_ref=source,
                               components=(package,), composition_lock=composition))
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
-        list_selected_runtime_editions=lambda: (channel.read_edition(),), get_release=lambda *_: release))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: SimpleNamespace(
+            selected_editions=(channel.read_edition(),),
+        )), get_release=lambda *_: release))
     return ctx, channel, stable, manifest, release
 
 
@@ -82,10 +83,9 @@ def test_configuration_reads_each_selected_release_once_and_rechecks_ownership(s
     # representative whose selected timestamp could differ.
     actual_channel = ApplicationRuntimeChannel(ctx.paths.state_dir(), "sample")
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
-        list_selected_runtime_editions=lambda: (
-            SelectedRuntimeEdition.from_selection(selections[0], revision=1), actual_channel.read_edition(),
-        ), get_release=load))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: SimpleNamespace(
+            selected_editions=(SelectedRuntimeEdition.from_selection(selections[0], revision=1), actual_channel.read_edition()),
+        )), get_release=load))
     service = ApplicationRuntimeConfiguration(ctx)
     assert service.read()["runtime_scope"] == "installed"
     assert reads == [("other", DIGEST), ("sample", DIGEST)]
@@ -110,9 +110,9 @@ def test_configuration_does_not_collapse_different_selected_releases(setup, monk
         reads.append((application, digest))
         return unrelated if application == "other" and digest == DIGEST else owned
     monkeypatch.setattr(module, "ApplicationStore", lambda _: SimpleNamespace(
-        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: None),
-        list_selected_runtime_editions=lambda: tuple(SelectedRuntimeEdition.from_selection(item, revision=1)
-                                                     for item in selections), get_release=load))
+        _navigation_projection=lambda: SimpleNamespace(component_candidates=lambda *_a, **_k: SimpleNamespace(
+            selected_editions=tuple(SelectedRuntimeEdition.from_selection(item, revision=1) for item in selections),
+        )), get_release=load))
     with pytest.raises(ConfigurationConflict, match="Conflicting Application editions"):
         ApplicationRuntimeConfiguration(ctx).read()
     assert reads == []

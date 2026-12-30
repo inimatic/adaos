@@ -1,6 +1,7 @@
 """Joined local vertical slice: real owner stores, slot, handler, HTTP and SDK."""
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import sys
@@ -89,11 +90,15 @@ def executor(world, desktop_authority, monkeypatch):
     access = ApplicationAccessService(ApplicationService(world.store))
     grant = access.grant_access(
         world.app.application_id, release_digest=world.release.release_digest, subject_ref="user:owner",
-        application_roles=("operator",), issuer_ref="user:owner", idempotency_key="owner-operation",
+        application_roles=tuple(role.role_id for role in world.release.application_roles),
+        issuer_ref="user:owner", idempotency_key="owner-operation",
         constraints={"platform_role": "owner"},
     )
     app = FastAPI()
     app.dependency_overrides[get_ctx] = lambda: ctx
+    from adaos.apps.api.application_access import permissions_router
+
+    app.include_router(permissions_router, prefix="/api/node")
     app.add_api_route("/api/tools/call", tool_bridge.call_tool, methods=["POST"],
                       dependencies=[Depends(require_tool_caller)])
     app.add_api_route("/api/tools/invoke-capability", tool_bridge._http_invoke_capability, methods=["POST"],
@@ -163,6 +168,53 @@ def test_actual_json_handler_observes_same_application_and_envelope(executor, mo
     assert call(executor, "invalid-reference").status_code == 409
     assert call(executor, ref, context={"application_id": "desktop-host"}).status_code == 403
     assert invocation_policy.tool_compatibility_snapshot()["counts"] == []
+
+
+def test_exact_read_prepares_keyed_reservation_in_one_response_worker(executor, monkeypatch):
+    from adaos.apps.api import response_work
+
+    batch = ContextVar("observed_response_work_batch", default=None)
+    observed = []
+    run_response_work = response_work.run_response_work
+    fingerprint = tool_bridge._exact_idempotency_fingerprint
+    reserve = tool_bridge._tool_call_idempotency_begin
+
+    async def observe_batch(function, *args, **kwargs):
+        token = batch.set(object())
+        try:
+            return await run_response_work(function, *args, **kwargs)
+        finally:
+            batch.reset(token)
+
+    def observe_fingerprint(*args, **kwargs):
+        observed.append(("fingerprint", batch.get()))
+        return fingerprint(*args, **kwargs)
+
+    def observe_reservation(*args, **kwargs):
+        observed.append(("reserve", batch.get()))
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(response_work, "run_response_work", observe_batch)
+    monkeypatch.setattr(tool_bridge, "_exact_idempotency_fingerprint", observe_fingerprint)
+    monkeypatch.setattr(tool_bridge, "_tool_call_idempotency_begin", observe_reservation)
+
+    ref = issue_modal(executor.world).ref
+    unkeyed = call(executor, ref, args={"value": 5})
+    assert unkeyed.status_code == 200 and unkeyed.json()["attempt"]["accepted"]
+    assert not observed
+
+    keyed = call(executor, ref, args={"value": 5}, request_id="read-response-worker")
+    assert keyed.status_code == 200 and keyed.json()["result"]["value"] == 5
+    assert keyed.headers["X-AdaOS-Idempotency-Key"] == "read-response-worker"
+    assert [operation for operation, _ in observed] == ["fingerprint", "reserve"]
+    assert observed[0][1] is not None and observed[0][1] is observed[1][1]
+    timings = {name: float(value) for name, value in
+               (part.split(";dur=", 1) for part in keyed.headers["Server-Timing"].split(", "))}
+    assert timings["invocation-setup"] >= 0
+    assert all(timings[stage] >= 0 for stage in ("dispatch-queue", "local-execution", "result-settlement"))
+    assert sum(timings[stage] for stage in ("dispatch-queue", "local-execution", "result-settlement")) == pytest.approx(
+        timings["skill-dispatch"], abs=0.2,
+    )
 
 
 def test_exact_production_read_reuses_workspace_classification_at_ingress(executor, monkeypatch):
@@ -342,7 +394,7 @@ def closure_consumer(executor, *, trial=False):
     executor.access.grant_access(
         app.application_id, release_digest=value.release_digest, subject_ref="user:owner",
         application_roles=("operator",), issuer_ref="user:owner", idempotency_key="closure-operation",
-        constraints={"platform_role": "owner"},
+        constraints={"platform_role": "owner", "runtime_root_ref": f"trial:{value.accepted_candidate_id}" if trial else "workspace"},
     )
     identity = canonical_materialization_identity(
         webspace_id="desktop", scenario_id="closure-page", user_id="guest",
@@ -674,18 +726,19 @@ def test_current_grant_is_rechecked_after_durable_acceptance_before_effect(execu
     assert not (executor.ctx.paths.state_dir() / "fixture-write-count.txt").exists()
 
 
-def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch):
+@pytest.mark.parametrize("tool", ["write", "read"])
+def test_changed_actual_slot_contract_fails_before_handler(executor, monkeypatch, tool):
     ref = issue_modal(executor.world).ref
     actual = executor.manager.run_tool
 
     def change_before_worker(*args, **kwargs):
         changed = json.loads(executor.slot.resolved_manifest.read_text(encoding="utf-8"))
-        changed["tools"]["write"]["side_effects"] = "read_only"
+        changed["tools"][tool]["side_effects"] = "read_only" if tool == "write" else "local_write"
         executor.manager._write_resolved_manifest(executor.slot, changed)
         return actual(*args, **kwargs)
 
     monkeypatch.setattr(executor.manager, "run_tool", change_before_worker)
-    result = call(executor, ref, tool="write", request_id="before-slot-change")
+    result = call(executor, ref, tool=tool, request_id="before-slot-change")
     assert result.status_code == 409, result.text
     assert result.json()["detail"]["code"] == "binding_mismatch"
     assert result.json()["detail"]["attempt"]["accepted"] is False
@@ -712,9 +765,10 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     from adaos.services.skill import manager as manager_module
 
     ref = issue_modal(executor.world).ref
-    dispatch_threads, handler_threads = [], []
+    dispatch_threads, handler_threads, slot_observations = [], [], []
     run_tool = executor.manager.run_tool
     execute_tool = manager_module.execute_tool
+    observe_runtime = executor.manager.observe_active_runtime
 
     def observe_dispatch(*args, **kwargs):
         dispatch_threads.append(threading.get_ident())
@@ -724,7 +778,12 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
         handler_threads.append(threading.get_ident())
         return execute_tool(*args, **kwargs)
 
+    def observe_slot(*args, **kwargs):
+        slot_observations.append(threading.get_ident())
+        return observe_runtime(*args, **kwargs)
+
     monkeypatch.setattr(executor.manager, "run_tool", observe_dispatch)
+    monkeypatch.setattr(executor.manager, "observe_active_runtime", observe_slot)
     monkeypatch.setattr(manager_module, "execute_tool", observe_handler)
     result = call(executor, ref, args={"value": 5})
 
@@ -732,6 +791,20 @@ def test_exact_read_runs_handler_in_existing_dispatch_worker(executor, monkeypat
     assert result.json()["attempt"]["accepted"] is True
     assert len(dispatch_threads) == 1
     assert handler_threads == dispatch_threads
+    assert len(slot_observations) == 2
+    assert slot_observations[-1] == handler_threads[0]
+    phases = {
+        label.removeprefix("worker-"): float(duration)
+        for field in result.headers["server-timing"].split(",")
+        for label, _, duration in (field.strip().partition(";dur="),)
+        if label.startswith("worker-")
+    }
+    assert phases.keys() == {
+        "runtime", "release-authority", "slot-verification", "access-verification",
+        "access-desktop", "access-grant-set",
+        "acceptance", "provider-call", "result-resolution",
+    }
+    assert all(duration >= 0 for duration in phases.values())
 
 
 @pytest.mark.parametrize("request_timeout,tool_timeout", [(2, None), (30, 2)])

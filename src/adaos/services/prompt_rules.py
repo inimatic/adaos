@@ -68,6 +68,7 @@ def select_prompt_rules(
     evidence: str,
     facts: Mapping[str, Any] | None = None,
     domain_packs: Sequence[str] | None = None,
+    required_rule_ids: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     registry = load_prompt_rule_registry(domain_packs=domain_packs)
     selected: list[dict[str, Any]] = []
@@ -111,6 +112,7 @@ def select_prompt_rules(
     }
     for raw_item in registry["items"]:
         item = deepcopy(dict(raw_item))
+        required = item["id"] in required_rule_ids
         applicability = dict(item.get("applicability") or {})
         target_types = {
             str(value).strip().lower()
@@ -193,13 +195,14 @@ def select_prompt_rules(
             bool(requirements & required_capabilities),
             *structured_matches,
         ]
-        if applicability.get("always") is not True and not any(matches):
+        if not required and applicability.get("always") is not True and not any(matches):
             continue
         item["registry_version"] = registry["version"]
         item["registry_digest"] = registry["digest"]
         names = ["text_fallback", "profile", "target_path", "target_ref", "facet",
                  "requirement", *fact_sets]
         item["selection_reason"] = (
+            ["admitted_contract"] if required else
             ["mandatory"] if applicability.get("always") is True else
             [name for name, matched in zip(names, matches, strict=True) if matched]
         )
@@ -208,6 +211,9 @@ def select_prompt_rules(
             *markers,
         ]))[:16]
         selected.append(item)
+    missing = set(required_rule_ids) - {item["id"] for item in selected}
+    if missing:
+        raise ValueError(f"Admitted prompt rules are unavailable for {normalized_target}: {', '.join(sorted(missing))}")
     return selected
 
 

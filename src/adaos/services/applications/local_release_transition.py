@@ -2,12 +2,14 @@
 
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
 
 import yaml
 
+from adaos.domain.artifact_release import ProjectRelease
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.artifact_pipeline.trial_activation import (
@@ -20,6 +22,9 @@ from .data_lifecycle import LocalApplicationDataLifecycle, OwnedDataComponent
 from .recovery_storage import ApplicationRecoveryStorage
 from .runtime_channel import ApplicationRuntimeChannel
 from .store import ApplicationStore
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def _retained_retired_components(release) -> set[str]:
@@ -102,12 +107,13 @@ _BETA_DATA_SOURCES = {"continue_beta", "stable_snapshot", "empty"}
 def bind_local_data_lifecycle(
     owner,
     runtime,
-    release,
+    release: ProjectRelease,
     *,
     preserve_selected_beta=False,
     application_id=None,
     beta_data_source: str | None = None,
     beta_runtime_root: Path | None = None,
+    persist_binding: bool = True,
 ):
     """Caller must admit the local publisher before preparing this exact Candidate.
 
@@ -244,7 +250,6 @@ def bind_local_data_lifecycle(
         source_release = None
         completed_beta = None
         if beta_source:
-            from adaos.domain.artifact_release import ProjectRelease
             from .runtime_transition import ApplicationRuntimeTransition
             from .trial_runtime import NativeTrialRuntime
 
@@ -511,11 +516,11 @@ def bind_local_data_lifecycle(
                     or snapshot.get("ok") is not True
                     or snapshot.get("contract_digest") != lifecycle._contract()):
                 raise ValueError("Completed Beta migration differs from the retained data binding")
-        if not binding_path.exists():
+        if persist_binding and not binding_path.exists():
             atomic_write_json(binding_path, binding)
         # Adopt legacy selections without changing their channel or revision.
         channel = ApplicationRuntimeChannel(state, application_id)
-        if channel.read_snapshot() is None:
+        if persist_binding and channel.read_snapshot() is None:
             legacy = store.read_application_runtime_channel(application_id).placements
             with channel._connection() as connection:
                 channel._initialize(connection, legacy)
@@ -682,7 +687,7 @@ def reconcile_rejected_local_trial(owner, candidate_id: str, release_digest: str
     }
 
 
-def promote_with_local_data(owner, candidate_id, promote):
+def promote_with_local_data(owner, candidate_id, promote, *, prepare=None):
     """Run native publication inside an admitted local Beta data transaction.
 
     Called by the Root service so Builder Web, chat, SDK and CLI share the same
@@ -783,6 +788,10 @@ def promote_with_local_data(owner, candidate_id, promote):
     reviewed = current_publication_channel_review(lifecycle.application_id, candidate_id)
     if reviewed is not None and not cut.matches_review(reviewed.placements, reviewed.review_payload()):
         raise RuntimeChannelConflict("Reviewed Application channel changed before data cutover")
+    if prior_transition is None:
+        lifecycle.verify_stable_adoption_preflight()
+        if prepare is not None:
+            prepare()
 
     def publish(_key):
         from .native_data_adoption import adopted_native_data
@@ -798,25 +807,27 @@ def promote_with_local_data(owner, candidate_id, promote):
         atomic_write_json(result_path, result)
         return {"ok": True, "release_digest": runtime.release_digest, "installation_revision": installation.revision}
 
-    drained = _invoke_trial_lifecycle(
-        runtime,
-        lifecycle,
-        "drain",
-        reason="application_stable_cutover",
-    )
+    drain_started = False
+    drained = None
+
+    def drain():
+        nonlocal drain_started, drained
+        drain_started = True
+        drained = _invoke_trial_lifecycle(runtime, lifecycle, "drain", reason="application_stable_cutover")
+
     try:
         transition = lifecycle.accept_beta(
             webspace_id=webspace_id,
             publish=publish,
             prepare_core_state=lambda key: _prepare_core_owned_state(owner, lifecycle, key),
+            drain=drain,
         )
     except BaseException:
-        _invoke_trial_lifecycle(
-            runtime,
-            lifecycle,
-            "rehydrate",
-            reason="application_stable_cutover_failed",
-        )
+        if drain_started:
+            try:
+                _invoke_trial_lifecycle(runtime, lifecycle, "rehydrate", reason="application_stable_cutover_failed")
+            except Exception:
+                _LOG.warning("Trial rehydration after failed cutover did not complete candidate=%s", candidate_id, exc_info=True)
         raise
     result = json.loads(result_path.read_text(encoding="utf-8"))
     return {**result, "data_transition": transition, "drain": drained}
@@ -824,4 +835,9 @@ def promote_with_local_data(owner, candidate_id, promote):
 
 def _prepare_core_owned_state(owner, lifecycle, operation_key):
     from adaos.services.ai.legacy_state_retirement import retire_adopted_legacy_state
+    from adaos.services.drive_download_adoption import adopt_application_downloads
+
+    adopted = adopt_application_downloads(owner, lifecycle)
+    if adopted.get("ok") is not True:
+        return adopted
     return retire_adopted_legacy_state(owner, lifecycle, operation_key=operation_key)

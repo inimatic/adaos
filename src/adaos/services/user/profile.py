@@ -328,6 +328,8 @@ class UserProfileService:
             "timezone": profile.timezone or preferences.get("timezone") or settings.get("timezone"),
             "avatar_ref": profile.avatar_ref or settings.get("avatar_ref"),
             "theme": preferences.get("theme") or settings.get("theme") or "system",
+            "density": preference_or_setting("density") or preference_or_setting("ui_density", "comfortable"),
+            "text_size": preference_or_setting("text_size", "default"),
             "memory_privacy": preferences.get("memory_privacy") or settings.get("memory_privacy") or "default",
             "media_audio_input_device_id": preference_or_setting("media_audio_input_device_id"),
             "media_audio_input_label": preference_or_setting("media_audio_input_label"),

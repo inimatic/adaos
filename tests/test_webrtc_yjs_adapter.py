@@ -169,7 +169,7 @@ def test_webrtc_partial_chunk_admission_failure_is_not_a_successful_broadcast(mo
     async def admission():
         checks.append(True)
         if len(checks) == 3:
-            await adapter.aclose(1013, module.BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            await adapter.aclose(1013, module.browser_control_busy_close_reason())
             return False
         return True
 

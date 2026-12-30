@@ -67,6 +67,20 @@ def test_failed_operation_has_degraded_attention():
     assert projection["attention"]["message"] == "rollback required"
 
 
+def test_rejected_stable_preflight_keeps_runtime_health_independent():
+    model = _model(lifecycle={"operation": {
+        "status": "failed", "action": "promote_stable", "execution_effects_started": False,
+        "recovery_reason": "PublicationPreflightRejected",
+    }})
+    projection = application_condition_projection(model)
+    assert projection["attention"]["status"] == "action_required"
+    assert projection["attention"]["reason"] == "StableAcceptancePreflightRejected"
+    assert next(c for c in projection["conditions"] if c["type"] == "Ready")["status"] == "True"
+
+    model["runtime_revisions"] = {"status": "drift"}
+    assert application_condition_projection(model)["attention"]["status"] == "degraded"
+
+
 def test_a_superseded_failure_does_not_degrade_the_new_edition_or_hide_a_live_fence():
     model = _model(lifecycle={'operation': {'status':'failed', 'superseded_by_runtime':True}})
     assert application_condition_projection(model)['attention']['status'] == 'current'

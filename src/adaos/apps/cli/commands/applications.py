@@ -164,17 +164,29 @@ def export_federated_catalog(
                                                        help="Use this published generation as a base for compact exchange."),
 ):
     """Export the local publisher's verified public Root channels."""
+    from functools import cache
     from adaos.services.applications.federated_catalog_publisher import export_federated_catalog as export
+    from adaos.services.applications.public_editions import public_catalog_reader, read_public_stable
     from adaos.services.applications.runtime import resolve_application_distribution_service
     from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+    from adaos.services.source_policy import source_policy
 
     if not runtime_shared_state_write_authorized():
         _print({"status": "denied", "reason_code": "application_registry_owner_required"})
         raise typer.Exit(1)
     try:
         publisher_ref = _authority("applications.publish")["subnet_ref"]
-        distribution = resolve_application_distribution_service(_owner())
+        owner = _owner()
+        distribution = resolve_application_distribution_service(owner)
+        branch = str(source_policy(owner.config)["branch"])
+
+        @cache
+        def registry_reader():
+            return public_catalog_reader(owner, branch)
+
         receipt = export(distribution, publisher_ref=publisher_ref, bundle_path=bundle_path,
+                         read_stable=lambda application: read_public_stable(
+                             application.to_dict(), branch, read_file=registry_reader()),
                          delta_from_generation=delta_from_generation)
     except (OSError, RuntimeError, ValueError) as exc:
         _print({"status": "rejected", "detail": str(exc)[:280]})
@@ -193,3 +205,90 @@ def federation_diagnostics(
         _print(_federation().catalog_diagnostics(metadata_root_key_id))
     except TrustedMetadataError as exc:
         raise typer.BadParameter(str(exc), param_hint="--metadata-root-key-id") from exc
+
+
+def _catalog_delivery_command(action):
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        _print(action(_owner()))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+
+
+@app.command("publish-federated-catalog-to-root")
+def publish_federated_catalog_to_root():
+    """Deliver this Hub's exported public catalog through its registered Root."""
+    from adaos.services.applications.federated_catalog_sync import publish_root_catalog
+
+    _catalog_delivery_command(publish_root_catalog)
+
+
+@app.command("follow-federated-catalog")
+def follow_federated_catalog(
+    publisher_ref: str = typer.Option(..., "--publisher-ref", help="Exact publisher subnet, for example subnet:publisher."),
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Independently verified publisher root key digest."),
+):
+    """Accept the pinned public catalog and refresh future generations from Root."""
+    from adaos.services.applications.federated_catalog_sync import RootCatalogSource, follow_root_catalog
+
+    _catalog_delivery_command(lambda ctx: follow_root_catalog(ctx, RootCatalogSource(publisher_ref, metadata_root_key_id)))
+
+
+@app.command("unfollow-federated-catalog")
+def unfollow_federated_catalog(
+    publisher_ref: str = typer.Option(..., "--publisher-ref", help="Exact publisher subnet."),
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Root key digest used when following the publisher."),
+):
+    """Stop receiving new generations for the exact Root catalog subscription."""
+    from adaos.services.applications.federated_catalog_sync import RootCatalogSource, unfollow_root_catalog
+
+    _catalog_delivery_command(lambda ctx: unfollow_root_catalog(ctx, RootCatalogSource(publisher_ref, metadata_root_key_id)))
+
+
+@app.command("export-node-availability")
+def export_node_availability(
+    application_id: str = typer.Argument(..., help="Exact Application identity at this node."),
+    statement: Path = typer.Option(..., "--statement", dir_okay=False, help="Destination for the signed observation."),
+):
+    """Export a signed observation from the current node for operator exchange."""
+    from adaos.services.applications.federated_node_availability import export_local_node_availability
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        _print(export_local_node_availability(_owner(), application_id, statement))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+
+
+@app.command("import-node-availability")
+def import_node_availability(
+    metadata_root_key_id: str = typer.Option(..., "--metadata-root-key-id", help="Previously admitted root key digest."),
+    statement: Path = typer.Option(..., "--statement", exists=True, dir_okay=False, readable=True,
+                                   help="Signed availability observation from the producing subnet."),
+):
+    """Admit an observation at an existing trusted metadata root."""
+    from adaos.services.applications.federated_node_availability import import_node_availability as admit
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    if not runtime_shared_state_write_authorized():
+        _print({"status": "denied", "reason_code": "application_registry_owner_required"})
+        raise typer.Exit(1)
+    try:
+        with statement.open(encoding="utf-8-sig") as stream:
+            contents = stream.read(32769)
+        if len(contents) > 32768:
+            raise ValueError("The signed node availability statement exceeds its size limit.")
+        fact = admit(_federation(), metadata_root_key_id, json.loads(contents))
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print({"status": "rejected", "detail": str(exc)[:280]})
+        raise typer.Exit(1) from exc
+    _print({"status": "current", "observation": fact.model_dump(by_alias=True)})

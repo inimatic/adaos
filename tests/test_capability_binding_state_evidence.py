@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from adaos.domain.artifact_release import canonical_payload_digest
-from adaos.domain.capability_binding_state import EvidenceAssessment, EvidenceClaim
+from adaos.domain.capability_binding_state import EvidenceAssessment, EvidenceClaim, ExternalDependencyObservation
 from adaos.services.capability_binding_state import (
     EvidenceAssessmentService,
     ExternalChangeMonitorStore,
@@ -142,6 +144,63 @@ def test_external_change_makes_historical_claim_stale_and_production_inadmissibl
     assert monitor.latest("external-api:jira").digest == changed.digest
     assert len(monitor.history("external-api:jira")) == 2
     assert len(events) == 2
+
+
+def test_current_external_observations_recover_legacy_and_skip_unaddressed_history(tmp_path, monkeypatch) -> None:
+    monitor = ExternalChangeMonitorStore(tmp_path)
+    reference = "binding-instance:fixture"
+    common = {"dependency_ref": reference, "trust_domain": "local:fixture", "source": {"kind": "test", "ref": "fixture:provider"},
+              "provenance": {"observer": "fixture-monitor", "run_id": "fixture"}}
+    legacy = ExternalDependencyObservation.create(
+        observation_ref="external-observation:legacy", observed_at="2026-09-23T02:10:00+02:00",
+        observed_version="1", **common,
+    )
+    monitor._write_once(legacy)
+    with pytest.raises(ValueError, match="preparing"):
+        monitor.observe_current((reference,))
+    monitor.prepare_current()
+
+    older = monitor.observe(observed_at="2026-09-23T00:08:00+00:00", observed_version="0", **common)
+    newer = monitor.observe(observed_at="2026-09-23T00:12:00+00:00", observed_version="2", **common)
+    assert monitor.get_exact(older.digest) == older
+
+    def unexpected_history(*args):
+        pytest.fail("addressed observations enumerated history")
+
+    monkeypatch.setattr(monitor, "history", unexpected_history)
+    monkeypatch.setattr(monitor, "latest_map", unexpected_history)
+    assert monitor.observe_current((reference, "binding-instance:unrelated")) == {reference: newer}
+    address = monitor.current_file_address(monitor._current_path(monitor._address(reference)))
+    assert monitor.observe_current_reference(address) == reference
+    written_by_legacy = ExternalDependencyObservation.create(
+        observation_ref="external-observation:another-legacy", observed_at="2026-09-23T00:16:00+00:00",
+        observed_version="3", **common,
+    )
+    monitor._write_once(written_by_legacy)
+    history_path = monitor.observations_dir / (written_by_legacy.digest.removeprefix("sha256:") + ".json")
+    monitor.project_retained_observations((monitor.history_file_address(history_path),))
+    assert monitor.observe_current((reference,)) == {reference: written_by_legacy}
+
+
+def test_external_observation_publish_retries_without_mixing_current_records(tmp_path, monkeypatch) -> None:
+    monitor = ExternalChangeMonitorStore(tmp_path)
+    reference = "binding-instance:fixture"
+    common = {"dependency_ref": reference, "trust_domain": "local:fixture", "source": {"kind": "test", "ref": "fixture:provider"},
+              "provenance": {"observer": "fixture-monitor", "run_id": "fixture"}}
+    original = monitor.observe(observed_at="2026-09-23T00:05:00+00:00", observed_version="1", **common)
+    next_observation = {**common, "observed_at": "2026-09-23T00:06:00+00:00", "observed_version": "2"}
+
+    def interrupted(*args):
+        raise OSError("publication interrupted")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(monitor, "_publish_current", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            monitor.observe(**next_observation)
+    assert monitor.observe_current((reference,)) == {reference: original}
+    committed = monitor.observe(**next_observation)
+    assert monitor.observe_current((reference,)) == {reference: committed}
+    assert len(monitor.history(reference)) == 2
 
 
 def test_simulation_policy_can_surface_stale_evidence_without_changing_status(tmp_path) -> None:

@@ -69,7 +69,7 @@ def test_local_only_beta_offers_finalize_and_renewal_without_a_replacement_beta(
     assert snapshot["candidate"]["publication_blocker"] is None
 
 
-@pytest.mark.parametrize("visibility", ["private", "link"])
+@pytest.mark.parametrize("visibility", ["private", "link", "public"])
 def test_private_stable_updates_do_not_require_public_prerelease(tmp_path, visibility):
     distribution, candidates, releases, packages, remote, admission = _service(tmp_path)
     app = distribution.applications.store.get_application("app_recipes")
@@ -79,13 +79,24 @@ def test_private_stable_updates_do_not_require_public_prerelease(tmp_path, visib
         candidate, base = _accepted_candidate(tmp_path, version=version, base=base,
             candidates=candidates, releases=releases, packages=packages, admission=admission)
         previous = distribution.applications.store.get_channels("app_recipes").get("channels", {}).get("stable")
-        distribution.publish_trial("app_recipes", candidate.candidate_id, publisher_ref="subnet:publisher", mode="link_only")
         promoted = distribution.promote_stable("app_recipes", candidate.candidate_id,
-            publisher_ref="subnet:publisher", expected_stable_digest=previous)
+            publisher_ref="subnet:publisher", expected_stable_digest=previous, local_stabilization=True)
         assert promoted["channel"]["pointer"]["release_digest"] == candidate.release_digest
     assert distribution.applications.store.get_application("app_recipes").visibility == visibility
     assert "prerelease" not in distribution.applications.store.get_channels("app_recipes")["channels"]
     assert remote.channel_writes == 2
+
+
+def test_publish_rejects_root_management_even_when_the_release_is_stable(monkeypatch):
+    digest = "sha256:" + "a" * 64
+    application = SimpleNamespace(publisher_ref="subnet:home", visibility="private",
+                                  legacy_project_id="root_mgmnt", revision=1)
+    store = SimpleNamespace(get_application=lambda _: application,
+        get_channels=lambda _: {"channels": {"stable": digest}})
+    monkeypatch.setattr(applications, "_application_service", lambda: SimpleNamespace(store=store))
+    with pytest.raises(ValueError, match="private-only"):
+        applications._publish_to_registry_effect("root_mgmnt", digest,
+            release_notes="", subnet_ref="subnet:home", expected_revision=1)
 
 
 def test_publish_rejects_nonstable_release_before_visibility_or_entrypoint_changes(monkeypatch):

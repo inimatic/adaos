@@ -86,11 +86,16 @@ def test_trial_versions_follow_the_same_task_and_exact_package(trial_request, mo
                    "task_id": req["task_id"], "checkpointed_component_refs": ["scenario:infra_ops"]},
                    "vcs_checkpoints": [{"ok": True, "kind": "scenario", "name": "infra_ops", "package_digest": req["package_digest"]}]}}
     project = reviewed_trial_project(session, "scenario", "infra_ops", req["task_id"], req["package_digest"])
-    recorded = {**ticket, "metadata": {**ticket["metadata"], "trial_project": project}}
+    recorded = {**ticket, "metadata": {**ticket["metadata"], "trial_project": project,
+                "permission_purposes": {"workspace.read": "Read the selected folder.",
+                                        "unrequested.write": "Write to unrelated folders."}}}
     copy = decision_copy(recorded, req, locale="ru")
     assert copy["title"] == "Infrastructure 0.1.5 · Разрешения для Trial"
     assert "Пакет сценария infra_ops 0.1.8" in copy["request_text"]
+    assert "Read the selected folder." in copy["request_text"]
+    assert "Write to unrelated folders." not in copy["request_text"]
     assert "0.1.5" not in decision_copy(recorded, {**req, "package_digest": "another-package"}, locale="en")["title"]
+    assert "Read the selected folder." not in decision_copy(recorded, {**req, "package_digest": "another-package"}, locale="en")["request_text"]
     assert reviewed_trial_project(session, "scenario", "infra_ops", "other-task", req["package_digest"]) is None
     legacy = {**ticket, "metadata": {**ticket["metadata"], "session_id": session["session_id"]}}
     monkeypatch.setattr(BuilderAutomationService, "from_context",

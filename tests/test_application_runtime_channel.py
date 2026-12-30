@@ -24,6 +24,42 @@ def selection(webspace="desktop", *, beta=False, revision=1):
         runtime_root_ref="trial:candidate" if beta else "workspace", revision=revision)
 
 
+def test_current_channel_reads_open_only_existing_native_state(tmp_path, monkeypatch):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    assert channel.observe_snapshot().snapshot is None
+    assert not channel.path.parent.exists()
+    selected = channel.select(selection(), expected_revision=0)
+    is_file = Path.is_file
+    mkdir = Path.mkdir
+
+    def forbid_probe(path, *args, **kwargs):
+        assert path != channel.path
+        return is_file(path, *args, **kwargs)
+
+    def forbid_preparation(path, *args, **kwargs):
+        assert path != channel.path.parent
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", forbid_probe)
+    monkeypatch.setattr(Path, "mkdir", forbid_preparation)
+    observed = channel.observe_snapshot()
+    assert observed.snapshot.placement("desktop") == selected
+    assert not observed.transition_pending
+
+
+def test_catalog_channel_read_retains_the_transition_fence(tmp_path):
+    channel = ApplicationRuntimeChannel(tmp_path, "sample")
+    with channel._connection() as con:
+        con.execute("CREATE TABLE transitions (completed INTEGER, document TEXT)")
+        con.execute("INSERT INTO transitions VALUES (0, ?)", (json.dumps({"operation_id": "pending"}),))
+    with pytest.raises(RuntimeChannelConflict, match="transition has no native source channel"):
+        channel.observe_snapshot()
+    with pytest.raises(RuntimeChannelConflict, match="transition has no native source channel"):
+        ApplicationRuntimeChannel.read_catalog_snapshot(
+            tmp_path, pending_application_ids=set(), record_keys={channel.path.stem},
+        )
+
+
 def test_one_channel_across_webspaces_and_cas(tmp_path):
     channel = ApplicationRuntimeChannel(tmp_path, "sample")
     channel.select(selection(), expected_revision=0)
@@ -236,12 +272,20 @@ def test_catalog_snapshot_preserves_native_retirement_and_legacy_identity(tmp_pa
     assert set(store.list_runtime_selections()) == {current.read()[0], legacy}
     unrelated = ApplicationRuntimeChannel(tmp_path, "unrelated")
     unrelated.path.write_bytes(b"not a channel database")
+    native_glob = Path.glob
 
-    addressed, pending = store.runtime_channel_catalog_snapshot(
-        channel_record_keys={ApplicationRuntimeChannel(tmp_path, app_id).path.stem
-                             for app_id in ("sample", "retired", "migration", "missing")},
-        include_pending=False,
-    )
+    def addressed_paths(path, pattern):
+        if path == unrelated.path.parent:
+            pytest.fail("addressed channel lookup enumerated the native directory")
+        return native_glob(path, pattern)
+
+    with monkeypatch.context() as current_io:
+        current_io.setattr(Path, "glob", addressed_paths)
+        addressed, pending = store.runtime_channel_catalog_snapshot(
+            channel_record_keys={ApplicationRuntimeChannel(tmp_path, app_id).path.stem
+                                 for app_id in ("sample", "retired", "migration", "missing")},
+            include_pending=False,
+        )
     assert {item.application_id: item for item in addressed} == by_id
     assert not pending
 
@@ -673,73 +717,6 @@ def test_application_caller_does_not_fence_shared_dependency_to_its_trial(
         clear_application()
 
 
-def test_trial_resolution_is_node_wide_but_never_overrides_dev(tmp_path, monkeypatch):
-    from adaos.services.agent_context import get_ctx
-    from adaos.services.applications import runtime_selection
-    from adaos.services.workspaces import index
-
-    choices = [selection(beta=True), selection("mobile", beta=True)]
-    runtime_selection._SELECTED_TRIAL_CACHE.clear()
-    runtime_selection._TRIAL_SELECTION_FINGERPRINT_CACHE.clear()
-    fingerprints = []
-    monkeypatch.setattr(
-        runtime_selection,
-        "_trial_selection_fingerprint",
-        lambda _state_dir: fingerprints.append(True) or (("channel", 1, 1),),
-    )
-    release = SimpleNamespace(accepted_candidate_id="candidate", project_release=SimpleNamespace(
-        components=[SimpleNamespace(kind="scenario", artifact_id="screen")]))
-    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: choices, get_release=lambda *_args: release))
-    monkeypatch.setattr(index, "get_workspace", lambda name: SimpleNamespace(is_dev=name == "preview"))
-    calls = []
-    monkeypatch.setattr(runtime_selection.NativeTrialRuntime, "resolve", lambda *args: calls.append(args) or "beta")
-    assert runtime_selection.selected_trial(get_ctx(), "unplaced", "scenario", "screen") == "beta"
-    assert len(calls) == 1
-    assert runtime_selection.selected_trial(get_ctx(), "preview", "scenario", "screen") is None
-    assert len(calls) == 1
-    assert len(fingerprints) == 1
-
-
-def test_scenario_trial_cache_expires_without_a_channel_update(tmp_path, monkeypatch):
-    from adaos.services.applications import runtime_selection
-    from adaos.services.applications.trial_runtime import TrialRuntimeUnavailable
-    from adaos.services.artifact_pipeline.trial_activation import TRIAL_ACTIVATION_SCHEMA, TrialActivationStore
-
-    candidate_id = "candidate"
-    deadline = datetime(2026, 11, 29, tzinfo=timezone.utc)
-    TrialActivationStore(tmp_path / "artifact_pipeline/trial-activations").save(
-        {
-            "schema": TRIAL_ACTIVATION_SCHEMA,
-            "candidate_ref": {"candidate_id": candidate_id},
-            "expires_at": deadline.isoformat(),
-        }
-    )
-    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
-    runtime = SimpleNamespace(candidate_id=candidate_id, release_digest=DIGEST)
-    wall_time = deadline.timestamp() - 1
-    resolutions = 0
-
-    def resolve(*_args):
-        nonlocal resolutions
-        resolutions += 1
-        if wall_time >= deadline.timestamp():
-            raise TrialRuntimeUnavailable("Trial has expired")
-        return runtime
-
-    monkeypatch.setattr(runtime_selection.time, "time", lambda: wall_time)
-    monkeypatch.setattr(runtime_selection, "_selected_trial_uncached", resolve)
-
-    assert runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen") is runtime
-    assert runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen") is runtime
-    assert resolutions == 1
-
-    wall_time = deadline.timestamp()
-    with pytest.raises(TrialRuntimeUnavailable, match="Trial has expired"):
-        runtime_selection.selected_trial(ctx, "desktop", "scenario", "screen")
-    assert resolutions == 2
-
-
 def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monkeypatch):
     from adaos.services.applications import runtime_selection
     from adaos.services.workspaces import index
@@ -765,7 +742,6 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
     )
     monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: store)
     monkeypatch.setattr(index, "get_workspace", lambda _: SimpleNamespace(is_dev=False))
-    runtime_selection._SELECTED_TRIAL_CACHE.clear()
     runtime_selection._EXACT_TRIAL_SELECTION_FINGERPRINT_CACHE.clear()
     fingerprint_calls = []
     original_stat_fingerprint = runtime_selection._exact_trial_selection_stat_fingerprint
@@ -776,10 +752,15 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
         or original_stat_fingerprint(*args),
     )
     resolved = []
+
+    def resolve(context, candidate, digest, *, application_id):
+        resolved.append((context, candidate, digest, application_id))
+        return "exact-beta"
+
     monkeypatch.setattr(
         runtime_selection.NativeTrialRuntime,
         "resolve",
-        lambda *args: resolved.append(args) or "exact-beta",
+        resolve,
     )
     ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
 
@@ -799,7 +780,7 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
         "skill",
         "management_skill",
     ) == "exact-beta"
-    assert resolved == [(ctx, "candidate", DIGEST)]
+    assert resolved == [(ctx, "candidate", DIGEST, "sample")]
     # One pre-resolution stat plus one stable post-resolution stat. The second
     # page read reuses that bounded authority fingerprint instead of walking
     # the same files again.
@@ -807,101 +788,76 @@ def test_exact_trial_resolution_reads_only_requested_application(tmp_path, monke
 
 
 def test_selected_application_is_webspace_exact_and_never_overrides_dev(tmp_path, monkeypatch):
-    from adaos.services.agent_context import get_ctx
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import runtime_selection
+    from adaos.services.applications.store import ApplicationStore
     from adaos.services.workspaces import index
+    from test_application_registry_navigation import application, release, selection as place
 
-    desktop = selection()
-    mobile = selection("mobile")
-    release = SimpleNamespace(project_release=SimpleNamespace(
-        components=[SimpleNamespace(kind="scenario", artifact_id="screen")]))
-    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: [desktop, mobile],
-        get_release=lambda *_args: release,
-    ))
+    store = ApplicationStore(tmp_path)
+    app = store.save_application(application("sample", "screen"), expected_revision=0)
+    frozen = store.put_release(release(app, "screen"))
+    store.save_runtime_selection(place(frozen, room="desktop"), expected_revision=0)
+    store.save_runtime_selection(place(frozen, room="mobile"), expected_revision=0)
+    desktop = store.get_runtime_selection("desktop", "sample")
+    mobile = store.get_runtime_selection("mobile", "sample")
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
     monkeypatch.setattr(index, "get_workspace", lambda name: SimpleNamespace(is_dev=name == "preview"))
 
     assert runtime_selection.selected_application(
-        get_ctx(), "desktop", "scenario", "screen"
+        ctx, "desktop", "scenario", "screen"
     ) == desktop
     assert runtime_selection.selected_application(
-        get_ctx(), "mobile", "scenario", "screen"
+        ctx, "mobile", "scenario", "screen"
     ) == mobile
     assert runtime_selection.selected_application(
-        get_ctx(), "preview", "scenario", "screen"
+        ctx, "preview", "scenario", "screen"
     ) is None
 
 
-def test_selected_application_uses_exact_active_installation_without_runtime_selection(
-    tmp_path,
-    monkeypatch,
-):
-    from adaos.services.agent_context import get_ctx
+def test_selected_application_uses_exact_active_installation_without_runtime_selection(tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import runtime_selection
-    from adaos.services.workspaces import index
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, installation, release
 
-    installation = SimpleNamespace(
-        application_id="research_platform",
-        installed_release_digest=DIGEST,
-        status="active",
-        component_refs=(
-            {"component_ref": "scenario:research_workbench"},
-        ),
-    )
-    monkeypatch.setattr(
-        runtime_selection,
-        "ApplicationStore",
-        lambda _: SimpleNamespace(
-            list_runtime_selections=lambda: [],
-            list_installations=lambda: [installation],
-        ),
-    )
-    monkeypatch.setattr(index, "get_workspace", lambda _name: SimpleNamespace(is_dev=False))
+    store = ApplicationStore(tmp_path)
+    app = store.save_application(application("research_platform", "research_workbench"), expected_revision=0)
+    stable = store.put_release(release(app, "research_workbench"))
+    store.save_installation(installation(stable), expected_revision=0)
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
 
     selected = runtime_selection.selected_application(
-        get_ctx(), "desktop", "scenario", "research_workbench"
+        ctx, "desktop", "scenario", "research_workbench", workspace_is_dev=False,
     )
 
     assert selected == runtime_selection.InstalledApplicationAuthority(
         application_id="research_platform",
-        release_digest=DIGEST,
+        release_digest=stable.release_digest,
         webspace_id="desktop",
     )
 
 
-def test_selected_application_fails_closed_for_ambiguous_stable_owners(
-    tmp_path,
-    monkeypatch,
-):
-    from adaos.services.agent_context import get_ctx
+def test_selected_application_fails_closed_for_ambiguous_stable_owners(tmp_path):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
     from adaos.services.applications import runtime_selection
-    from adaos.services.workspaces import index
+    from adaos.services.applications.store import ApplicationStore
+    from test_application_registry_navigation import application, installation, release
 
-    installations = [
-        SimpleNamespace(
-            application_id=application_id,
-            installed_release_digest=DIGEST,
-            status="active",
-            component_refs=(
-                {"component_ref": "scenario:research_workbench"},
-            ),
-        )
-        for application_id in ("research_a", "research_b")
-    ]
-    monkeypatch.setattr(
-        runtime_selection,
-        "ApplicationStore",
-        lambda _: SimpleNamespace(
-            list_runtime_selections=lambda: [],
-            list_installations=lambda: installations,
-        ),
-    )
-    monkeypatch.setattr(index, "get_workspace", lambda _name: SimpleNamespace(is_dev=False))
+    store = ApplicationStore(tmp_path)
+    for application_id in ("research_a", "research_b"):
+        app = store.save_application(application(application_id, "research_workbench"), expected_revision=0)
+        stable = store.put_release(release(app, "research_workbench"))
+        store.save_installation(installation(stable), expected_revision=0)
+    ApplicationRegistryProjection(tmp_path).navigation.rebuild(store)
+    ctx = SimpleNamespace(paths=SimpleNamespace(state_dir=lambda: tmp_path))
 
     with pytest.raises(
         runtime_selection.TrialRuntimeUnavailable,
         match="Ambiguous installed Application authority",
     ):
         runtime_selection.selected_application(
-            get_ctx(), "desktop", "scenario", "research_workbench"
+            ctx, "desktop", "scenario", "research_workbench", workspace_is_dev=False,
         )

@@ -1217,14 +1217,25 @@ def test_configured_promotion_publishes_exact_attestations_before_channel(
         validation_evidence={"status": "passed"},
     )
     service.decide_candidate(prepared.candidate.candidate_id, accepted=True)
+    service.prepare_candidate_promotion(prepared.candidate.candidate_id)
+    staged = service.load_promotion(prepared.candidate.candidate_id)
+    assert staged["stable_cutover_started"] is False
+    assert staged["status"] == "prepared"
+    assert "attestations_bound" in staged["receipts"]
+    assert "channel_moved" not in staged["receipts"]
+    assert not (workspace / ".adaos/workspace.lock.json").exists()
+    with pytest.raises(FileNotFoundError):
+        remote.get_channel("recipes")
 
     promoted = _promote(service, prepared.candidate.candidate_id)
     operation = service.load_promotion(prepared.candidate.candidate_id)
 
     assert operation is not None
+    assert operation["stable_cutover_started"] is True
     phases = [event["phase"] for event in operation["events"]]
     assert phases.index("attestations_published") < phases.index("channel_moved")
     assert phases.index("attestations_bound") < phases.index("channel_moved")
+    assert operation["receipts"]["attestations_bound"] == staged["receipts"]["attestations_bound"]
     publication = operation["receipts"]["attestations_published"]["publication"]
     assert publication["status"] == "completed"
     assert [item["subject_kind"] for item in publication["attestations"]] == [
@@ -2381,6 +2392,7 @@ def test_remote_stable_subscription_updates_from_packages_after_success_only(tmp
 
 def test_promotion_reconciles_unknown_channel_outcome_without_second_write(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dev = _scenario(tmp_path / "dev")
     remote = _Remote(tmp_path / "remote")
@@ -2413,7 +2425,17 @@ def test_promotion_reconciles_unknown_channel_outcome_without_second_write(
     assert paused["status"] == "paused"
     assert "admitted" in paused["receipts"]
     assert "channel_moved" not in paused["receipts"]
-    assert remote.get_channel("recipes").release_digest == prepared.candidate.release_digest
+    observed_pointer = remote.get_channel("recipes")
+    assert observed_pointer.release_digest == prepared.candidate.release_digest
+
+    # Root's normal Finalize entry point rechecks publication before it resumes.
+    service.preflight_candidate_publication(prepared.candidate.candidate_id)
+    conflicting_pointer = {**observed_pointer.to_dict(), "release_digest": "sha256:" + "0" * 64}
+    paused["receipts"]["channel_moved"] = {"pointer": conflicting_pointer}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(service, "load_promotion", lambda _: paused)
+        with pytest.raises(CandidateError, match="base_release_moved"):
+            service.preflight_candidate_publication(prepared.candidate.candidate_id)
 
     promoted = _promote(service,
         prepared.candidate.candidate_id,

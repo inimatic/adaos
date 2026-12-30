@@ -176,6 +176,18 @@ def _prepared_result(value, inputs, candidate_ref):
     }
 
 
+def retained_generation_result(workflow, inputs, journal_ref):
+    """Resolve an existing Core-owned provider response without creating a result."""
+    try:
+        output_ref = GenerationOutputs(workflow.state_dir).reference(
+            journal_dir=inputs['journal_dir'], binding=inputs['binding'], origin=inputs['origin'],
+            plan=inputs['plan'], wire=inputs['wire'])
+    except FileNotFoundError:
+        return None
+    return {'journal_ref': journal_ref, 'request_id': inputs['wire']['request_id'],
+            'output_ref': output_ref, 'binding_ref': inputs['binding']['binding_id']}
+
+
 def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
                                 request_text, expected_revision):
     """Recover a failed turn's admitted Brief, independently of the accepted UI.
@@ -227,15 +239,9 @@ def retained_generation_meaning(workflow, *, journal_dir, project_ref, job_id,
         'project_ref': project_ref, 'job_id': job_id, 'base_ref': expected_revision,
         'brief': copy.deepcopy(brief), 'baseline': copy.deepcopy(baseline),
         'generation_plan_ref': plan['generation_plan_id'], 'provider_calls': 0}
-    try:
-        output_ref = GenerationOutputs(workflow.state_dir).reference(
-            journal_dir=directory, binding=inputs['binding'], origin=origin,
-            plan=inputs['plan'], wire=inputs['wire'])
-    except FileNotFoundError:
-        return result
-    return {**result, 'core_generation_result': {
-        'journal_ref': owner['journal_ref'], 'request_id': inputs['wire']['request_id'],
-        'output_ref': output_ref, 'binding_ref': inputs['binding']['binding_id']}}
+    if source := retained_generation_result(workflow, inputs, owner['journal_ref']):
+        result['core_generation_result'] = source
+    return result
 
 
 def _completed_preparation(workflow, inputs):

@@ -25,13 +25,15 @@ def scoped_provider(monkeypatch, resolve):
 
 @pytest.mark.parametrize("authority", [None, SimpleNamespace(runtime_root_ref="workspace")])
 def test_workspace_shared_ui_cannot_inherit_a_beta_from_another_host(monkeypatch, authority):
-    from adaos.services.scenario.webspace_components.resolution import _selected_ui_trial
     monkeypatch.setattr(runtime_selection, "selected_application", lambda *args, **kwargs: authority)
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *_:
         pytest.fail("Foreign Beta cannot override selected Workspace"))
     monkeypatch.setattr(runtime_selection, "selected_trial_exact", lambda *_:
         pytest.fail("Workspace must not admit a Trial"))
-    assert _selected_ui_trial(object(), "stable-host", "skill", "provider") is None
+    runtime = SimpleNamespace(ctx=object())
+    operations = SimpleNamespace(local_node_id=lambda: "local")
+    declarations = [{"skill": "provider", "ui_owner": "shared"}]
+    assert _selected_shared_skill_decls(runtime, operations, "stable-host", "workspace", declarations) == declarations
 
 
 def test_shared_ui_uses_selected_provider_without_preparing_executor(monkeypatch):
@@ -62,6 +64,24 @@ def test_dev_ui_never_uses_production_shared_selection(monkeypatch):
     monkeypatch.setattr(runtime_selection, "selected_trial", lambda *args: pytest.fail("DEV cannot use production authority"))
     declarations = [{"skill": "provider", "ui_owner": "shared"}]
     assert _selected_shared_skill_decls(object(), object(), "desktop-dev", "dev", declarations) is declarations
+
+
+def test_bound_materialization_waits_for_the_prepared_ui_owner_profile(monkeypatch, tmp_path):
+    from adaos.services.applications.store import ApplicationStore
+
+    ctx = SimpleNamespace(
+        paths=SimpleNamespace(state_dir=lambda: tmp_path),
+        application_registry_profile_required=True,
+    )
+    monkeypatch.setattr(runtime_selection, "application_workspace_is_dev", lambda *_: False)
+    monkeypatch.setattr(ApplicationStore, "list_selected_runtime_editions",
+                        lambda *_: pytest.fail("bound UI read expanded the legacy Application inventory"))
+    with pytest.raises(TrialRuntimeUnavailable, match="application_component_projection_unprepared"):
+        WebspaceResolutionService().prepare_external_inputs(
+            SimpleNamespace(ctx=ctx), object(), "desktop", "chat",
+            source_mode="workspace", skill_decls=(), skill_decls_fingerprint="bound",
+            materialization_identity={"application_id": "chat", "application_release_digest": "sha256:" + "a" * 64},
+        )
 
 
 @pytest.mark.parametrize("source", ["local_trial", "stable_installation"])
@@ -102,9 +122,6 @@ def test_materialization_classifies_workspace_once_for_shared_ui(monkeypatch, tm
         return "workspace"
 
     monkeypatch.setattr(index, "get_workspace_kind", get_workspace_kind)
-    monkeypatch.setattr(runtime_selection, "ApplicationStore", lambda _: SimpleNamespace(
-        list_runtime_selections=lambda: (), list_installations=lambda: (),
-    ))
     monkeypatch.setattr(runtime_selection, "presentation_metadata", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runtime_selection, "trial_launcher_entries", lambda *_args: [])
     monkeypatch.setattr(runtime_selection, "trial_launcher_icon_resources", lambda *_args: {})

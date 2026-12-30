@@ -5,7 +5,7 @@
   "status": "draft",
   "source": {
     "type": "template",
-    "text": "Default Builder scenario template."
+    "text": "Default desktop component for a new Builder application."
   },
   "artifact": {
     "kind": "scenario",
@@ -21,10 +21,10 @@
     ]
   },
   "metadata": {
-    "source_idea": "Replace with the Builder task idea before publishing a draft.",
+    "source_idea": "Describe the application in Builder to start its first Prototype.",
     "assumptions": [
-      "Scenario triggers, steps, bindings, and skill dependencies must be filled from the Builder task.",
-      "Scenario drafts should prefer existing skills unless the task explicitly requires new capability work."
+      "The application starts with a desktop entry point and an empty Prototype canvas.",
+      "The reviewed application requirements determine bindings, components, and skills."
     ],
     "risk_notes": [
       "New skill dependencies, endpoint control, broad NLU triggers, and external IO require human review."

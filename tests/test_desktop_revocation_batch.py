@@ -341,10 +341,51 @@ def test_deleted_catalog_entry_cannot_be_allowed_by_batch(policy, monkeypatch):
 
 def test_existence_observation_does_not_normalize_or_create_catalog(monkeypatch):
     assert not index.workspace_exists("absent")
+    assert not index.existing_workspace_ids(("absent",))
     index.ensure_workspace("desktop")
     monkeypatch.setattr(index, "_ensure_schema", lambda *_: pytest.fail("read must not apply schema"))
     monkeypatch.setattr(index, "get_workspace", lambda *_: pytest.fail("read must not load a manifest"))
     assert index.existing_workspace_ids(("desktop", "absent")) == {"desktop"}
+
+
+def test_batch_reader_observes_committed_deletion_and_normalized_aliases(monkeypatch):
+    index.ensure_workspace("desktop")
+    index.ensure_workspace("access-probe")
+    sql = index.get_ctx().sql
+    reads = []
+    fetch = sql.fetch_readonly
+
+    def observe(statement, ids):
+        reads.append(ids)
+        return fetch(statement, ids)
+
+    monkeypatch.setattr(sql, "fetch_readonly", observe)
+    requested = ("default", "desktop", "access-probe", "absent")
+    assert index.existing_workspace_ids(requested) == {"default", "desktop", "access-probe"}
+    with sql.connect() as con:
+        con.execute("DELETE FROM y_workspaces WHERE workspace_id=?", ("access-probe",))
+    assert index.existing_workspace_ids(requested) == {"default", "desktop"}
+    assert reads == [("desktop", "access-probe", "absent")] * 2
+
+
+@pytest.mark.parametrize("count, has_reader", [(3, False), (130, True)])
+def test_batch_reader_keeps_one_connection_for_fallback_and_large_sets(monkeypatch, count, has_reader):
+    ids = tuple(f"access-probe-{i}" for i in range(count))
+    index.ensure_workspace(ids[0])
+    index.ensure_workspace(ids[-1])
+    sql = index.get_ctx().sql
+    connect = sql.connect
+    opened = []
+
+    def observe(*, read_only=False):
+        opened.append(read_only)
+        return connect(read_only=read_only)
+
+    if not has_reader:
+        monkeypatch.setattr(sql, "fetch_readonly", None)
+    monkeypatch.setattr(sql, "connect", observe)
+    assert index.existing_workspace_ids(ids) == {ids[0], ids[-1]}
+    assert opened == [True]
 
 
 def test_frame_burst_shares_one_admitted_control_read_not_revocation_reserve(policy, monkeypatch):

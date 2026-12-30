@@ -11,15 +11,19 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 import uuid
 
 from adaos.domain.application_access import (
     ApplicationPermissionProfile,
     normalize_application_roles,
 )
+from adaos.domain.artifact_release import canonical_payload_digest
 from adaos.services.artifact_pipeline.storage import mutation_lock
 from adaos.services.mutation_lock import MutationLockTimeout
+
+if TYPE_CHECKING:
+    from .applications.registry_development_cbs import DevelopmentCBSPage
 
 
 APPLICATION_REGISTRY_PROJECTION_SCHEMA_VERSION = 1
@@ -28,6 +32,8 @@ DEVELOPMENT_PROJECT_SOURCE_KIND = "dev_project"
 DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND = "dev_project_manifest"
 WORKSPACE_PROJECT_SOURCE_KIND = "workspace_project"
 WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND = "workspace_project_manifest"
+_WORKSPACE_PROJECT_CATALOG_CUT_META_KEY = "workspace_project_catalog_cut"
+_PROJECT_README_MAX_BYTES = 128 * 1024
 APPLICATION_STORE_SOURCE_KIND = "application_store"
 APPLICATION_STORE_RECORD_SOURCE_KIND = "application_store_record"
 RUNTIME_START_SNAPSHOT_TRUST_META_KEY = "runtime_start_snapshot_trust"
@@ -93,8 +99,8 @@ def _digest(value: Any) -> str:
     return _digest_bytes(_json(value).encode("utf-8"))
 
 
-def _source_identity(source_kind: str, source_path: Path) -> str:
-    token = f"{source_kind}:{source_path.expanduser().resolve()}"
+def _source_identity(source_kind: str, resolved_path: Path) -> str:
+    token = f"{source_kind}:{resolved_path}"
     return "source." + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -203,12 +209,13 @@ def _project_manifest_digest(project: Mapping[str, Any]) -> str:
     return _digest(dict(project))
 
 
-def _project_readme(manifest_path: Path) -> str | None:
-    path = Path(manifest_path).resolve().parent / "README.md"
+def _project_readme(resolved_manifest: Path) -> str | None:
+    path = resolved_manifest.parent / "README.md"
     if not path.is_file() or path.is_symlink():
         return None
-    payload = path.read_bytes()
-    if len(payload) > 131_072:
+    with path.open("rb") as stream:
+        payload = stream.read(_PROJECT_README_MAX_BYTES + 1)
+    if len(payload) > _PROJECT_README_MAX_BYTES:
         raise ApplicationRegistryProjectionError("Project README exceeds 128 KiB")
     try:
         return payload.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
@@ -273,7 +280,7 @@ def _project_row(
         ),
         "default_install": bool((payload.get("install") or {}).get("default") is True),
         "primary_ref": str(primary.get("ref") or "").strip() or None,
-        "source_path": str(source_path.expanduser().resolve().parent),
+        "source_path": str(source_path.parent),
         "manifest_digest": manifest_digest,
         "source_kind": source_kind,
         "validation_status": "valid",
@@ -466,6 +473,10 @@ class ApplicationRegistryProjection:
             );
             CREATE INDEX IF NOT EXISTS projection_source_ref
                 ON projection_source(source_kind, source_ref);
+            CREATE INDEX IF NOT EXISTS projection_definition_source_path
+                ON projection_source(source_path) WHERE source_kind='application_store_definition_record';
+            CREATE INDEX IF NOT EXISTS projection_installation_source_path
+                ON projection_source(source_path) WHERE source_kind='application_store_installation_record';
             CREATE INDEX IF NOT EXISTS projection_source_validation
                 ON projection_source(source_kind, validation_status);
 
@@ -690,9 +701,128 @@ class ApplicationRegistryProjection:
             raise ApplicationRegistryProjectionError("Invalid Project source generation")
         return value
 
-    def _advance_project_source_generation(self, con: sqlite3.Connection, source_kind: str) -> None:
+    def _workspace_project_catalog_cut(
+        self, con: sqlite3.Connection, *, source_generation: int | None = None,
+    ) -> tuple[int, int]:
+        if source_generation is None:
+            source_generation = self._project_source_generation(con, WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        cut = self._get_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY)
+        if isinstance(cut, dict) and cut.get("source_generation") == source_generation:
+            generation = cut.get("catalog_generation")
+            if type(generation) is int and 0 <= generation <= source_generation:
+                journal_generation = cut.get("journal_generation")
+                if type(journal_generation) is not int or not 0 <= journal_generation <= generation:
+                    journal_generation = generation
+                return generation, journal_generation
+        # A previous writer only advances the source generation. In that case
+        # the previous catalog cut cannot certify the current compatibility view.
+        return source_generation, source_generation
+
+    def _advance_project_source_generation(
+        self, con: sqlite3.Connection, source_kind: str, *, catalog_changed: bool = True,
+        catalog_change_journaled: bool = False,
+    ) -> None:
         current = self._project_source_generation(con, source_kind)
-        self._set_meta(con, f"project_source_generation:{source_kind}", current + 1)
+        next_generation = current + 1
+        if source_kind == WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND:
+            catalog_generation, journal_generation = self._workspace_project_catalog_cut(con, source_generation=current)
+            if catalog_changed:
+                catalog_generation = next_generation
+                if not catalog_change_journaled:
+                    journal_generation = next_generation
+            self._set_meta(con, _WORKSPACE_PROJECT_CATALOG_CUT_META_KEY, {
+                "source_generation": next_generation, "catalog_generation": catalog_generation,
+                "journal_generation": journal_generation,
+            })
+        self._set_meta(con, f"project_source_generation:{source_kind}", next_generation)
+
+    def _development_cbs_profile(self, con: sqlite3.Connection) -> str | None:
+        from .applications.registry_development_cbs import BUILDER_CBS_COMPILER_VERSION, DEVELOPMENT_CBS_PROFILE_KEY
+
+        profile = self._get_meta(con, DEVELOPMENT_CBS_PROFILE_KEY)
+        if (isinstance(profile, dict) and isinstance(profile.get("root"), str)
+                and profile.get("compiler_version") == BUILDER_CBS_COMPILER_VERSION
+                and profile.get("source_generation") == self._project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)):
+            return profile["root"]
+        return None
+
+    def _publish_development_cbs_profile(self, con: sqlite3.Connection, root: str) -> None:
+        from .applications.registry_development_cbs import BUILDER_CBS_COMPILER_VERSION, DEVELOPMENT_CBS_PROFILE_KEY
+
+        self._set_meta(con, DEVELOPMENT_CBS_PROFILE_KEY, {
+            "root": root,
+            "compiler_version": BUILDER_CBS_COMPILER_VERSION,
+            "source_generation": self._project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND),
+        })
+
+    def _index_accepted_development_cbs(
+        self, con: sqlite3.Connection, root: Path, *,
+        require_committed_source: bool = False, cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        from .applications import registry_development_cbs as development_cbs
+
+        development_cbs.ensure_development_cbs_schema(con)
+        accepted = con.execute("""
+            SELECT a.application_id, a.payload_json, a.source_path AS project_path,
+                   s.source_id, s.content_digest, s.source_path AS manifest_path
+            FROM application_index a LEFT JOIN projection_source s
+              ON s.source_id=a.source_id AND s.source_kind=? AND s.validation_status='valid'
+              AND a.payload_digest=s.payload_digest
+            WHERE a.source_kind=? AND a.validation_status='valid'
+        """, (DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, DEVELOPMENT_PROJECT_SOURCE_KIND))
+        owned = set()
+        for row in accepted:
+            if cancelled is not None and cancelled():
+                return False
+            project_id = row["application_id"]
+            directory = root / project_id
+            if not row["project_path"] or Path(row["project_path"]) != directory:
+                continue
+            if not row["content_digest"] or not row["manifest_path"] or Path(row["manifest_path"]) != directory / "project.yaml":
+                raise ApplicationRegistryProjectionError("DEV Project projection source is unavailable")
+            project = _load_json(row["payload_json"], None)
+            if not isinstance(project, dict) or project.get("id") != project_id:
+                raise ApplicationRegistryProjectionError("DEV Project projection identity is invalid")
+            development_cbs.put_development_cbs_project(
+                con, project, source_id=row["source_id"], source_digest=row["content_digest"],
+            )
+            owned.add(project_id)
+        if require_committed_source and not owned:
+            committed = con.execute("""
+                SELECT 1 FROM projection_journal
+                WHERE action='rebuild_development_projects' AND source_path=? AND status='completed'
+                LIMIT 1
+            """, (str(root),)).fetchone()
+            if committed is None:
+                return False
+        development_cbs.prune_development_cbs_projects(con, owned)
+        return True
+
+    def prepare_development_cbs(
+        self, projects_root: Path, *, cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Upgrade the accepted DEV projection without rereading mutable source files."""
+        root = projects_root.resolve()
+        if not self.db_path.is_file() or (cancelled is not None and cancelled()):
+            return False
+        with closing(self._open_snapshot_reader()) as con:
+            con.execute("BEGIN")
+            if self._development_cbs_profile(con) == str(root):
+                return True
+        try:
+            with mutation_lock(self.lock_path, timeout_s=0.25), closing(self._connect()) as con:
+                con.execute("BEGIN IMMEDIATE")
+                if self._development_cbs_profile(con) == str(root):
+                    return True
+                if (not self._index_accepted_development_cbs(
+                        con, root, require_committed_source=True, cancelled=cancelled)
+                        or (cancelled is not None and cancelled())):
+                    return False
+                self._publish_development_cbs_profile(con, str(root))
+                con.commit()
+        except MutationLockTimeout:
+            return False
+        return True
 
     def start_epoch(
         self,
@@ -805,11 +935,14 @@ class ApplicationRegistryProjection:
         sqlite_open_ms = None
         sqlite_epoch_query_ms = None
         sqlite_quick_check_ms = None
+        sqlite_seal_witness_ms = None
         open_started = time.perf_counter()
         try:
             connection = self._open_snapshot_reader()
             sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
             with closing(connection) as con:
+                if for_startup:
+                    con.execute("BEGIN")
                 phase_started = time.perf_counter()
                 try:
                     try:
@@ -834,6 +967,12 @@ class ApplicationRegistryProjection:
                         sqlite_quick_check_ms = round(
                             (time.perf_counter() - phase_started) * 1000.0, 3
                         )
+                if for_startup and rejection is None and str(integrity) == "ok":
+                    phase_started = time.perf_counter()
+                    if ((row["source_watermark"] is not None and row["source_watermark"] != self._source_watermark(con))
+                            or (row["projection_digest"] is not None and row["projection_digest"] != self._projection_digest(con))):
+                        rejection = "snapshot_seal_witness_changed"
+                    sqlite_seal_witness_ms = round((time.perf_counter() - phase_started) * 1000.0, 3)
         except sqlite3.DatabaseError as exc:
             if sqlite_open_ms is None:
                 sqlite_open_ms = round((time.perf_counter() - open_started) * 1000.0, 3)
@@ -882,6 +1021,7 @@ class ApplicationRegistryProjection:
             "sqlite_open_ms": sqlite_open_ms,
             "sqlite_epoch_query_ms": sqlite_epoch_query_ms,
             "sqlite_quick_check_ms": sqlite_quick_check_ms,
+            "sqlite_seal_witness_ms": sqlite_seal_witness_ms,
             "sqlite_integrity_mode": "quick_check" if sqlite_quick_check_ms is not None else "skipped_untrusted_epoch",
         }
 
@@ -1031,6 +1171,7 @@ class ApplicationRegistryProjection:
         shutdown_scope: str | None = None,
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         verify_snapshot: bool = True,
+        verification_budget_s: float | None = None,
     ) -> dict[str, Any]:
         lock_started = time.perf_counter()
         with mutation_lock(self.lock_path):
@@ -1047,22 +1188,10 @@ class ApplicationRegistryProjection:
                     raise ApplicationRegistryProjectionError(
                         f"projection epoch not found: {epoch_id}"
                     )
-                source_watermark = projection_digest = integrity = checkpoint = None
                 timings = {"mutation_lock_wait": mutation_lock_wait_ms, "sqlite_open": sqlite_open_ms}
-                if verify_snapshot:
-                    phase_started = time.perf_counter()
-                    source_watermark = self._source_watermark(con)
-                    timings["source_watermark"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    projection_digest = self._projection_digest(con)
-                    timings["projection_digest"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
-                    timings["integrity_check"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                    phase_started = time.perf_counter()
-                    checkpoint = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    timings["checkpoint"] = round((time.perf_counter() - phase_started) * 1000.0, 3)
-                else:
+                verification = self._verify_epoch_seal(con, timings, verification_budget_s) if verify_snapshot else None
+                source_watermark, projection_digest, integrity, checkpoint = verification or (None, None, None, None)
+                if verification is None:
                     # The projection can be rebuilt from its owners. Commit the
                     # shutdown receipt to WAL without making a full scan or
                     # truncating the WAL a condition for exiting Core.
@@ -1071,7 +1200,7 @@ class ApplicationRegistryProjection:
                 pending_started = time.perf_counter()
                 pending_navigation = int(con.execute("SELECT count(*) FROM application_navigation_intent").fetchone()[0])
                 timings["pending_navigation"] = round((time.perf_counter() - pending_started) * 1000.0, 3)
-                if not verify_snapshot:
+                if verification is None:
                     seal_status = "navigation_pending" if pending_navigation else "verification_deferred"
                 elif str(integrity) != "ok":
                     seal_status = "integrity_failed"
@@ -1127,6 +1256,50 @@ class ApplicationRegistryProjection:
                 con.commit()
         return payload
 
+    def _verify_epoch_seal(self, con: sqlite3.Connection, timings: dict[str, float],
+                           budget_s: float | None) -> tuple[str, str, str, sqlite3.Row | None] | None:
+        deadline = time.perf_counter() + budget_s if budget_s is not None else None
+
+        def budget_expired() -> bool:
+            return deadline is not None and time.perf_counter() >= deadline
+
+        if deadline is not None:
+            # A contended checkpoint must yield to the existing deferred seal
+            # rather than wait out the connection's ordinary busy timeout.
+            con.execute("PRAGMA busy_timeout=0")
+            con.set_progress_handler(budget_expired, 1000)
+        try:
+            values = []
+            for name, observe in (
+                ("source_watermark", lambda: self._source_watermark(con)),
+                ("projection_digest", lambda: self._projection_digest(con)),
+                ("integrity_check", lambda: con.execute("PRAGMA integrity_check").fetchone()[0]),
+                ("checkpoint", lambda: con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()),
+            ):
+                if budget_expired():
+                    return None
+                started = time.perf_counter()
+                try:
+                    values.append(observe())
+                finally:
+                    timings[name] = round((time.perf_counter() - started) * 1000.0, 3)
+            if budget_expired():
+                return None
+            source_watermark, projection_digest, integrity, checkpoint = values
+            if deadline is not None and checkpoint is not None and checkpoint[0] != 0:
+                return None
+            return source_watermark, projection_digest, integrity, checkpoint
+        except sqlite3.OperationalError as exc:
+            if deadline is not None and getattr(exc, "sqlite_errorcode", 0) in {
+                sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+            }:
+                return None
+            raise
+        finally:
+            if deadline is not None:
+                con.set_progress_handler(None, 0)
+                con.execute("PRAGMA busy_timeout=5000")
+
     def development_projects_ready(
         self,
         projects_root: Path,
@@ -1134,7 +1307,22 @@ class ApplicationRegistryProjection:
         require_trusted_runtime_start: bool = False,
     ) -> bool:
         root = str(Path(projects_root).expanduser().resolve())
-        with self._connect() as con:
+        try:
+            connection = self._open_snapshot_reader()
+        except sqlite3.OperationalError as exc:
+            code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
+            if code == sqlite3.SQLITE_CANTOPEN and not self.db_path.is_file():
+                return False
+            raise
+        with closing(connection) as con:
+            con.execute("BEGIN")
+            # The preparation command initializes an empty or partial
+            # database. A catalog readiness read never enters that writer.
+            if con.execute(
+                """SELECT count(*) FROM sqlite_schema WHERE type='table'
+                   AND name IN ('application_index','projection_source','projection_journal')"""
+            ).fetchone()[0] != 3:
+                return False
             if require_trusted_runtime_start:
                 startup_payload = self._get_meta(
                     con, RUNTIME_START_SNAPSHOT_TRUST_META_KEY, None
@@ -1429,7 +1617,7 @@ class ApplicationRegistryProjection:
             application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
             manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND,
         )
-        if result.get("status") == "completed":
+        if result.get("status") == "completed" and result.get("installed_catalog_changed"):
             from .application_launcher_events import publish_application_catalog_changed
 
             publish_application_catalog_changed(self.state_dir, ("installed",))
@@ -1521,14 +1709,16 @@ class ApplicationRegistryProjection:
                     source_generation=generation,
                 )
             scanned += 1
-            source_id = _source_identity(manifest_source_kind, manifest_path)
+            resolved_path = manifest_path.resolve()
+            source_id = _source_identity(manifest_source_kind, resolved_path)
             observed_at = _now()
             stat = None
             source_digest = None
             try:
-                stat = manifest_path.stat()
-                raw = manifest_path.read_bytes()
-                readme = _project_readme(manifest_path)
+                with resolved_path.open("rb") as manifest:
+                    stat = os.fstat(manifest.fileno())
+                    raw = manifest.read()
+                readme = _project_readme(resolved_path)
                 source_digest = _project_projection_source_digest(raw, readme)
                 cached = cached_sources.get(source_id)
                 if (
@@ -1608,7 +1798,7 @@ class ApplicationRegistryProjection:
                 project_id = str(project.get("id") or manifest_path.parent.name).strip()
                 row_payload = _project_row(
                     project,
-                    source_path=manifest_path,
+                    source_path=resolved_path,
                     readme=readme,
                     source_kind=application_source_kind,
                 )
@@ -1750,27 +1940,30 @@ class ApplicationRegistryProjection:
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
     ) -> None:
         """Refresh the exact Workspace compatibility row and its derived relations."""
-        self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
-                                       application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
-                                       manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
-        from .application_launcher_events import publish_application_catalog_changed
+        changed = self._refresh_project_manifest(path, parser=parser, schema_bytes=schema_bytes,
+                                                 application_source_kind=WORKSPACE_PROJECT_SOURCE_KIND,
+                                                 manifest_source_kind=WORKSPACE_PROJECT_MANIFEST_SOURCE_KIND)
+        if changed:
+            from .application_launcher_events import publish_application_catalog_changed
 
-        publish_application_catalog_changed(self.state_dir, ("installed",))
+            publish_application_catalog_changed(self.state_dir, ("installed",))
 
     def _refresh_project_manifest(
         self, path: Path, *, parser: Callable[[bytes, bytes], Mapping[str, Any]], schema_bytes: bytes,
         application_source_kind: str, manifest_source_kind: str,
-    ) -> None:
-        raw = path.read_bytes()
-        source_digest = _project_projection_source_digest(raw, _project_readme(path))
+    ) -> bool:
+        observed_path = path.expanduser().resolve()
+        raw = observed_path.read_bytes()
+        source_digest = _project_projection_source_digest(raw, _project_readme(observed_path))
         project = parser(raw, schema_bytes)
         if project.get("id") != path.parent.name:
             raise ValueError("The Project manifest identity differs from its source directory")
-        self._upsert_project_manifest(project, manifest_path=path, schema_bytes=schema_bytes,
-                                      application_source_kind=application_source_kind,
-                                      manifest_source_kind=manifest_source_kind,
-                                      validator_version=APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
-                                      expected_source_digest=source_digest)
+        _, changed = self._upsert_project_manifest(project, manifest_path=path, schema_bytes=schema_bytes,
+                                                   application_source_kind=application_source_kind,
+                                                   manifest_source_kind=manifest_source_kind,
+                                                   validator_version=APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
+                                                   expected_source_digest=source_digest)
+        return changed
 
     def upsert_development_project(
         self,
@@ -1781,24 +1974,26 @@ class ApplicationRegistryProjection:
         validator_version: str = APPLICATION_REGISTRY_PROJECTION_VALIDATOR_VERSION,
         expected_source_digest: str | None = None,
     ) -> dict[str, Any]:
-        return self._upsert_project_manifest(
+        payload, _ = self._upsert_project_manifest(
             project, manifest_path=manifest_path, schema_bytes=schema_bytes,
             application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND,
             manifest_source_kind=DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND,
             validator_version=validator_version, expected_source_digest=expected_source_digest,
         )
+        return payload
 
     def _upsert_project_manifest(
         self, project: Mapping[str, Any], *, manifest_path: Path, schema_bytes: bytes,
         application_source_kind: str, manifest_source_kind: str, validator_version: str,
         expected_source_digest: str | None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         path = Path(manifest_path).expanduser().resolve()
         schema_digest = _digest_bytes(bytes(schema_bytes))
         source_id = _source_identity(manifest_source_kind, path)
         with mutation_lock(self.lock_path):
-            stat = path.stat()
-            raw = path.read_bytes()
+            with path.open("rb") as manifest:
+                stat = os.fstat(manifest.fileno())
+                raw = manifest.read()
             readme = _project_readme(path)
             source_digest = _project_projection_source_digest(raw, readme)
             if expected_source_digest is not None and source_digest != expected_source_digest:
@@ -1826,8 +2021,16 @@ class ApplicationRegistryProjection:
                 "error": None,
             }
             with self._connect() as con:
+                from .applications.registry_catalog import installed_project_changes, project_launcher_witness
+                from .applications.registry_changes import append_project_catalog_changes
+                from .applications import registry_development_cbs as development_cbs
+
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
+                development = application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND
+                if development:
+                    cbs_root = self._development_cbs_profile(con)
+                    development_cbs.ensure_development_cbs_schema(con)
                 previous = con.execute(
                     "SELECT payload_digest,source_id FROM application_index WHERE source_kind=? AND application_id=?",
                     (application_source_kind, project_id),
@@ -1840,26 +2043,37 @@ class ApplicationRegistryProjection:
                         "SELECT application_id FROM application_index WHERE source_kind=? AND source_id=? AND application_id<>?",
                         (application_source_kind, source_id, project_id),
                     ).fetchall()
-                    for alias in previous_aliases:
-                        self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
+                for_workspace = application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND
+                addresses = (project_id, *(row["application_id"] for row in previous_aliases))
+                if for_workspace:
+                    previous_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
+                for alias in previous_aliases:
+                    self._delete_project_row(con, alias["application_id"], source_kind=application_source_kind)
+                    if development:
+                        development_cbs.remove_development_cbs_project(con, alias["application_id"])
                 self._delete_project_row(con, project_id, source_kind=application_source_kind)
                 self._upsert_source(con, source_payload)
                 self._insert_project(
                     con, payload, source_id=source_id, payload_digest=payload_digest
                 )
-                self._replace_project_components(
+                if development:
+                    if path.parent.name == project_id and (cbs_root is None or cbs_root == str(path.parent.parent)):
+                        development_cbs.put_development_cbs_project(con, project, source_id=source_id, source_digest=source_digest)
+                    else:
+                        development_cbs.remove_development_cbs_project(con, project_id)
+                self._insert_project_components(
                     con,
                     project,
                     source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
-                self._replace_project_entrypoints(
+                self._insert_project_entrypoints(
                     con,
                     project,
                     source_kind=application_source_kind,
                     payload_digest=payload_digest,
                 )
-                self._replace_project_permission_profile_and_roles(
+                self._insert_project_permission_profile_and_roles(
                     con,
                     project,
                     source_kind=application_source_kind,
@@ -1876,13 +2090,30 @@ class ApplicationRegistryProjection:
                         last_known_good_digest=source_digest,
                     ),
                 )
-                self._advance_project_source_generation(con, manifest_source_kind)
-                if previous is None or previous["payload_digest"] != payload_digest or previous_aliases:
+                catalog_changed = (
+                    previous is None or previous["payload_digest"] != payload_digest or bool(previous_aliases)
+                )
+                installed_changes = ()
+                if for_workspace:
+                    current_projects = project_launcher_witness(con, application_source_kind, application_ids=addresses)
+                    installed_changes = installed_project_changes(
+                        con, before=previous_projects, after=current_projects,
+                    )
+                    catalog_changed = catalog_changed or previous_projects != current_projects
+                self._advance_project_source_generation(
+                    con, manifest_source_kind, catalog_changed=bool(installed_changes) if for_workspace else catalog_changed,
+                    catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
+                )
+                if development and cbs_root is not None:
+                    self._publish_development_cbs_profile(con, cbs_root)
+                if catalog_changed:
                     self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
                 con.commit()
-        return payload
+        return payload, bool(installed_changes) if for_workspace else catalog_changed
 
     def remove_development_project(self, project_id: str) -> None:
+        from .applications import registry_development_cbs as development_cbs
+
         token = str(project_id or "").strip()
         if not token:
             return
@@ -1890,11 +2121,14 @@ class ApplicationRegistryProjection:
             with self._connect() as con:
                 con.execute("BEGIN IMMEDIATE")
                 self.invalidate_closed_epoch(con)
+                cbs_root = self._development_cbs_profile(con)
+                development_cbs.ensure_development_cbs_schema(con)
                 previous = con.execute(
                     "SELECT 1 FROM application_index WHERE source_kind=? AND application_id=?",
                     (DEVELOPMENT_PROJECT_SOURCE_KIND, token),
                 ).fetchone()
                 self._delete_project_row(con, token, source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
+                development_cbs.remove_development_cbs_project(con, token)
                 con.execute(
                     """
                     DELETE FROM projection_source
@@ -1905,6 +2139,8 @@ class ApplicationRegistryProjection:
                 # The owner may remove a source before the first rebuild has
                 # indexed it. Fence that in-flight observation as well.
                 self._advance_project_source_generation(con, DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND)
+                if cbs_root is not None:
+                    self._publish_development_cbs_profile(con, cbs_root)
                 if previous is not None:
                     self._advance_project_catalog_cut(con, application_source_kind=DEVELOPMENT_PROJECT_SOURCE_KIND)
                 con.commit()
@@ -2308,7 +2544,9 @@ class ApplicationRegistryProjection:
         params: list[Any] = [DEVELOPMENT_PROJECT_SOURCE_KIND, "valid"]
         where = ["ai.source_kind=?", "ai.validation_status=?"]
         order = "COALESCE(ps.mtime_ns, 0) DESC, ai.application_id COLLATE NOCASE"
-        with closing(self._connect()) as con:
+        # Builder candidates are consumed only after prepare_development_catalog.
+        open_catalog = self._open_snapshot_reader if literal_candidate else self._connect
+        with closing(open_catalog()) as con:
             con.execute("BEGIN")
             if query_token:
                 if literal_candidate:
@@ -2440,6 +2678,48 @@ class ApplicationRegistryProjection:
             ).fetchone()
         return deepcopy(_load_json(row["payload_json"], {})) if row else None
 
+    def observe_development_cbs_page(
+        self, projects_root: Path, *, project_id: str | None, capability_ref: str | None,
+        source_digest: str | None, offset: int, limit: int,
+    ) -> DevelopmentCBSPage:
+        from .applications.registry_development_cbs import DevelopmentCBSPage, read_development_cbs_page
+
+        root = projects_root.resolve()
+        if not self.db_path.is_file():
+            return DevelopmentCBSPage("unavailable")
+        with closing(self._open_snapshot_reader()) as con:
+            con.execute("BEGIN")
+            if project_id is None and self._development_cbs_profile(con) != str(root):
+                return DevelopmentCBSPage("unavailable")
+            source_id = None
+            if project_id is not None:
+                # The exact forward read observes the addressed mutable source.
+                # The reverse collection describes the owner's committed cut.
+                path = (root / project_id / "project.yaml").resolve()
+                if not path.is_relative_to(root):
+                    return DevelopmentCBSPage("not_found")
+                source_id = _source_identity(DEVELOPMENT_PROJECT_MANIFEST_SOURCE_KIND, path)
+                source = con.execute("""
+                    SELECT content_digest, validation_status FROM projection_source
+                    WHERE source_id=? AND source_ref=?
+                """, (source_id, f"project:{project_id}")).fetchone()
+                try:
+                    current = _project_projection_source_digest(path.read_bytes(), _project_readme(path))
+                except FileNotFoundError:
+                    return DevelopmentCBSPage("resync_required" if source_digest is not None else "not_found")
+                if source is None or source["content_digest"] != current:
+                    return DevelopmentCBSPage("unavailable")
+                if source_digest is not None and source_digest != current:
+                    return DevelopmentCBSPage("resync_required")
+                if source["validation_status"] != "valid":
+                    return DevelopmentCBSPage("invalid")
+                source_digest = current
+            return read_development_cbs_page(
+                con, project_id=project_id, capability_ref=capability_ref,
+                source_id=source_id, source_digest=source_digest,
+                offset=offset, limit=limit,
+            )
+
     def inspect_development_project_source(
         self,
         manifest_path: Path,
@@ -2472,7 +2752,8 @@ class ApplicationRegistryProjection:
     ) -> dict[str, Any]:
         project_id = manifest_path.parent.name
         source_ref = f"project:{project_id}"
-        source_id = _source_identity(manifest_source_kind, manifest_path)
+        resolved_path = manifest_path.expanduser().resolve()
+        source_id = _source_identity(manifest_source_kind, resolved_path)
         projection: dict[str, Any] = {"status": "unavailable"}
         retained = None
         if self.db_path.exists():
@@ -2520,8 +2801,8 @@ class ApplicationRegistryProjection:
                   "source_kind": manifest_source_kind, "projection": projection}
         source: dict[str, Any] = {"basis": "source"}
         try:
-            raw = manifest_path.read_bytes()
-            digest = _project_projection_source_digest(raw, _project_readme(manifest_path))
+            raw = resolved_path.read_bytes()
+            digest = _project_projection_source_digest(raw, _project_readme(resolved_path))
         except FileNotFoundError:
             return {**result, "source": {**source, "status": "missing"}}
         except OSError as exc:
@@ -3172,7 +3453,11 @@ class ApplicationRegistryProjection:
                     payload = {**payload, "reason": "project_registry_sources_changed", "indexed": 0}
                 if status == "completed":
                     self.invalidate_closed_epoch(con)
-                    from .applications.registry_catalog import project_launcher_witness
+                    from .applications.registry_catalog import (
+                        index_catalog_search, installed_project_changes, project_launcher_witness,
+                    )
+                    from .applications.registry_changes import append_project_catalog_changes
+                    from .applications import registry_development_cbs as development_cbs
 
                     previous_projects = project_launcher_witness(con, application_source_kind)
                     with self._ignore_missing_fts(con):
@@ -3211,27 +3496,41 @@ class ApplicationRegistryProjection:
                     )
                     for source in source_rows:
                         self._upsert_source(con, source)
-                    for row in rows:
+                    # Preserve the last observed manifest for a legacy id
+                    # collision. Its relations can be inserted once after
+                    # clearing this source's old index rows.
+                    projects = {row["payload"]["id"]: row for row in rows}
+                    development = application_source_kind == DEVELOPMENT_PROJECT_SOURCE_KIND
+                    owned = set()
+                    if development:
+                        development_cbs.ensure_development_cbs_schema(con)
+                    for row in projects.values():
                         project = dict(row["project"])
                         self._insert_project(
                             con,
                             row["payload"],
                             source_id=str(row["source_id"]),
                             payload_digest=str(row["payload_digest"]),
+                            index_search=False,
                         )
-                        self._replace_project_components(
+                        if development and Path(row["payload"]["source_path"]) == Path(source_path) / project["id"]:
+                            development_cbs.put_development_cbs_project(
+                                con, project, source_id=row["source_id"], source_digest=row["source_digest"],
+                            )
+                            owned.add(project["id"])
+                        self._insert_project_components(
                             con,
                             project,
                             source_kind=application_source_kind,
                             payload_digest=str(row["payload_digest"]),
                         )
-                        self._replace_project_entrypoints(
+                        self._insert_project_entrypoints(
                             con,
                             project,
                             source_kind=application_source_kind,
                             payload_digest=str(row["payload_digest"]),
                         )
-                        self._replace_project_permission_profile_and_roles(
+                        self._insert_project_permission_profile_and_roles(
                             con,
                             project,
                             source_kind=application_source_kind,
@@ -3239,9 +3538,25 @@ class ApplicationRegistryProjection:
                         )
                     for report in validation_rows:
                         self._insert_validation_report(con, report)
-                    self._advance_project_source_generation(con, manifest_source_kind)
-                    if previous_projects != project_launcher_witness(con, application_source_kind):
+                    index_catalog_search(self, con, source_kind=application_source_kind)
+                    current_projects = project_launcher_witness(con, application_source_kind)
+                    catalog_changed = previous_projects != current_projects
+                    installed_changes = ()
+                    if application_source_kind == WORKSPACE_PROJECT_SOURCE_KIND:
+                        installed_changes = installed_project_changes(
+                            con, before=previous_projects, after=current_projects,
+                        )
+                        payload = {**payload, "installed_catalog_changed": bool(installed_changes)}
+                    self._advance_project_source_generation(
+                        con, manifest_source_kind, catalog_changed=bool(installed_changes),
+                        catalog_change_journaled=append_project_catalog_changes(con, installed_changes),
+                    )
+                    if development:
+                        development_cbs.prune_development_cbs_projects(con, owned)
+                        self._publish_development_cbs_profile(con, source_path)
+                    if catalog_changed:
                         self._advance_project_catalog_cut(con, application_source_kind=application_source_kind)
+                    payload = {**payload, "catalog_changed": catalog_changed}
                 source_watermark = self._source_watermark(con, manifest_source_kind)
                 projection_digest = self._projection_digest(con)
                 completed_at = _now()
@@ -3368,7 +3683,7 @@ class ApplicationRegistryProjection:
                 source.get("validated_at"),
                 source.get("payload_digest"),
                 source.get("error"),
-                _json_pretty(dict(source)),
+                _json(dict(source)),
             ),
         )
 
@@ -3379,11 +3694,13 @@ class ApplicationRegistryProjection:
         *,
         source_id: str,
         payload_digest: str,
+        index_search: bool = True,
     ) -> None:
         source_kind = str(payload.get("source_kind") or DEVELOPMENT_PROJECT_SOURCE_KIND)
         application_id = str(payload["id"])
         title = str(payload.get("title") or application_id)
         description = str(payload.get("description") or "")
+        search_text = _search_text(application_id, title, description)
         row_values = (
             source_kind,
             application_id,
@@ -3402,11 +3719,14 @@ class ApplicationRegistryProjection:
             None,
             None,
             str(payload.get("source_path") or ""),
-            _search_text(application_id, title, description),
+            search_text,
             payload_digest,
             "valid",
             _now(),
-            _json_pretty(dict(payload)),
+            _json(dict(payload)),
+            application_id,
+            title.casefold(),
+            description.casefold(),
         )
         con.execute(
             """
@@ -3415,8 +3735,9 @@ class ApplicationRegistryProjection:
                 description, version, publisher_ref, visibility, lifecycle,
                 installed, local_beta, release_digest, stable_release_digest,
                 prerelease_release_digest, source_path, search_text,
-                payload_digest, validation_status, updated_at, payload_json
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                payload_digest, validation_status, updated_at, payload_json,
+                legacy_project_id, title_folded, description_folded
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(source_kind, application_id) DO UPDATE SET
                 source_ref=excluded.source_ref,
                 source_id=excluded.source_id,
@@ -3437,13 +3758,17 @@ class ApplicationRegistryProjection:
                 payload_digest=excluded.payload_digest,
                 validation_status=excluded.validation_status,
                 updated_at=excluded.updated_at,
-                payload_json=excluded.payload_json
+                payload_json=excluded.payload_json,
+                legacy_project_id=excluded.legacy_project_id,
+                owner_application_id=NULL,
+                definition_revision=NULL,
+                title_folded=excluded.title_folded,
+                description_folded=excluded.description_folded
             """,
             row_values,
         )
-        from .applications.registry_catalog import update_header_columns
-
-        update_header_columns(con, source_kind, application_id, title, description)
+        if not index_search:
+            return
         rowid = con.execute(
             "SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?",
             (source_kind, application_id),
@@ -3460,7 +3785,7 @@ class ApplicationRegistryProjection:
                     application_id,
                     title,
                     description,
-                    _search_text(application_id, title, description),
+                    search_text,
                 ),
             )
 
@@ -3622,12 +3947,10 @@ class ApplicationRegistryProjection:
         application: Mapping[str, Any],
         *,
         payload_digest: str,
+        previous: tuple[tuple[Any, ...], ...] | None = None,
     ) -> None:
         application_id = str(application.get("application_id") or "").strip()
-        con.execute(
-            "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
-            (APPLICATION_STORE_SOURCE_KIND, application_id),
-        )
+        rows = []
         for raw in application.get("entrypoints") or []:
             if not isinstance(raw, Mapping):
                 continue
@@ -3635,33 +3958,32 @@ class ApplicationRegistryProjection:
             if not entrypoint_id:
                 continue
             payload = dict(raw)
+            rows.append((
+                entrypoint_id,
+                str(payload.get("presentation_ref") or payload.get("presentation") or ""),
+                1 if payload.get("default") is True else 0,
+                _json_pretty(payload.get("surfaces") or []),
+                _json_pretty(payload.get("bindings") or {}),
+                payload_digest,
+                _json_pretty(payload),
+            ))
+        if previous is not None and tuple(sorted(rows, key=lambda row: row[0])) == previous:
+            return
+        if previous != ():
             con.execute(
-                """
-                INSERT INTO application_entrypoint_index(
-                    source_kind, application_id, entrypoint_id, presentation_ref,
-                    is_default, supported_surfaces_json, binding_summary_json,
-                    payload_digest, payload_json
-                ) VALUES(?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    APPLICATION_STORE_SOURCE_KIND,
-                    application_id,
-                    entrypoint_id,
-                    str(
-                        payload.get("presentation_ref")
-                        or payload.get("presentation")
-                        or ""
-                    ),
-                    1 if payload.get("default") is True else 0,
-                    _json_pretty(payload.get("surfaces") or []),
-                    _json_pretty(payload.get("bindings") or {}),
-                    payload_digest,
-                    _json_pretty(payload),
-                ),
+                "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
+                (APPLICATION_STORE_SOURCE_KIND, application_id),
             )
+        con.executemany("""
+            INSERT INTO application_entrypoint_index(
+                source_kind, application_id, entrypoint_id, presentation_ref,
+                is_default, supported_surfaces_json, binding_summary_json,
+                payload_digest, payload_json
+            ) VALUES(?,?,?,?,?,?,?,?,?)
+        """, ((APPLICATION_STORE_SOURCE_KIND, application_id, *row) for row in rows))
 
     @staticmethod
-    def _replace_project_components(
+    def _insert_project_components(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3669,10 +3991,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_component_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         components = (
             project.get("components")
             if isinstance(project.get("components"), Mapping)
@@ -3701,12 +4019,12 @@ class ApplicationRegistryProjection:
                     str(payload.get("exposure") or ""),
                     payload.get("package_digest"),
                     payload_digest,
-                    _json_pretty(payload),
+                    _json(payload),
                 ),
             )
 
     @staticmethod
-    def _replace_project_entrypoints(
+    def _insert_project_entrypoints(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3714,10 +4032,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_entrypoint_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         for raw in project.get("entrypoints") or []:
             if not isinstance(raw, Mapping):
                 continue
@@ -3743,10 +4057,10 @@ class ApplicationRegistryProjection:
                         or ""
                     ),
                     1 if payload.get("default") is True else 0,
-                    _json_pretty(payload.get("surfaces") or []),
-                    _json_pretty(payload.get("bindings") or {}),
+                    _json(payload.get("surfaces") or []),
+                    _json(payload.get("bindings") or {}),
                     payload_digest,
-                    _json_pretty(payload),
+                    _json(payload),
                 ),
             )
 
@@ -3762,8 +4076,10 @@ class ApplicationRegistryProjection:
         payload_digest: str,
         validation_status: str = "valid",
     ) -> None:
+        profile_payload = profile.to_dict()
+        digest = canonical_payload_digest(profile_payload)
         summary = {
-            "permission_profile_digest": profile.digest,
+            "permission_profile_digest": digest,
             "data_practices": dict(profile.data_practices),
             "privacy_labels": dict(profile.privacy_labels),
             "secrets": list(profile.secrets),
@@ -3797,14 +4113,14 @@ class ApplicationRegistryProjection:
                 application_id,
                 release_digest,
                 release_key,
-                profile.digest,
-                _json_pretty([item.permission_id for item in profile.required]),
-                _json_pretty([item.permission_id for item in profile.optional]),
-                _json_pretty(list(profile.flat_permissions)),
-                _json_pretty(summary),
+                digest,
+                _json([item.permission_id for item in profile.required]),
+                _json([item.permission_id for item in profile.optional]),
+                _json(list(profile.flat_permissions)),
+                _json(summary),
                 validation_status,
                 payload_digest,
-                _json_pretty(profile.to_dict()),
+                _json(profile_payload),
             ),
         )
 
@@ -3930,7 +4246,7 @@ class ApplicationRegistryProjection:
             )
 
     @staticmethod
-    def _replace_project_permission_profile_and_roles(
+    def _insert_project_permission_profile_and_roles(
         con: sqlite3.Connection,
         project: Mapping[str, Any],
         *,
@@ -3938,14 +4254,6 @@ class ApplicationRegistryProjection:
         payload_digest: str,
     ) -> None:
         project_id = str(project.get("id") or "").strip()
-        con.execute(
-            "DELETE FROM application_permission_profile_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
-        con.execute(
-            "DELETE FROM application_role_index WHERE source_kind=? AND application_id=?",
-            (source_kind, project_id),
-        )
         raw_profile = (
             project.get("permission_profile")
             if isinstance(project.get("permission_profile"), Mapping)

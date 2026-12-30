@@ -1,11 +1,49 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
+
 from adaos.sdk.data import devices as sdk_devices
 from adaos.services import access_links
 from adaos.services import device_inventory as device_inventory
 from adaos.services import device_access
 from adaos.services.redevice_versions import endpoint_version_info
-import pytest
+
+
+def test_desktop_device_inventory_uses_node_registry_from_isolated_trial(tmp_path) -> None:
+    from adaos.adapters.db.sqlite_store import SQLite
+    from adaos.adapters.fs.path_provider import PathProvider
+    from adaos.domain.personalization_access import ScopeRef, SessionKey, SubjectRef
+    from adaos.sdk.control_plane import read_desktop_device_inventory
+    from adaos.services.agent_context import get_ctx, use_ctx
+    from adaos.services.personalization_runtime import personalization_access_service
+    from adaos.services.policy.caller import CallerAccessDenied, verified_caller
+
+    owner = get_ctx()
+    scope = ScopeRef("webspace", "desktop")
+    access = personalization_access_service()
+    access.put_session(SessionKey(session_id="owner-browser", key_id="key", subject=access.owner))
+    access_links.touch_browser_session("node-browser", webspace_id=scope.id, online=True)
+    access_links.upsert_link("browser", "quiet-parent", {"display_name": "Renamed browser"})
+    access_links.touch_browser_session("quiet-parent::page_1", webspace_id=scope.id, online=True)
+    trial_paths = PathProvider(tmp_path / "trial")
+    trial = replace(owner, paths=trial_paths, sql=SQLite(trial_paths), authority_context=owner)
+
+    with use_ctx(trial):
+        access_links.touch_browser_session("trial-browser", webspace_id=scope.id, online=True)
+        with pytest.raises(CallerAccessDenied, match="desktop_verified_caller_required"):
+            read_desktop_device_inventory(status="active")
+        with verified_caller(SubjectRef("user", "visitor"), scope):
+            with pytest.raises(CallerAccessDenied, match="desktop_system_access_denied"):
+                read_desktop_device_inventory(status="active")
+        with verified_caller(SubjectRef("session", "owner-browser"), scope):
+            devices, _, links = read_desktop_device_inventory(status="active")
+
+    assert {row["id"] for row in devices} == {"device:node-browser", "device:quiet-parent::page_1"}
+    by_id = {row["id"]: row for row in links}
+    assert set(by_id) == {"node-browser", "quiet-parent::page_1"}
+    assert by_id["quiet-parent::page_1"]["parent_browser_policy"]["endpoint_display_name"] == "Renamed browser"
 
 
 class _FakeDirectory:

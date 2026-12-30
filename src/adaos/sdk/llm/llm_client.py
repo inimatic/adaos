@@ -818,6 +818,10 @@ def send_response(
 
     Returns dict with raw response plus convenience "output_text" field.
     """
+    if generation_plan is None:
+        from adaos.services.conversation_images import with_turn_images
+
+        messages = with_turn_images(messages)
     if spend_scope or durable or on_admission is not None:
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("Inference was cancelled before submission")

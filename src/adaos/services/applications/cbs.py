@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.domain.capability_binding_state import (
@@ -18,11 +18,13 @@ from adaos.domain.capability_binding_state import (
     EvidenceClaim,
 )
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
+from adaos.services.artifact_pipeline.workspace_observation import WorkspaceLockObservation
 from adaos.services.builder.cbs import compile_prototype_cbs, validate_cbs_compilation
 from adaos.services.capability_binding_state import (
     SemanticResolver,
     explain_evidence_assessment,
 )
+from adaos.services.capability_binding_state.evidence_reviews import EvidenceReviewStore
 from adaos.services.applications.cbs_admission import (
     NativeApplicationCBSAdmissionService,
 )
@@ -36,12 +38,15 @@ def _key(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: datetime) -> dict[str, Any]:
-    """Report declared age and retained assessments for the selected evidence pairs."""
+def _retained_evidence_summary(
+    state_dir: Path, admission: Mapping[str, Any], observed_at: datetime,
+    *, on_next_expiry: Callable[[datetime], None] | None = None,
+) -> dict[str, Any]:
+    """Observe retained and locally reviewed assessments for the selected claim pairs."""
     from .lifecycle import timestamp
 
     unavailable = {"status": "not_available"}
-    observed: dict[tuple[str, str], tuple[datetime, bool]] = {}
+    observed: dict[tuple[str, str], tuple[datetime, str]] = {}
     try:
         claims = {item["claim_digest"]: item for item in admission["evidence"]}
         assessments = {item["assessment_digest"]: item for item in admission["evidence_assessments"]}
@@ -61,18 +66,57 @@ def _retained_evidence_summary(admission: Mapping[str, Any], observed_at: dateti
                         or isinstance(maximum_age, bool) or maximum_age < 0):
                     return unavailable
                 deadline = issued_at + timedelta(seconds=maximum_age)
-                observed[claim_digest, assessment_digest] = (deadline, status == "stale" or observed_at > deadline)
-    except (KeyError, OverflowError, TypeError, ValueError):
+                observed[claim_digest, assessment_digest] = (deadline, status)
+        reviews = EvidenceReviewStore(state_dir).observe_current(claim_digest for claim_digest, _ in observed)
+    except (KeyError, OSError, OverflowError, TypeError, ValueError):
         return unavailable
     if not observed:
         return {"status": "none_selected", "count": 0, "stale_count": 0}
-    stale = sum(is_stale for _, is_stale in observed.values())
-    return {
-        "status": "stale" if stale else "assessed",
+    states = []
+    future_expiries = []
+    for (claim_digest, _), (deadline, status) in observed.items():
+        review = reviews.get(claim_digest)
+        current = review["assessment"]["status"] if review is not None else status
+        if current == "admissible":
+            if observed_at > deadline:
+                current = "stale"
+            else:
+                future_expiries.append(deadline)
+        states.append(current)
+    if on_next_expiry is not None:
+        next_expiry = min(future_expiries, default=None)
+        if next_expiry is not None and next_expiry < datetime.max.replace(tzinfo=timezone.utc):
+            on_next_expiry(next_expiry + timedelta(microseconds=1))
+    result = {
+        "status": next((state for state in ("revoked", "incompatible", "superseded", "stale") if state in states), "assessed"),
         "count": len(observed),
-        "stale_count": stale,
+        "stale_count": states.count("stale"),
         "declared_valid_until": min(deadline for deadline, _ in observed.values()).isoformat(),
     }
+    if reviews:
+        timestamps = [timestamp(record["assessment"]["evaluated_at"]) for record in reviews.values()]
+        if any(value is None for value in timestamps):
+            return unavailable
+        result["review"] = {"count": len(reviews), "latest_reviewed_at": max(timestamps).isoformat()}
+    return result
+
+
+def _current_binding_provider_observations(state_dir: Path, admission: Mapping[str, Any]) -> dict[str, Any] | None:
+    from adaos.services.capability_binding_state.evidence import ExternalChangeMonitorStore
+    from .lifecycle import timestamp
+
+    references = {item["ref"] for resolution in admission["resolutions"] for item in resolution["binding_instances"]}
+    if not references:
+        return None
+    try:
+        records = ExternalChangeMonitorStore.for_node(state_dir).observe_current(references)
+        if not records:
+            return None
+        observed = [timestamp(record.to_dict()["observed_at"]) for record in records.values()]
+        latest = max(value for value in observed if value is not None)
+    except (OSError, ValueError, TypeError):
+        return {"status": "not_available", "count": None, "latest_observed_at": None}
+    return {"status": "observed", "count": len(records), "latest_observed_at": latest.isoformat()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +295,10 @@ class ApplicationCBSService:
         )
 
     def _read_semantic_alias(self, application_ref: str) -> dict[str, Any] | None:
-        return self._read_semantic_pointer(self.semantic_sources_root / "aliases" / f"{_key(application_ref)}.json")
+        pointer = self._read_semantic_pointer(self.semantic_sources_root / "aliases" / f"{_key(application_ref)}.json")
+        if pointer is not None and pointer.get("application_alias") != application_ref:
+            raise ApplicationCBSConflict("semantic requirement alias identity mismatch")
+        return pointer
 
     def inspect_requirement_source(
         self,
@@ -293,19 +340,25 @@ class ApplicationCBSService:
 
     def _inspect_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None,
+        imported: dict[str, Any] | None, *, release_only: bool = False, import_alias: str | None = None,
     ) -> dict[str, Any] | None:
         requested = requested.strip()
+        if import_alias is None and requested.startswith("application:"):
+            import_alias = requested
         if expected_release and admission is not None:
             exact = self.inspect_digest(canonical_ref, str(admission.get("compilation_digest") or ""))
             if exact is not None:
                 return exact
-        if imported is not None:
+        if imported is not None and (
+            import_alias is None or f"application:{imported['application_id']}" == import_alias
+        ):
             return imported
 
         pointer = self._read_semantic_alias(requested)
         if pointer is None and requested == canonical_ref:
             pointer = self._read_semantic_pointer(self.semantic_sources_root / "canonical" / f"{_key(canonical_ref)}.json")
+        if pointer is not None and import_alias is not None and pointer.get("application_alias") != import_alias:
+            pointer = None
         if pointer is not None and (
             not expected_release
             or pointer.get("project_release_digest") == expected_release
@@ -313,7 +366,11 @@ class ApplicationCBSService:
             return self._read_pointed_requirements(
                 pointer, application_ref=canonical_ref, project_release_digest=expected_release or None,
             )
-        if expected_release:
+        # A published import keeps an alias or canonical pointer even when its
+        # historical release predates the exact address. Without that witness,
+        # installed detail has no legacy imported history to resolve.
+        if expected_release and (pointer is not None or not release_only):
+            application_id = import_alias.removeprefix("application:") if import_alias is not None else None
             matches: list[dict[str, Any]] = []
             records = self.semantic_sources_root / "records"
             for path in sorted(records.glob("*.json")) if records.is_dir() else ():
@@ -323,24 +380,31 @@ class ApplicationCBSService:
                     raise ApplicationCBSConflict(
                         "semantic requirement source is unreadable"
                     ) from exc
-                if (
-                    isinstance(raw, Mapping)
-                    and raw.get("application_ref") == canonical_ref
-                    and raw.get("project_release_digest") == expected_release
-                ):
-                    matches.append(
-                        self._read_semantic_source(
-                            path,
-                            application_ref=canonical_ref,
-                            project_release_digest=expected_release,
-                        )
+                if not isinstance(raw, Mapping) or raw.get("project_release_digest") != expected_release:
+                    continue
+                source_ref = raw.get("application_ref")
+                if not isinstance(source_ref, str) or not source_ref:
+                    continue
+                if application_id is None and source_ref != canonical_ref:
+                    continue
+                if application_id is not None and raw.get("application_id") != application_id:
+                    continue
+                matches.append(
+                    self._read_semantic_source(
+                        path,
+                        application_ref=source_ref,
+                        project_release_digest=expected_release,
+                        application_id=application_id,
                     )
+                )
             if len(matches) > 1:
                 raise ApplicationCBSConflict(
                     "release has ambiguous semantic requirement sources"
                 )
             if matches:
                 return matches[0]
+        if release_only:
+            return None
         return self.inspect(canonical_ref)
 
     def resolve_release_application_ref(
@@ -530,7 +594,8 @@ class ApplicationCBSService:
         return service.inspect(canonical_ref)
 
     def _inspect_lifecycle_admission(
-        self, canonical_ref: str, expected_release: str, lock: WorkspaceLock | None,
+        self, canonical_ref: str, expected_release: str, lock: WorkspaceLock | WorkspaceLockObservation | None,
+        *, workspace_dir: Path | None = None,
     ) -> tuple[dict[str, Any] | None, bool, str | None]:
         if lock is not None:
             from .cbs_activation import CurrentCBSBindingUnavailable, NativeApplicationCBSActivationService
@@ -539,6 +604,7 @@ class ApplicationCBSService:
                 admission, _, _ = NativeApplicationCBSActivationService.observe_workspace_admission(
                     NativeApplicationCBSAdmissionService(self.state_dir), lock,
                     application_ref=canonical_ref, project_release_digest=expected_release,
+                    workspace_dir=workspace_dir,
                 )
                 return admission, True, None
             except CurrentCBSBindingUnavailable as exc:
@@ -556,41 +622,70 @@ class ApplicationCBSService:
 
     def _lifecycle_requirement_source(
         self, requested: str, canonical_ref: str, expected_release: str, admission: Mapping[str, Any] | None,
-        imported: dict[str, Any] | None,
+        imported: dict[str, Any] | None, *, release_only: bool, import_alias: str | None,
     ) -> Mapping[str, Any] | None:
         # Current native admissions retain the validated requirements and both
         # compilation identities. Detail needs this exact closure even when
         # the latest imported semantic source belongs to a later release.
         if expected_release and admission is not None and isinstance(admission.get("requirements"), list):
             return admission
-        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported)
+        return self._inspect_requirement_source(requested, canonical_ref, expected_release, admission, imported,
+                                                release_only=release_only, import_alias=import_alias)
 
     def observe_lifecycle_sources(
         self, application_ref: str, *, runtime_selection: Mapping[str, Any],
-        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
+        workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
+        workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
+        release_only: bool = False,
     ) -> CBSLifecycleSources:
         """Resolve one lifecycle observation from its exact native and imported owners."""
+        application_ref = application_ref.strip()
         expected_release = str(runtime_selection.get("release_digest") or "").strip()
-        active_lock = workspace_lock if (isinstance(workspace_lock, WorkspaceLock)
+        if release_only and not expected_release:
+            return CBSLifecycleSources(application_ref, None, None, False, None)
+        import_alias = application_ref if release_only and application_ref.startswith("application:") else None
+        active_lock = workspace_lock if (isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
                                         and runtime_selection.get("source") == "stable_installation"
                                         and expected_release) else None
         canonical_ref, imported = self._requirement_source_address(application_ref, expected_release)
-        admission, workspace_admission, unavailable = (
-            self._inspect_lifecycle_admission(canonical_ref, expected_release, active_lock)
-            if expected_release else (None, False, None)
-        )
-        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+        runtime_root = str(runtime_selection.get("runtime_root_ref") or "")
+        trial = bool(expected_release and runtime_root.startswith("trial:"))
+        if trial:
+            # Another Candidate can have an admission for these same release bytes.
+            admission, workspace_admission, unavailable = None, False, None
+            try:
+                scoped = NativeApplicationCBSAdmissionService(self.state_dir).inspect_trial(runtime_root)
+            except (OSError, ValueError, KeyError, TypeError):
+                unavailable = "native_admission_unavailable"
+            else:
+                if scoped is not None:
+                    allowed_refs = {application_ref, compatibility_application_ref}
+                    if imported is not None:
+                        allowed_refs.add(canonical_ref)
+                    if scoped["project_release_digest"] == expected_release and scoped["application_ref"] in allowed_refs:
+                        admission = scoped
+                    else:
+                        unavailable = "trial_cbs_scope_changed"
+        elif expected_release:
+            admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
+                canonical_ref, expected_release, active_lock, workspace_dir=workspace_dir,
+            )
+        else:
+            admission, workspace_admission, unavailable = None, False, None
+        compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
+                                                         imported, release_only=release_only, import_alias=import_alias)
         if (compilation is None and not workspace_admission and not unavailable
                 and compatibility_application_ref and compatibility_application_ref != application_ref):
             application_ref = compatibility_application_ref
             fallback_ref, imported = self._requirement_source_address(application_ref, expected_release)
-            if expected_release and fallback_ref != canonical_ref:
+            if expected_release and fallback_ref != canonical_ref and not trial:
                 admission, workspace_admission, unavailable = self._inspect_lifecycle_admission(
-                    fallback_ref, expected_release, active_lock,
+                    fallback_ref, expected_release, active_lock, workspace_dir=workspace_dir,
                 )
             canonical_ref = fallback_ref
-            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission, imported)
+            compilation = self._lifecycle_requirement_source(application_ref, canonical_ref, expected_release, admission,
+                                                             imported, release_only=release_only, import_alias=import_alias)
         if not expected_release:
             admission, _, unavailable = self._inspect_lifecycle_admission(canonical_ref, "", None)
         return CBSLifecycleSources(application_ref, compilation, admission, workspace_admission, unavailable)
@@ -730,9 +825,12 @@ class ApplicationCBSService:
         runtime_selection: Mapping[str, Any] | None = None,
         runtime_admission: Mapping[str, Any] | None = None,
         local_development: Mapping[str, Any] | None = None,
-        workspace_lock: WorkspaceLock | Mapping[str, Any] | None = None,
+        workspace_lock: WorkspaceLock | WorkspaceLockObservation | Mapping[str, Any] | None = None,
+        workspace_dir: Path | None = None,
         compatibility_application_ref: str | None = None,
+        release_only: bool = False,
         observed_at: datetime | None = None,
+        on_next_evidence_expiry: Callable[[datetime], None] | None = None,
     ) -> dict[str, Any]:
         """Build the compact read-only CBS lifecycle shown by Applications.
 
@@ -746,7 +844,9 @@ class ApplicationCBSService:
         source = str(selection.get("source") or "")
         sources = self.observe_lifecycle_sources(application_ref, runtime_selection=selection,
                                                  workspace_lock=workspace_lock,
-                                                 compatibility_application_ref=compatibility_application_ref)
+                                                 workspace_dir=workspace_dir,
+                                                 compatibility_application_ref=compatibility_application_ref,
+                                                 release_only=release_only)
         application_ref = sources.application_ref
         compilation = sources.compilation
         admission = sources.admission
@@ -802,7 +902,8 @@ class ApplicationCBSService:
             else []
         )
         evidence = (
-            _retained_evidence_summary(admission, observed_at or datetime.now(timezone.utc))
+            _retained_evidence_summary(self.state_dir, admission, observed_at or datetime.now(timezone.utc),
+                                       on_next_expiry=on_next_evidence_expiry)
             if resolution_admitted and admission is not None
             else {"status": "not_available"}
         )
@@ -835,8 +936,8 @@ class ApplicationCBSService:
             ),
             "evidence": evidence,
         }
-        if evidence["status"] == "stale":
-            resolution["summary"] += ". Retained release evidence needs revalidation."
+        if evidence["status"] in {"stale", "revoked", "incompatible", "superseded"}:
+            resolution["summary"] += ". Current release evidence needs revalidation."
         if workspace_admission and matching_admission:
             resolution["basis"] = "workspace_lock"
         if admission_unavailable:
@@ -915,6 +1016,9 @@ class ApplicationCBSService:
                 self.state_dir, admission,
             )
             activation["dependency_freshness"] = freshness
+            provider_observations = _current_binding_provider_observations(self.state_dir, admission)
+            if provider_observations is not None:
+                activation["provider_observations"] = provider_observations
             if activation["status"] == "active":
                 if "not_available" in freshness.values():
                     activation.update(status="not_available", reason="LocalDependencyRevisionUnavailable",
@@ -923,26 +1027,29 @@ class ApplicationCBSService:
                     activation.update(status="stale", reason="LocalDependencyRevisionChanged",
                                       summary="The committed resolution refers to a superseded local dependency revision")
 
-        lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
-        slots = (
-            dict(lock_value.get("slots") or {})
-            if isinstance(lock_value.get("slots"), Mapping)
-            else {}
-        )
-        selected_release = str(selection.get("release_digest") or "").strip()
-        native_lock = isinstance(workspace_lock, WorkspaceLock)
-        project_slot = workspace_lock.project_slot_for_release(selected_release) if native_lock else None
-        project_id = project_slot.project_id if project_slot else str(application_ref or "").partition(":")[2]
-        slot = (
-            dict(slots.get(project_id) or {})
-            if isinstance(slots.get(project_id), Mapping)
-            else {}
-        )
-        slot_release = str(slot.get("release_digest") or "").strip()
+        project_id = application_ref.partition(":")[2]
+        native_lock = isinstance(workspace_lock, (WorkspaceLock, WorkspaceLockObservation))
+        if isinstance(workspace_lock, WorkspaceLockObservation):
+            project_slot = workspace_lock.native_slots_by_release.get(expected_release)
+            slot = project_slot or workspace_lock.slots_by_id.get(project_id)
+            slot_release = slot.release_digest if slot else ""
+            lock_digest = workspace_lock.lock_digest
+            lock_revision = workspace_lock.revision
+            updated_at = workspace_lock.updated_at
+        else:
+            lock_value = workspace_lock.to_dict() if isinstance(workspace_lock, WorkspaceLock) else dict(workspace_lock or {})
+            raw_slots = lock_value.get("slots")
+            slots = raw_slots if isinstance(raw_slots, Mapping) else {}
+            project_slot = workspace_lock.project_slot_for_release(expected_release) if isinstance(workspace_lock, WorkspaceLock) else None
+            raw_slot = slots.get(project_slot.project_id if project_slot else project_id)
+            slot_release = str(raw_slot.get("release_digest") or "").strip() if isinstance(raw_slot, Mapping) else ""
+            lock_digest = lock_value.get("lock_digest")
+            lock_revision = lock_value.get("lock_revision")
+            updated_at = lock_value.get("updated_at")
         exact_lock = bool(
             source == "stable_installation"
-            and selected_release
-            and slot_release == selected_release
+            and expected_release
+            and slot_release == expected_release
             and (not native_lock or project_slot is not None)
         )
         if exact_lock:
@@ -950,20 +1057,20 @@ class ApplicationCBSService:
                 "status": "committed",
                 "summary": "The exact stable release is committed in WorkspaceLock",
                 "release_digest": slot_release,
-                "lock_digest": lock_value.get("lock_digest"),
-                "lock_revision": lock_value.get("lock_revision"),
-                "updated_at": lock_value.get("updated_at"),
+                "lock_digest": lock_digest,
+                "lock_revision": lock_revision,
+                "updated_at": updated_at,
             }
-        elif source == "stable_installation" and slot_release and slot_release != selected_release:
+        elif source == "stable_installation" and slot_release and slot_release != expected_release:
             lock = {
                 "status": "drifted",
                 "summary": (
                     "Stable RuntimeSelection and WorkspaceLock identify different releases"
                 ),
                 "release_digest": slot_release,
-                "selected_release_digest": selected_release or None,
-                "lock_digest": lock_value.get("lock_digest"),
-                "lock_revision": lock_value.get("lock_revision"),
+                "selected_release_digest": expected_release or None,
+                "lock_digest": lock_digest,
+                "lock_revision": lock_revision,
             }
         else:
             lock = {
@@ -1056,6 +1163,7 @@ class ApplicationCBSService:
         *,
         application_ref: str,
         project_release_digest: str | None,
+        application_id: str | None = None,
     ) -> dict[str, Any]:
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -1067,6 +1175,7 @@ class ApplicationCBSService:
             not isinstance(value, Mapping)
             or value.get("schema") != "adaos.application.semantic_requirement_set.v1"
             or value.get("application_ref") != application_ref
+            or (application_id is not None and value.get("application_id") != application_id)
         ):
             raise ApplicationCBSConflict(
                 "semantic requirement source identity mismatch"
@@ -1078,7 +1187,7 @@ class ApplicationCBSService:
             raise ApplicationCBSConflict("semantic requirement release mismatch")
         record = dict(value)
         expected = str(record.pop("requirement_set_digest", ""))
-        if expected != canonical_payload_digest(record):
+        if expected != f"sha256:{path.stem}" or expected != canonical_payload_digest(record):
             raise ApplicationCBSConflict("semantic requirement-set digest mismatch")
         record["requirement_set_digest"] = expected
         requirements = record.get("requirements")

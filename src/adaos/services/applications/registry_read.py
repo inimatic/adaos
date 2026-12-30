@@ -27,14 +27,19 @@ from adaos.ports.resource_registry import (
     describe_current_registry_profile,
 )
 
+from .node_availability import (
+    NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_RESOURCE_KIND,
+    NodeAvailabilityFact, NodeAvailabilityUnavailable,
+)
 from .presentation import browser_application_card
 from .registry_catalog import CatalogSummaryPage
-from .registry_cbs_dependencies import CBS_IMPACT_KINDS
+from .registry_cbs_dependencies import CBS_ASSESSMENT_REF_PATTERN, CBS_IMPACT_KINDS
 from .registry_changes import CatalogChangeSlice
 from .registry_federation import (
     FEDERATED_RELEASE_COLLECTION, FEDERATED_RELEASE_RESOURCE_KIND, FederatedReleaseAddress,
 )
 from .registry_navigation import NavigationProjectionUnavailable
+from .release_tool_interfaces import RELEASE_TOOL_INTERFACE_KIND, ReleaseToolInterfaceAddress
 
 
 _COLLECTION = "applications:catalog"
@@ -52,8 +57,14 @@ _FILTERED_AGGREGATE_COLLECTIONS = {
     _PUBLIC_AGGREGATE_COLLECTION: "catalog_only",
 }
 _CBS_COLLECTION = "applications:cbs_lifecycle"
+_TOOL_INTERFACE_COLLECTION = "applications:release_tool_interface"
+_TOOL_INTERFACE_NAMESPACE = "application.registry.release-tool-interface.v1"
+_NODE_AVAILABILITY_COLLECTION = "applications:node_availability"
+_NODE_AVAILABILITY_NAMESPACE = "application.registry.node-availability.v1"
 _CBS_REQUIREMENTS_COLLECTION = "applications:cbs_requirements"
 _CBS_REQUIREMENTS_NAMESPACE = "application.registry.cbs-requirements.v1"
+_CBS_REQUIREMENT_CONTRACTS_COLLECTION = "applications:cbs_requirement_contracts"
+_CBS_REQUIREMENT_CONTRACTS_NAMESPACE = "application.registry.cbs-requirement-contracts.v1"
 _PACKAGE_IMPACT_COLLECTION = "applications:installed_package_impact"
 _PACKAGE_IMPACT_NAMESPACE = "application.registry.installed-package-impact.v1"
 _CBS_IMPACT_COLLECTION = "applications:installed_cbs_dependency_impact"
@@ -62,6 +73,11 @@ _DASHBOARD_COLLECTION = "applications:desktop_dashboard"
 _DASHBOARD_NAMESPACE = "application.registry.desktop-dashboard.v1"
 _DEVELOPMENTS_COLLECTION = "applications:developments"
 _DEVELOPMENTS_NAMESPACE = "application.registry.developments.v1"
+_DEVELOPMENT_CBS_COLLECTION = "applications:development_cbs"
+_DEVELOPMENT_CBS_NAMESPACE = "application.registry.development-cbs.v1"
+DEVELOPMENT_CBS_TOOL = "applications.development.list_cbs_requirements"
+DEVELOPMENT_CBS_CAPABILITY = "applications.develop"
+OWNER_DEVELOPMENT_CBS = "local_development_cbs"
 _INSTALLED_ATTENTION_COLLECTION = "applications:installed_attention"
 _INSTALLED_ATTENTION_NAMESPACE = "application.registry.installed-attention.v1"
 OWNER_APPLICATION_BROWSER = "owner_application_browser"
@@ -119,13 +135,37 @@ def federated_release_read_profile() -> dict[str, Any]:
     )
 
 
+def node_availability_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=NODE_AVAILABILITY_RESOURCE_KIND, capability=NODE_AVAILABILITY_CAPABILITY,
+        collection=_NODE_AVAILABILITY_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=True, cut_binding="same_application_node_actor_visibility_and_availability",
+        covers=("current_node_installation", "selected_edition", "runtime_admission", "declared_delivery_counts",
+                "signed_federated_node_availability"),
+        excludes=("execution_authority", "workspace_placement", "member_credentials", "live_skill_health"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
 def cbs_summary_read_profile() -> dict[str, Any]:
     return describe_current_registry_profile(
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_CBS_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_authority_actor_visibility_and_summary",
-        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary"),
+        covers=("selected_release", "cbs_stage_summary", "retained_evidence_summary", "committed_binding_provider_observation_summary"),
         excludes=("requirement_payloads", "binding_provenance", "live_provider_readiness", "execution_authority"),
+        supports_at_least=False, supports_query=False,
+    )
+
+
+def release_tool_interface_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind=RELEASE_TOOL_INTERFACE_KIND, capability="applications.read",
+        collection=_TOOL_INTERFACE_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_release_skill_tool_and_actor_visibility",
+        covers=("immutable_package_identity", "input_output_schema_digests", "declared_tool_policy_digest",
+                "authored_logical_operation_and_contract_identities"),
+        excludes=("protected_policy_payload", "runtime_slot_selection", "live_binding", "execution_authority"),
         supports_at_least=False, supports_query=False,
     )
 
@@ -135,8 +175,34 @@ def cbs_requirements_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind="application_requirement", capability="applications.read",
         collection=_CBS_REQUIREMENTS_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_application_release_actor_visibility_and_requirement_source",
-        covers=("selected_release_requirement_membership", "retained_resolution_and_binding_digests"),
+        covers=("selected_release_requirement_membership", "authored_requirement_ref_and_contract_range",
+                "selected_capability_contract_identity",
+                "retained_resolution_and_binding_digests"),
         excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def cbs_requirement_contracts_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="application_requirement_contract", capability="applications.read",
+        collection=_CBS_REQUIREMENT_CONTRACTS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=False, cut_binding="same_application_release_requirement_admission_and_actor_visibility",
+        covers=("primary_and_supporting_capability_contracts", "state_contracts", "binding_definition",
+                "selected_resolution_and_reverse_impact_addresses"),
+        excludes=("protected_binding_fields", "private_evidence_payloads", "live_readiness", "execution_authority"),
+        supports_at_least=False,
+    )
+
+
+def development_cbs_read_profile() -> dict[str, Any]:
+    return describe_current_registry_profile(
+        provider="applications", resource_kind="project_requirement", capability=DEVELOPMENT_CBS_CAPABILITY,
+        collection=_DEVELOPMENT_CBS_COLLECTION, change_collection=None, snapshot_query=None,
+        explicit_subnet_scope=True, cut_binding="same_project_source_or_capability_relation_and_actor_visibility",
+        covers=("accepted_development_source_digest", "authored_requirement_ref_and_contract_range",
+                "generated_portable_requirements", "committed_development_capability_impact"),
+        excludes=("selected_release", "provider_selection", "binding_or_state_authority", "execution_authority"),
         supports_at_least=False,
     )
 
@@ -157,8 +223,9 @@ def cbs_dependency_impact_read_profile() -> dict[str, Any]:
         provider="applications", resource_kind="application", capability="applications.read",
         collection=_CBS_IMPACT_COLLECTION, change_collection=None, snapshot_query=None,
         explicit_subnet_scope=False, cut_binding="same_workspace_lock_actor_visibility_and_installation_cut",
-        covers=("committed_native_cbs_members", "capability_contracts", "state_contracts", "binding_definitions",
-                "binding_instance_revisions", "state_space_revisions", "evidence_assessments"),
+        covers=("committed_native_cbs_members", "application_resolutions", "capability_contracts", "state_contracts", "binding_definitions",
+                "binding_instance_revisions", "state_space_revisions", "evidence_assessments", "evidence_assessment_refs",
+                "provider_observations_of_committed_binding_instances"),
         excludes=("candidate_admissions", "legacy_cbs_members", "live_dependency_readiness"),
         supports_at_least=False,
     )
@@ -214,6 +281,7 @@ class ApplicationRegistryReadProvider:
         cursor_codec: RegistryCursorCodec | None = None,
         read_page: Callable[..., CatalogSummaryPage | None] = _read_current_page,
         read_changes: Callable[..., CatalogChangeSlice | None] = _read_catalog_changes,
+        read_node_availability: Callable[[str], tuple[NodeAvailabilityFact, str | None]] | None = None,
     ) -> None:
         if not authority_ref.strip() or not callable(authorize):
             raise ValueError("registry authority and policy delegate are required")
@@ -222,6 +290,7 @@ class ApplicationRegistryReadProvider:
         self.cursor_codec = cursor_codec
         self.read_page = read_page
         self.read_changes = read_changes
+        self.read_node_availability = read_node_availability
 
     @staticmethod
     def _failure(status, reason: str) -> RegistryPage:
@@ -338,6 +407,7 @@ class ApplicationRegistryReadProvider:
     def _filtered_continuation_cut(
         self, prior_token: str, current: RegistryCut, *, sequence: int, epoch: str,
         binding: Mapping[str, Any], actor: ActorContext, scope: ScopeRef, catalog_cards_only: bool,
+        title: str,
     ) -> RegistryCut | RegistryPage[dict[str, Any]]:
         if not prior_token or prior_token == current.token:
             return current
@@ -349,13 +419,12 @@ class ApplicationRegistryReadProvider:
             return self._failure("resync_required", "registry_cut_changed")
         except (OSError, RuntimeError):
             return self._failure("unavailable", "registry_cursor_unavailable")
-        distance = sequence - start
-        if not 1 <= distance <= MAX_REGISTRY_CHANGE_BATCH_ITEMS:
+        if start >= sequence:
             return self._failure("resync_required", "registry_cut_changed")
-        # Prove continuity over the intervening owner commits. An empty scoped
-        # slice certifies the same snapshot at the new global sequence.
-        batch = self._changes(after=previous, actor=actor, scope=scope, limit=distance,
-                              catalog_cards_only=catalog_cards_only)
+        # One matching event invalidates the page. A scope with no matching
+        # events can prove continuity over the complete retained interval.
+        batch = self._changes(after=previous, actor=actor, scope=scope, limit=1,
+                              catalog_cards_only=catalog_cards_only, continuation_title=title)
         if batch.status != "ready":
             return self._failure(batch.status, batch.reason_code)
         if batch.changes or batch.next_cut != current:
@@ -518,9 +587,12 @@ class ApplicationRegistryReadProvider:
                     if browser_collection is not None:
                         if page.home_pin_digest is None:
                             return self._failure("unavailable", "workspace_home_pins_unavailable")
+                        project_journal = page.workspace_project_journal_generation
+                        if installed_continuation and project_journal is None:
+                            return self._failure("unavailable", "workspace_project_catalog_unprepared")
                         observation_binding = self._change_binding(actor, scope, policy.visibility_ref, browser_collection)
                         observation_epoch = self._browser_observation_epoch(epoch,
-                            page.workspace_project_generation if installed_continuation else None, page.home_pin_digest)
+                            project_journal if installed_continuation else None, page.home_pin_digest)
                         observation_cut = self._change_cut(sequence=sequence, epoch=observation_epoch, binding=observation_binding)
                     else:
                         # The public membership feed remains available to
@@ -537,9 +609,11 @@ class ApplicationRegistryReadProvider:
             except (OSError, RuntimeError, ValueError, TypeError):
                 return self._failure("resync_required", "registry_cut_mismatch")
             if cursor and read.mode == "current" and change_collection in _FILTERED_AGGREGATE_COLLECTIONS:
+                presentation = options.get("installed_presentation") or options.get("marketplace") or {}
                 continuation = self._filtered_continuation_cut(
                     prior_content, change_cut, sequence=sequence, epoch=epoch,
                     binding=change_binding, actor=actor, scope=scope, catalog_cards_only=card_continuation,
+                    title=presentation.get("title", "") if card_continuation else "",
                 )
                 if isinstance(continuation, RegistryPage):
                     return continuation
@@ -621,8 +695,10 @@ class ApplicationRegistryReadProvider:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return self._failure("denied", "registry_access_denied")
-        if isinstance(request, Mapping) and request.get("view") == "cbs_requirements":
+        if isinstance(request, Mapping) and request.get("view") in ("cbs_requirements", "cbs_requirement_contracts"):
             return self._query_cbs_requirements(request, actor=actor, scope=scope, read=read, policy=policy)
+        if isinstance(request, Mapping) and request.get("view") == "development_cbs":
+            return self._query_development_cbs(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_package_impact":
             return self._query_package_impact(request, actor=actor, scope=scope, read=read, policy=policy)
         if isinstance(request, Mapping) and request.get("view") == "installed_cbs_dependency_impact":
@@ -797,15 +873,23 @@ class ApplicationRegistryReadProvider:
         from adaos.sdk.applications import _get_application_cbs_dependency_impact_page
 
         kind, digest = request.get("dependency_kind"), request.get("dependency_digest")
+        assessment_ref = request.get("assessment_ref")
         limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
-        if (set(request) - {"view", "dependency_kind", "dependency_digest", "limit", "cursor"}
+        invalid_assessment_ref = assessment_ref is not None and (
+            kind != "evidence_assessment" or not isinstance(assessment_ref, str)
+            or len(assessment_ref) > MAX_REGISTRY_RESOURCE_REF_LENGTH or not re.match(CBS_ASSESSMENT_REF_PATTERN, assessment_ref)
+        )
+        if (set(request) - {"view", "dependency_kind", "dependency_digest", "assessment_ref", "limit", "cursor"}
                 or kind not in CBS_IMPACT_KINDS or not isinstance(digest, str) or not _DIGEST.fullmatch(digest)
+                or invalid_assessment_ref
                 or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
                 or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
             return self._failure("invalid", "invalid_cbs_dependency_impact_query")
 
+        address = {"assessment_ref": assessment_ref} if assessment_ref is not None else {}
+
         def observe(offset: int) -> _AddressedPage | RegistryPage:
-            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1)
+            lock_digest, page = _get_application_cbs_dependency_impact_page(kind, digest, offset=offset, limit=limit + 1, **address)
             if page is None or not page.epoch_id:
                 return self._failure("unavailable", "registry_profile_unprepared")
             revision = canonical_payload_digest({"workspace_lock": lock_digest, "epoch_id": page.epoch_id,
@@ -815,7 +899,7 @@ class ApplicationRegistryReadProvider:
             return _AddressedPage(revision, records, len(page.applications) > limit)
 
         return self._read_addressed_page(
-            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit},
+            observe, identity={"dependency_kind": kind, "dependency_digest": digest, "limit": limit, **address},
             actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_IMPACT_COLLECTION,
             namespace=_CBS_IMPACT_NAMESPACE, field_mask="applications", profile="cbs_dependency_impact",
         )
@@ -824,39 +908,106 @@ class ApplicationRegistryReadProvider:
         self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
         read: RegistryReadConstraint, policy: RegistryPolicyObservation,
     ) -> RegistryPage[dict[str, Any]]:
-        from adaos.sdk.applications import _get_application_cbs_requirement_page
+        from adaos.sdk.applications import _get_application_cbs_requirement_contract_page, _get_application_cbs_requirement_page
 
-        if set(request) - {"view", "application_id", "release_digest", "limit", "cursor"}:
+        contracts = request["view"] == "cbs_requirement_contracts"
+        keys = {"view", "application_id", "release_digest", "limit", "cursor"}
+        if contracts:
+            keys.add("requirement_digest")
+        if set(request) - keys:
             return self._failure("invalid", "invalid_cbs_requirements_query")
         application_id, expected = request.get("application_id"), request.get("release_digest")
+        requirement = request.get("requirement_digest")
         limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
         if (not isinstance(application_id, str) or not _ID.fullmatch(application_id)
                 or not isinstance(expected, str) or not _DIGEST.fullmatch(expected)
+                or (contracts and (not isinstance(requirement, str) or not _DIGEST.fullmatch(requirement)))
                 or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
                 or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
             return self._failure("invalid", "invalid_cbs_requirements_query")
+        application_ref = f"application:{application_id}"
+        identity = {"resource_ref": application_ref, "release_digest": expected}
+        if contracts:
+            identity["requirement_digest"] = requirement
 
         def observe(offset: int) -> _AddressedPage | RegistryPage:
             try:
-                page = _get_application_cbs_requirement_page(application_id, release_digest=expected, offset=offset, limit=limit)
+                if contracts:
+                    page = _get_application_cbs_requirement_contract_page(
+                        application_id, release_digest=expected, requirement_digest=requirement, offset=offset, limit=limit,
+                    )
+                else:
+                    page = _get_application_cbs_requirement_page(application_id, release_digest=expected, offset=offset, limit=limit)
             except FileNotFoundError:
                 return self._failure("not_found", "application_not_found")
             state = page["state"]
             if state == "not_found":
                 return self._failure("not_found", "application_not_found")
+            if state == "requirement_not_found":
+                return self._failure("not_found", "cbs_requirement_not_found")
             if state == "selection_changed":
                 return self._failure("resync_required", "cbs_selected_release_changed")
             if state != "observed":
                 reason = "cbs_requirements_changed_during_read" if state == "changing" else "cbs_requirements_read_failed"
                 return self._failure("unavailable", reason)
-            records = tuple(RegistryRecord(f"application:{application_id}/requirement:{row['requirement_digest']}",
-                                           page["revision"], row) for row in page["requirements"])
+            if contracts:
+                records = tuple(
+                    RegistryRecord(f"{application_ref}/requirement:{requirement}/{row['kind']}:{row['digest']}",
+                                   page["revision"], row) for row in page["contracts"]
+                )
+            else:
+                records = tuple(RegistryRecord(f"{application_ref}/requirement:{row['requirement_digest']}",
+                                               page["revision"], row) for row in page["requirements"])
             return _AddressedPage(page["revision"], records, page["has_more"])
 
         return self._read_addressed_page(
-            observe, identity={"resource_ref": f"application:{application_id}", "release_digest": expected},
-            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_CBS_REQUIREMENTS_COLLECTION,
-            namespace=_CBS_REQUIREMENTS_NAMESPACE, field_mask="requirements", profile="cbs_requirements",
+            observe, identity=identity, actor=actor, scope=scope, read=read, policy=policy, cursor=cursor,
+            collection=_CBS_REQUIREMENT_CONTRACTS_COLLECTION if contracts else _CBS_REQUIREMENTS_COLLECTION,
+            namespace=_CBS_REQUIREMENT_CONTRACTS_NAMESPACE if contracts else _CBS_REQUIREMENTS_NAMESPACE,
+            field_mask="contracts" if contracts else "requirements", profile="cbs_requirements",
+        )
+
+    def _query_development_cbs(
+        self, request: Mapping[str, Any], *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.developer.compositions import _registry_projection, _root_parent
+        from .registry_development_cbs import valid_development_capability_ref
+
+        if scope.kind != "subnet" or not str(policy.visibility_ref).startswith(f"{OWNER_DEVELOPMENT_CBS}:"):
+            return self._failure("denied", "registry_access_denied")
+        project_id, capability_ref = request.get("project_id"), request.get("capability_ref")
+        source_digest = request.get("source_digest")
+        limit, cursor = request.get("limit", DEFAULT_REGISTRY_PAGE_ITEMS), request.get("cursor")
+        if (set(request) - {"view", "project_id", "capability_ref", "source_digest", "limit", "cursor"}
+                or (project_id is None) == (capability_ref is None)
+                or (project_id is not None and (not isinstance(project_id, str) or not _ID.fullmatch(project_id)))
+                or (capability_ref is not None and not valid_development_capability_ref(capability_ref))
+                or (source_digest is not None and (project_id is None or not isinstance(source_digest, str)
+                                                   or not _DIGEST.fullmatch(source_digest)))
+                or type(limit) is not int or not 1 <= limit <= MAX_REGISTRY_PAGE_ITEMS
+                or (cursor is not None and (not isinstance(cursor, str) or not 1 <= len(cursor) <= MAX_REGISTRY_CURSOR_LENGTH))):
+            return self._failure("invalid", "invalid_development_cbs_query")
+
+        def observe(offset: int) -> _AddressedPage | RegistryPage:
+            page = _registry_projection().observe_development_cbs_page(
+                _root_parent(), project_id=project_id, capability_ref=capability_ref, source_digest=source_digest,
+                offset=offset, limit=limit,
+            )
+            reasons = {"not_found": "development_project_not_found", "resync_required": "development_project_source_changed",
+                       "invalid": "development_project_requirements_invalid", "unavailable": "development_cbs_unprepared"}
+            if page.status != "ready":
+                return self._failure(page.status, reasons[page.status])
+            records = tuple(
+                RegistryRecord(f"project:{row['project_id']}/requirement:{row['requirement_digest']}",
+                               row["source_digest"], row) for row in page.requirements
+            )
+            return _AddressedPage(page.revision, records, page.has_more)
+
+        return self._read_addressed_page(
+            observe, identity={"project_id": project_id, "capability_ref": capability_ref, "source_digest": source_digest},
+            actor=actor, scope=scope, read=read, policy=policy, cursor=cursor, collection=_DEVELOPMENT_CBS_COLLECTION,
+            namespace=_DEVELOPMENT_CBS_NAMESPACE, field_mask="requirements", profile="development_cbs",
         )
 
     def _read_addressed_page(
@@ -927,6 +1078,10 @@ class ApplicationRegistryReadProvider:
             return self._failure("unsupported", "unsupported_registry_view")
         if prefix == FEDERATED_RELEASE_RESOURCE_KIND:
             return self._get_federated_release(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
+        if prefix == NODE_AVAILABILITY_RESOURCE_KIND:
+            return self._get_node_availability(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
+        if prefix == RELEASE_TOOL_INTERFACE_KIND:
+            return self._get_release_tool_interface(resource_ref, actor=actor, scope=scope, read=read, policy=policy)
         if prefix not in {"application", "project"} or not separator or not _ID.fullmatch(identity):
             return self._failure("unsupported", "unsupported_registry_resource")
         options = self._normalize({"include_projects": True, "limit": 1})
@@ -935,6 +1090,78 @@ class ApplicationRegistryReadProvider:
             exact_application_id=identity if prefix == "application" else None,
             exact_project_id=identity if prefix == "project" else None,
             exact_resource_ref=f"{prefix}:{identity}",
+        )
+
+    def _get_release_tool_interface(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        from adaos.sdk.applications import _get_application_tool_interface
+        from adaos.services.skill.tool_contract import side_effects_are_read_only
+
+        if scope.kind != "subnet":
+            return self._failure("unsupported", "tool_interface_subnet_scope_required")
+        try:
+            address = ReleaseToolInterfaceAddress.from_resource_ref(resource_ref)
+        except ValueError:
+            return self._failure("invalid", "invalid_release_tool_address")
+
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                tool = _get_application_tool_interface(address)
+            except FileNotFoundError:
+                return self._failure("not_found", "release_tool_not_found")
+            policy_fields = tool["policy"]
+            value = {key: tool[key] for key in (
+                "application_id", "release_digest", "component_ref", "tool_name", "package_digest",
+                "package_manifest_digest", "package_interface_digest", "tool_interface_digest",
+            )}
+            value.update(
+                input_schema_digest=canonical_payload_digest(tool["input_schema"]),
+                output_schema_digest=canonical_payload_digest(tool["output_schema"]),
+                policy_digest=canonical_payload_digest(policy_fields),
+                read_only=side_effects_are_read_only(policy_fields["side_effects"]),
+                permission_count=len(policy_fields["permissions"]),
+            )
+            if "logical_operation" in tool:
+                value["logical_operation"] = tool["logical_operation"]
+            revision = canonical_payload_digest(value)
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_TOOL_INTERFACE_COLLECTION, namespace=_TOOL_INTERFACE_NAMESPACE,
+            field_mask="tool-interface", profile="release_tool_interface",
+        )
+
+    def _get_node_availability(
+        self, resource_ref: str, *, actor: ActorContext, scope: ScopeRef,
+        read: RegistryReadConstraint, policy: RegistryPolicyObservation,
+    ) -> RegistryPage[dict[str, Any]]:
+        observe_fact = self.read_node_availability
+        if observe_fact is None or scope.kind != "subnet":
+            return self._failure("unsupported", "node_availability_ingress_required")
+        def observe(_offset: int) -> _AddressedPage | RegistryPage:
+            try:
+                fact, metadata_root_revision = observe_fact(resource_ref)
+            except FileNotFoundError:
+                return self._failure("not_found", "signed_node_availability_not_observed")
+            except NodeAvailabilityUnavailable as exc:
+                reason = str(exc)
+                status = {"application_availability_member_unsupported": "unsupported", "signed_node_availability_stale": "stale",
+                          "application_availability_scope_mismatch": "denied"}.get(reason, "unavailable")
+                return self._failure(status, reason)
+            value = fact.model_dump(by_alias=True)
+            content = {key: value[key] for key in value if key not in {"observed_at", "expires_at"}}
+            revision = canonical_payload_digest(content if metadata_root_revision is None else {
+                "fact": content, "metadata_root_revision": metadata_root_revision,
+            })
+            return _AddressedPage(revision, (RegistryRecord(resource_ref, revision, value),), False)
+
+        return self._read_addressed_page(
+            observe, identity={"resource_ref": resource_ref}, actor=actor, scope=scope, read=read,
+            policy=policy, cursor=None, collection=_NODE_AVAILABILITY_COLLECTION, namespace=_NODE_AVAILABILITY_NAMESPACE,
+            field_mask="node-availability", profile="node_availability",
         )
 
     def _get_desktop_dashboard(
@@ -1063,7 +1290,7 @@ class ApplicationRegistryReadProvider:
         return self._changes(after=after, actor=actor, scope=scope, limit=limit)
 
     def _changes(self, *, after: RegistryCut, actor: ActorContext, scope: ScopeRef, limit: int,
-                 catalog_cards_only: bool = False) -> RegistryChangeBatch:
+                 catalog_cards_only: bool = False, continuation_title: str = "") -> RegistryChangeBatch:
         policy = self._policy(actor, scope)
         if not policy.allowed:
             return RegistryChangeBatch("denied", after=after, reason_code="registry_access_denied")
@@ -1096,6 +1323,8 @@ class ApplicationRegistryReadProvider:
                 filters["include_workspace_projects"] = True
             if catalog_cards_only:
                 filters["catalog_cards_only"] = True
+                if continuation_title:
+                    filters["continuation_title"] = continuation_title
             batch = self.read_changes(after=sequence, limit=limit, **filters)
         except NavigationProjectionUnavailable as exc:
             batch, unavailable_reason = None, exc.reason_code
@@ -1115,11 +1344,11 @@ class ApplicationRegistryReadProvider:
             return RegistryChangeBatch("unavailable", after=after, reason_code=unavailable_reason)
         journal_epoch = self._card_catalog_epoch(batch.epoch_id) if catalog_cards_only else batch.epoch_id
         epoch = journal_epoch
-        if includes_workspace and batch.workspace_project_generation is None:
+        if includes_workspace and batch.workspace_project_journal_generation is None:
             return RegistryChangeBatch("unavailable", after=after, reason_code="workspace_project_catalog_unprepared")
         if home_pin_digest is not None:
             epoch = self._browser_observation_epoch(epoch,
-                batch.workspace_project_generation if includes_workspace else None, home_pin_digest)
+                batch.workspace_project_journal_generation if includes_workspace else None, home_pin_digest)
         try:
             self.cursor_codec.decode(after.token, namespace=_CHANGE_NAMESPACE, query=binding,
                                      field_mask="aggregate-membership", content_digest=epoch)
@@ -1136,6 +1365,6 @@ class ApplicationRegistryReadProvider:
         event_profile = {"collection": membership_collection} if membership_filter is not None else {}
         changes = tuple(RegistryChange(
             event_ref=canonical_payload_digest({"epoch": journal_epoch, "sequence": item.sequence, **event_profile}),
-            resource_ref=f"application:{item.application_id}", kind=item.kind, revision=item.revision,
+            resource_ref=f"{item.resource_kind}:{item.application_id}", kind=item.kind, revision=item.revision,
         ) for item in batch.changes)
         return RegistryChangeBatch("ready", after=after, next_cut=next_cut, changes=changes, has_more=batch.has_more)

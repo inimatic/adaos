@@ -18,6 +18,7 @@ from adaos.services.distributed_runtime.executor_observation import (
 from adaos.services.distributed_runtime.logical_service import LogicalServiceRouteObservation
 from adaos.services.distributed_runtime.operations import TopologyExecutionError
 from adaos.services.invocation_journal import InvocationJournal, MemberReconciliationTarget, MemberTerminalOutcome
+from adaos.services.subnet.peer_clock import authority_time
 from adaos.services.subnet.rpc_errors import (
     MemberRpcIncompatibleProtocol, MemberRpcNotSent, RemoteMemberRpcError, rpc_error_code,
 )
@@ -91,7 +92,7 @@ def prepare_member_executor(ctx: Any, prepared: PreparedInvocation,
     if link_ref is None:
         raise InvocationAdmissionError("binding_unavailable", "logical_remote_invocation_not_qualified")
     try:
-        probe = build_executor_observation_request(route.active_binding, selected, issuer_node_id=config.node_id)
+        probe = build_executor_observation_request(route.executor_binding or route.active_binding, selected, issuer_node_id=config.node_id)
     except TopologyExecutionError as exc:
         raise InvocationAdmissionError("binding_unavailable", "member_executor_unavailable") from exc
 
@@ -196,7 +197,7 @@ def execute_member_application(
     if (config.role != "member" or envelope.executor_node_ref != "node:" + node_identity_token(config.node_id)
             or skill == envelope.binding.component_ref or tool == envelope.binding.entry_point):
         raise InvocationAdmissionError("not_authorized", "member_dispatch_scope_mismatch")
-    journal = InvocationJournal(Path(ctx.paths.state_dir()))
+    journal = InvocationJournal(Path(ctx.paths.state_dir()), now=authority_time)
     attempt = MemberInvocationAttempt(envelope, attempt_id=request.attempt_id, journal=journal, verify_authority=verify_authority)
     try:
         verify_authority(False)
@@ -212,7 +213,7 @@ def execute_member_application(
             request_id=envelope.control.request_id, idempotency_key=envelope.control.idempotency_key,
             webspace_id=envelope.origin.webspace_id,
         ), admitted_invocation(envelope, attempt=attempt), (workspace_execution_lock(skill) if request.mutating else nullcontext()):
-            budget = envelope.control.deadline_at - time.time()
+            budget = envelope.control.deadline_at - authority_time()
             if budget <= 0:
                 raise InvocationAdmissionError("deadline_exceeded", "deadline_before_dispatch")
             result = manager.run_tool(skill, tool, request.arguments, timeout=budget)

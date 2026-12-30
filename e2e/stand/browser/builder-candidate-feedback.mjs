@@ -6,6 +6,7 @@ import { redactDiagnosticValue } from './diagnostic-redaction.mjs'
 import { isOptionalLocalDiscoveryRequest } from './controlled-faults.mjs'
 import { isObservedRead, readIdentity, readPerformance, performanceBudgetsForProfile, reportPerformanceFindings } from './browser-performance.mjs'
 import { missingRequiredData, presentRuntimeDataStates } from './browser-data-readiness.mjs'
+import { observeFormContract } from './form-contract-probe.mjs'
 
 if (process.env.ENV_TYPE !== 'dev') {
   throw new Error('Builder candidate browser feedback requires ENV_TYPE=dev')
@@ -20,7 +21,10 @@ const hub = String(process.env.ADAOS_E2E_HUB_URL || 'http://127.0.0.1:8777').rep
 const client = String(process.env.ADAOS_E2E_CLIENT_URL || 'http://127.0.0.1:8100/')
 const sourceDigest = String(process.env.ADAOS_E2E_SOURCE_DIGEST || '').trim()
 const expectedMaterialization = JSON.parse(process.env.ADAOS_E2E_EXPECTED_MATERIALIZATION || '{}')
+const captureOnly = process.env.ADAOS_E2E_CAPTURE_ONLY === '1'
+const formContract = JSON.parse(process.env.ADAOS_E2E_FORM_CONTRACT || 'null')
 const requiredInitialDataWidgets = JSON.parse(process.env.ADAOS_E2E_REQUIRED_INITIAL_DATA_WIDGETS || '[]')
+const localStackNavigation = JSON.parse(process.env.ADAOS_E2E_LOCAL_STACK_NAVIGATION || '[]')
 const spaceKind = String(process.env.ADAOS_E2E_SPACE_KIND || 'development').trim()
 const timeoutMs = Number(process.env.ADAOS_E2E_TIMEOUT_MS || 90_000)
 const authoritativeRuntimeOrigin = new URL(hub).origin
@@ -90,7 +94,10 @@ const report = {
   samples: [],
   passed: false,
 }
-const browser = await chromium.launch({ headless: true })
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.ADAOS_BUILDER_BROWSER_CHANNEL ? {channel: process.env.ADAOS_BUILDER_BROWSER_CHANNEL} : {}),
+})
 
 const blockingTextPatterns = [
   /renderer failed to load/i,
@@ -195,9 +202,10 @@ function formatToolFailureDiagnostic(diagnostic) {
 }
 
 async function waitForAuthoritativeData(page, sample, checkpoint) {
-  // Every navigation can issue the same cold authoritative reads as initial
-  // loading. A tab change must not shorten their existing response budget.
-  const settleTimeoutMs = Math.min(timeoutMs, 30_000)
+  // A workspace route can enqueue multiple independent reads on a cold DEV
+  // runtime. Observe their eventual results separately from the read-latency
+  // budgets. Initial-viewport and tab checks retain their existing bounds.
+  const settleTimeoutMs = Math.min(timeoutMs, checkpoint.startsWith('workspace:') ? 60_000 : 30_000)
   try {
     await page.waitForFunction(({ pending, runtime, present, required }) => {
       const visible = element => {
@@ -474,7 +482,16 @@ try {
   }
   for (const [layout, viewport] of Object.entries(layouts)) {
     console.error(`[builder-browser-feedback] ${layout}:context:start`)
-    const context = await browser.newContext({ viewport })
+    const context = await browser.newContext({ viewport, ...(formContract?.checks.length ? { serviceWorkers: 'block' } : {}) })
+    if (captureOnly) {
+      await context.route('**/api/tools/call', route => {
+        const request = route.request()
+        if (request.method() !== 'POST') return route.continue()
+        let body
+        try { body = request.postDataJSON() } catch {}
+        return body?.intent === 'read' ? route.continue() : route.abort('blockedbyclient')
+      })
+    }
     await context.addInitScript(({ hub, token, subnet, webspace }) => {
       window.__ADAOS_DEBUG__ = true
       window.__ADAOS_BASE__ = hub
@@ -573,11 +590,16 @@ try {
       sample.console_errors.push(message.text())
       responseDiagnosticTasks.push(Promise.all(message.args().map(async argument => {
         try {
-          return await argument.evaluate(value => value instanceof Error ? {
-            name: value.name,
-            message: String(value.message || '').slice(0, 4000),
-            stack: String(value.stack || '').slice(0, 8000),
-          } : null)
+          return await argument.evaluate(value => {
+            if (!value || typeof value !== 'object' || typeof value.name !== 'string' || typeof value.message !== 'string') {
+              return null
+            }
+            return {
+              name: value.name.slice(0, 120),
+              message: value.message.slice(0, 4000),
+              stack: typeof value.stack === 'string' ? value.stack.slice(0, 8000) : '',
+            }
+          })
         } catch { return null }
       })).then(details => {
         const errors = details.filter(Boolean)
@@ -701,8 +723,28 @@ try {
       paintTimings.first_useful_data_ms = Date.now()-navigationStartedAt
       paintTimings.paint_entries = await page.evaluate(() => performance.getEntriesByType('paint')
         .map(entry => ({name:entry.name,start_ms:Math.round(entry.startTime)})))
-      await page.screenshot({ path: path.join(output, `${layout}-initial.png`), fullPage: true })
+      await page.screenshot({ path: path.join(output, `${layout}-initial.png`), fullPage: !captureOnly })
       console.error(`[builder-browser-feedback] ${layout}:initial:captured`)
+      if (captureOnly) {
+        sample.authoritative_data_settled = authoritativeDataSettled
+        sample.observed_materialization = await readMaterialization()
+        continue
+      }
+
+      if (formContract?.checks.length) {
+        sample.form_contract_id = formContract.contract_id
+        sample.form_contract_checks = []
+        for (const check of formContract.checks) {
+          const result = await observeFormContract(page, check, {
+            runtimeOrigin: authoritativeRuntimeOrigin, clientOrigin: new URL(client).origin, timeout: interactionTimeoutMs,
+          })
+          sample.form_contract_checks.push(result)
+          if (result.status !== 'passed') {
+            sample.authoritative_data_settled = authoritativeDataSettled
+            throw new Error(`Required form journey ${check.ref}: ${result.message}`)
+          }
+        }
+      }
 
       const disposableRecords = []
       let commandJourneyError = null
@@ -1087,25 +1129,37 @@ try {
         '[data-webui-widget-type="navigation.tabs"] [role="tablist"]',
       ).filter({ visible: true }).first()
       const semanticTabs = semanticTabList.locator('[role="tab"]')
-      const tabCount = await semanticTabs.count()
-      const tabDescriptors = []
-      for (let index = 0; index < Math.min(tabCount, 12); index += 1) {
-        const tab = semanticTabs.nth(index)
-        if (!(await tab.isVisible())) continue
-        const descriptor = await tab.evaluate(element => ({
-          controls: element.getAttribute('aria-controls'),
+      const tabDescriptors = await semanticTabs.evaluateAll(elements => elements
+        .filter(element => element.getClientRects().length > 0)
+        .slice(0, 12)
+        .map(element => ({
+          widget: element.closest('[data-webui-widget-id]')?.getAttribute('data-webui-widget-id'),
           id: element.id,
-          text: String(element.textContent || '').replace(/\s+/g, ' ').trim(),
-        }))
-        tabDescriptors.push({ ...descriptor, index })
-      }
+          command: element.getAttribute('data-command-id'),
+          controls: element.getAttribute('aria-controls'),
+          name: element.getAttribute('aria-label') || String(element.textContent || '').replace(/\s+/g, ' ').trim(),
+        })))
+      let activatedTabCount = 0
       for (let index = 0; index < tabDescriptors.length; index += 1) {
         const descriptor = tabDescriptors[index]
-        const stableTab = semanticTabList.locator('[role="tab"]').nth(descriptor.index)
-        if (!(await stableTab.count()) || !(await stableTab.isVisible())) continue
-        if (await stableTab.isDisabled() || (await stableTab.getAttribute('aria-disabled')) === 'true') continue
-        const handle = await stableTab.elementHandle()
-        if (!handle) continue
+        const owner = descriptor.widget
+          ? interactionRoot.locator(`[data-webui-widget-id=${JSON.stringify(descriptor.widget)}]`)
+          : semanticTabList
+        const identity = [['id', descriptor.id], ['data-command-id', descriptor.command],
+          ['aria-controls', descriptor.controls]].find(([, value]) => value)
+        const stableTab = identity
+          ? owner.locator(`[role="tab"][${identity[0]}=${JSON.stringify(identity[1])}]`).filter({visible: true})
+          : owner.getByRole('tab', {name: descriptor.name, exact: true})
+        // A responsive rail can move a tab into overflow after it was observed.
+        // Snapshot the handle before checking its state and never fall through to a new index.
+        const handles = await stableTab.elementHandles()
+        if (handles.length !== 1) {
+          sample.warnings.push(`Semantic tab ${index + 1} is no longer uniquely visible`)
+          continue
+        }
+        const [handle] = handles
+        if (!await handle.evaluate(element => element.isConnected && !element.disabled
+            && element.getAttribute('aria-disabled') !== 'true')) continue
         console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:start`)
         try {
           await handle.focus()
@@ -1117,13 +1171,15 @@ try {
           console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:failed`)
           continue
         }
+        activatedTabCount += 1
         authoritativeDataSettled = await waitForAuthoritativeData(
           page,
           sample,
           `tab:${index + 1}`,
         ) && authoritativeDataSettled
-        const selected = await stableTab.getAttribute('aria-selected')
-        if (selected !== 'true') {
+        const selected = await stableTab.evaluateAll(elements => elements.length === 1
+          && elements[0].getAttribute('aria-selected') === 'true')
+        if (!selected) {
           sample.hard_failures.push(`Semantic tab ${index + 1} did not become selected`)
         }
         if (index < 6) {
@@ -1131,7 +1187,47 @@ try {
         }
         console.error(`[builder-browser-feedback] ${layout}:tab:${index + 1}:captured`)
       }
-      if (tabCount) sample.checks.push({ kind: 'semantic-tabs', count: tabCount })
+      if (tabDescriptors.length) {
+        sample.checks.push({ kind: 'semantic-tabs', count: activatedTabCount, discovered: tabDescriptors.length })
+      }
+
+      for (const navigation of localStackNavigation) {
+        const rail = interactionRoot.locator(`[data-webui-widget-id="${navigation.widget_id}"]`).first()
+        const drawer = interactionRoot.locator(`[data-region-trigger="${navigation.area}"]`).filter({visible: true}).first()
+        for (const id of navigation.commands) {
+          if (!(await rail.isVisible()) && await drawer.isVisible()) await drawer.click({timeout: interactionTimeoutMs})
+          const command = `[data-command-id="${id}"]`
+          const button = rail.locator(command).first()
+          // Ionic moves initial ARIA attributes inside the button's shadow tree.
+          const current = '[aria-current="page"]'
+          const selected = rail.locator(`${command}${current}, ${command} ${current}`).first()
+          if (!(await button.isVisible()) || await button.isDisabled()
+            || await button.getAttribute('disabled') !== null || await button.getAttribute('aria-disabled') === 'true') continue
+          if (!(await selected.count())) await button.click({timeout: interactionTimeoutMs})
+          try {
+            await selected.waitFor({state: 'attached', timeout: interactionTimeoutMs})
+          } catch {
+            sample.hard_failures.push(`Workspace navigation ${id} did not become selected`)
+            continue
+          }
+          if (await drawer.isVisible() && await drawer.getAttribute('aria-expanded') === 'true') {
+            await drawer.click({timeout: interactionTimeoutMs})
+          }
+          authoritativeDataSettled = await waitForAuthoritativeData(page, sample, `workspace:${id}`) && authoritativeDataSettled
+          const rendererFailures = await interactionRoot.locator(
+            '[data-webui-render-state="error"]:visible, [data-webui-render-state="unsupported"]:visible',
+          ).evaluateAll(elements => elements.map(element => ({
+            id: element.getAttribute('data-webui-widget-id') || element.getAttribute('data-webui-widget-type'),
+            text: String(element.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 500),
+          })))
+          for (const failure of rendererFailures) {
+            sample.hard_failures.push(`Workspace ${id}: widget ${failure.id || 'unknown'} failed to render: ${failure.text}`)
+          }
+          sample.checks.push({kind: 'workspace-screen', widget: navigation.widget_id, command: id,
+            renderer_failures: rendererFailures})
+          await page.screenshot({path: path.join(output, `${layout}-workspace-${id}.png`), fullPage: true})
+        }
+      }
       sample.authoritative_data_settled = authoritativeDataSettled
 
       const diagnostics = await page.evaluate(patternSources => {
@@ -1341,6 +1437,17 @@ for (const sample of report.samples) {
     isOptionalLoopbackDiscoveryProbe(failure)
     && failure.error === 'net::ERR_CONNECTION_REFUSED'
   )).length
+  // The regional lifecycle watcher is supplemental for an already materialized
+  // local DEV workspace. Keep its failure in the receipt without rejecting the
+  // independently observed local data and controls.
+  const optionalLifecycleDisconnects = new Set(spaceKind === 'development'
+    && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(hub).hostname)
+    && sample.runtime_identity && sample.observed_materialization && sample.authoritative_data_settled
+    ? sample.request_failures.filter(failure => failure.status === 0 && failure.method === 'GET'
+      && failure.error === 'net::ERR_CONNECTION_CLOSED'
+      && isAdmittedPlatformControlRequest(new URL(failure.url)))
+    : [])
+  let expectedLifecycleConsoleErrors = optionalLifecycleDisconnects.size
   for (const error of sample.console_errors) {
     if (/^Failed to load resource: the server responded with a status of (401|404)/i.test(error)) {
       sample.warnings.push(`Browser bootstrap resource warning: ${error}`)
@@ -1348,6 +1455,9 @@ for (const sample of report.samples) {
       && expectedRefusedConsoleErrors > 0) {
       expectedRefusedConsoleErrors -= 1
       sample.warnings.push(`Expected local bootstrap probe: ${error}`)
+    } else if (error === 'Failed to load resource: net::ERR_CONNECTION_CLOSED' && expectedLifecycleConsoleErrors > 0) {
+      expectedLifecycleConsoleErrors -= 1
+      sample.warnings.push(`Local DEV lifecycle observation disconnected: ${error}`)
     } else {
       sample.hard_failures.push(`Console error: ${error}`)
     }
@@ -1360,7 +1470,9 @@ for (const sample of report.samples) {
       && target.searchParams.get('profile') === 'probe'
     const browserCancelledRequest = failure.status === 0 && failure.error === 'net::ERR_ABORTED'
     const optionalLoopbackDiscoveryProbe = isOptionalLoopbackDiscoveryProbe(failure)
-    if (expectedDevBootstrapMiss || expectedAuthProbe || browserCancelledRequest || optionalLoopbackDiscoveryProbe) {
+    if (optionalLifecycleDisconnects.has(failure)) {
+      sample.warnings.push(`Local DEV lifecycle observation disconnected: ${failure.method} ${failure.url}`)
+    } else if (expectedDevBootstrapMiss || expectedAuthProbe || browserCancelledRequest || optionalLoopbackDiscoveryProbe) {
       sample.warnings.push(`Expected local bootstrap probe: HTTP ${failure.status} ${failure.method} ${failure.url}`)
     } else {
       sample.hard_failures.push(

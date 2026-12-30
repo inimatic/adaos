@@ -13,6 +13,7 @@ from adaos.services.applications import (
     compile_setup_contract,
     register_development_report_service,
 )
+from adaos.services.builder import workbench as builder_workbench
 
 
 class _StubService:
@@ -77,7 +78,7 @@ def test_dashboard_projection_does_not_expand_development_history_and_keeps_targ
     assert result['local_development']['builder'] == {'selected_object_type':'scenario','selected_object_id':'one'}
 
 
-def test_dashboard_uses_the_publishers_project_channel_and_does_not_resurrect_a_cleared_release(monkeypatch):
+def test_dashboard_uses_the_publishers_public_catalog_and_does_not_resurrect_a_cleared_release(monkeypatch):
     digest = "sha256:" + "a" * 64
     release = {"release_digest": digest, "version": "1.0.0"}
     model = {"application": {"application_id": "one", "legacy_project_id": "project-one", "publisher_ref": "subnet:home"},
@@ -91,8 +92,8 @@ def test_dashboard_uses_the_publishers_project_channel_and_does_not_resurrect_a_
     monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:home")
     observed = {"stable": {"state": "published", "release": {**release, "published_at": "2026-11-04"}},
                 "prerelease": {"state": "absent"}}
-    def public_channels(project_id):
-        assert project_id == "project-one"
+    def public_channels(application):
+        assert application["legacy_project_id"] == "project-one"
         return observed
     monkeypatch.setattr(applications, "_publisher_channels", public_channels)
     result = applications._with_application_runtime_facts(dict(model), "one", "desktop")
@@ -526,7 +527,7 @@ def test_current_builder_application_returns_selected_work_and_preview(
     monkeypatch.setattr(
         applications, "_admit_active_skill_capability", required.append
     )
-    monkeypatch.setattr(applications, "BuilderWorkbenchService", Workbench)
+    monkeypatch.setattr(builder_workbench, "BuilderWorkbenchService", Workbench)
     monkeypatch.setattr(
         applications,
         "_development_workflow_summary",
@@ -590,7 +591,7 @@ def test_current_builder_application_refuses_to_guess_between_hosts(
     monkeypatch.setattr(
         applications, "_admit_active_skill_capability", lambda _capability: None
     )
-    monkeypatch.setattr(applications, "BuilderWorkbenchService", Workbench)
+    monkeypatch.setattr(builder_workbench, "BuilderWorkbenchService", Workbench)
 
     result = applications.get_current_builder_application()
 
@@ -656,6 +657,36 @@ def test_sdk_application_mutations_forward_complete_review_context(monkeypatch) 
             "capability": "applications.apply",
         },
     )
+
+
+def test_component_inventory_uses_the_unplaced_edition_without_dashboard_reads(tmp_path, monkeypatch):
+    from adaos.services.applications import ApplicationService, ApplicationStore
+    from test_application_invocation_authority import add_selected
+    from test_application_registry_navigation import release, selection
+
+    store = ApplicationStore(tmp_path)
+    application, stable = add_selected(store, "recipes", presentation="recipes", supporting=("skill:timer",))
+    store.set_channel(application.application_id, "stable", stable.release_digest, expected_release_digest=None)
+    beta = release(application, "beta_recipes", supporting=("skill:trial_timer",), version="2.0.0-beta.1")
+    store.put_release(beta)
+    placed = store.save_runtime_selection(selection(beta, revision=2), expected_revision=1)
+    assert store.detach_runtime_placement(placed) == "detached"
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    monkeypatch.setattr(applications, "_service", lambda: ApplicationService(store))
+    monkeypatch.setattr(applications, "_local_subnet_ref", lambda: "subnet:consumer")
+    model = applications.get_application("recipes", webspace_id="new-desktop")
+    assert model["component_inventory"]
+    assert {row["component_ref"] for row in model["component_inventory"]} == {"scenario:beta_recipes", "skill:trial_timer"}
+
+    def forbid(*args, **kwargs):
+        pytest.fail("the addressed component read expanded unrelated detail")
+
+    monkeypatch.setattr(applications, "get_application", forbid)
+    monkeypatch.setattr(applications, "_enrich_application_models", forbid)
+    monkeypatch.setattr(applications, "_with_application_runtime_facts", forbid)
+    monkeypatch.setattr(ApplicationStore, "list_operations", forbid)
+    monkeypatch.setattr(ApplicationStore, "list_managed_applications", forbid)
+    assert applications.list_application_components(" recipes ", webspace_id="new-desktop") == model["component_inventory"]
 
 
 def test_component_application_owners_use_bounded_reference_index(monkeypatch) -> None:
@@ -1765,6 +1796,59 @@ def test_execution_placement_readiness_counts_components_not_raw_instances() -> 
     assert placement["observed_ready_component_count"] == 1
 
 
+def test_execution_placement_readiness_requires_a_selected_node():
+    from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
+
+    release_digest = "sha256:" + "a" * 64
+    package_digest = "sha256:" + "b" * 64
+    desired = ProjectDeployment("application-deployment:mail", "project:mail", release_digest, "home", 2,
+        (ComponentPlacementPolicy("skill:mail", "selected_nodes", selected_node_ids=("node-next",)),))
+    old_node = ComponentActivation("previous-mail", desired.deployment_id, "skill:mail", "node-old",
+                                   release_digest, package_digest, 1, "active")
+    placement = applications._execution_placement_payload(desired, (old_node,), partial=False)
+    assert placement["observed_active_count"] == 1
+    assert placement["observed_ready_component_count"] == 0
+
+
+def test_execution_placement_withholds_mixed_desired_and_activation_revisions(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from adaos.domain.project_deployment import ComponentActivation, ComponentPlacementPolicy, ProjectDeployment
+    from adaos.services.project_deployment.activation_observation import ActivationObservationIndex
+    from adaos.services.project_deployment.store import ProjectDeploymentStore
+
+    release_digest = "sha256:" + "a" * 64
+    package_digest = "sha256:" + "b" * 64
+    target = ComponentPlacementPolicy("skill:mail", "selected_nodes", selected_node_ids=("node-old",))
+    initial = ProjectDeployment("application-deployment:mail", "project:mail", release_digest, "home", 1, (target,))
+    updated = replace(initial, revision=2, placements=(replace(target, selected_node_ids=("node-next",)),))
+    store = ProjectDeploymentStore(state_dir=tmp_path)
+    store.save_deployment(initial, expected_revision=0, actor_ref="user:owner", reason="initial placement")
+    old = ComponentActivation("previous-mail", initial.deployment_id, "skill:mail", "node-old",
+                              release_digest, package_digest, 1, "active")
+    store.put_activation(old)
+    ActivationObservationIndex(store).rebuild(only_if_needed=True)
+    observe = ProjectDeploymentStore.observe_activations
+
+    def update_before_observation(native, *args, **kwargs):
+        native.save_deployment(updated, expected_revision=1, actor_ref="user:owner", reason="placement owner changed")
+        native.put_activation(replace(old, activation_id="next-mail", node_id="node-next", generation=2))
+        return observe(native, *args, **kwargs)
+
+    monkeypatch.setattr(applications, "_state_dir", lambda: tmp_path)
+    with monkeypatch.context() as held:
+        held.setattr(ProjectDeploymentStore, "observe_activations", update_before_observation)
+        partial = applications._execution_placement_index(["mail"])["mail"]
+    assert partial["revision"] == 2 and partial["status"] == "unavailable" and partial["partial"]
+    assert partial["desired"][0]["selected_node_ids"] == ["node-next"]
+    assert partial["observed"] == []
+
+    current = applications._execution_placement_index(["mail"])["mail"]
+    assert current["revision"] == 2 and not current["partial"]
+    assert {row["node_id"] for row in current["observed"]} == {"node-old", "node-next"}
+    assert current["observed_ready_component_count"] == 1
+
+
 def test_application_show_enriches_only_the_requested_model(monkeypatch) -> None:
     models = [
         {
@@ -2320,7 +2404,7 @@ def test_application_list_includes_read_only_workspace_project_projection(
 
     class Projection:
         def __init__(self, _state_dir):
-            pass
+            self.navigation = SimpleNamespace(catalog_candidates=lambda **_: None)
 
         def list_workspace_projects(self, **_kwargs):
             return [
@@ -2659,8 +2743,12 @@ def test_workspace_project_access_surface_is_read_only(monkeypatch) -> None:
 
 
 def test_sdk_exposes_development_report_status_without_internal_store_access() -> None:
+    from adaos.domain.personalization_access import SubjectRef
+    from adaos.services.policy.caller import verified_caller
+
     class Reports:
-        def list_reports(self):
+        def reporter_reviews(self, principal_ref):
+            assert principal_ref == "user:owner"
             return [{"report_id": "report.1"}]
 
         def get_report(self, report_id):
@@ -2677,7 +2765,8 @@ def test_sdk_exposes_development_report_status_without_internal_store_access() -
 
     register_development_report_service(Reports())
     try:
-        assert applications.list_development_reports()[0]["report_id"] == "report.1"
+        with verified_caller(SubjectRef("user", "owner")):
+            assert applications.list_development_reports()[0]["report_id"] == "report.1"
         assert (
             applications.get_development_report_status("report.1")["status"]
             == "accepted"

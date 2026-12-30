@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal, Mapping
@@ -644,6 +645,10 @@ def _emit_entity_registry_changed(
                 reason=reason,
             )
             events.append({"topic": named_entities.ENTITY_REGISTRY_CHANGED, "payload": payload})
+            if kind == "redevice" and previous_online == current_online and previous_connection == current_connection:
+                from adaos.services.device_presence import DEVICE_INVENTORY_CHANGED
+
+                events.append({"topic": DEVICE_INVENTORY_CHANGED, "payload": {"kind": kind}})
         bus = get_ctx().bus
         for event in events:
             topic = str(event.get("topic") or "").strip()
@@ -1768,14 +1773,25 @@ def _normalize_browser_session_freshness(entry: Mapping[str, Any], *, now: float
     return normalized
 
 
+def browser_runtime_snapshots() -> tuple[dict[str, Any], dict[str, Any]]:
+    # These transports keep their active sessions in process. Inventory reads
+    # can observe a running owner without importing an unused transport stack.
+    snapshots = []
+    for module_name, reader_name in (
+        ("adaos.services.yjs.gateway_ws", "active_browser_session_snapshot"),
+        ("adaos.services.webrtc.peer", "webrtc_peer_snapshot"),
+    ):
+        read = getattr(sys.modules.get(module_name), reader_name, None)
+        try:
+            snapshots.append(read() if callable(read) else {})
+        except Exception:
+            snapshots.append({})
+    return snapshots[0], snapshots[1]
+
+
 def _active_browser_runtime_peers() -> list[dict[str, Any]]:
     peers: list[dict[str, Any]] = []
-    try:
-        from adaos.services.yjs.gateway_ws import active_browser_session_snapshot
-
-        active = active_browser_session_snapshot()
-    except Exception:
-        active = {}
+    active, active_webrtc = browser_runtime_snapshots()
     for raw in list(active.get("peers") or []):
         if not isinstance(raw, Mapping):
             continue
@@ -1785,12 +1801,6 @@ def _active_browser_runtime_peers() -> list[dict[str, Any]]:
         row["online"] = True
         peers.append(row)
 
-    try:
-        from adaos.services.webrtc.peer import webrtc_peer_snapshot
-
-        active_webrtc = webrtc_peer_snapshot()
-    except Exception:
-        active_webrtc = {}
     for raw in list(active_webrtc.get("peers") or []):
         if not isinstance(raw, Mapping):
             continue
@@ -1809,7 +1819,7 @@ def _active_browser_runtime_peers() -> list[dict[str, Any]]:
     return peers
 
 
-def browser_snapshot() -> list[dict[str, Any]]:
+def browser_snapshot(*, include_parent_policy: bool = False) -> list[dict[str, Any]]:
     now = _now_ts()
     stored_entries = list_links("browser")
     # Policy may be written before the first post-rename heartbeat.  Keep it
@@ -1927,6 +1937,17 @@ def browser_snapshot() -> list[dict[str, Any]]:
                 },
             },
         )
+    if include_parent_policy:
+        for entry_id, entry in by_id.items():
+            parent_id, _, page_id = entry_id.partition("::")
+            if not page_id.startswith("page_"):
+                continue
+            parent = by_id.get(parent_id) or stored_by_id.get(parent_id)
+            if parent:
+                entry["parent_browser_policy"] = {
+                    key: parent.get(key)
+                    for key in ("display_name", "device_display_name", "hostname", "browser_family", "os_name", "form_factor")
+                }
     return list(by_id.values())
 
 

@@ -11,6 +11,8 @@ from adaos.services.applications import runtime_channel, trial_runtime
 
 @pytest.fixture
 def selected(monkeypatch,tmp_path):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
     selection=SimpleNamespace(application_id='owned-app',runtime_root_ref='trial:candidate',release_digest='digest',
                               source='local_trial',revision=1)
     owner=SimpleNamespace(paths=SimpleNamespace(state_dir=lambda:tmp_path))
@@ -21,14 +23,19 @@ def selected(monkeypatch,tmp_path):
         assert root==selection.runtime_root_ref and digest==selection.release_digest
         yield
     channel.execution=execution
-    store=SimpleNamespace(list_selected_runtime_editions=lambda:(selection,),release_has_component=lambda *args,**kwargs:True,
+    store=SimpleNamespace(selected_editions=lambda:(selection,),release_has_component=lambda *args,**kwargs:True,
         get_release=lambda *args:SimpleNamespace(project_release=SimpleNamespace(version='1.0.0')))
+    monkeypatch.setattr(ApplicationNavigationProjection, 'component_candidates', lambda _nav, ref, **_kwargs:
+        SimpleNamespace(selected_editions=store.selected_editions() if ref == 'skill:owned-service' else ()))
     monkeypatch.setattr(application_store,'ApplicationStore',lambda path:store)
     monkeypatch.setattr(runtime_channel,'ApplicationRuntimeChannel',lambda *args:channel)
     trial_ctx=SimpleNamespace(paths=SimpleNamespace(state_dir=lambda:tmp_path/'trial'))
     calls=[]
     runtime=SimpleNamespace(ready_manager=lambda name:calls.append(name),context=lambda:trial_ctx)
-    monkeypatch.setattr(trial_runtime.NativeTrialRuntime,'resolve',lambda ctx,candidate,digest:runtime)
+    def resolve(ctx, candidate, digest, *, application_id):
+        assert application_id == selection.application_id
+        return runtime
+    monkeypatch.setattr(trial_runtime.NativeTrialRuntime,'resolve',resolve)
     monkeypatch.setattr(services,'ServiceSkillSupervisor',lambda:SimpleNamespace(_ctx=trial_ctx,_shutdown_requested=False))
     monkeypatch.setattr(services,'_APPLICATION_SUPERVISORS',{})
     return default,selection,store,channel,trial_ctx,calls
@@ -48,7 +55,6 @@ def test_workspace_and_unowned_services_keep_default_supervisor(selected):
     selection.runtime_root_ref='workspace'
     selection.source='stable_installation'
     assert services.selected_application_service_supervisor('owned-service',default) is default
-    store.release_has_component=lambda *args,**kwargs:False
     assert services.selected_application_service_supervisor('shared-service',default) is default
 
 
@@ -67,8 +73,6 @@ def test_pending_or_retired_runtime_never_falls_back_to_workspace(selected):
 def test_service_membership_is_checked_once_per_distinct_release_not_placement(selected):
     default, selection, store, channel, *_ = selected
     placements = [SimpleNamespace(**vars(selection), webspace_id=f'host-{index}') for index in range(80)]
-    other = SimpleNamespace(application_id='other-app', runtime_root_ref='workspace', release_digest='other')
-    store.list_selected_runtime_editions = lambda: (selection, other)
     membership_calls = []
     channel_reads = []
     def membership(application_id, digest, **kwargs):
@@ -78,7 +82,7 @@ def test_service_membership_is_checked_once_per_distinct_release_not_placement(s
     channel.read_snapshot = lambda: channel_reads.append(True) or SimpleNamespace(
         selected_edition=selection, placements=tuple(placements))
     assert services.selected_application_service_supervisor('owned-service', default) is not default
-    assert membership_calls == [('owned-app', 'digest'), ('other-app', 'other')]
+    assert membership_calls == [('owned-app', 'digest')]
     assert len(channel_reads) == 1
     # No cross-request authority cache: a later retirement is read again.
     channel.read_snapshot = lambda: SimpleNamespace(selected_edition=None, placements=())
@@ -114,8 +118,6 @@ def prepared_services(tmp_path):
 
 
 def test_prepared_service_resolution_checks_only_the_exact_selected_owner(prepared_services, monkeypatch):
-    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
-
     world = prepared_services
     membership = application_store.ApplicationStore.release_has_component
     calls = []
@@ -125,22 +127,31 @@ def test_prepared_service_resolution_checks_only_the_exact_selected_owner(prepar
         return membership(store, app_id, digest, **kwargs)
 
     monkeypatch.setattr(application_store.ApplicationStore, 'release_has_component', counted)
-    with monkeypatch.context() as legacy:
-        legacy.setattr(ApplicationNavigationProjection, 'component_candidates', lambda *_, **__: None)
-        assert services.selected_application_service_supervisor('owned_service', world.default) is world.default
-        assert len(calls) == 13  # one exact owner and twelve other selected releases
-        old_authority = dict(world.default._application_services['owned_service'])
-    calls.clear()
     monkeypatch.setattr(application_store.ApplicationStore, 'list_runtime_selections',
                         lambda *_: pytest.fail('prepared service route enumerated runtime channels'))
     monkeypatch.setattr(application_store.ApplicationStore, 'list_selected_runtime_editions',
                         lambda *_: pytest.fail('prepared service route enumerated editions'))
     assert services.selected_application_service_supervisor('owned_service', world.default) is world.default
-    assert world.default._application_services['owned_service'] == old_authority
+    assert world.default._application_services['owned_service'] == {
+        'ADAOS_APPLICATION_ID': world.app.application_id,
+        'ADAOS_APPLICATION_RELEASE_DIGEST': world.release.release_digest,
+        'ADAOS_APPLICATION_RELEASE_VERSION': world.release.project_release.version,
+        'ADAOS_APPLICATION_RUNTIME_ROOT': 'workspace',
+    }
     assert calls == [(world.app.application_id, world.release.release_digest)]
     calls.clear()
     assert services.selected_application_service_supervisor('missing_service', world.default) is world.default
     assert calls == []
+
+
+def test_unprepared_service_does_not_scan_selected_editions(prepared_services, monkeypatch):
+    from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+
+    monkeypatch.setattr(ApplicationNavigationProjection, 'component_candidates', lambda *_, **__: None)
+    monkeypatch.setattr(application_store.ApplicationStore, 'list_selected_runtime_editions',
+                        lambda *_: pytest.fail('unprepared service route enumerated editions'))
+    with pytest.raises(runtime_channel.RuntimeChannelConflict, match='projection unavailable'):
+        services.selected_application_service_supervisor('owned_service', prepared_services.default)
 
 
 def test_prepared_service_does_not_fall_back_when_its_owner_projection_is_pending(prepared_services, monkeypatch):
@@ -202,7 +213,7 @@ def test_distinct_legacy_runtime_roots_are_not_hidden_by_membership_deduplicatio
     default, selection, store, channel, *_ = selected
     other = SimpleNamespace(application_id=selection.application_id,
         runtime_root_ref='trial:other', release_digest=selection.release_digest)
-    store.list_selected_runtime_editions = lambda: (selection, other)
+    store.selected_editions = lambda: (selection, other)
     channel.read_snapshot = lambda: None
     with pytest.raises(runtime_channel.RuntimeChannelConflict, match='conflicting'):
         services.selected_application_service_supervisor('owned-service', default)
@@ -211,7 +222,7 @@ def test_distinct_legacy_runtime_roots_are_not_hidden_by_membership_deduplicatio
 def test_different_application_service_owners_remain_ambiguous(selected):
     default, selection, store, channel, *_ = selected
     other = SimpleNamespace(application_id='another-owner', runtime_root_ref='workspace', release_digest='other')
-    store.list_selected_runtime_editions = lambda: (selection, other)
+    store.selected_editions = lambda: (selection, other)
     channel.read_snapshot = lambda: None
     with pytest.raises(runtime_channel.RuntimeChannelConflict, match='conflicting'):
         services.selected_application_service_supervisor('owned-service', default)

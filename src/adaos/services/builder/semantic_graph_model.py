@@ -90,6 +90,9 @@ def _node_contract(kind: str) -> str:
         "workspace_group": "workspaceGroup",
         "workspace_mode": "workspaceMode",
         "workspace_compact_peers": "workspaceCompactPeers",
+        "workspace_browsing": "workspaceBrowsing",
+        "workspace_operation": "workspaceOperation",
+        "workspace_command_bar": "workspaceCommandBar",
         "activity_experience": "activityExperience",
         "activity_moment": "activityMoment",
         "resource": "resource",
@@ -217,6 +220,7 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
         switcher = payload["mode_switcher"]
         modes = switcher.pop("modes") if switcher is not None else []
         peers = payload.pop("compact_peers")
+        browsing = payload.pop("browsing", None)
         add_node(workspace_ref, "workspace_composition", payload, "$.layout.workspace")
         add_edge(layout_ref, "layout.workspace", workspace_ref, dependency=False, ordinal=0, path="$.workspace")
         for ordinal, group in enumerate(groups):
@@ -231,6 +235,18 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             ref = f"peer:{peers['id']}"
             add_node(ref, "workspace_compact_peers", peers, "$.layout.workspace.compact_peers")
             add_edge(workspace_ref, "workspace.compact_peers", ref, dependency=False, ordinal=0, path="$.compact_peers")
+        if browsing is not None:
+            reference = f"browsing:{document_id}"
+            add_node(reference, "workspace_browsing", {key: value for key, value in browsing.items()
+                                                        if key not in {"operations", "command_bars"}}, "$.layout.workspace.browsing")
+            add_edge(workspace_ref, "workspace.browsing", reference, dependency=False, ordinal=0, path="$.browsing")
+            for collection, prefix, kind in (("operations", "operation", "workspace_operation"),
+                                              ("command_bars", "command_bar", "workspace_command_bar")):
+                for ordinal, item in enumerate(browsing[collection]):
+                    ref = f"{prefix}:{item['id']}"
+                    add_node(ref, kind, item, f"$.layout.workspace.browsing.{collection}[{ordinal}]")
+                    add_edge(reference, "browsing." + prefix, ref, dependency=False, ordinal=ordinal,
+                             path=f"$.{collection}[{ordinal}]")
 
     if activity is not None:
         activity_ref = f"activity:{activity['id']}"
@@ -374,6 +390,23 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             add_known_dependency(ref, "peer.default_region", f"region:{peers['default_region_ref']}", "$.default_region_ref")
             for ordinal, member in enumerate(peers["members"]):
                 add_known_dependency(ref, "peer.region", f"region:{member['region_ref']}", f"$.members[{ordinal}].region_ref", ordinal)
+        if browsing := workspace.get("browsing"):
+            reference = f"browsing:{document_id}"
+            for index, pane in enumerate(browsing["panes"]):
+                add_known_dependency(reference, "browsing.pane", f"view:{pane['view_ref']}", f"$.panes[{index}].view_ref", index)
+            for name in ("summary_region_ref", "queue_region_ref"):
+                if region := browsing[name]:
+                    add_known_dependency(reference, "browsing.region", f"region:{region}", f"$.{name}")
+            for bar in browsing["command_bars"]:
+                bar_ref = f"command_bar:{bar['id']}"
+                add_known_dependency(bar_ref, "command_bar.region", f"region:{bar['region_ref']}", "$.region_ref")
+                for index, button in enumerate(bar["buttons"]):
+                    add_known_dependency(bar_ref, "command_bar.invokes", f"operation:{button['operation_ref']}",
+                                         f"$.buttons[{index}].operation_ref")
+                for menu_index, menu in enumerate(bar["menus"]):
+                    for index, operation in enumerate(menu["operation_refs"]):
+                        add_known_dependency(bar_ref, "command_bar.invokes", f"operation:{operation}",
+                                             f"$.menus[{menu_index}].operation_refs[{index}]")
 
     if activity is not None:
         from .semantic_activity import moment_members, activity_text_slots
@@ -623,6 +656,11 @@ def semantic_document_to_graph(document: Mapping[str, Any], *, brief: Mapping[st
             dependency=True,
             path="$.capability_ref",
         )
+        if capability_ref == "visual.resultViewer":
+            for index, item in enumerate(surface["fixture"]["items"]):
+                for field in ("result_ref", "decision_ref"):
+                    if ref := item[field]:
+                        add_known_dependency(source_ref, "result_viewer." + field, ref, f"$.fixture.items[{index}].{field}", index)
         region_role = str(surface.get("region_role") or "")
         if region_role in region_nodes:
             add_known_dependency(source_ref, "surface.region", region_nodes[region_role], "$.region_role")
@@ -707,6 +745,15 @@ def _graph_to_document_unchecked(graph: Mapping[str, Any]) -> dict[str, Any]:
         if len(peers) > 1:
             raise SemanticGraphError("semantic graph requires at most one compact peer group")
         workspace["compact_peers"] = copy.deepcopy(index[peers[0]]["payload"]) if peers else None
+        browsing_refs = _children(graph, workspace_ref, "workspace.browsing")
+        if browsing_refs:
+            if len(browsing_refs) != 1:
+                raise SemanticGraphError("semantic graph requires at most one workspace browser")
+            reference = browsing_refs[0]
+            browsing = copy.deepcopy(index[reference]["payload"])
+            for collection, relation in (("operations", "browsing.operation"), ("command_bars", "browsing.command_bar")):
+                browsing[collection] = [copy.deepcopy(index[ref]["payload"]) for ref in _children(graph, reference, relation)]
+            workspace["browsing"] = browsing
         layout["workspace"] = workspace
     activity_refs = _children(graph, layout_ref, "layout.activity")
     if activity_refs:
@@ -760,14 +807,16 @@ def semantic_graph_to_document(graph: Mapping[str, Any], *, brief: Mapping[str, 
     return _graph_to_document_unchecked(graph)
 
 
-def canonicalize_semantic_graph(graph: Mapping[str, Any]) -> dict[str, Any]:
+def canonicalize_semantic_graph(
+    graph: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Rebuild digests and derived edges after an admitted node-payload edit."""
     _validate_graph_structure(graph, verify_digests=False)
     document = _graph_to_document_unchecked(graph)
     from .semantic_prototype import validate_semantic_prototype
 
-    validate_semantic_prototype(document)
-    return semantic_document_to_graph(document)
+    validate_semantic_prototype(document, brief=brief)
+    return semantic_document_to_graph(document, brief=brief)
 
 
 def semantic_graph_receipt(graph: Mapping[str, Any]) -> dict[str, Any]:
@@ -786,24 +835,27 @@ def semantic_graph_receipt(graph: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def semantic_graph_dependency_closure(
-    graph: Mapping[str, Any], roots: Sequence[str]
+    graph: Mapping[str, Any], roots: Sequence[str], *, brief: Mapping[str, Any] | None = None,
+    reverse: bool = False,
 ) -> list[str]:
-    return semantic_graph_dependency_closures(graph,[roots])[0]
+    return semantic_graph_dependency_closures(graph, [roots], brief=brief, reverse=reverse)[0]
 
 
 def semantic_graph_dependency_closures(
-    graph: Mapping[str, Any], root_groups: Sequence[Sequence[str]]
+    graph: Mapping[str, Any], root_groups: Sequence[Sequence[str]], *, brief: Mapping[str, Any] | None = None,
+    reverse: bool = False,
 ) -> list[list[str]]:
     """Validate one immutable graph once for multiple independent closures."""
-    validate_semantic_graph(graph)
+    validate_semantic_graph(graph, brief=brief)
     index = {str(item["ref"]) for item in graph["nodes"]}
     groups=[[str(ref) for ref in roots] for roots in root_groups]
     if any(ref not in index for roots in groups for ref in roots):
         raise SemanticGraphError("dependency roots are absent from the semantic graph")
     dependencies: dict[str, list[str]] = defaultdict(list)
+    source, target = ("target", "source") if reverse else ("source", "target")
     for edge in graph["edges"]:
         if edge["dependency"]:
-            dependencies[str(edge["source"])].append(str(edge["target"]))
+            dependencies[str(edge[source])].append(str(edge[target]))
     result=[]
     for roots in groups:
         pending=roots[:];visited: set[str] = set()
@@ -852,10 +904,10 @@ def _diff_values(
 
 
 def semantic_graph_diff(
-    before: Mapping[str, Any], after: Mapping[str, Any]
+    before: Mapping[str, Any], after: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    validate_semantic_graph(before)
-    validate_semantic_graph(after)
+    validate_semantic_graph(before, brief=brief)
+    validate_semantic_graph(after, brief=brief)
     left = {str(item["ref"]): item for item in before["nodes"]}
     right = {str(item["ref"]): item for item in after["nodes"]}
     changes: list[dict[str, Any]] = []

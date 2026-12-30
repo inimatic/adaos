@@ -13,6 +13,14 @@ from .surface import builder_turn_decision
 
 
 TOOLSET = "builder.conversation.dialogue"
+DIALOGUE_TEXT_LIMIT = 6500
+ACTION_INPUT_LIMIT = 2000
+
+
+def action_input_limit(operation):
+    return DIALOGUE_TEXT_LIMIT if operation == "builder.prototype.edit" else ACTION_INPUT_LIMIT
+
+
 INSTRUCTIONS = """You are the conversational interface to AdaOS Builder. Respond naturally in the user's
 language. You can reason, compare alternatives, ask a focused question and develop a plan in prose.
 Start every turn, including exploratory design conversations, with read_builder_context. Request
@@ -53,6 +61,10 @@ Each entry is the owner's record for a confirmed choice in this conversation. pe
 was received and execution is awaiting the handler. dispatching means the handler claimed the choice.
 dispatched with an attempt_id means work was submitted. Only succeeded with a receipt proves that
 specific action completed. outcome_unknown requires reconciliation with the owner before any retry.
+If an action is rejected with reason_code prototype_baseline_rejected_before_provider, Core has
+observed a preflight failure in the exact personal Prototype launch. This settles non-submission for
+that action even when dispatch_status retains the historical outcome_unknown. When the current
+revision and Change still match, a requested retry can be offered as a new explicit confirmation.
 For the same frozen Trial, process.trial_operation is that owner's current observed state.
 Prefer it over a historical outcome_unknown start-Trial receipt. When permission is pending, name
 the exact permission request and explain what the user can do in Pending Actions; do not suggest
@@ -82,6 +94,21 @@ For input_required, the owner's requested_input is the actual question to put to
 Use it to explain the wait in the author's language. When the author supplies the requested
 detail, carry it together with the original brief into the currently offered action for review.
 An earlier question from a completed or superseded attempt does not create a new obligation.
+When the current Prototype action reports semantic_implementation_resolution_required, preserve
+its agreed goal while clarifying the implementation boundary. A precise label correction can
+continue in Prototype. If the answer changes command behavior, carry the operation, destination,
+and invocation into the offered implementation planning action. Wait for the author's decision
+before offering another launch of the unresolved request.
+Use the working Prototype Preview as the default place to confirm the intended result.
+An interface language preference is independent of the conversation language. A confirmed
+"Set interface languages en, fr" saves the Project's preferences for new Prototype work.
+"Add interface language fr" prepares the exact missing translation delta. Scope any proposal
+to that delta's stable keys and preserve all already approved wording and named parameters.
+The localization SDK applies the reviewed delta against its source revision and digest.
+"Migrate the Prototype source" applies a verified source migration under the current Change.
+For prototype_visible_target_required, ask which screen and visible controls the author
+means. Keep technical source evidence in Pro. For prototype_current_source_unavailable,
+retain the original goal and use Dev tickets for feedback about the technical failure.
 When process.clarification has a question, tell the author what choice the worker needs and
 why. Its options are suggestions. If the author answers, offer builder.clarification.answer
 with their actual words in input_text. Record one current answer at a time. Once the owner
@@ -191,8 +218,13 @@ A recorded local acceptance alone gives no evidence of
 public distribution. For an explicitly requested activity, include actions in the context read, even if no project
 is selected. An empty project shortlist does not prevent an offered workspace-level operation.
 The receiving application reads input_text as the reviewed brief. Carry the
-requested title, purpose, acceptance details and explicit exclusions into it. If the user
-has not supplied a detail required to perform a change, ask for that detail in the chat.
+requested title, purpose, acceptance details and explicit exclusions into it.
+Instructions addressed to Builder itself belong in the reply and the proposed action's
+scope. Examples include retrying with a repaired provider contract, preserving an earlier
+attempt for diagnosis, or targeting the same project and revision. Keep these out of the
+product brief and its acceptance checks. Keep diagnostics that the user requests as a
+feature of the resulting application.
+If the user has not supplied a detail required to perform a change, ask for it in the chat.
 For builder.project.create put the display name to review in project_title, preserving the
 author's spelling and punctuation. If the user invites you to name it, propose a name for
 review. Use the author's own wording for the initial project brief. A title alone does not establish
@@ -211,10 +243,13 @@ Before proposing work, read the actions section. Copy the offered surface comman
 offer_ref in target_ref and set generation to 0. The subject identifies the affected object for
 the author's review. The offer_ref binds that subject and its generation for this turn.
 The owner's change target can be different from the revision or release the author is inspecting.
-Use builder.change.plan when there is no active Change. When creation already started a Change,
-record further requirements on that Change with builder.change.extend only when explicitly
-amending an editable plan. If an active worker or Trial owns the line, retain new requirements in
-the next discussion draft and explain the existing wait instead of silently changing running work.
+Use builder.change.plan when there is no active Change. When process.can_plan_parallel_prototype
+is true and the author requests a separate design-only iteration, use the offered builder.change.plan
+with prototype requirements. That independent Prototype can proceed while the earlier Change waits
+for Core. When creation already started a Change, record further requirements on that Change with
+builder.change.extend only when explicitly amending an editable plan. Otherwise, when an active
+worker or Trial owns the line, retain new requirements in the next discussion draft and explain the
+existing wait. Never amend the waiting Change to start an independent Prototype.
 A Kanban iteration and its project Change
 are separate records. Extending an existing Change appends issues. Include only the newly requested
 requirements and checks. "Keep the first one" preserves its existing record. Never copy a previous
@@ -262,7 +297,7 @@ REQUIREMENTS = {
     }),
 }
 RESPONSE = _object({
-    "reply": {"type": "string", "minLength": 1, "maxLength": 6500},
+    "reply": {"type": "string", "minLength": 1, "maxLength": DIALOGUE_TEXT_LIMIT},
     "observation_ref": {"type": ["string", "null"], "description": "Use the supplied answer_with value for a status-only question fully answered by the current observation. Otherwise null."},
     "scope_delta": DISCUSSION_DELTA,
     "research_query": {"type": ["string", "null"], "maxLength": 500},
@@ -271,7 +306,10 @@ RESPONSE = _object({
         "target_ref": {"type": ["string", "null"], "description": "Copy offer_ref from an offered action. For show_review copy project_ref."},
         "generation": {"type": "integer", "minimum": 0},
         "review_id": _optional,
-        "input_text": {"type": ["string", "null"], "description": "Reviewed input for planning, feedback or other input-taking actions only. Use null for implementation start, retry, and other actions on an already recorded plan. The owner validates it."},
+        "input_text": {"type": ["string", "null"], "maxLength": DIALOGUE_TEXT_LIMIT,
+                       "description": "Reviewed input for planning, feedback or other input-taking actions only. Use up to "
+                       f"{DIALOGUE_TEXT_LIMIT} characters for a Prototype edit and up to {ACTION_INPUT_LIMIT} for other actions. Use null "
+                       "for implementation start, retry, and other actions on an already recorded plan."},
         "project_title": {"type": ["string", "null"], "description": "The reviewed display name for builder.project.create only."},
         "requirements": REQUIREMENTS,
         "launch": {"type": "boolean", "description": "True only for an explicitly requested plan-and-start on builder.change.plan; false for all other actions."},
@@ -410,8 +448,10 @@ def previous_exchange(packet, *, conversation_id, thread_id, source_id):
 
 
 def _current_prototype_dispatch(focus, recent_actions):
-    latest = next((row for row in recent_actions if row.get("operation") == "builder.prototype.edit"
-                   and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")), None)
+    latest = next((row for row in recent_actions
+                   if (row.get("execution_operation") or row.get("operation")) == "builder.prototype.edit"
+                   and row.get("change_ref") and row["change_ref"] == focus.get("change_ref")
+                   and row.get("reason_code") != "prototype_baseline_rejected_before_provider"), None)
     if (not latest or latest.get("status") != "dispatched" or not latest.get("attempt_id")
             or not latest.get("base_revision") or latest["base_revision"] != focus.get("prototype_revision")):
         return None
@@ -430,11 +470,14 @@ def observe_prototype_edit_failure(focus, recent_actions, thread_id):
 
     from adaos.adapters.builder.legacy_dev_skill import observe_prototype_attempt
     from adaos.sdk.core.authoring import _authoring_context
+    from .generation_journals import GenerationJournals
     from .workflow import BuilderWorkflowService
 
     with _authoring_context("builder.dialogue.prototype_edit_outcome", effect="observe"):
         owner = BuilderWorkflowService.from_context()
-        attempt = observe_prototype_attempt(owner.project_root(kind, identity), identity, latest["attempt_id"])
+        journal = GenerationJournals(owner).find(project)
+        attempt = observe_prototype_attempt(owner.project_root(kind, identity), identity, latest["attempt_id"],
+                                            owner_journal=journal)
     if attempt.get("status") in {"failed", "cancelled", "canceled", "interrupted"}:
         return attempt
     return None
@@ -722,8 +765,9 @@ def inspect_reply(output, tools, *, locale=None):
         matches = [row for row in tools.view["actions"] if row.get("command") == proposal["operation"]
                    and (row.get("target_ref") or focus.get("project_ref")) == target
                    and row.get("expected_generation") == generation]
+        input_limit = action_input_limit(proposal["operation"])
         if (len(matches) != 1 or generation != focus.get("generation") or proposal["review_id"] is not None
-                or len(proposal["input_text"] or "") > 2000):
+                or len(proposal["input_text"] or "") > input_limit):
             return _unavailable(tools, locale, "unavailable")
         action = matches[0]
         policy = builder_action_risk_policy(action.get("risk"))

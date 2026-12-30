@@ -40,7 +40,7 @@ jobs:
   quick_tests:
     name: Fast SDK checks (Ubuntu)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/vendor/y-py/target
       PYTHONIOENCODING: utf-8
@@ -193,9 +193,13 @@ jobs:
         tests/test_runtime_pressure.py
         tests/test_runtime_work_budget.py
         tests/test_runtime_lifecycle.py
+        tests/test_bootstrap_lifecycle_coordinator.py::test_boot_prepares_one_workspace_source_after_a_success
+        tests/test_bootstrap_lifecycle_coordinator.py::test_boot_environment_keeps_ownership_until_native_preparation_finishes
         tests/test_application_materialization_runtime.py
         tests/test_personalization_access_transactions.py
         tests/test_desktop_access_ingress.py
+        tests/test_invocation_context.py::test_authenticated_context_http_is_not_shared_snapshot_cache
+        tests/test_invocation_context.py::test_http_context_waits_for_the_exact_staged_navigation
         tests/test_supervisor_checkout.py
         tests/test_supervisor_recovery_component.py
         tests/test_process_resource_policy.py
@@ -278,6 +282,14 @@ jobs:
         tests/test_candidate_source_checkpoints.py
         tests/test_application_dashboard.py
         tests/test_application_catalog_presentation.py
+        tests/test_application_registry_catalog.py
+        tests/test_application_registry_navigation.py::test_clean_restart_reuses_navigation_only_for_exact_native_sources
+        tests/test_application_registry_navigation.py::test_restart_reconciles_catalog_headers_only_from_a_closed_profile
+        tests/test_application_registry_read_port.py
+        tests/test_builder_project_catalog.py::test_project_catalog_reuses_registry_projection_for_project_queries
+        tests/test_builder_project_catalog.py::test_project_picker_reads_only_matching_rows_until_the_visible_limit
+        tests/test_development_ticket_api.py::test_report_sync_retries_unlinked_feedback_and_coalesces_polling
+        tests/test_development_ticket_api.py::test_report_forwarding_reads_one_scope_and_keeps_ambiguous_feedback_local
         tests/test_sdk_applications.py
         tests/test_application_development.py
         tests/test_builder_source_trials.py
@@ -292,6 +304,12 @@ jobs:
         tests/test_application_runtime_selection.py
         tests/test_application_runtime_placement.py
         tests/test_application_runtime_channel.py
+        tests/test_workspace_lock_observation.py
+        tests/test_application_invocation_authority.py::test_committed_dependency_binding_does_not_depend_on_provider_placement
+        tests/test_application_invocation_authority.py::test_committed_closure_never_falls_back_to_other_provider_on_package_change
+        tests/test_application_invocation_authority.py::test_logical_provider_rechecks_the_current_component_membership
+        tests/test_application_switch_observation.py::test_observes_first_changed_owner_condition_without_stale_entries
+        tests/test_application_switch_observation.py::test_switch_observation_distinguishes_residency_history_execution_and_preparation
         tests/test_webspace_scenario_switching_service.py
         tests/test_webspace_phase2.py::test_scenario_rebuild_carries_selected_application_identity
         tests/test_webspace_phase2.py::test_switch_webspace_scenario_defers_locked_secondary_overlay
@@ -562,6 +580,8 @@ jobs:
         --junitxml=reports/trial-messenger-reviews.xml
     - name: Verify retained recovery, conversation routing and cancelled paid output
       run: "uv run python -m pytest -q \\\n  tests/test_builder_automation.py \\\n  -k 'preserved_candidate_preflight or worker_phase_notices or meaningful_progress or backfills_conversation or backfills_missing_conversation or validated_result_recovery_retries_snapshot or retry_replays_its_queued_task or automation_worker_executes_its_submitted_task or environment_interruption_preserves or retry_environment_interruption'\nuv run python -m pytest -q \\\n  tests/test_skill_factory_worker.py::test_local_worker_does_not_apply_result_after_task_cancellation \\\n  tests/test_skill_factory_worker.py::test_local_worker_repairs_preserved_precommit_result_once \\\n  tests/test_skill_factory_worker.py::test_automation_preserves_accepted_semantic_webui_surface \\\n  tests/test_codex_profiles.py\n"
+    - name: Verify the registry rule and Automation form admission
+      run: uv run python -m pytest -q --strict-markers -o importmode=importlib tests/test_builder_prompt_rules.py tests/test_builder_automation_form_contract.py
     - name: Install locked browser-test dependencies
       working-directory: e2e/stand/browser
       run: 'npm ci
@@ -570,7 +590,7 @@ jobs:
 
         '
     - name: Check public usability acceptance helpers
-      run: node --test e2e/stand/browser/prototype-usability.test.mjs e2e/stand/browser/component-contract-write-proof.test.mjs e2e/stand/browser/prototype-validation-guard.test.mjs e2e/stand/browser/prototype-procurement-fields.test.mjs e2e/stand/browser/prototype-procurement-basic.test.mjs e2e/stand/browser/prototype-selection-effect.test.mjs
+      run: node --test e2e/stand/browser/prototype-usability.test.mjs e2e/stand/browser/component-contract-write-proof.test.mjs e2e/stand/browser/prototype-validation-guard.test.mjs e2e/stand/browser/prototype-procurement-fields.test.mjs e2e/stand/browser/prototype-procurement-basic.test.mjs e2e/stand/browser/prototype-selection-effect.test.mjs e2e/stand/browser/form-contract-probe.test.mjs
     - name: Qualify real RTC and YWS convergence under channel faults
       run: |
         uv run python e2e/stand/qualify-channel-reliability.py --output e2e/artifacts/channel-reliability-ci
@@ -598,7 +618,9 @@ jobs:
     if: needs.changes.outputs.run == 'true'
     environment: private-contract-consumers
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Cold dependency setup and the Supervisor suite can consume the previous
+    # 15-minute window before the separate protected-pressure suite finishes.
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8

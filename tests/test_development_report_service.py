@@ -145,7 +145,8 @@ entrypoints: [{id: main, presentation: 'scenario:recipes', default: true, bindin
     assert approved["state"] == "approved" and not plans.repairs.list()
 
 
-def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("outcome", ["verified", "still_reproduces"])
+def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeypatch, outcome: str) -> None:
     clock = [datetime(2026, 9, 5, 12, tzinfo=timezone.utc)]
     base_release = _release("1.0.0", DIGEST_A)
     guest_store = ApplicationStore(tmp_path / "guest")
@@ -167,25 +168,30 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     for client in (guest_directory, publisher_directory, relay_directory):
         client.update(projection)
     relay = DurableDevelopmentReportRelay(tmp_path / "root", zone_id="zone_a", directory=relay_directory, now=lambda: clock[0])
-    guest = DevelopmentReportService(tmp_path / "guest", subnet_ref="subnet:guest", application_store=guest_store, key_store=guest_keys, directory=guest_directory, relay=relay, now=lambda: clock[0])
+    notices = []
+    guest = DevelopmentReportService(tmp_path / "guest", subnet_ref="subnet:guest", application_store=guest_store, key_store=guest_keys, directory=guest_directory, relay=relay, now=lambda: clock[0],
+                                     verification_notice=lambda **notice: notices.append(notice))
     publisher = DevelopmentReportService(tmp_path / "publisher", subnet_ref="subnet:publisher", application_store=publisher_store, key_store=publisher_keys, directory=publisher_directory, relay=relay, now=lambda: clock[0])
 
     submitted = guest.create_report(
         application_id="app_recipes", summary="Import fails",
         details="Authorization: Bearer abcdefghijklmnopqrstuvwxyz should not enter Builder.",
         idempotency_key="report-import-1",
+        reporter_ref="user:reporter",
     )
     report_id = submitted["report"]["report_id"]
     assert guest.create_report(
         application_id="app_recipes", summary="Import fails",
         details="Authorization: Bearer abcdefghijklmnopqrstuvwxyz should not enter Builder.",
         idempotency_key="report-import-1",
+        reporter_ref="user:reporter",
     )["duplicate"] is True
     with pytest.raises(ValueError, match="idempotency identity collision"):
         guest.create_report(
             application_id="app_recipes", summary="Changed request",
             details="The same key must not identify changed report content.",
             idempotency_key="report-import-1",
+            reporter_ref="user:reporter",
         )
     with pytest.raises(ValueError, match="unknown release"):
         guest.create_report(
@@ -280,15 +286,22 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     guest.receive()
     addressed_release = _release("1.1.0", DIGEST_B, addresses=(report_id,))
     publisher_store.put_release(addressed_release)
-    guest_store.put_release(addressed_release)
     publisher.announce_release("app_recipes", addressed_release.release_digest)
     publisher.validate_release_addresses(
         "app_recipes", addressed_release.release_digest, (report_id,)
     )
     with pytest.raises(ValueError, match="not ready for release"):
         publisher.validate_release_addresses("app_recipes", DIGEST_C, (report_id,))
+    assert guest.receive()[0]["status"] == "awaiting_release_metadata"
+    assert not notices
+    guest_store.put_release(addressed_release)
+    guest.receive()
     guest.receive()
     assert guest.public_status(report_id)["release_digest"] == addressed_release.release_digest
+    assert len(notices) == 1
+    assert (notices[0]["principal_ref"], notices[0]["subnet_ref"]) == ("user:reporter", "subnet:guest")
+    assert not guest.reporter_reviews("user:other")
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "install_required"
 
     current_installation = guest_store.get_installation("app_recipes")
     guest_store.save_installation(replace(
@@ -296,10 +309,31 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
         component_refs=({"component_ref": "scenario:recipes", "package_digest": DIGEST_B, "lifecycle": "bound"},),
         revision=2,
     ), expected_revision=1)
-    guest.verify_release(report_id, outcome="verified", release_digest=addressed_release.release_digest)
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "ready"
+    publisher_ticket_id = publisher.ticket_service.list_tickets()[0]["ticket_id"]
+    publisher.ticket_service.record_resolution(
+        publisher_ticket_id, actor="user:publisher", resolved_by_version="1.1.0",
+        evidence_refs=[{"type": "release_verification", "id": "test-notes-import",
+                        "release_digest": addressed_release.release_digest, "status": "passed"}],
+    )
+    with pytest.raises(PermissionError, match="another user"):
+        guest.verify_release(report_id, outcome=outcome, release_digest=addressed_release.release_digest,
+                             reporter_ref="user:other")
+    guest.verify_release(report_id, outcome=outcome, release_digest=addressed_release.release_digest,
+                         reporter_ref="user:reporter")
+    assert guest.reporter_reviews("user:reporter")[0]["verification"]["state"] == "submitted"
+    other_outcome = "still_reproduces" if outcome == "verified" else "verified"
+    with pytest.raises(ValueError, match="another outcome"):
+        guest.verify_release(report_id, outcome=other_outcome, release_digest=addressed_release.release_digest,
+                             reporter_ref="user:reporter")
     publisher.receive()
     guest.receive()
-    assert guest.public_status(report_id)["status"] == "verified"
+    assert guest.public_status(report_id)["status"] == outcome
+    publisher_ticket = publisher.ticket_service.get_ticket(publisher_ticket_id)
+    assert publisher_ticket["metadata"]["development_report"]["status"] == outcome
+    assert publisher_ticket["status"] == ("resolved" if outcome == "verified" else "accepted")
+    assert publisher.validate_release_addresses("app_recipes", addressed_release.release_digest, (report_id,))["ok"]
+    assert publisher.announce_release("app_recipes", addressed_release.release_digest)[0]["event"]["status"] == outcome
 
     verified = publisher.public_status(report_id)
     assert review() == decision
@@ -311,7 +345,7 @@ def test_offline_report_accept_release_verify_round_trip(tmp_path: Path, monkeyp
     guest.request_resync(report_id, after_revision=0)
     publisher.receive()
     guest.receive()
-    assert guest.public_status(report_id)["status"] == "verified"
+    assert guest.public_status(report_id)["status"] == outcome
 
 
 def test_receive_refreshes_signed_directory_for_new_reporter(tmp_path: Path) -> None:

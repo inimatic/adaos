@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 import pytest
 
 from adaos.domain import Event
@@ -12,7 +15,41 @@ from adaos.services.conversation_action_semantics import (
 )
 from adaos.services.agent_context import get_ctx
 from adaos.services.eventbus import LocalEventBus
-from adaos.services.router.service import _compact_voice_chat_stream_message, _telegram_output_projection
+from adaos.services.router import service as router_service
+from adaos.services.router.service import RouterService, _compact_voice_chat_stream_message, _telegram_output_projection
+
+
+@pytest.mark.asyncio
+async def test_prototype_launch_recheck_waits_for_runtime(monkeypatch, tmp_path):
+    ready = False
+    checks = 0
+    response = {"response": {"response_id": "response.prototype"}}
+    dispatched = []
+    router = RouterService(LocalEventBus(), tmp_path, runtime_ready=lambda: ready)
+    router._conversation_store_active = True
+    router._started = True
+
+    async def tick(_interval):
+        nonlocal checks, ready
+        checks += 1
+        assert checks <= 2
+        ready = checks == 2
+
+    async def read_pending(method, **params):
+        assert ready
+        assert method == conversation_store.pending_prototype_launch_notifications
+        return [response]
+
+    async def dispatch(event):
+        dispatched.append(event.payload)
+        router._started = False
+
+    monkeypatch.setattr(router_service, "asyncio", SimpleNamespace(sleep=tick, to_thread=read_pending))
+    monkeypatch.setattr(router_service, "runtime_shared_state_write_authorized", lambda: True)
+    await router._recheck_prototype_launches(dispatch)
+
+    assert checks == 2
+    assert dispatched == [response]
 
 
 def _choice_interaction(conversation_id: str = "conv.builder") -> dict[str, object]:
@@ -165,6 +202,35 @@ def test_chat_request_is_durable_materializes_actions_and_resumes_by_token() -> 
     assert answered["dispatch"]["command"] == answered["response"]["consumed_command"]
     assert duplicate["dispatch"]["dispatch_id"] == answered["dispatch"]["dispatch_id"]
     assert conversation_store.get_interaction("interaction.builder.route")["status"] == "answered"
+
+
+def test_prototype_launch_recheck_selects_only_current_unclaimed_web_decisions() -> None:
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    expiry = now + timedelta(hours=1)
+    request = _choice_interaction()
+    request["actions"][0]["command"] = "builder.prototype.edit"
+    requested = chat.request(
+        request, conversation_id="conv.builder", owner="skill:builder_skill",
+        meta={"proposal_digest": "test-reviewed-brief"}, expires_at=expiry.isoformat(), bus=LocalEventBus(),
+    )
+    interaction_id = requested["handle"]["interaction_id"]
+    response = chat.respond(
+        interaction_id, actor_id="user:local", expected_generation=0,
+        idempotency_key="web:prototype-launch", action_token=requested["presentation"]["actions"][0]["token"],
+        metadata={"io_type": "web"},
+    )
+    response_id = response["response"]["response_id"]
+    before = (now + timedelta(seconds=30)).isoformat()
+    assert conversation_store.pending_prototype_launch_notifications(
+        before=(now - timedelta(seconds=1)).isoformat(), now=now.isoformat(),
+    ) == []
+    assert conversation_store.pending_prototype_launch_notifications(before=before, now=now.isoformat()) == [
+        {"interaction": {"interaction_id": interaction_id}, "response": {"response_id": response_id}},
+    ]
+    assert conversation_store.pending_prototype_launch_notifications(before=before, now=expiry.isoformat()) == []
+
+    conversation_store.claim_interaction_dispatch(response_id, lease_owner="test-worker")
+    assert conversation_store.pending_prototype_launch_notifications(before=before, now=now.isoformat()) == []
 
 
 def test_unbound_text_requires_disambiguation_for_multiple_pending_interactions() -> None:

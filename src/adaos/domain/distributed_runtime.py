@@ -11,6 +11,12 @@ SERVICE_DEFINITION_SCHEMA_V1 = "adaos.distributed.service_definition.v1"
 SERVICE_DEFINITION_SCHEMA = "adaos.distributed.service_definition.v2"
 SERVICE_GROUP_SCHEMA = "adaos.distributed.service_group.v1"
 LOGICAL_BINDING_SCHEMA = "adaos.distributed.logical_binding.v1"
+PARTITION_READ_PROTOCOL = "distributed_partition_read"
+PARTITION_READ_PROTOCOL_VERSION = "1"
+TRIAL_PARTITION_READ_PROTOCOL = "distributed_trial_partition_read"
+TRIAL_PARTITION_READ_PROTOCOL_VERSION = "1"
+# Keep the full partition:<id> reference within the Application grant limit.
+PARTITION_READ_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,245}$"
 SERVICE_INSTANCE_SCHEMA = "adaos.distributed.service_instance.v1"
 TOPOLOGY_LEASE_SCHEMA = "adaos.distributed.topology_lease.v1"
 DATASET_SCHEMA = "adaos.distributed.dataset.v1"
@@ -524,11 +530,17 @@ class ServiceGroup:
             _texts(list(self.linked_datasets), "linked_datasets"),
         )
         policy = dict(self.route_policy)
+        if "resource_profile" in policy and "logical_binding" not in policy:
+            raise DistributedContractError("resource profile requires a logical binding")
         if "logical_binding" in policy:
             logical = LogicalServiceBinding.from_mapping(policy["logical_binding"])
-            if authority != "none" or self.linked_datasets:
+            partitioned = policy.get("resource_profile") == "external_partition_read"
+            if authority != "none" or bool(self.linked_datasets) != partitioned:
                 raise DistributedContractError("stateless logical binding cannot name data or fenced authority")
-            if (set(policy).difference({"logical_binding", "locality"})
+            if len(self.linked_datasets) > 1:
+                raise DistributedContractError("external partition reads require one linked dataset")
+            if (set(policy).difference({"logical_binding", "locality", "resource_profile"})
+                    or ("resource_profile" in policy and not partitioned)
                     or policy.get("locality", "remote_allowed") not in {"local", "remote_allowed"}):
                 raise DistributedContractError("unsupported logical service route policy")
             per_node = self.placement.get("max_instances_per_node", 1)

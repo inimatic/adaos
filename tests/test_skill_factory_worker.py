@@ -5557,24 +5557,43 @@ def test_fully_qualified_surgical_ui_prompt_forbids_model_discovery(
     assert "Locate one exact target ID" not in prompt
 
 
-def test_structured_edits_apply_with_exact_preconditions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("indent", "separators", "newline", "trailing", "ensure_ascii"),
+    [
+        (2, None, "\n", "\n", False),
+        (4, None, "\r\n", "\r\n", False),
+        ("\t", None, "\n", "", True),
+        (None, (",", ":"), "\n", "", False),
+        (None, None, "\n", "\n", False),
+    ],
+)
+def test_structured_edits_apply_with_exact_preconditions(
+    tmp_path: Path,
+    indent: int | str | None,
+    separators: tuple[str, str] | None,
+    newline: str,
+    trailing: str,
+    ensure_ascii: bool,
+) -> None:
     workspace = tmp_path / "workspace"
     skill = workspace / "skills" / "demo"
     (skill / "handlers").mkdir(parents=True)
-    (skill / "webui.json").write_text(
-        json.dumps(
-            {
-                "title": "Metrics",
-                "actions": [
-                    {"id": "refresh", "label": "Refresh"},
-                    {"id": "create", "label": "Create"},
-                ],
-            },
-            indent=2,
+    manifest = {
+        "title": "Metrics",
+        "actions": [
+            {"id": "refresh", "label": "Refresh"},
+            {"id": "create", "label": "Create"},
+        ],
+        "locales": {"fr": "État"},
+    }
+
+    def render(document: dict) -> bytes:
+        contents = json.dumps(
+            document, ensure_ascii=ensure_ascii, indent=indent, separators=separators
         )
-        + "\n",
-        encoding="utf-8",
-    )
+        return (contents.replace("\n", newline) + trailing).encode("utf-8")
+
+    (skill / "webui.json").write_bytes(render(manifest))
     (skill / "handlers" / "main.py").write_text(
         'SUMMARY = "Technical status"\n',
         encoding="utf-8",
@@ -5633,9 +5652,9 @@ def test_structured_edits_apply_with_exact_preconditions(tmp_path: Path) -> None
 
     receipt = worker._apply_structured_edits(assignment, workspace)
 
-    webui = json.loads((skill / "webui.json").read_text(encoding="utf-8"))
-    assert webui["title"] == "Live metrics"
-    assert [item["id"] for item in webui["actions"]] == ["create", "refresh"]
+    manifest["title"] = "Live metrics"
+    manifest["actions"].reverse()
+    assert (skill / "webui.json").read_bytes() == render(manifest)
     assert 'SUMMARY = "Current usage"' in (skill / "handlers" / "main.py").read_text(
         encoding="utf-8"
     )
@@ -6278,6 +6297,9 @@ def test_bounded_task_admits_proportionate_semantic_webui_evolution(
 
 
 def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) -> None:
+    from adaos.services.webui_interaction import webui_interaction_identity
+
+    interaction = webui_interaction_identity()
     workspace = tmp_path / "workspace"
     scenario = workspace / "scenarios" / "demo"
     scenario.mkdir(parents=True)
@@ -6290,6 +6312,7 @@ def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) ->
             "meta": {"builder": {
                 "semantic_source": "adaos.webui.semantic.v2",
                 "semantic_digest": "sha256:" + "a" * 64,
+                "interaction_contract": {**interaction, "source_digest": "sha256:" + "b" * 64},
             }},
             "widgets": [{
             "id": "records", "type": "ui.table",
@@ -6328,6 +6351,19 @@ def test_automation_preserves_accepted_semantic_webui_surface(tmp_path: Path) ->
     )
 
     builder_meta = document["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"]
+    builder_meta["interaction_contract"] = interaction
+    manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    worker._validate_changed_paths(
+        assignment, worker._changed_from_baseline(workspace), workspace=workspace
+    )
+
+    builder_meta["interaction_contract"] = {**interaction, "source_digest": "sha256:" + "c" * 64}
+    manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="accepted semantic UI surface"):
+        worker._validate_changed_paths(
+            assignment, worker._changed_from_baseline(workspace), workspace=workspace
+        )
+    builder_meta["interaction_contract"] = interaction
     document["ui"]["application"]["desktop"]["pageSchema"]["meta"]["builder"] = {}
     manifest.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="accepted semantic UI surface"):
@@ -13115,9 +13151,15 @@ def test_worker_binds_exact_external_mcp_contracts_and_prototype_identity(
     assert identity["verification_owner"] == "trusted_worker"
     prompt = (tmp_path / "input" / "task.md").read_text(encoding="utf-8")
     assert "Exact external MCP contracts" in prompt
+    assert "resolve its tool against the owned companion skill manifest before searching" in prompt
+    assert "Carry forward the accepted tool inputs, outputs, effects and access policy" in prompt
+    assert "Use a tool admission or validation result as evidence when an existing binding is blocked" in prompt
+    assert "executable access-matrix checks in `test_application_contract.py`" in prompt
+    assert "passing report for this test in the same sealed Automation result" in prompt
     assert "Do not invoke or reimplement the Builder browser-feedback gate" in prompt
     assert "do not try to recreate its canonicalization" in prompt
     assert "Preserve any existing inline" in prompt
+    assert "the manifest-bound WebUI and compare the inline mirror when present" in prompt
     assert "qualify `skill.yaml:data_lifecycle` before packaging" in prompt
     assert "manifest_contracts.owned_skill_data_lifecycle" in prompt
     assert "`storage.relational` in the skill capabilities and the project's permission profile" in prompt
@@ -13690,6 +13732,23 @@ def test_worker_compiles_exact_prototype_resource_handoff_and_rejects_drift(
     )
     sdk_contracts_path = tmp_path / "input-blueprint/public-sdk-contracts.json"
     sdk_contracts = json.loads(sdk_contracts_path.read_text(encoding="utf-8"))
+    from jsonschema import Draft202012Validator
+    from adaos.domain.invocation import LogicalOperationAddress
+
+    capability_call = sdk_contracts["webui_actions"]["callCapability"]
+    example = capability_call["example"]
+    Draft202012Validator(capability_call["params_schema"]).validate(example["params"])
+    operations = capability_call["operations"]["capability:workspace.files.read"]
+    listing = operations["directory.list"]
+    assert listing["provider_sdk"] == "adaos.sdk.providers.file_mounts.list_directory"
+    assert listing["capabilities"] == ["workspace.read"]
+    assert {"items", "next_after"} <= set(listing["output_schema"]["properties"])
+    assert example["params"]["partition_id"] == "$state.mount.partition_id"
+    assert example["params"]["arguments"]["resource_ref"] == "$state.mount.resource_ref"
+    mount = capability_call["example_state"]["mount"]
+    address = LogicalOperationAddress(None, example["target"], "directory.list", partition_id=mount["partition_id"])
+    assert mount["resource_ref"] == address.resource_ref == "partition:studio"
+    assert "webui_actions.callCapability" in prompt
     sdk_names = {item["name"] for item in sdk_contracts["contracts"]}
     assert {
         "adaos.sdk.access.invocation",

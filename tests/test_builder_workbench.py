@@ -6,11 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from adaos.apps.api import builder as builder_api
 from adaos.apps.api.auth import require_token
+from adaos.services.builder.automation_snapshot import automation_revision_path, automation_snapshot_root
 from adaos.services.builder.workbench import (
     BuilderWorkbenchService,
     dev_webspace_id_for_source,
@@ -87,7 +88,23 @@ def test_existing_preview_target_does_not_create_or_repair_topology(tmp_path):
     assert path.stat().st_mtime_ns == before
 
 
-def test_existing_preview_target_resolves_follow_active_automation_revision(tmp_path):
+def test_preview_owner_marks_old_operation_as_superseded():
+    service = SimpleNamespace(reconciler=SimpleNamespace(describe=lambda _: {
+        "status": "running", "operation_id": "preview-new",
+    }))
+    service.review_preview_destination = lambda *args: BuilderWorkbenchService.review_preview_destination(service, *args)
+    request = SimpleNamespace(state=SimpleNamespace())
+
+    with pytest.raises(HTTPException) as result:
+        builder_api.get_review_preview(request, "desktop", "preview-old", service)
+
+    assert result.value.status_code == 409
+    assert result.value.detail["code"] == "review_preview_superseded"
+    assert "preview-new" not in str(result.value.detail)
+
+
+@pytest.mark.parametrize("application", [None, {"id": "applications", "version": "0.1.29", "stage": "alpha"}])
+def test_existing_preview_target_resolves_follow_active_automation_revision(tmp_path, application):
     relations = SimpleNamespace(
         get_incoming=lambda token: SimpleNamespace(source_webspace_id="desktop")
         if token == "desktop-dev"
@@ -116,23 +133,20 @@ def test_existing_preview_target_resolves_follow_active_automation_revision(tmp_
         / "snapshot.json"
     )
     snapshot_path.parent.mkdir(parents=True)
-    snapshot_path.write_text(
-        json.dumps(
-            {
-                "object_type": "scenario",
-                "object_id": "applications",
-                "task_id": "task.current",
-            }
-        ),
-        encoding="utf-8",
-    )
+    metadata = {"object_type": "scenario", "object_id": "applications", "task_id": "task.current"}
+    if application is not None:
+        metadata["application"] = application
+    snapshot_path.write_text(json.dumps(metadata), encoding="utf-8")
 
     target = service.existing_preview_target("desktop-dev")
 
     assert target is not None
     assert target["revision"] == "task.current"
     assert target["resolved_follow_active"] is True
-    assert target["label"] == "active: applications @ task.current"
+    assert target.get("application") == application
+    assert target["label"] == (
+        "active: applications · 0.1.29" if application else "active: applications @ task.current"
+    )
     assert json.loads(binding_path.read_text(encoding="utf-8")) == binding
 
 
@@ -259,7 +273,25 @@ def test_existing_preview_target_keeps_exact_automation_pin(tmp_path):
     }
     binding_path.write_text(json.dumps(binding), encoding="utf-8")
 
-    assert service.existing_preview_target("desktop-dev") == binding["preview_target"]
+    root = automation_snapshot_root(tmp_path, "applications")
+    pinned = automation_revision_path(root, "task.pinned")
+    for path, revision, version in ((root, "task.current", "0.1.30"), (pinned, "task.pinned", "0.1.29")):
+        path.mkdir(parents=True)
+        (path / "snapshot.json").write_text(json.dumps({
+            "object_type": "scenario",
+            "object_id": "applications",
+            "task_id": revision,
+            "application": {"id": "applications", "version": version, "stage": "alpha"},
+        }), encoding="utf-8")
+
+    assert service.existing_preview_target("desktop-dev") == {
+        **binding["preview_target"],
+        "application": {"id": "applications", "version": "0.1.29", "stage": "alpha"},
+    }
+    (pinned / "snapshot.json").unlink()
+    with pytest.raises(ValueError, match="requires the exact retained task revision"):
+        service.existing_preview_target("desktop-dev")
+    assert json.loads(binding_path.read_text(encoding="utf-8")) == binding
 
 
 def test_preview_lookup_is_named_without_allocating_topology() -> None:
@@ -1302,10 +1334,16 @@ def test_builder_api_exposes_workbench_endpoints(tmp_path: Path, monkeypatch) ->
     preview_id = response.json()["binding"]["preview_webspace_id"]
     assert preview_id == "desktop-dev"
 
+    current_operation = service.reconciler.describe("desktop")["operation_id"]
     unavailable = client.get("/api/builder/workbench/review-preview",
-                             params={"source_webspace_id": "desktop", "operation_id": "unfinished"})
+                             params={"source_webspace_id": "desktop", "operation_id": current_operation})
     assert unavailable.status_code == 409
     assert unavailable.json()["detail"]["code"] == "review_preview_unavailable"
+
+    superseded = client.get("/api/builder/workbench/review-preview",
+                            params={"source_webspace_id": "desktop", "operation_id": "previous-operation"})
+    assert superseded.status_code == 409
+    assert superseded.json()["detail"]["code"] == "review_preview_superseded"
 
     response = client.get("/api/builder/workbench/binding", params={"webspace_id": "desktop"})
     assert response.status_code == 200

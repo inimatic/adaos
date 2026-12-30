@@ -38,6 +38,12 @@ EXPERIMENT_SCHEMA = "adaos.builder.ui_studio_experiment.v1"
 PROFILE_REF = "geo_explorer.v1"
 WORKBENCH_PROFILE_REF = "workbench_review.v1"
 CONVERSATION_WORKBENCH_PROFILE_REF = "conversation_workbench.v1"
+STYLE_PROFILE_REF = "application_style.v1"
+STYLE_OPTIONS = tuple(
+    {"option_id": f"{density}_{emphasis}", "label": f"{density.title()} · {emphasis}",
+     "style": {"density": density, "emphasis": emphasis}}
+    for density in ("compact", "comfortable") for emphasis in ("quiet", "standard")
+)
 ACTIVITY_LAYOUT_OFFER_SCHEMA = "adaos.builder.ui_studio_activity_layout_offer.v1"
 ACTIVITY_LAYOUT_OFFER_FILE = "builder.ui_studio_activity_layout_offer.v1.schema.json"
 ACTIVITY_LAYOUT_INTENT_SOURCE = "explicit_activity_proportions"
@@ -217,6 +223,16 @@ def ui_studio_profiles() -> list[dict[str, Any]]:
                 {"option_id": "result", "label": "Результат", "description": "Больше места для результата."},
                 {"option_id": "dialogue", "label": "Диалог", "description": "Больше места для разговора."},
             ],
+            "context_limit_bytes": CONTEXT_LIMIT_BYTES,
+        },
+        {
+            "profile_ref": STYLE_PROFILE_REF,
+            "title": "Application style",
+            "status": "experimental",
+            "description": "Compare reusable density and emphasis choices on the current composition.",
+            "required_roles": ["primary"],
+            "supported_relations": [],
+            "options": copy.deepcopy(list(STYLE_OPTIONS)),
             "context_limit_bytes": CONTEXT_LIMIT_BYTES,
         },
     ]
@@ -1506,6 +1522,55 @@ def _conversation_workbench_evaluation(
     return _score_evaluation(dimensions, findings)
 
 
+def _style_fields(webui: Mapping[str, Any]):
+    page = _page(webui)
+    layout = page.get("layout")
+    if not isinstance(layout, dict):
+        raise BuilderUIStudioError("UI Studio style requires a declarative layout")
+    yield layout, "density"
+    if layout.get("pattern") == "workbench":
+        yield layout, "appearance"
+    for widget in _walk_widgets(page.get("widgets")):
+        kind = widget.get("type")
+        if kind == "ui.table" and isinstance(widget.get("inputs"), dict):
+            yield widget["inputs"], "rowDensity"
+        elif kind in {"ui.actions", "input.commandBar"} and (widget.get("inputs") or {}).get("variant") == "autoOverflow":
+            yield widget["inputs"], "appearance"
+
+
+def _compile_style_option(base, intent, *, option_id, experiment_id, option_ids):
+    option = next(item for item in STYLE_OPTIONS if item["option_id"] == option_id)
+    style = option["style"]
+    candidate = copy.deepcopy(dict(base))
+    layout = _page(candidate).get("layout")
+    for target, key in _style_fields(candidate):
+        if key in {"density", "rowDensity"}:
+            target[key] = style["density"]
+        elif style["emphasis"] == "quiet":
+            target[key] = "framed" if target is layout else "quiet"
+        else:
+            target.pop(key, None)
+    return candidate, {**copy.deepcopy(option), "profile_ref": STYLE_PROFILE_REF,
+        "primary_ref": intent["goal"]["primary_ref"], "layout_pattern": _page(base)["layout"]["pattern"]}
+
+
+def _style_evaluation(base, candidate, intent, plan):
+    schema_ok, schema_errors = _webui_schema_findings(candidate)
+    original, revised = copy.deepcopy(dict(base)), copy.deepcopy(dict(candidate))
+    for version in (original, revised):
+        for target, key in _style_fields(version):
+            target.pop(key, None)
+    unchanged = original == revised
+    findings = [
+        {"id": "schema.valid", "severity": "hard", "passed": schema_ok,
+         "message": "Valid WebUI.", "evidence": schema_errors},
+        {"id": "style.scope", "severity": "hard", "passed": unchanged,
+         "message": "Layout structure, actions, state, data, and ownership are preserved.", "evidence": []},
+    ]
+    return _score_evaluation([{"id": "contract_preservation", "score": 100.0 if unchanged and schema_ok else 0.0,
+                               "weight": 1.0}], findings)
+
+
 def ui_studio_model_contract(widget_ids: list[str], *, profile_ref: str = PROFILE_REF) -> dict[str, Any]:
     """Strict provider output: classification only, never WebUI or code."""
 
@@ -1913,6 +1978,7 @@ class BuilderUIStudioService:
         *,
         option_ids: tuple[str, ...] | None = None,
         activity_layout_source_ref: str | None = None,
+        expected_base_digest: str | None = None,
     ) -> dict[str, Any]:
         intent = validate_ui_studio_intent(intent_value)
         profile_ref = intent["profile_ref"]
@@ -1930,11 +1996,14 @@ class BuilderUIStudioService:
             PROFILE_REF: (_compile_geo_option, _candidate_evaluation),
             WORKBENCH_PROFILE_REF: (_compile_workbench_option, _workbench_evaluation),
             CONVERSATION_WORKBENCH_PROFILE_REF: (_compile_conversation_workbench_option, _conversation_workbench_evaluation),
+            STYLE_PROFILE_REF: (_compile_style_option, _style_evaluation),
         }[profile_ref]
         project_ref = self.canonical_project_ref(str(intent["project_ref"]))
         if project_ref != intent["project_ref"]:
             intent = validate_ui_studio_intent({**intent, "project_ref": project_ref})
         _scenario_id, _project_root, base, revision, committed = self._base_snapshot(project_ref)
+        if expected_base_digest is not None and _digest(base) != expected_base_digest:
+            raise BuilderUIStudioError("UI Studio base changed; refresh the current revision")
         self._validate_activity_layout_intent(intent, activity_layout_source_ref)
         self._require_activity_layout_source(activity_layout_source_ref, committed)
         if intent.get("base_revision") not in {None, revision}:
@@ -2087,7 +2156,7 @@ class BuilderUIStudioService:
         option_id: str | None = None,
         source_revision: str | None = None,
     ) -> dict[str, Any]:
-        """Seal the reviewed layout and collection presentation as one EXP snapshot."""
+        """Seal a reviewed layout or style in an immutable EXP snapshot."""
         location = self._location(experiment_id)
         with mutation_lock(location / ".lock"):
             experiment = self.inspect(experiment_id)
@@ -2103,12 +2172,19 @@ class BuilderUIStudioService:
             staged = self.read_staged_revision(scenario_id, staged_revision)
             source_option = str(experiment["selected_option_id"])
             selected = option_id or source_option
-            if not any(
-                item["option_id"] == selected and item["evaluation"]["passed"]
-                for item in experiment["options"]
-            ):
+            option = next((item for item in experiment["options"]
+                           if item["option_id"] == selected and item["evaluation"]["passed"]), None)
+            if option is None:
                 raise BuilderUIStudioError("only a passed UI Studio layout can be approved")
             webui = staged["after_webui"]
+            if experiment["intent"]["profile_ref"] == STYLE_PROFILE_REF:
+                if presentation != "style" or selected != source_option:
+                    raise BuilderUIStudioError("Approve the exact style displayed in Preview")
+                _, _, base, current_revision = self._base(experiment["project_ref"])
+                if current_revision != experiment["base_revision"] or _digest(base) != experiment["base_digest"]:
+                    raise BuilderUIStudioError("UI Studio style base changed; refresh the current revision")
+                plan = {"presentation": "style", "option_id": selected, "style": option["style"]}
+                return self._seal_projection(experiment, staged, webui, plan, scenario_id, location)
             page = webui["ui"]["application"]["desktop"]["pageSchema"]
             studio = page["meta"]["ui_studio"]
             guide = studio.pop("review", None)
@@ -2153,39 +2229,37 @@ class BuilderUIStudioService:
             plan = {"view_ref": review_view, "presentation": presentation, "option_id": selected}
             studio.update(option_id=selected, agreed_projection=plan)
             _validate(webui, "webui.v1.schema.json", "UI Studio agreed WebUI")
+            return self._seal_projection(experiment, staged, webui, plan, scenario_id, location)
 
-            contract = semantic_realization_choices()
-            identity = {
-                "schema": "adaos.builder.ui_studio_projection.v1",
-                "scenario_id": scenario_id,
-                "experiment_id": experiment_id,
-                "intent_digest": experiment["intent_digest"],
-                "base_revision": experiment["base_revision"],
-                "candidate_digest": staged["patch"]["candidate_digest"],
-                "source_option_id": source_option,
-                "plan": plan,
-                "component_contract": {
-                    key: contract[key] for key in ("contract_id", "version", "source_digest")
-                },
-                "webui_digest": _digest(webui),
-            }
-            revision = (
-                f"EXP-{experiment_id.removeprefix('UIX-')}-{selected.upper()}"
-                f"-P-{_digest(identity).removeprefix('sha256:')[:16].upper()}"
-            )
-            path = location / "projections" / f"{revision}.json"
-            if path.is_file():
-                record = self.read_projection_revision(scenario_id, revision)
-            else:
-                record = {
-                    "revision": revision,
-                    "identity": identity,
-                    "created_at": _now(),
-                    "after_webui": webui,
-                }
-                atomic_write_json(path, record)
-            atomic_write_json(self._projection_pointer(scenario_id), {"revision": revision})
-            return self._projection_summary(record)
+    def _seal_projection(self, experiment, staged, webui, plan, scenario_id, location):
+        contract = semantic_realization_choices()
+        experiment_id = experiment["experiment_id"]
+        identity = {
+            "schema": "adaos.builder.ui_studio_projection.v1",
+            "scenario_id": scenario_id,
+            "experiment_id": experiment_id,
+            "intent_digest": experiment["intent_digest"],
+            "base_revision": experiment["base_revision"],
+            "candidate_digest": staged["patch"]["candidate_digest"],
+            "source_option_id": experiment["selected_option_id"],
+            "plan": plan,
+            "component_contract": {
+                key: contract[key] for key in ("contract_id", "version", "source_digest")
+            },
+            "webui_digest": _digest(webui),
+        }
+        revision = (
+            f"EXP-{experiment_id.removeprefix('UIX-')}-{plan['option_id'].upper()}"
+            f"-P-{_digest(identity)[7:23].upper()}"
+        )
+        path = location / "projections" / f"{revision}.json"
+        if path.is_file():
+            record = self.read_projection_revision(scenario_id, revision)
+        else:
+            record = {"revision": revision, "identity": identity, "created_at": _now(), "after_webui": webui}
+            atomic_write_json(path, record)
+        atomic_write_json(self._projection_pointer(scenario_id), {"revision": revision})
+        return self._projection_summary(record)
 
     def read_projection_revision(self, scenario_id: str, revision: str) -> dict[str, Any]:
         """Replay the accepted compiler output by its receipt, even after DEV advances."""
@@ -2407,6 +2481,53 @@ class BuilderUIStudioService:
                 result["locale_dictionaries"] = copy.deepcopy(verified["compiled"].get("locale_dictionaries") or {})
         return result
 
+    def create_style_experiment(
+        self, *, project_ref: str, prompt: str, preferred: Mapping[str, Any],
+        model: str | None, request_id: str, base_digest: str, option_ids: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        _, _, webui, revision = self._base(project_ref)
+        if _digest(webui) != base_digest:
+            raise BuilderUIStudioError("UI Studio style base changed; refresh the current revision")
+        widgets = _widget_index(_page(webui))
+        primary = next(iter(widgets), None)
+        if not primary:
+            raise BuilderUIStudioError("UI Studio style requires a rendered widget")
+        choice = next((item["option_id"] for item in STYLE_OPTIONS if item["style"] == preferred), None)
+        if choice is None:
+            raise BuilderUIStudioError("Unsupported UI Studio style choice")
+        primary_ref = f"view:{primary}"
+        intent = {
+            "schema": INTENT_SCHEMA,
+            "intent_id": "ui-intent:" + _digest([project_ref, revision, request_id, preferred])[7:31],
+            "profile_ref": STYLE_PROFILE_REF, "project_ref": project_ref, "base_revision": revision,
+            "goal": {"kind": "compare", "statement": prompt[:1200], "primary_ref": primary_ref},
+            "views": [{"ref": primary_ref, "widget_id": primary, "role": "primary", "priority": 100}],
+            "relations": [],
+            "constraints": [{"id": "preserve-behavior", "rule": "preserve_data_contracts",
+                             "strength": "hard", "weight": 10, "refs": [primary_ref]}],
+            "responsive": {"wide_min_px": 1024, "compact_strategy": "route"},
+            "provenance": {"kind": "model" if model else "human",
+                           "source": "ui_studio_style" if model else "approved_style_projection",
+                           "model": model, "request_id": request_id},
+        }
+        order = (choice, *(item["option_id"] for item in STYLE_OPTIONS if item["option_id"] != choice))
+        return self.create_experiment(intent, option_ids=option_ids or order, expected_base_digest=base_digest)
+
+    def reuse_approved_style(self, *, project_ref: str, source_revision: str) -> dict[str, Any]:
+        match = PROJECTION_REVISION.fullmatch(source_revision)
+        if match is None:
+            raise BuilderUIStudioError("Provide the approved UI Studio style revision")
+        source = self.inspect(f"UIX-{match[1]}")
+        source_scenario = str(source["project_ref"]).removeprefix("scenario:")
+        plan = self.read_projection_revision(source_scenario, source_revision)["identity"]["plan"]
+        if plan.get("presentation") != "style":
+            raise BuilderUIStudioError("The reviewed projection does not contain a reusable style")
+        _, _, base, _ = self._base(project_ref)
+        return self.create_style_experiment(
+            project_ref=project_ref, prompt=f"Reuse the approved style from {source_scenario}",
+            preferred=plan["style"], model=None, request_id=source_revision, base_digest=_digest(base),
+        )
+
     def propose(
         self,
         *,
@@ -2424,6 +2545,11 @@ class BuilderUIStudioService:
         model = str(model or "").strip()
         if not prompt or len(prompt) > 8000:
             raise BuilderUIStudioError("UI Studio prompt must contain 1..8000 characters")
+        transfer = re.fullmatch(r"(?i:style:\s*reuse)\s+(EXP-[A-Z0-9_-]+)", prompt)
+        if transfer:
+            return {"ok": True, "model_calls": 0, "experiment": self.reuse_approved_style(
+                project_ref=project_ref, source_revision=transfer[1],
+            )}
         if not model:
             raise BuilderUIStudioError("UI Studio requires an explicit ordinary LLM model")
         if isinstance(max_tokens, bool) or not 1024 <= int(max_tokens) <= 16384:
@@ -2431,6 +2557,7 @@ class BuilderUIStudioService:
         _scenario_id, _root, webui, _revision = self._base(project_ref)
         inventory = compact_webui_inventory(webui)
         widget_ids = [str(item["id"]) for item in inventory["widgets"]]
+        style_request = prompt.lower().startswith("style:")
         profile = ui_studio_profiles()[0]
         contract = ui_studio_model_contract(widget_ids)
         rules = (
@@ -2470,6 +2597,19 @@ class BuilderUIStudioService:
                 "actions, and data. Return unsupported if the required views are absent. "
                 "Do not emit code, layout configuration, or new widgets."
             )
+        if style_request:
+            profile = next(item for item in ui_studio_profiles() if item["profile_ref"] == STYLE_PROFILE_REF)
+            contract = {
+                "type": "object", "additionalProperties": False,
+                "required": ["density", "emphasis"],
+                "properties": {"density": {"enum": ["compact", "comfortable"]},
+                               "emphasis": {"enum": ["quiet", "standard"]}},
+            }
+            rules = (
+                "Select one reusable AdaOS style for the user's task. Density controls spacing and table rows. "
+                "Quiet emphasis tones down action bars and frames workbench panes. Standard emphasis uses "
+                "the default appearance. Return only the two allowed style choices."
+            )
         user_input = {
             "request": prompt,
             "selected_profile": profile,
@@ -2491,7 +2631,7 @@ class BuilderUIStudioService:
             "text": {
                 "format": {
                     "type": "json_schema",
-                    "name": "builder_ui_studio_intent",
+                    "name": "builder_ui_studio_style" if style_request else "builder_ui_studio_intent",
                     "strict": True,
                     "schema": contract,
                 }
@@ -2565,14 +2705,13 @@ class BuilderUIStudioService:
             try:
                 proposal = json.loads(str(output))
                 Draft202012Validator(contract).validate(proposal)
-                intent = _intent_from_model(
-                    proposal,
-                    project_ref=project_ref,
-                    prompt=prompt,
-                    model=model,
-                    request_id=request_id,
-                )
-                experiment = self.create_experiment(intent)
+                if style_request:
+                    experiment = self.create_style_experiment(project_ref=project_ref, prompt=prompt,
+                        preferred=proposal, model=model, request_id=request_id, base_digest=_digest(webui))
+                else:
+                    intent = _intent_from_model(proposal, project_ref=project_ref, prompt=prompt,
+                                                model=model, request_id=request_id)
+                    experiment = self.create_experiment(intent)
             except (json.JSONDecodeError, ValidationError, BuilderWorkflowError) as exc:
                 retained.update(status="invalid", job=dict(job))
                 atomic_write_json(model_path, retained)

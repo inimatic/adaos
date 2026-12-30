@@ -469,6 +469,8 @@ def test_project_catalog_includes_composition_projects(tmp_path: Path) -> None:
 def test_project_catalog_reuses_registry_projection_for_project_queries(
     tmp_path: Path, monkeypatch
 ) -> None:
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+
     projects = tmp_path / "projects"
     root = projects / "fast_search"
     root.mkdir(parents=True)
@@ -531,6 +533,10 @@ def test_project_catalog_reuses_registry_projection_for_project_queries(
     original_read_text = Path.read_text
     monkeypatch.setattr(Path, "read_text", fail_project_manifest_read)
 
+    def fail_projection_setup(*_):
+        raise AssertionError("prepared Builder catalog entered registry schema management")
+
+    monkeypatch.setattr(ApplicationRegistryProjection, "_connect", fail_projection_setup)
     assert (
         service.list_projects(kind="project", query="Indexed")[0]["object_id"]
         == "fast_search"

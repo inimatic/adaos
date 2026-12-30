@@ -21,6 +21,7 @@ from adaos.services.applications.member_invocation import (
 )
 from adaos.services.bootstrap_runtime.route_http_auth import is_authenticated_root_loopback
 from adaos.services.subnet.link_manager import get_hub_link_manager
+from adaos.services.subnet.peer_clock import PEER_CLOCK_METHOD
 from adaos.services.storage.owner_protocol import StorageOwnerUnavailable
 
 router = APIRouter()
@@ -38,6 +39,19 @@ async def _handle_member_rpc_request(
         return
     method = str(message.get("method") or "").strip()
     params = message.get("params")
+    if method == PEER_CLOCK_METHOD and params == {}:
+        manager = get_hub_link_manager()
+        ctx = get_ctx()
+        verifier = getattr(link, "identity_verifier", None)
+        if (verifier and await manager._get_link(node_id) is link
+                and await asyncio.to_thread(member_connection_identity_current, node_id, ctx.config.subnet_id, verifier)
+                and await manager._get_link(node_id) is link):
+            await link.send_json({"t": "rpc.res", "id": request_id, "ok": True,
+                                  "result": {"time": time.time()}})
+        else:
+            await link.send_json({"t": "rpc.res", "id": request_id, "ok": False,
+                                  "error": "peer_clock_identity_required"})
+        return
     if method not in {"tools.call", MEMBER_AUTHORIZATION_METHOD, MEMBER_EXECUTION_AUTHORIZATION_METHOD} or not isinstance(params, dict):
         await link.send_json(
             {"t": "rpc.res", "id": request_id, "ok": False, "error": "unknown_method"}
@@ -266,6 +280,7 @@ async def subnet_ws(websocket: WebSocket) -> None:
                 "ok": True,
                 "hub_node_id": conf.node_id,
                 **({"member_identity_version": 1} if verifier else {}),
+                **({"peer_clock_version": 1} if verifier else {}),
                 **({"application_execution_version": MEMBER_EXECUTION_VERSION} if execution_negotiated else {}),
                 **({"operation_exchange_version": 1} if raw.get("operation_exchange_version") == 1 else {}),
                 "subnet_id": conf.subnet_id,

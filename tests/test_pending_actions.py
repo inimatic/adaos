@@ -110,6 +110,22 @@ def _publish(ctx: SimpleNamespace, **overrides):
     return pending_actions.publish_pending_action(**payload)
 
 
+@pytest.mark.parametrize(("kind", "increment"), [("runtime.action_approval", 1), ("nlu.teacher.candidate_confirmation", 0)])
+def test_approval_response_diagnostics_exclude_retries_and_other_actions(pending_action_docs, kind, increment) -> None:
+    from adaos.services.policy.live_input_diagnostics import live_policy_input_commit_counts
+
+    ctx = _make_ctx()
+    baseline = live_policy_input_commit_counts()["approval_response_commit_total"]
+    inputs = {"kind": kind}
+    if kind == "runtime.action_approval":
+        inputs.update(response_topic="runtime.action_approval.response", actions=["approve", "refuse", "postpone"])
+    action = _publish(ctx, **inputs)
+    first = pending_actions.respond_pending_action(action["id"], "approve", ctx=ctx, idempotency_key="approval")
+    repeat = pending_actions.respond_pending_action(action["id"], "approve", ctx=ctx, idempotency_key="approval")
+    assert not first["duplicate"] and repeat["duplicate"]
+    assert live_policy_input_commit_counts()["approval_response_commit_total"] == baseline + increment
+
+
 def test_publish_pending_action_projects_node_aware_action_to_yjs(pending_action_docs) -> None:
     ctx = _make_ctx()
 

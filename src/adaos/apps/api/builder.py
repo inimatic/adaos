@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
@@ -26,6 +29,64 @@ from adaos.services.builder import (
 
 
 router = APIRouter(dependencies=[Depends(require_token)])
+
+
+class InterfaceLanguageSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    languages: list[str] = Field(max_length=5)
+    user_locale: str = Field(default="en", max_length=24)
+
+
+class LocalizationApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    change_id: str = Field(min_length=1, max_length=160)
+    locale: str = Field(min_length=2, max_length=24)
+    expected_delta_digest: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    translations: dict[str, str] = Field(max_length=4096)
+    confirmed: bool = False
+
+
+@router.get("/localization/{scenario_id}/settings", dependencies=[Depends(require_desktop_caller)])
+def get_interface_language_settings(scenario_id: str, user_locale: str = "en") -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.settings(scenario_id, user_locale=user_locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/localization/{scenario_id}/settings", dependencies=[Depends(require_desktop_caller)])
+def configure_interface_languages(scenario_id: str, body: InterfaceLanguageSettingsRequest) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.configure(scenario_id, languages=body.languages, user_locale=body.user_locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/localization/{scenario_id}/delta", dependencies=[Depends(require_desktop_caller)])
+def read_localization_delta(scenario_id: str, locale: str) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    try:
+        return localization.plan(scenario_id, locale=locale)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/localization/{scenario_id}/delta", dependencies=[Depends(require_desktop_caller)])
+def apply_localization_delta(scenario_id: str, body: LocalizationApplyRequest) -> dict[str, Any]:
+    from adaos.sdk.builder import localization
+
+    if not body.confirmed:
+        raise HTTPException(status_code=409, detail="Confirm the exact localization delta first")
+    try:
+        return localization.apply(scenario_id, change_id=body.change_id, locale=body.locale,
+                                  expected_delta_digest=body.expected_delta_digest, translations=body.translations)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 class ProjectSourceCheckpointRequest(BaseModel):
@@ -241,6 +302,7 @@ class BuilderAutomationPreservedValidationRequest(BuilderAutomationPreservedCand
     validation_timeout_seconds: int | None = Field(
         default=None, strict=True, ge=1, le=MAX_PRESERVED_PYTEST_WALL_SECONDS
     )
+    reviewed_manifest_preflight: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class BuilderAutomationRepackageRequest(BuilderAutomationRecoveryRequest):
@@ -654,6 +716,8 @@ def validate_preserved_automation_candidate(
             object_id=body.object_id,
             source_task_id=body.source_task_id,
             validation_timeout_seconds=body.validation_timeout_seconds,
+            **({"reviewed_manifest_preflight": body.reviewed_manifest_preflight}
+               if body.reviewed_manifest_preflight is not None else {}),
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -778,6 +842,7 @@ def get_preview(preview_id: str, service: BuilderWorkspaceService = Depends(_get
 @router.post("/workbench/ensure")
 async def ensure_workbench(
     body: BuilderWorkbenchEnsureRequest,
+    request: Request,
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
     try:
@@ -787,6 +852,17 @@ async def ensure_workbench(
             await service.ensure_dev_webspace(body.webspace_id, runtime_scenario_id=body.runtime_scenario_id,
                 prototype_review_revision=body.prototype_review_revision, wait_for_rebuild=False)
             review = service.observed_prototype_preview(body.webspace_id, body.runtime_scenario_id, body.prototype_review_revision)
+            if review["status"] == "ready":
+                from adaos.services.builder.prototype_visual_review import enqueue_review
+
+                preview = review["evidence"]["preview_webspace_id"]
+                try:
+                    _require_prototype_preview_access(request, preview)
+                    await asyncio.to_thread(enqueue_review, service, source=body.webspace_id, preview=preview,
+                        scenario=body.runtime_scenario_id, revision=body.prototype_review_revision,
+                        operation_id=review["operation_id"], retry=True)
+                except (HTTPException, OSError, RuntimeError, ValueError) as exc:
+                    logging.getLogger(__name__).debug('Visual review could not resume: %s', type(exc).__name__)
             return {"ok": bool(review.get("operation_id") and review["status"] not in {"failed", "drifted"}), "review": review}
         binding = await service.ensure_dev_webspace(body.webspace_id, active_draft_id=body.active_draft_id,
                                                     runtime_scenario_id=body.runtime_scenario_id)
@@ -811,6 +887,7 @@ def get_review_preview(
     """Read the exact selected Preview; scoped credentials confer no new grant."""
     from adaos.services.desktop_access import DesktopAccessService
     from adaos.services.policy.caller import CallerAccessDenied
+    from adaos.services.builder.errors import PreviewOperationSuperseded
 
     principal = getattr(request.state, "adaos_desktop_principal", None)
     policy = DesktopAccessService() if principal is not None else None
@@ -824,6 +901,8 @@ def get_review_preview(
         return {"ok": True, **result}
     except CallerAccessDenied as exc:
         raise HTTPException(status_code=403, detail="review_preview_access_denied") from exc
+    except PreviewOperationSuperseded as exc:
+        raise HTTPException(status_code=409, detail={"code": "review_preview_superseded", "message": str(exc)}) from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail={"code": "review_preview_unavailable", "message": str(exc)}) from exc
 
@@ -878,6 +957,73 @@ def get_reviewed_prototype_views(request: Request, preview_webspace_id: str, rev
 @router.post("/workbench/prototype-views")
 def record_reviewed_prototype_view(request: Request, body: PrototypeViewportRequest) -> dict:
     return _prototype_views(request, **body.model_dump())
+
+
+def _require_prototype_preview_access(request: Request, preview_webspace_id: str) -> BuilderWorkbenchService:
+    from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+    from adaos.services.policy.caller import CallerAccessDenied
+
+    actor = request.state.adaos_verified_caller
+    if actor.kind != "user":
+        raise HTTPException(status_code=403, detail="prototype_reviewer_required")
+    principal = getattr(request.state, "adaos_desktop_principal", None) or DesktopPrincipal(actor)
+    workbench = _get_workbench_service()
+    try:
+        source = workbench.relationships.require_preview_target(preview_webspace_id).source_webspace_id
+        access = DesktopAccessService()
+        access.require(principal, source, administer=True)
+        access.require_attachment(principal, source)
+        access.require_attachment(principal, preview_webspace_id)
+        return workbench
+    except CallerAccessDenied as exc:
+        raise HTTPException(status_code=403, detail="prototype_review_access_denied") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="prototype_preview_unavailable") from exc
+
+
+@router.get("/workbench/prototype-visual-review", dependencies=[Depends(require_desktop_caller)])
+def get_prototype_visual_review(request: Request, preview_webspace_id: str, scenario_id: str,
+                                revision: str, ui_digest: str) -> dict[str, Any]:
+    from adaos.services.builder.prototype_visual_review import review_status
+
+    workbench = _require_prototype_preview_access(request, preview_webspace_id)
+    try:
+        if not revision.isdigit() or len(revision) > 6 or not re.fullmatch(r"sha256:[a-f0-9]{64}", ui_digest):
+            raise ValueError("Invalid Prototype review identity")
+        status = review_status(workbench.state_dir, preview_webspace_id, scenario_id, revision, ui_digest)
+        return {"ok": True, "review": status}
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="prototype_review_unavailable") from exc
+
+
+class BuilderStyleReviewRequest(BaseModel):
+    preview_webspace_id: str = Field(min_length=1, max_length=128)
+    revision: str = Field(min_length=1, max_length=128)
+    experiment_id: str = Field(pattern=r"^UIX-[A-F0-9]{12}$")
+
+
+@router.post("/ui-studio/approve-style", dependencies=[Depends(require_desktop_caller)])
+def approve_reviewed_style(request: Request, body: BuilderStyleReviewRequest) -> dict[str, Any]:
+    from adaos.services.builder.ui_studio import STAGED_REVISION
+    from adaos.services.yjs.gateway_ws import live_webspace_materialization_identity
+
+    _require_prototype_preview_access(request, body.preview_webspace_id)
+    studio = _get_ui_studio_service()
+    try:
+        match = STAGED_REVISION.fullmatch(body.revision)
+        if match is None or body.experiment_id != f"UIX-{match[1]}":
+            raise ValueError("Open the staged style in Preview")
+        experiment = studio.inspect(body.experiment_id)
+        scenario = experiment["project_ref"].removeprefix("scenario:")
+        identity = live_webspace_materialization_identity(body.preview_webspace_id)
+        if (not identity or identity.get("scenario_id") != scenario
+                or identity.get("revision") != body.revision):
+            raise ValueError("The style preview has changed")
+        return {"ok": True, "projection": studio.approve_projection(
+            body.experiment_id, "style", option_id=match[2].lower(), source_revision=body.revision,
+        )}
+    except (ValueError, BuilderUIStudioError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/workbench/context-inspector")
@@ -937,6 +1083,7 @@ async def open_workbench_dev_webspace(
     ticket_id: str | None = None,
     selected_object_type: str | None = None,
     selected_object_id: str | None = None,
+    expected_alpha_version: str | None = Query(default=None, min_length=1, max_length=128),
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
     try:
@@ -948,6 +1095,7 @@ async def open_workbench_dev_webspace(
             ticket_id=ticket_id,
             selected_object_type=selected_object_type,
             selected_object_id=selected_object_id,
+            **({"expected_alpha_version": expected_alpha_version} if expected_alpha_version is not None else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

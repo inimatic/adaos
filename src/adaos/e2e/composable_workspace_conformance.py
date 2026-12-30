@@ -174,7 +174,12 @@ def native_reference_candidate(candidate: Mapping[str, Any], prepared: Mapping[s
     # duplicate or change that proof.
     for surface in projected["capability_surfaces"]:
         surface["fulfills"] = []
-    Draft202012Validator(prepared["provider_output_schema"]).validate(projected)
+    provider_schema = prepared["provider_output_schema"]
+    region_schema = provider_schema.get("$defs", {}).get("layoutRegion", {})
+    if "placement" in region_schema.get("required", []):
+        for region in projected["layout"].get("regions", []):
+            region.setdefault("placement", None)
+    Draft202012Validator(provider_schema).validate(projected)
     return projected
 
 
@@ -200,3 +205,113 @@ def workspace_preview_reference(candidate: Mapping[str, Any], brief: Mapping[str
     interface["capability_refs"].append("visual.workspacePreview")
     reviewed=compile_prototype_brief(capture_intent(brief["problem"]["value"]),interface_context=interface)
     return result,reviewed
+
+
+def workspace_analytics_reference(candidate: Mapping[str, Any], brief: Mapping[str, Any]):
+    """Qualify nested owner surfaces and independent typed analytics in one workspace."""
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+
+    result = copy.deepcopy(candidate)
+    interface = copy.deepcopy(brief["interface_context"])
+    tile = next(surface for surface in result["capability_surfaces"] if surface["capability_ref"] == "visual.metricTile")
+    tile_ref = f"surface:{tile['id']}"
+    groups = result["layout"]["workspace"]["groups"]
+    parent = next(group for group in groups if any(member["ref"] == tile_ref for member in group["members"]))
+    region = parent["region_ref"]
+    chart_id = "example-trend"
+    result["capability_surfaces"].append({
+        "id": chart_id, "capability_ref": "visual.metricChart", "region_role": region,
+        "title": {"en": "Sample trend", "ru": "Пример динамики"},
+        "binding_mode": "fixture", "binding_contract": "adaos.ui.workspace_chart_fixture.v1",
+        "fixture": {"label": {"en": "Measurements", "ru": "Измерения"},
+                    "points": [{"x": "01", "y": 8}, {"x": "02", "y": None}, {"x": "03", "y": 12}]},
+        "proof": {"kind": "metric_series", "point_count": 3, "observed_count": 2},
+    })
+    frame = {"region_ref": region, "layout": "section", "gap": "sm", "columns": None, "expanded": None}
+    work = {**frame, "id": "owner-work", "title": {"en": "Executor work", "ru": "Работа исполнителей"},
+            "members": [member for member in parent["members"] if member["ref"] != tile_ref]}
+    analytics = {**frame, "id": "analytics", "title": {"en": "Analytics", "ru": "Аналитика"},
+                 "members": [{"ref": tile_ref, "slot": "body"}, {"ref": f"surface:{chart_id}", "slot": "body"}]}
+    parent["members"] = [{"ref": "group:owner-work", "slot": "body"}, {"ref": "group:analytics", "slot": "body"}]
+    groups.extend([work, analytics])
+    result["requirement_bindings"][0]["semantic_refs"].append({"kind": "surface", "id": chart_id})
+    interface["layout"] = copy.deepcopy(result["layout"])
+    interface["functional_surface_refs"].append("visual.metricChart")
+    interface["capability_refs"].append("visual.metricChart")
+    reviewed = compile_prototype_brief(capture_intent(brief["problem"]["value"]), interface_context=interface)
+    return result, reviewed
+
+
+def workspace_result_review_reference(candidate: Mapping[str, Any], brief: Mapping[str, Any]):
+    """Review an exact application and two separately identified editions of site material."""
+    from adaos.services.builder_intent import capture_intent, compile_prototype_brief
+    from adaos.services.ui_component_contracts import load_workspace_component_contract
+
+    result = copy.deepcopy(candidate)
+    interface = copy.deepcopy(brief["interface_context"])
+    mappings = load_workspace_component_contract("1.12.0")["surface_mappings"]
+    surfaces = {surface["id"]: surface for surface in result["capability_surfaces"]}
+    viewer, decision = surfaces["executors"], surfaces["pm-next"]
+    region = viewer["region_role"]
+    original_rows = {row["id"]: row for row in viewer["fixture"]["items"]}
+    stage = "site-edition-current"
+    prior = "site-edition-prior"
+    editions = []
+    for identity, revision in ((stage, "02"), (prior, "01")):
+        title = {"en": f"Landing page edition {revision}", "ru": f"Редакция {revision} страницы продаж"}
+        offer = ({"en": "Live captions in each guest's language. Request a pilot for one event.",
+                  "ru": "Субтитры на языке каждого гостя. Запросите пилот для одного мероприятия."} if revision == "02"
+                 else {"en": "Live translation for your conference.", "ru": "Синхронный перевод для вашей конференции."})
+        edition = {
+            "id": identity, "capability_ref": "item.details", "region_role": region, "title": title, "binding_mode": "fixture",
+            "binding_contract": mappings["item.details"]["binding_contract"],
+            "fixture": {"fields": [
+                {"id": "reference", "label": {"en": "Edition reference", "ru": "Ссылка на редакцию"},
+                 "value": "site:landing/rev-12" if revision == "02" else "site:landing/rev-11"},
+                {"id": "material", "label": {"en": "Landing page copy", "ru": "Текст страницы"}, "value": offer},
+                {"id": "feedback", "label": {"en": "Feedback on edition 01", "ru": "Замечание к редакции 01"},
+                 "value": {"en": "Make the request for a pilot visible.", "ru": "Сделайте заявку на пилот заметной."}},
+            ]},
+            "proof": {"kind": "field_stack", "field_count": 3},
+        }
+        editions.append(edition)
+
+    def row(identity, origin, revision, result_ref, *, decision_ref=None, status=None):
+        source = original_rows[origin]
+        return {key: copy.deepcopy(source[key]) for key in ("title", "eligible", "current")} | {
+            "id": identity, "revision": revision, "status": status or source["status"],
+            "result_ref": result_ref, "decision_ref": decision_ref,
+        }
+
+    rows = [
+        row("executor-site", "executor-site", "02", "surface:" + stage, decision_ref="surface:pm-next"),
+        row("executor-site-prior", "executor-site", "01", "surface:" + prior,
+            status={"en": "Changes requested", "ru": "Возвращена с замечанием"}),
+        row("executor-app", "executor-app", "002", "surface:pm-preview-slot"),
+        row("executor-video", "executor-video", "—", None, status={"en": "Optional", "ru": "Необязательно"}),
+    ]
+    viewer.pop("details_title")
+    viewer.update(capability_ref="visual.resultViewer",
+        title={"en": "Work results", "ru": "Результаты работы"},
+        binding_contract=mappings["visual.resultViewer"]["binding_contract"],
+        fixture={"initial_selection_ref": "executor-site", "items": rows},
+        proof={"kind": "inspection_selection", "selected_ref": "executor-site", "item_count": len(rows)})
+    decision.update(capability_ref="feedback.nextDecision", region_role=region,
+        title={"en": "Next required decision", "ru": "Следующее требуемое решение"},
+        binding_contract=mappings["feedback.nextDecision"]["binding_contract"],
+        fixture={"status": "input_required", "question": {"en": "Accept the second edition for the rehearsal?",
+                                                          "ru": "Принять вторую редакцию для репетиции?"}},
+        proof={"kind": "operation_observation", "status": "input_required"})
+    result["capability_surfaces"].extend(editions)
+    layout = result["layout"]
+    layout["regions"] = [row for row in layout["regions"] if row["id"] != "commands"]
+    for mode in layout["workspace"]["mode_switcher"]["modes"]:
+        mode["region_refs"].remove("commands")
+    for group in layout["workspace"]["groups"]:
+        group["members"] = [member for member in group["members"] if member["ref"] != "surface:pm-preview-slot"]
+    result["requirement_bindings"][0]["semantic_refs"].extend({"kind": "surface", "id": row["id"]} for row in editions)
+    interface["layout"] = copy.deepcopy(layout)
+    for key in ("capability_refs", "functional_surface_refs"):
+        interface[key].remove("ui.list")
+        interface[key].extend(("visual.resultViewer", "feedback.nextDecision", "item.details"))
+    return result, compile_prototype_brief(capture_intent(brief["problem"]["value"]), interface_context=interface)

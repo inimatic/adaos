@@ -201,6 +201,7 @@ _LIFECYCLE_RUNTIME_FIELDS = (
     "stopping",
     "managed_alive",
     "runtime_instance_id",
+    "last_start_at",
     "transition_role",
     "active_slot",
     "managed_slot",
@@ -2925,6 +2926,12 @@ def build_sidecar_lifecycle_report(
         elif str(compact_runtime.get("runtime_state") or "").strip().lower() == "ready":
             compact_runtime["runtime_state"] = "unavailable"
 
+    preparation = None
+    if use_supervisor_state and managed_alive and not stopping and not shutdown_kind:
+        from adaos.services.runtime_boot_progress import read_active_runtime_preparation
+
+        preparation = read_active_runtime_preparation(state_dir, runtime)
+
     active_session = bool(transport_snapshot.get("active_session"))
     remote_connected = isinstance(transport_snapshot.get("remote_connected_ago_s"), (int, float))
     transport_error = str(transport_snapshot.get("last_error") or "").strip() or None
@@ -2950,6 +2957,7 @@ def build_sidecar_lifecycle_report(
             "status": _compact_lifecycle_fields(status, _LIFECYCLE_UPDATE_FIELDS),
             "attempt": _compact_lifecycle_fields(attempt, _LIFECYCLE_ATTEMPT_FIELDS),
             "runtime": compact_runtime,
+            **({"preparation": preparation} if preparation is not None else {}),
         },
         "transport": {
             "owner": "sidecar",

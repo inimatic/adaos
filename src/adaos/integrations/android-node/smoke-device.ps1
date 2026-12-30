@@ -113,7 +113,9 @@ if ($VerifySkills) {
 }
 
 if ($OpenBrowser) {
-    & $AdbPath shell am start -a android.intent.action.VIEW -d "https://inimatic.com/?zone=lo&try_local_hub=1&runtime_debug=1" | Out-Null
+    $clientOrigin = $status.runtime.web_client_origin
+    if (-not $clientOrigin) { $clientOrigin = "https://inimatic.com" }
+    & $AdbPath shell am start -a android.intent.action.VIEW -d "${clientOrigin}/?zone=lo\&try_local_hub=1\&runtime_debug=1" | Out-Null
 }
 
 [ordered]@{

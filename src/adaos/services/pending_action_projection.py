@@ -387,15 +387,15 @@ def project_pending_action_from_store(
 
 
 def observe_exact_pending_decision(
-    address: Mapping[str, Any], *, principal: Mapping[str, Any], webspace_id: str,
+    address: Mapping[str, Any], *, principal: Mapping[str, Any], webspace_id: str, include_question: bool = False,
 ) -> dict[str, Any]:
     """A token-free, exact TaskProgress observation from one durable snapshot.
 
     The caller must establish Desktop/invocation authority first. This
     narrower binding requires the original reply webspace even when a
     personally assigned decision is also visible on other Desktops.
-    Never substitute another generation, decision or owner, and never
-    return a response token, command, prompt or choice.
+    A review surface may request the current question after all address and
+    principal checks. Response tokens, commands and choices stay in canonical review.
     """
     from adaos.services.conversation_interactions import (
         _is_expired, _principal_in_scope, principal_can_read_interaction,
@@ -467,8 +467,10 @@ def observe_exact_pending_decision(
         "running": "running", "succeeded": "completed", "failed": "failed",
         "input_required": "input_required", "cancelled": "cancelled",
     }.get(status, "unknown")
-    return {"task": {"id": identity, "revision": actual["generation"],
-                     "status": task_status, "can_cancel": False}, "next_action": next_action}
+    task = {"id": identity, "revision": actual["generation"], "status": task_status, "can_cancel": False}
+    if include_question and next_action:
+        task["message"] = projection["prompt"]
+    return {"task": task, "next_action": next_action}
 
 
 def project_pending_action_page_from_store(

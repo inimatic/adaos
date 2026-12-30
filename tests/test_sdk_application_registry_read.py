@@ -439,8 +439,25 @@ def test_cbs_requirement_sdk_exports_the_same_bounded_page_as_mcp():
                 if item["name"] == name)
     mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirements")
     assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
-    assert (tool["output_schema"]["properties"]["result"]["properties"]["requirements"] ==
-            mcp.output_schema["properties"]["result"]["properties"]["requirements"])
+    requirement_page = tool["output_schema"]["properties"]["result"]["properties"]["requirements"]
+    assert requirement_page == mcp.output_schema["properties"]["result"]["properties"]["requirements"]
+    item = requirement_page["items"]
+    assert item["properties"]["selected_capability_contract"]["required"] == ["capability_ref", "version", "digest"]
+    assert "selected_capability_contract" not in item["required"]
+
+
+def test_cbs_requirement_contract_sdk_exports_the_same_bounded_page_as_mcp():
+    from adaos.services.root_mcp.applications_plane import contracts
+
+    name = "adaos.sdk.applications.list_application_cbs_requirement_contracts"
+    tool = next(item for item in export(level="std", query="list_application_cbs_requirement_contracts", limit=20)["tools"]
+                if item["name"] == name)
+    mcp = next(item for item in contracts() if item.id == "applications.list_cbs_requirement_contracts")
+    assert tool["contract"]["runtime_support"]["registry_read_profile"] == mcp.metadata["registry_read_profile"]
+    for key in ("application_id", "release_digest", "requirement_digest"):
+        assert tool["input_schema"]["properties"][key] == mcp.input_schema["properties"][key]
+    sdk_page = tool["output_schema"]["properties"]["result"]["properties"]["contracts"]
+    assert sdk_page == mcp.output_schema["properties"]["result"]["properties"]["contracts"]
 
 
 def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registry_sdk):
@@ -466,6 +483,15 @@ def test_cbs_dependency_impact_exports_the_same_addresses_and_row_bounds(registr
     assert calls == [("applications.list_cbs_dependency_impact", {"dependency_kind": "binding_instance",
                      "dependency_digest": digest, "limit": 3, "read": {"mode": "current"}},
                      "ApplicationsCatalogReader", "skill:mail_reader")]
+    reference = "evidence-assessment:application-release/example"
+    applications.list_application_cbs_dependency_impact("evidence_assessment", digest, assessment_ref=reference, limit=3)
+    assert calls[-1] == ("applications.list_cbs_dependency_impact", {"dependency_kind": "evidence_assessment",
+                         "dependency_digest": digest, "assessment_ref": reference, "limit": 3, "read": {"mode": "current"}},
+                         "ApplicationsCatalogReader", "skill:mail_reader")
+    sdk_ref = tool["input_schema"]["properties"]["assessment_ref"]
+    sdk_ref = next(item for item in sdk_ref.get("anyOf", (sdk_ref,)) if item.get("type") == "string")
+    root_ref = mcp.input_schema["properties"]["assessment_ref"]
+    assert all(sdk_ref[key] == root_ref[key] for key in ("pattern", "maxLength"))
 
 
 def test_sdk_application_read_bounds_match_root_mcp_contracts():

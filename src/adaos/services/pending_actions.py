@@ -14,6 +14,7 @@ from typing import Any
 from adaos.domain import Event
 from adaos.services.agent_context import AgentContext, get_ctx
 from adaos.services.pending_action_inventory import validate_legacy_publication
+from adaos.services.policy.live_input_diagnostics import record_live_policy_input_commits
 from adaos.services.root_mcp.opaque_cursor import decode_opaque_cursor, encode_opaque_cursor
 from adaos.services.yjs.doc import async_get_ydoc, get_ydoc, read_live_maps_snapshot_sync, submit_live_room_mutation
 from adaos.services.yjs.store import ystore_write_metadata, ystore_write_metadata_sync
@@ -624,10 +625,12 @@ def _normalize_pending_action(
     route = _normalize_response_route(response_route=response_route, response_topic=response_topic, ctx=ctx)
     selected_actions = allowed_actions if allowed_actions is not None else actions
     normalized_actions = _normalize_allowed_actions(selected_actions)
+    normalized_domain_ref = _mapping(domain_ref)
     publication_contract = validate_legacy_publication(
         kind=kind_token,
         response_topic=_text(route.get("topic")),
         choices=[_text(item.get("id")) for item in normalized_actions],
+        domain_ref=normalized_domain_ref,
     )
     action = {
         "id": normalized_id,
@@ -643,7 +646,7 @@ def _normalize_pending_action(
         "preferred_locales": [_text(item) for item in _list(preferred_locales) if _text(item)],
         "producer": producer_actor,
         "owner_scope": normalized_owner_scope,
-        "domain_ref": _mapping(domain_ref),
+        "domain_ref": normalized_domain_ref,
         "allowed_actions": normalized_actions,
         "default_text_binding": bool(default_text_binding),
         "response_route": route,
@@ -885,6 +888,10 @@ def _respond_in_doc(
         from adaos.services.trial_permission_actions import is_current, require_response_authority
 
         require_response_authority(ctx, responder)
+    domain = _mapping(action.get("domain_ref"))
+    if action.get("kind") == "runtime.action_approval" and domain.get("intent_digest"):
+        if not responder or responder.get("verified") is not True or responder.get("actor") != domain.get("subject_ref"):
+            raise PermissionError("Application permission requires the verified requesting user")
     if status == "responded" and _same_terminal_response(
         action,
         response_action_id=response_action_id,
@@ -955,6 +962,8 @@ def _respond_in_doc(
 
 
 def _finish_response(ctx, action, snapshot, response, duplicate):
+    if not duplicate and action.get("kind") == "runtime.action_approval" and action.get("status") == "responded":
+        record_live_policy_input_commits("approval_response")
     if (not duplicate and action.get("kind") == "development_ticket.publication_permission.review"
             and action.get("status") == "responded" and response and (response.get("responder") or {}).get("verified") is True):
         from adaos.services.notifications.message_updates import permission_response_committed

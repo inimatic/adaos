@@ -1,13 +1,18 @@
 """Owner-committed current grant references in the existing APREG profile."""
+from contextlib import closing
 from dataclasses import replace
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from adaos.domain.application_access import ApplicationAccessGrant
 from adaos.services.application_registry_projection import ApplicationRegistryProjection
+from adaos.services.applications import store as store_module
 from adaos.services.applications.registry_navigation import NavigationProjectionUnavailable
 from adaos.services.applications.store import ApplicationStoreError
 from adaos.services.artifact_pipeline.storage import atomic_write_json
@@ -56,7 +61,7 @@ def test_current_addressed_grant_reads_only_matching_authority(grants, monkeypat
     assert calls == [grants.alice.grant_id]
 
 
-def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grants, monkeypatch):
+def test_prepared_grant_observation_only_checks_registry_file_identity(grants, monkeypatch):
     root = grants.store.root
     grant_path = grants.store._current_path("application_access_grants", grants.alice.grant_id)
     watched = {root, grant_path, grants.nav.registry.db_path}
@@ -77,7 +82,7 @@ def test_prepared_grant_observation_opens_facts_without_metadata_preflight(grant
     monkeypatch.setattr(Path, "stat", stat)
     monkeypatch.setattr(Path, "mkdir", mkdir)
     assert addressed(grants, "user:alice") == (grants.alice,)
-    assert checks == []
+    assert checks == [("stat", grants.nav.registry.db_path.name)] * 2
 
 
 def test_desktop_navigation_reports_each_current_application_grant_read(grants, authority, monkeypatch):
@@ -122,6 +127,52 @@ def test_missing_current_grant_differs_from_an_empty_subject_cut(grants):
     with pytest.raises(NavigationProjectionUnavailable, match="access_grant_source_unavailable"):
         addressed(grants, "user:alice")
     assert addressed(grants, "user:unknown") == ()
+
+
+@pytest.mark.parametrize(
+    "previous_cut", ["sealed", "unsealed", "damaged_reference", "explicit_rebuild", "pre_witness"],
+)
+def test_grant_rebuild_reuses_only_verified_current_sources(grants, monkeypatch, previous_cut):
+    store = grants.store
+    nav = grants.nav
+    previous = nav.registry.start_epoch(runtime_instance_id="previous")
+    withdrawn = replace(grants.bob, grant_id="appgrant.withdrawn", subject_ref="user:withdrawn")
+    store.save_application_access_grant(withdrawn, expected_revision=0)
+    nav.rebuild(store)
+    if previous_cut == "damaged_reference":
+        with nav._write() as con:
+            con.execute("UPDATE application_access_grant_ref SET subject_ref=? WHERE grant_id=?",
+                        ("user:invalid", grants.bob.grant_id))
+    if previous_cut != "unsealed":
+        nav.registry.seal_epoch(previous["epoch_id"], verify_snapshot=False)
+    if previous_cut == "pre_witness":
+        with closing(sqlite3.connect(nav.registry.db_path)) as con, con:
+            con.execute("DROP TABLE application_access_grant_source")
+    revoked = replace(grants.alice, status="revoked", revision=2)
+    atomic_write_json(store._current_path("application_access_grants", revoked.grant_id), revoked.to_dict())
+    store._current_path("application_access_grants", withdrawn.grant_id).unlink()
+    nav.registry.start_epoch(runtime_instance_id="new")
+
+    validations = []
+    validate = ApplicationAccessGrant.from_mapping
+
+    def observe_validation(cls, payload):
+        validations.append(payload["grant_id"])
+        return validate(payload)
+
+    monkeypatch.setattr(ApplicationAccessGrant, "from_mapping", classmethod(observe_validation))
+    result = nav.rebuild(store, only_if_unprepared=previous_cut != "explicit_rebuild")
+    expected = {revoked.grant_id}
+    if previous_cut != "sealed":
+        expected.add(grants.bob.grant_id)
+    assert set(validations) == expected
+    assert len(validations) == result["grants_validated"] == len(expected)
+    assert result["grants_reused"] == 2 - len(expected)
+    assert addressed(grants, "user:alice") == (revoked,)
+    assert addressed(grants, "user:bob") == (grants.bob,)
+    assert addressed(grants, "user:withdrawn") == addressed(grants, "user:invalid") == ()
+    with nav._read() as con:
+        assert con.execute("SELECT COUNT(*) FROM application_access_grant_source").fetchone()[0] == 2
 
 
 def test_current_application_grant_set_stays_with_its_owner(grants, monkeypatch):
@@ -174,25 +225,28 @@ import os, sys
 from adaos.services.applications.store import ApplicationStore
 from adaos.services.applications import store as store_module
 from adaos.services.applications.registry_navigation import ApplicationNavigationProjection
+assert Path(store_module.__file__).resolve() == Path(sys.argv[4])
 store = ApplicationStore(Path(sys.argv[1]))
 grant = store.get_application_access_grant(sys.argv[2])
 if sys.argv[3] == "after":
     ApplicationNavigationProjection.finish_access_grant = lambda *args: os._exit(37)
 else:
     write = store_module.atomic_write_json
-    def before(path, data):
+    def before(path, data, **kwargs):
         if "application_access_grants" in path.parts and path.name == "current.json":
             os._exit(37)
-        return write(path, data)
+        return write(path, data, **kwargs)
     store_module.atomic_write_json = before
 store.save_application_access_grant(replace(grant,status="revoked",revision=grant.revision+1),
                                     expected_revision=grant.revision)
 """
+    loaded_module = Path(store_module.__file__).resolve()
+    env = dict(os.environ, PYTHONPATH=str(loaded_module.parents[3]), PYTHONDONTWRITEBYTECODE="1")
     result = subprocess.run(
-        [sys.executable, "-c", code, str(grants.store.state_dir), grants.alice.grant_id,
-         "after" if after_effect else "before"], check=False, timeout=30,
+        [sys.executable, "-B", "-c", code, str(grants.store.state_dir), grants.alice.grant_id,
+         "after" if after_effect else "before", str(loaded_module)], env=env, capture_output=True, timeout=30,
     )
-    assert result.returncode == 37
+    assert result.returncode == 37, result.stderr.decode(errors="replace")
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
         addressed(grants, "user:alice")
     with pytest.raises(NavigationProjectionUnavailable, match="addressed_grant_projection_pending"):
@@ -226,6 +280,35 @@ def test_membership_change_between_owner_reads_cannot_deliver_old_cut(grants, mo
     with pytest.raises(NavigationProjectionUnavailable, match="access_grant_membership_changed"):
         addressed(grants, "user:alice")
     assert {item.grant_id for item in addressed(grants, "user:alice")} == {grants.alice.grant_id, extra.grant_id}
+
+
+@pytest.mark.parametrize("file_replaced", [False, True])
+def test_current_grant_read_reuses_only_the_same_registry_file(grants, monkeypatch, file_replaced):
+    from adaos.services.applications import registry_navigation
+
+    connect = registry_navigation.sqlite3.connect
+    identity = registry_navigation.atomic_json_file_identity
+    uri = grants.nav.registry.db_path.absolute().as_uri() + "?mode=ro"
+    opens = []
+    observations = []
+
+    def observe_connection(target, *args, **kwargs):
+        if target == uri:
+            opens.append(target)
+        return connect(target, *args, **kwargs)
+
+    def observe_file(path):
+        observed = identity(path)
+        observations.append(observed)
+        if file_replaced and len(observations) == 2:
+            return (observed[0], observed[1] + 1, *observed[2:])
+        return observed
+
+    monkeypatch.setattr(registry_navigation.sqlite3, "connect", observe_connection)
+    monkeypatch.setattr(registry_navigation, "atomic_json_file_identity", observe_file)
+    assert addressed(grants, "user:alice") == (grants.alice,)
+    assert len(observations) == 2
+    assert len(opens) == (2 if file_replaced else 1)
 
 
 def test_existing_reference_checks_actual_record_digest(grants):

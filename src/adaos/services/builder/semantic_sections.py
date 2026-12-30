@@ -83,8 +83,15 @@ def compile_sections(document, webui, source_map, dictionaries, *, localize):
                 raise BuilderWorkflowError(f'Settings modal collision: {modal_id}')
             settings.append({**button, 'icon': 'settings-outline', 'modal_id': modal_id})
             settings_member_areas.extend(widget['area'] for widget in members)
-            regions = [copy.deepcopy(region) for region in page['layout']['regions'] if any(widget['area'] == region['id'] for widget in members)]
+            member_areas = {widget['area'] for widget in members}
+            regions = [copy.deepcopy(region) for region in page['layout']['regions'] if region['id'] in member_areas]
             for index, region in enumerate(regions):
+                # The settings renderer flows its own content and has no workspace bands or split preferences.
+                region.pop('placement', None)
+                size = region.get('size', {})
+                if size.pop('preferenceMode', None) is not None:
+                    size.pop('resizable', None)
+                    size.pop('remember', None)
                 if index == 0:
                     region['role'] = 'main'
                     region['priority'] = 100
@@ -92,7 +99,8 @@ def compile_sections(document, webui, source_map, dictionaries, *, localize):
                     region['presentation'] = {'wide': 'pane', 'compact': 'stack'}
                 elif region['role'] in {'collection', 'main', 'detail', 'inspector'}:
                     region['role'] = 'utility'
-            modal_layout = {key: copy.deepcopy(value) for key, value in page['layout'].items() if key != 'variants'}
+            modal_layout = {key: copy.deepcopy(value) for key, value in page['layout'].items()
+                            if key not in {'regions', 'variants', 'compactPeers'}}
             modal_layout['pattern'] = 'settings'
             modal_layout['contentWidth'] = 'reading'
             modal_layout['scroll'] = 'page'

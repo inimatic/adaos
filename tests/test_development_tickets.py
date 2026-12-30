@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -214,13 +215,13 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
     monkeypatch.setattr(
         development_tickets_module,
         "_builder_skill_manager",
-        lambda: _Manager(),
+        lambda webspace_id: _Manager(),
     )
 
     result = development_tickets_module._default_builder_prototype_submitter(
         instruction="Rename Board to Dashboard.",
         object_id="flowboard",
-        project_id="flowboard",
+        project_id="flowboard_app",
         package_id="bpackage.test",
         repair_id="repair.test",
         ticket_ids=["dticket.test"],
@@ -241,8 +242,30 @@ def test_default_builder_prototype_submitter_uses_shared_conversation_packet(
         "builder_repair:repair.test",
     ]
     assert params["instruction"] == "Rename Board to Dashboard."
+    assert params["_meta"]["builder_selected_target"] == {
+        "object_type": "project", "object_id": "flowboard_app",
+    }
+    assert params["_meta"]["builder_topic"]["scenario_id"] == "flowboard"
     assert params["_meta"]["builder_llm_async"] is False
     assert calls[0]["timeout"] == 900
+
+
+def test_ticket_prototype_uses_the_builder_trial_selected_in_its_webspace(monkeypatch):
+    from adaos.services import agent_context
+    from adaos.services.applications import runtime_selection
+
+    caller = object()
+    manager = object()
+    observed = []
+
+    def selected(ctx, webspace_id, kind, component):
+        observed.append((ctx, webspace_id, kind, component))
+        return SimpleNamespace(ready_manager=lambda skill: manager if skill == 'builder_skill' else None)
+
+    monkeypatch.setattr(agent_context, 'get_ctx', lambda: caller)
+    monkeypatch.setattr(runtime_selection, 'selected_trial', selected)
+    assert development_tickets_module._builder_skill_manager('desktop-dev') is manager
+    assert observed == [(caller, 'desktop-dev', 'skill', 'builder_skill')]
 
 
 def test_default_prototype_submitter_reconciles_failed_automation_before_recording_revision(
@@ -292,7 +315,7 @@ def test_default_prototype_submitter_reconciles_failed_automation_before_recordi
     monkeypatch.setattr(builder_workflow, "get_state", lambda *_args: dict(state))
     monkeypatch.setattr(builder_workflow, "transition", transition)
     monkeypatch.setattr(
-        development_tickets_module, "_builder_skill_manager", lambda: _Manager()
+        development_tickets_module, "_builder_skill_manager", lambda webspace_id: _Manager()
     )
 
     result = development_tickets_module._default_builder_prototype_submitter(
@@ -823,7 +846,7 @@ def _bounded_demo_ticket(
     summary: str,
     target_files: list[str],
     acceptance: str,
-    project_id: str = "demo_metrics",
+    project_id: str | None = "demo_metrics",
     extra_hints: dict | None = None,
 ) -> dict:
     signal = service.capture_signal(
@@ -834,8 +857,7 @@ def _bounded_demo_ticket(
             "id": "demo_metrics_skill",
             "source": "dev",
             "component_ref": "skill:demo_metrics_skill",
-            "project_ref": f"project:{project_id}",
-            "project_id": project_id,
+            **({"project_ref": f"project:{project_id}", "project_id": project_id} if project_id else {}),
         },
         source="client_feedback",
         owner_area="skill",
@@ -3060,7 +3082,12 @@ def test_scenario_webui_package_requires_prototype_acceptance_before_automation(
     assert prototype_started["started"] is True
     assert prototype_started["stage"] == "prototype"
     assert prototype_started["status"] == "prototype_acceptance_required"
-    assert prototype_calls[0]["instruction"] == summary
+    assert prototype_calls[0]["instruction"].splitlines() == [
+        f"Dev Ticket {ticket['ticket_id']}",
+        summary,
+        "Target: page:board",
+        "Acceptance check: The heading is Board view.",
+    ]
     assert prototype_calls[0]["ticket_ids"] == [ticket["ticket_id"]]
     assert automation.calls == []
     assert prototype_started["repair"]["work_status"] == "in_progress"
@@ -3509,6 +3536,32 @@ def test_builder_package_rejects_same_skill_from_different_projects(tmp_path: Pa
         )
 
     assert repair_service.list() == []
+
+
+@pytest.mark.parametrize("owner", ["demo_metrics", "another_project"])
+def test_builder_package_resolves_mixed_project_scope_against_component_owner(tmp_path: Path, owner: str) -> None:
+    service = DevelopmentTicketService(state_dir=tmp_path)
+    repair_service = BuilderRepairService(state_dir=tmp_path)
+    ticket_ids = [
+        _bounded_demo_ticket(service, summary=summary, target_files=["skills/demo_metrics_skill/webui.json"],
+                             acceptance=summary, project_id=project_id)["ticket_id"]
+        for summary, project_id in [("Show the chart", "demo_metrics"), ("Show its legend", None)]
+    ]
+    workspace = SimpleNamespace(resolve_owning_dev_project=lambda **_: {
+        "status": "source_available", "project_id": owner, "project_ref": f"project:{owner}",
+    })
+
+    def plan():
+        return service.plan_builder_package(ticket_ids, actor="builder:qualifier", repair_service=repair_service,
+                                            workspace_service=workspace)
+
+    if owner == "another_project":
+        with pytest.raises(ValueError, match="must belong to one project"):
+            plan()
+        assert not service.get_ticket(ticket_ids[1])["target_scope"].get("project_id")
+    else:
+        assert plan()["ready"] is True
+        assert service.get_ticket(ticket_ids[1])["target_scope"]["project_id"] == owner
 
 
 def test_autonomous_repair_links_builder_automation_and_resolves_with_evidence(tmp_path: Path) -> None:

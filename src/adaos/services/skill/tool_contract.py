@@ -9,9 +9,9 @@ from typing import Any, Mapping
 
 import yaml
 from adaos.domain.artifact_release import canonical_json_bytes, sha256_digest
+from adaos.domain.invocation import READ_ONLY_SIDE_EFFECTS
 
 
-READ_ONLY_SIDE_EFFECTS = frozenset({"safe", "none", "read", "read_only", "readonly"})
 _AUTHORED_TOOL_META_FIELDS = (
     "side_effects", "durable_replay", "continuation_max_ttl_seconds", "read_only",
     "yjs_governance", "approval_scope", "application_access",

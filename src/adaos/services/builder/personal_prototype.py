@@ -105,16 +105,18 @@ class PersonalBuilderJobs:
             if not forwarded.get('toolset'):
                 raise ValueError('Required guidance has no Core-owned executor')
             forwarded['toolset']['required_fragment_ids'] = admission['required_retrieval_refs']
-        # Use the same role normalization and instruction authority as Root.
-        # The personal bridge is text-only, so convert its one text-part items
-        # back to the bridge ABI without moving developer policy into user data.
+        # Preserve text input for existing callers and keep visual references
+        # in their normalized user image parts through the owner-only Core ABI.
         inputs = []
         for row in prepared_input.get('input') or []:
             content = row.get('content')
-            if (row.get('role') not in {'user', 'assistant'} or not isinstance(content, list)
-                    or len(content) != 1 or content[0].get('type') not in {'input_text', 'output_text'}):
-                raise ValueError('Personal Builder initial input supports normalized text messages only')
-            inputs.append({'role': row['role'], 'content': content[0]['text']})
+            role = row.get('role')
+            if role in {'user', 'assistant'} and isinstance(content, list) and len(content) == 1 and content[0].get('type') in {'input_text', 'output_text'}:
+                inputs.append({'role': role, 'content': content[0]['text']})
+            elif role == 'user' and isinstance(content, list) and any(part.get('type') == 'input_image' for part in content):
+                inputs.append({'role': role, 'content': content})
+            else:
+                raise ValueError('Personal Builder requires normalized text or inline user screenshots')
         instructions = prepared_input.get('instructions', '')
         if options.get('text'):
             forwarded['text'] = options['text']

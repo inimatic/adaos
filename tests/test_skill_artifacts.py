@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import pytest
 
 from adaos.services.skill.artifacts import (
+    rehome_legacy_upload,
     resolve_skill_file_path,
     safe_upload_relative_path,
     skill_upload_max_bytes,
@@ -58,6 +60,53 @@ async def test_store_skill_upload_writes_skill_owned_file(tmp_path: Path) -> Non
     assert artifact["uri"].startswith("file:")
     assert artifact["mime"] == "application/zip"
     assert artifact["size_bytes"] == 6
+    env = SkillRuntimeEnvironment(skills_root=tmp_path / "skills", skill_name="demo_skill")
+    assert not stored.is_relative_to(env.files_dir())
+    assert resolve_skill_file_path(skills_root=tmp_path / "skills", skill_name="demo_skill",
+                                   relative_path=artifact["relative_path"]) == stored
+
+
+@pytest.mark.anyio
+async def test_new_upload_keeps_an_existing_legacy_reference(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    env = SkillRuntimeEnvironment(skills_root=skills_root, skill_name="demo_skill")
+    legacy = env.files_dir() / "uploads/photos/photo.jpg"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"old")
+
+    async def chunks():
+        yield b"new"
+
+    uploaded = await store_skill_upload(
+        skills_root=skills_root, skill_name="demo_skill", filename="photo.jpg", chunks=chunks(), purpose="photos",
+    )
+    artifact = uploaded["artifact_ref"]
+    assert resolve_skill_file_path(skills_root=skills_root, skill_name="demo_skill",
+                                   relative_path="uploads/photos/photo.jpg").read_bytes() == b"old"
+    assert resolve_skill_file_path(skills_root=skills_root, skill_name="demo_skill",
+                                   relative_path=artifact["relative_path"]).read_bytes() == b"new"
+
+
+def test_rehome_keeps_verified_legacy_upload_reachable_at_its_original_reference(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    env = SkillRuntimeEnvironment(skills_root=skills_root, skill_name="demo_skill")
+    relative = "uploads/photos/photo.jpg"
+    legacy = env.files_dir("0.1.19") / relative
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"received bytes")
+    args = {"skills_root": skills_root, "skill_name": "demo_skill", "version": "0.1.19",
+            "relative_path": relative, "sha256": hashlib.sha256(b"received bytes").hexdigest()}
+    assert rehome_legacy_upload(**args)["status"] == "reviewed"
+    assert legacy.is_file()
+    with pytest.raises(ValueError, match="reviewed digest"):
+        rehome_legacy_upload(**{**args, "sha256": "0" * 64}, apply=True)
+    assert legacy.is_file()
+
+    assert rehome_legacy_upload(**args, apply=True)["status"] == "retained"
+    assert not legacy.exists()
+    assert rehome_legacy_upload(**args, apply=True)["status"] == "retained"
+    assert resolve_skill_file_path(skills_root=skills_root, skill_name="demo_skill",
+                                   relative_path=relative).read_bytes() == b"received bytes"
 
 
 def test_skill_upload_dir_rejects_invalid_skill_name(tmp_path: Path) -> None:

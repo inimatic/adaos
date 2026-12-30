@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +39,10 @@ from adaos.services.development_tickets import DevelopmentTicketService
 
 class DevelopmentReportServiceError(ValueError):
     pass
+
+
+_LOG = logging.getLogger(__name__)
+_REVIEWABLE = {"prerelease_available", "released", "awaiting_local_verification"}
 
 
 _PUBLISHER_TRANSITIONS = {
@@ -92,7 +97,7 @@ class DevelopmentReportStore:
                 "schema": "adaos.application.development_report_store.v1",
                 "reports": {}, "intakes": {}, "raw_intake": {}, "events": {},
                 "processed_messages": {}, "outbound_messages": {}, "outbox": {},
-                "appeals": {},
+                "appeals": {}, "report_recipients": {}, "pending_status": {}, "verification_notices": {},
             }
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -100,9 +105,10 @@ class DevelopmentReportStore:
             raise DevelopmentReportServiceError("Development Report store is unreadable") from exc
         if not isinstance(state, dict) or state.get("schema") != "adaos.application.development_report_store.v1":
             raise DevelopmentReportServiceError("Development Report store is invalid")
-        state.setdefault("outbox", {})
-        state.setdefault("appeals", {})
-        for field in ("reports", "intakes", "raw_intake", "events", "processed_messages", "outbound_messages", "outbox", "appeals"):
+        for field in ("outbox", "appeals", "report_recipients", "pending_status", "verification_notices"):
+            state.setdefault(field, {})
+        for field in ("reports", "intakes", "raw_intake", "events", "processed_messages", "outbound_messages",
+                      "outbox", "appeals", "report_recipients", "pending_status", "verification_notices"):
             if not isinstance(state.get(field), dict):
                 raise DevelopmentReportServiceError(f"Development Report {field} state is invalid")
         return state
@@ -142,6 +148,7 @@ class DevelopmentReportService:
         classifier: DevelopmentReportClassifier | None = None,
         relay_peers: Mapping[str, DevelopmentReportRelayPeer] | None = None,
         directory_refresher: Callable[[], Mapping[str, Any]] | None = None,
+        verification_notice: Callable[..., None] | None = None,
         now: Callable[[], datetime] = _now,
     ) -> None:
         self.state_dir = Path(state_dir).expanduser().resolve()
@@ -152,6 +159,7 @@ class DevelopmentReportService:
         self.key_store = key_store
         self.directory = directory
         self.directory_refresher = directory_refresher
+        self.verification_notice = verification_notice
         self.relay = relay
         self.relay_peers = {
             str(zone).strip().lower(): peer
@@ -195,6 +203,34 @@ class DevelopmentReportService:
         state = self.store.read()
         return [dict(state["reports"][key]) for key in sorted(state["reports"])]
 
+    def reporter_reviews(self, principal_ref: str | None) -> list[dict[str, Any]]:
+        """Return the initiating user's reports and the exact local verification offer."""
+        state = self.store.read()
+        rows = []
+        for report_id, raw in sorted(state["reports"].items()):
+            bound = state["report_recipients"].get(report_id)
+            if bound and bound != principal_ref:
+                continue
+            row = dict(raw)
+            history = state["events"].get(report_id) or []
+            if history:
+                current = history[-1]
+                row["status"] = current["status"]
+                release_digest = current.get("release_digest")
+                if release_digest and current["status"] in _REVIEWABLE:
+                    outcomes = {_id("msg", report_id, "verification", release_digest, outcome)
+                                for outcome in ("verified", "still_reproduces")}
+                    if outcomes & state["outbound_messages"].keys():
+                        verification_state = "submitted"
+                    elif outcomes & state["outbox"].keys():
+                        verification_state = "queued"
+                    else:
+                        report = DevelopmentReport.from_mapping(raw)
+                        verification_state = "ready" if self._installed_for_review(report, release_digest) else "install_required"
+                    row["verification"] = {"release_digest": release_digest, "state": verification_state}
+            rows.append(row)
+        return rows
+
     def get_report(self, report_id: str) -> dict[str, Any] | None:
         value = self.store.read()["reports"].get(report_id)
         return dict(value) if isinstance(value, dict) else None
@@ -202,6 +238,52 @@ class DevelopmentReportService:
     def list_publisher_intakes(self) -> list[dict[str, Any]]:
         state = self.store.read()
         return [dict(state["intakes"][key]) for key in sorted(state["intakes"])]
+
+    def publication_reports(self, application_id: str) -> list[dict[str, Any]]:
+        """Candidates for the publisher to attest during an exact release review."""
+        if self.application_store.get_application(application_id).publisher_ref != self.subnet_ref:
+            raise PermissionError("Only the publisher can review reports for a release")
+        state = self.store.read()
+        offered = []
+        for intake in state["intakes"].values():
+            if intake["application_id"] != application_id or intake["status"] != "accepted":
+                continue
+            history = state["events"].get(intake["report_id"]) or []
+            if history and history[-1]["status"] in {"planned", "still_reproduces"}:
+                offered.append({"report_id": intake["report_id"], "summary": intake["normalized_summary"],
+                                "status": history[-1]["status"], "application_id": application_id})
+        return offered[:100]
+
+    def reconcile_planned_tickets(self, *, limit: int = 50) -> None:
+        """Advance accepted reports after the publisher has approved their work."""
+        from adaos.services.builder.work_plans import BuilderWorkPlans
+
+        state = self.store.read()
+        if not state["intakes"]:
+            return
+        service = BuilderWorkPlans(self.state_dir, self.subnet_ref)
+        planned_by_application = {}
+        attempts = 0
+        for intake in state["intakes"].values():
+            report_id = intake["report_id"]
+            history = state["events"].get(report_id) or []
+            if intake["status"] != "accepted" or not history or history[-1]["status"] != "accepted":
+                continue
+            application_id = intake["application_id"]
+            if application_id not in planned_by_application:
+                try:
+                    planned_by_application[application_id] = service.planned_ticket_ids(application_id)
+                except (ValueError, KeyError, PermissionError, OSError):
+                    planned_by_application[application_id] = set()
+            if not set(intake["internal_ticket_refs"]) & planned_by_application[application_id]:
+                continue
+            attempts += 1
+            try:
+                self.set_public_status(report_id, status="planned")
+            except (ValueError, OSError, RuntimeError):
+                _LOG.debug("Development Report planning status will be retried", exc_info=True)
+            if attempts >= limit:
+                break
 
     def publisher_inbox(self, application_id: str, *, actor: str, before_batch_id: str | None = None) -> dict[str, Any]:
         if not actor or self.application_store.get_application(application_id).publisher_ref != self.subnet_ref:
@@ -311,6 +393,7 @@ class DevelopmentReportService:
         idempotency_key: str,
         evidence: Sequence[Mapping[str, Any]] = (),
         installed_release_digest: str | None = None,
+        reporter_ref: str | None = None,
     ) -> dict[str, Any]:
         application_id = str(application_id or "").strip().lower()
         idempotency_key = str(idempotency_key or "").strip()
@@ -318,6 +401,8 @@ class DevelopmentReportService:
             raise DevelopmentReportServiceError("application_id is required")
         if not idempotency_key:
             raise DevelopmentReportServiceError("idempotency_key is required")
+        if reporter_ref is not None and (not reporter_ref.startswith("user:") or not reporter_ref[5:]):
+            raise DevelopmentReportServiceError("A local user is required for reporter notifications")
         summary = str(summary or "").strip()
         details = str(details or "").strip()
         bounded_evidence = tuple(dict(item) for item in evidence)
@@ -329,6 +414,7 @@ class DevelopmentReportService:
         state = self.store.read()
         for raw in state["reports"].values():
             if raw.get("idempotency_key") == idempotency_key:
+                self._require_reporter(state, raw["report_id"], reporter_ref)
                 if not self._same_report_request(
                     raw,
                     application_id=application_id,
@@ -382,6 +468,7 @@ class DevelopmentReportService:
                 None,
             )
             if existing is not None:
+                self._require_reporter(current, existing["report_id"], reporter_ref)
                 if not self._same_report_request(
                     existing,
                     application_id=application_id,
@@ -400,6 +487,8 @@ class DevelopmentReportService:
                     "message_id": current["outbound_messages"].get(existing["report_id"]),
                 }
             current["reports"][report.report_id] = report_payload
+            if reporter_ref:
+                current["report_recipients"][report.report_id] = reporter_ref
             current["outbound_messages"][report.report_id] = message_id
             current["outbox"].setdefault(message_id, {"kind": "report", "envelope": envelope.to_dict(), "status": "queued", "created_at": _iso(self.now())})
             return {
@@ -556,6 +645,13 @@ class DevelopmentReportService:
         return {"event": event.to_dict(), "message_id": message_id, "relay": result}
 
     def receive(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        with mutation_lock(self.store.root / ".receive.lock", timeout_s=30):
+            results = self._receive_once(limit=limit)
+        self.reconcile_report_status(limit=limit)
+        self.reconcile_ticket_verification(limit=limit)
+        return results
+
+    def _receive_once(self, *, limit: int) -> list[dict[str, Any]]:
         deliveries = self.relay.poll(self.subnet_ref, limit=limit)
         results: list[dict[str, Any]] = []
         for delivery in deliveries:
@@ -582,6 +678,41 @@ class DevelopmentReportService:
             self.relay.acknowledge(ack)
             results.append({**result, "delivery_disposition": disposition})
         return results
+
+    def reconcile_ticket_verification(self, *, limit: int = 50) -> None:
+        """Return the reporter's outcome to the private ticket that owned the repair."""
+        state = self.store.read()
+        attempted = 0
+        for intake in state["intakes"].values():
+            history = state["events"].get(intake["report_id"]) or []
+            if intake["status"] != "accepted" or not history or history[-1]["status"] not in {"verified", "still_reproduces"}:
+                continue
+            event = history[-1]
+            for ticket_id in intake["internal_ticket_refs"]:
+                ticket = self.ticket_service.get_ticket(ticket_id)
+                if not ticket:
+                    continue
+                link = (ticket.get("metadata") or {}).get("development_report") or {}
+                origin = ticket.get("origin_scope") or {}
+                origin_report = origin.get("id") if origin.get("type") == "development_report" else None
+                if (link.get("report_id") or origin_report) != event["report_id"] or (
+                    link.get("status") == event["status"] and link.get("revision") == event["revision"]
+                ):
+                    continue
+                attempted += 1
+                try:
+                    if event["status"] == "still_reproduces" and ticket["status"] in {"resolved", "verified", "closed"}:
+                        self.ticket_service.reopen_ticket(
+                            ticket_id, actor="system:development_report", expected_revision=ticket["revision"],
+                            reason="The reporter still reproduces the issue on the addressed release",
+                            evidence_refs=[{"type": "development_report_status", "id": event["event_id"],
+                                            "release_digest": event["release_digest"]}],
+                        )
+                    self.ticket_service.link_development_report(ticket_id, report=event, relay={"local_status": "synced"})
+                except (KeyError, ValueError, OSError):
+                    _LOG.debug("Dev Ticket verification reconciliation will retry for %s", ticket_id, exc_info=True)
+                if attempted >= limit:
+                    return
 
     def _consume(self, envelope: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         kind = envelope["message_kind"]
@@ -640,19 +771,86 @@ class DevelopmentReportService:
         if report_raw is None:
             raise DevelopmentReportServiceError("status event references an unknown local report")
         report = DevelopmentReport.from_mapping(report_raw)
-        if envelope["sender_subnet_ref"] != report.publisher_ref or event.publisher_ref != report.publisher_ref or event.reporter_subnet_ref != self.subnet_ref:
+        if (envelope["sender_subnet_ref"] != report.publisher_ref or event.publisher_ref != report.publisher_ref
+                or event.reporter_subnet_ref != self.subnet_ref or event.application_id != report.application_id):
             raise DevelopmentReportServiceError("status event publisher identity is invalid")
-        if event.release_digest is not None:
-            release = self.application_store.get_release(event.application_id, event.release_digest)
-            if event.report_id not in release.addresses_report_ids:
-                raise DevelopmentReportServiceError("status release does not address this report")
+        return self._record_reporter_status(event)
 
-        def persist(state: dict[str, Any]) -> None:
+    def _record_reporter_status(self, event: DevelopmentReportStatusEvent) -> dict[str, Any]:
+        value = event.to_dict()
+        missing_release = False
+        if event.release_digest is not None:
+            try:
+                release = self.application_store.get_release(event.application_id, event.release_digest)
+            except FileNotFoundError:
+                missing_release = True
+            else:
+                if event.report_id not in release.addresses_report_ids:
+                    raise DevelopmentReportServiceError("status release does not address this report")
+
+        def persist(state: dict[str, Any]) -> str:
+            events = state["events"].get(event.report_id) or []
+            if event.revision <= len(events):
+                if events[event.revision - 1] != value:
+                    raise DevelopmentReportServiceError("public report status rollback or fork detected")
+                state["pending_status"].pop(event.event_id, None)
+                return event.status
+            saved = state["pending_status"].get(event.event_id)
+            if saved is not None and saved != value:
+                raise DevelopmentReportServiceError("deferred report status identity changed")
+            if missing_release or event.revision != len(events) + 1:
+                state["pending_status"][event.event_id] = value
+                return "awaiting_release_metadata" if missing_release else "awaiting_status_history"
             self._append_event(state, event)
             current = DevelopmentReport.from_mapping(state["reports"][event.report_id])
             state["reports"][event.report_id] = replace(current, status=event.status, revision=max(current.revision + 1, event.revision), updated_at=_iso(self.now())).to_dict()
-        self.store.mutate(persist)
-        return {"ok": True, "report_id": event.report_id, "status": event.status, "revision": event.revision}
+            state["pending_status"].pop(event.event_id, None)
+            return event.status
+
+        return {"ok": True, "report_id": event.report_id, "status": self.store.mutate(persist), "revision": event.revision}
+
+    def reconcile_report_status(self, *, limit: int = 50) -> None:
+        state = self.store.read()
+        pending = sorted(state["pending_status"].values(), key=lambda event: (event["revision"], event["report_id"]))
+        for event in pending[:limit]:
+            try:
+                self._record_reporter_status(DevelopmentReportStatusEvent.from_mapping(event))
+            except DevelopmentReportServiceError:
+                _LOG.warning("Rejected deferred Development Report status %s", event["event_id"])
+                self.store.mutate(lambda current: current["pending_status"].pop(event["event_id"], None))
+        if not self.verification_notice:
+            return
+        state = self.store.read()
+        attempts = 0
+        for report_id, principal in state["report_recipients"].items():
+            history = state["events"].get(report_id) or []
+            if not history or history[-1]["status"] not in _REVIEWABLE:
+                continue
+            raw = state["reports"].get(report_id)
+            release_digest = history[-1].get("release_digest")
+            notice_id = _id("report_notice", report_id, release_digest)
+            if not raw or not release_digest or notice_id in state["verification_notices"]:
+                continue
+            attempts += 1
+            try:
+                report = DevelopmentReport.from_mapping(raw)
+                release = self.application_store.get_release(report.application_id, release_digest)
+                self.verification_notice(principal_ref=principal, subnet_ref=self.subnet_ref,
+                                         notice_id=notice_id, report=report, release=release,
+                                         application_title=str(self.application_store.get_application(
+                                             report.application_id).display.get("title") or report.application_id))
+            except Exception:
+                _LOG.debug("Development Report notice will be retried for %s", report_id, exc_info=True)
+            else:
+                self.store.mutate(lambda current: current["verification_notices"].setdefault(notice_id, True))
+            if attempts >= limit:
+                break
+
+    @staticmethod
+    def _require_reporter(state, report_id, reporter_ref):
+        bound = state["report_recipients"].get(report_id)
+        if bound and bound != reporter_ref:
+            raise PermissionError("This Development Report belongs to another user")
 
     def _intake_lock(self, report_id: str):
         return mutation_lock(self.store.root / (_id("decision", report_id) + ".lock"), timeout_s=30.0)
@@ -930,7 +1128,7 @@ class DevelopmentReportService:
             if status in {"planned", "still_reproduces"}:
                 continue
             if (
-                status in {"prerelease_available", "released"}
+                status in _REVIEWABLE | {"verified"}
                 and current is not None
                 and current.get("release_digest") == release_digest
             ):
@@ -959,24 +1157,41 @@ class DevelopmentReportService:
             report, intake = self._publisher_records(report_id)
             if report.application_id != application_id or intake.status != "accepted":
                 raise DevelopmentReportServiceError("addressed report is not an accepted intake for this Application")
+            current = self.public_status(report_id) or {}
+            if current.get("release_digest") == release_digest and current.get("status") in {"verified", "still_reproduces"}:
+                # Promotion of the same bytes must preserve the reporter's outcome.
+                results.append({"event": current, "duplicate": True})
+                continue
             results.append(self.set_public_status(report_id, status=status, release_digest=release_digest))
         return results
 
-    def verify_release(self, report_id: str, *, outcome: str, release_digest: str) -> dict[str, Any]:
+    def _installed_for_review(self, report: DevelopmentReport, release_digest: str) -> bool:
+        try:
+            installation = self.application_store.get_installation(report.application_id)
+            selection = self.application_store.read_application_runtime_channel(report.application_id).selected_edition
+        except FileNotFoundError:
+            return False
+        return (installation.installed_release_digest == release_digest
+                and installation.status in {"active", "degraded"}
+                and (selection is None or selection.release_digest == release_digest))
+
+    def verify_release(self, report_id: str, *, outcome: str, release_digest: str,
+                       reporter_ref: str | None = None) -> dict[str, Any]:
         if outcome not in {"verified", "still_reproduces"}:
             raise DevelopmentReportServiceError("verification outcome is invalid")
-        report_raw = self.store.read()["reports"].get(report_id)
+        state = self.store.read()
+        self._require_reporter(state, report_id, reporter_ref)
+        report_raw = state["reports"].get(report_id)
         if report_raw is None:
             raise DevelopmentReportServiceError("local DevelopmentReport is unknown")
         report = DevelopmentReport.from_mapping(report_raw)
-        installation = self.application_store.get_installation(report.application_id)
-        if installation.installed_release_digest != release_digest or installation.status not in {"active", "degraded"}:
+        if not self._installed_for_review(report, release_digest):
             raise DevelopmentReportServiceError("guest must install the exact addressed release before verification")
         release = self.application_store.get_release(report.application_id, release_digest)
         if report_id not in release.addresses_report_ids:
             raise DevelopmentReportServiceError("installed release does not address this report")
         current = self.public_status(report_id)
-        if current is None or current.get("release_digest") != release_digest or current.get("status") not in {"prerelease_available", "released", "awaiting_local_verification"}:
+        if current is None or current.get("release_digest") != release_digest or current.get("status") not in _REVIEWABLE | {outcome}:
             raise DevelopmentReportServiceError("publisher has not announced this addressed release")
         payload = {
             "schema": "adaos.application.development_report_verification.v1",
@@ -986,8 +1201,22 @@ class DevelopmentReportService:
             "release_digest": release_digest, "outcome": outcome, "created_at": _iso(self.now()),
         }
         message_id = _id("msg", report_id, "verification", release_digest, outcome)
+        if current["status"] == outcome or message_id in state["outbound_messages"]:
+            return {"verification": payload, "message_id": message_id, "duplicate": True}
         envelope = self._seal(payload, message_kind="verification", sender_subnet_ref=self.subnet_ref, recipient_subnet_ref=report.publisher_ref, message_id=message_id)
-        self.store.mutate(lambda state: state["outbox"].setdefault(message_id, {"kind": "verification", "envelope": envelope.to_dict(), "status": "queued", "created_at": _iso(self.now())}))
+        other = _id("msg", report_id, "verification", release_digest,
+                    "verified" if outcome == "still_reproduces" else "still_reproduces")
+
+        def persist(current_state):
+            history = current_state["events"].get(report_id) or []
+            if (not history or history[-1] != current or other in current_state["outbox"]
+                    or other in current_state["outbound_messages"]):
+                raise DevelopmentReportServiceError("Review the current report status before sending another outcome")
+            if message_id not in current_state["outbound_messages"]:
+                current_state["outbox"].setdefault(message_id, {"kind": "verification", "envelope": envelope.to_dict(),
+                                                               "status": "queued", "created_at": _iso(self.now())})
+
+        self.store.mutate(persist)
         result = self._dispatch_outbox(message_id)
         return {"verification": payload, "message_id": message_id, "relay": result}
 
@@ -996,12 +1225,20 @@ class DevelopmentReportService:
         if set(payload) != required or payload.get("schema") != "adaos.application.development_report_verification.v1":
             raise DevelopmentReportServiceError("verification payload is invalid")
         report, intake = self._publisher_records(str(payload["report_id"]))
-        if intake.status != "accepted" or payload["reporter_subnet_ref"] != report.reporter_subnet_ref or envelope["sender_subnet_ref"] != report.reporter_subnet_ref or payload["publisher_ref"] != self.subnet_ref:
+        if (intake.status != "accepted" or payload["reporter_subnet_ref"] != report.reporter_subnet_ref
+                or envelope["sender_subnet_ref"] != report.reporter_subnet_ref or payload["publisher_ref"] != self.subnet_ref
+                or payload["application_id"] != report.application_id):
             raise DevelopmentReportServiceError("verification identity is invalid")
         release = self.application_store.get_release(report.application_id, str(payload["release_digest"]))
         if report.report_id not in release.addresses_report_ids or payload["outcome"] not in {"verified", "still_reproduces"}:
             raise DevelopmentReportServiceError("verification release or outcome is invalid")
-        event = self._next_event(report, status=str(payload["outcome"]), release_digest=release.release_digest)
+        current = self.public_status(report.report_id) or {}
+        if current.get("release_digest") != release.release_digest or current.get("status") not in _REVIEWABLE | {payload["outcome"]}:
+            raise DevelopmentReportServiceError("verification does not match the current addressed release")
+        if current["status"] == payload["outcome"]:
+            return {"ok": True, "report_id": report.report_id, "status": current["status"], "duplicate": True}
+        event = self._next_event(report, status=str(payload["outcome"]), release_digest=release.release_digest,
+                                 expected_previous_revision=current["revision"])
         self._send_status(report, event)
         return {"ok": True, "report_id": report.report_id, "status": payload["outcome"], "release_digest": release.release_digest}
 

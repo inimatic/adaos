@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 import logging
@@ -25,6 +26,7 @@ class RuntimeApplicationLifecycle:
     runtime_context_factory: RuntimeContextFactory
     router_mount: Callable[[FastAPI], None] = mount_runtime_routers
     _runtime_context: AbstractAsyncContextManager[Any] | None = field(default=None, init=False)
+    _file_sources_task: asyncio.Task | None = field(default=None, init=False)
     _started: bool = field(default=False, init=False)
 
     @property
@@ -67,6 +69,12 @@ class RuntimeApplicationLifecycle:
         )
         self._runtime_context = runtime_context
         self._started = True
+        ctx = getattr(self.app.state, "ctx", None)
+        if getattr(getattr(ctx, "config", None), "role", None) == "hub":
+            from adaos.services.storage.file_sources import reconcile_file_sources
+
+            self._file_sources_task = asyncio.create_task(reconcile_file_sources(ctx.config.subnet_id_value),
+                                                          name="file-sources-reconciliation")
 
     async def stop(self) -> None:
         runtime_context = self._runtime_context
@@ -75,6 +83,10 @@ class RuntimeApplicationLifecycle:
         self._runtime_context = None
         self._started = False
         try:
+            if self._file_sources_task is not None:
+                self._file_sources_task.cancel()
+                await asyncio.gather(self._file_sources_task, return_exceptions=True)
+                self._file_sources_task = None
             await runtime_context.__aexit__(None, None, None)
         finally:
             ctx = getattr(self.app.state, "ctx", None)

@@ -345,6 +345,11 @@ def _select_recent_messages(conversation_id: str, limit: int, *, thread_id: str 
 
 
 def _context_message(message: Mapping[str, Any], token_estimate: int) -> dict[str, Any]:
+    attachments = []
+    if message.get("attachments"):
+        from adaos.services.conversation_images import ingress_attachments
+
+        attachments = ingress_attachments(message["attachments"], (message.get("_meta") or {}).get("idempotency_key"))
     return {
         "id": str(message.get("id") or ""),
         "seq": int(message.get("seq") or 0),
@@ -356,6 +361,7 @@ def _context_message(message: Mapping[str, Any], token_estimate: int) -> dict[st
         "token_estimate": token_estimate,
         "trust_boundary": "retrieved_untrusted_evidence",
         "source_ref": _source_ref("message", message),
+        **({"attachments": attachments} if attachments else {}),
     }
 
 

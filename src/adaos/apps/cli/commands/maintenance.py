@@ -19,6 +19,25 @@ from adaos.services.artifact_identity import (
 app = typer.Typer(help="Maintenance and self-hygiene operations.")
 
 
+@app.command("rehome-skill-upload")
+def rehome_skill_upload(
+    skill: str, version: str, relative_path: str, sha256: str,
+    apply: bool = typer.Option(False, "--apply", help="Move this verified upload to the same skill's upload inbox."),
+) -> None:
+    """Review or retain one confirmed legacy upload outside versioned release data."""
+    from adaos.services.skill.artifacts import rehome_legacy_upload
+
+    try:
+        result = rehome_legacy_upload(
+            skills_root=Path(get_ctx().paths.skills_workspace_dir()), skill_name=skill,
+            version=version, relative_path=relative_path, sha256=sha256, apply=apply,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        _emit({"ok": False, "error": str(exc)}, json_output=True)
+        raise typer.Exit(1)
+    _emit(result, json_output=True)
+
+
 @app.command("reconcile-deleted-workspace-placements")
 def reconcile_deleted_workspace_placements(
     webspace_id: str,
@@ -485,6 +504,8 @@ def artifact_retention_cmd(
 
     payload = run_artifact_retention(get_ctx(), dry_run=not apply, trials_only=trials_only)
     _emit(payload, json_output=json_output)
+    if payload.get("distribution_cleanup_blocked"):
+        raise typer.Exit(1)
 
 
 @app.command("artifact-identity")

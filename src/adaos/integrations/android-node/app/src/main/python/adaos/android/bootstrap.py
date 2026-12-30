@@ -30,6 +30,8 @@ _ALLOWED_ORIGINS = {
     "https://www.inimatic.com",
     "http://localhost:4200",
     "http://127.0.0.1:4200",
+    "http://localhost:8100",
+    "http://127.0.0.1:8100",
 }
 _WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_WEBSOCKET_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -75,7 +77,8 @@ class _LoopbackServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = _LOOPBACK_ACCEPT_BACKLOG
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, web_client_origin: str, **kwargs: Any) -> None:
+        self.allowed_origins = _ALLOWED_ORIGINS | {web_client_origin}
         self._request_slots = threading.BoundedSemaphore(
             _MAX_LOOPBACK_REQUEST_THREADS
         )
@@ -732,14 +735,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _cors_headers(self) -> None:
         origin = str(self.headers.get("Origin") or "").strip()
-        if origin in _ALLOWED_ORIGINS:
+        if origin in self.server.allowed_origins:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
 
     def _serve_websocket(self, kind: str, *, reject_reason: str = "") -> None:
         origin = str(self.headers.get("Origin") or "").strip()
         key = str(self.headers.get("Sec-WebSocket-Key") or "").strip()
-        if origin not in _ALLOWED_ORIGINS or not key:
+        if origin not in self.server.allowed_origins or not key:
             self._json(403, {"ok": False, "error": "websocket_origin_denied"})
             return
         accept = base64.b64encode(
@@ -2068,6 +2071,7 @@ def start(
     port: int = 8777,
     device_label: str = "Android phone",
     default_root_url: str = "",
+    web_client_origin: str = "https://inimatic.com",
 ) -> str:
     """Start the loopback runtime and return a JSON lifecycle payload."""
 
@@ -2129,7 +2133,7 @@ def start(
         )
         activation_catalog_tmp.replace(activation_catalog_path)
         _resource_sampler.sample()
-        server = _LoopbackServer(("127.0.0.1", int(port)), _Handler)
+        server = _LoopbackServer(("127.0.0.1", int(port)), _Handler, web_client_origin=web_client_origin)
         _resource_sampler.sample()
         actual_port = int(server.server_address[1])
         started_at = time.time()
@@ -2147,6 +2151,7 @@ def start(
             "subnet_id": subnet_id,
             "device_label": normalized_device_label,
             "default_root_url": effective_default_root_url,
+            "web_client_origin": web_client_origin,
             "started_at": started_at,
             "startup_duration_ms": int(
                 max(0.0, time.perf_counter() - bootstrap_started) * 1000
@@ -2357,6 +2362,7 @@ def _node_status() -> dict[str, Any]:
             "implementation": runtime["implementation"],
             "python_version": runtime["python_version"],
             "app_version": runtime["app_version"],
+            "web_client_origin": runtime["web_client_origin"],
             "transition_role": "active",
             "started_at": float(runtime.get("started_at") or 0.0),
             "startup_duration_ms": int(runtime.get("startup_duration_ms") or 0),

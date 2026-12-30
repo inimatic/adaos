@@ -213,12 +213,18 @@ def _project_has_admitted_meaning(request,metadata,journal_dir):
 
 
 def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal_dir, timeout, run_observer=None, output_mode=None,
-               reviewed_prototype_plan=None):
+               reviewed_prototype_plan=None, reference_image_parts=None):
     from .interpretation_delivery import request_packet,decode_proposal
     packet=request_packet(task,previous_brief=prior_brief,output_mode=output_mode)
     messages,contract = packet['messages'],packet['wire_schema']
     if reviewed_prototype_plan:
         messages = [*messages, {"role": "user", "content": canonical({"reviewed_prototype_plan": reviewed_prototype_plan})}]
+    if reference_image_parts:
+        messages = [*messages, {"role": "user", "content": [
+            {"type": "input_text", "text": "Use these images to understand the arrangement and visible controls. "
+             "The written brief supplies the binding requirements and fixture facts."},
+            *reference_image_parts,
+        ]}]
     options = {"model": model, "reasoning": reasoning, "text": {"format": {
         "type": "json_schema", "name": packet['wire_name'], "strict": True, "schema": contract}},
         "tools": [], "tool_choice": "none", "stream": False, "profile_scope": "development",
@@ -303,7 +309,10 @@ def _interpret(provider, task, intent, *, model, reasoning, prior_brief, journal
         proposal = decode_proposal(record)
         task, brief = admit_interpretation(task, proposal, intent, previous_brief=prior_brief)
     except TaskInterpretationRejected as exc:
-        record.update(admission={'status': 'rejected', 'findings': exc.findings}, status='interpretation_rejected')
+        admission = {'status': 'rejected', 'findings': exc.findings}
+        if exc.questions:
+            admission['questions'] = list(exc.questions)
+        record.update(admission=admission, status='interpretation_rejected')
         _save(path, record)
         if run_observer is not None and record.get('execution_run_binding'):
             run_observer.observe(record['execution_run_binding'],record,'failed')
@@ -328,8 +337,18 @@ def _with_first_prototype_plan(request, metadata):
     """Deliver approved prototype checks across the chat-to-generation handoff."""
     from .issue_applicability import project_phase_issues
     from .prototype_stage import is_initial_canvas
-    if not metadata.get("reviewed_native_edit") or not is_initial_canvas(request.get("current_payload") or {}):
+    if not metadata.get("reviewed_native_edit"):
         return request
+    current = request.get("current_payload") or {}
+    if not is_initial_canvas(current):
+        source_ref = metadata.get("builder_reviewed_working_source_ref")
+        if not source_ref:
+            return request
+        # Source bytes are checked when the reference is retained. The worker's
+        # current payload can normalize titles and legacy widget locations.
+        references = (request.get("dynamic_request") or {}).get("reference_artifacts") or []
+        if not any((artifact.get("receipt") or {}).get("ref") == source_ref for artifact in references):
+            raise ValueError("The reviewed working presentation is missing from Prototype generation")
     packet = metadata.get("builder_context_packet") or {}
     if not packet and not metadata.get("builder_context_packet_digest"):
         return request
@@ -570,6 +589,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
         task, brief, receipt = _interpret(provider, task, intent, model=model, reasoning=reasoning,
             prior_brief=previous_brief, journal_dir=journal_dir, timeout=timeout,run_observer=run_observer,
             output_mode=metadata.get('builder_interpretation_output_mode'),
+            **({"reference_image_parts": result["reference_image_parts"]} if result.get("reference_image_parts") else {}),
             **({"reviewed_prototype_plan": reviewed_plan} if reviewed_plan else {}))
         route = "two_stage"
     from adaos.services.ui_capabilities import selected_ui_capabilities
@@ -580,7 +600,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     baseline_document = baseline.get('document') if baseline.get('schema') == 'adaos.builder.semantic_compiler_view.v1' else baseline
     from .source_field_bindings import binding_context
     source_bindings = binding_context(baseline,brief) if profile is not None and baseline_document else []
-    output_locales = list(task_output_locales(brief,baseline_document))
+    output_locales = list(task_output_locales(brief, baseline_document, preferred=metadata.get("builder_interface_locales") or ()))
     result['output_locales'] = output_locales
     dynamic['output_locales'] = output_locales
     result['base_request']['output_locales'] = output_locales
@@ -608,12 +628,24 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
             "input still belongs in guard. Use a null precondition where the task has no related dependency."
         )
     from .semantic_details import REVIEW_PRESENTATION_GUIDANCE, uses_detail_choices
-    # A fresh task gets the same composition choices with or without a design
-    # reference. Existing editions keep their pinned layout unless redesign is admitted.
+    # Existing workspaces keep their composition grammar during ordinary edits.
     explore_workspaces = not baseline_document or bool(revision_design and revision_design["mode"] == "redesign")
+    baseline_layout = (baseline_document or {}).get("layout")
+    retained_workspace = baseline_layout.get("workspace") if not explore_workspaces and isinstance(baseline_layout, Mapping) else None
+    retained_browser = bool((retained_workspace or {}).get("browsing"))
     review_details = explore_workspaces or uses_detail_choices(baseline_document or {})
     if review_details:
         dynamic["prototype_brief"]["record_review_presentation"] = REVIEW_PRESENTATION_GUIDANCE
+    if retained_browser or (explore_workspaces and not (brief.get("interface_context") or {}).get("layout")):
+        from .workspace_browsing import browsing_authoring_context
+        browsing_context = browsing_authoring_context()
+        if retained_browser:
+            browsing_context["continuation"] = (
+                "Use the existing browsing declaration as the starting point. Keep its file resource, location hierarchy, "
+                "pane interactions and operations except for changes authorized by the current request. Make changes to "
+                "menus and shortcuts through the command bars."
+            )
+        dynamic["prototype_brief"]["workspace_browsing"] = browsing_context
     result["user_prompt"] = canonical({"builder_request": dynamic})
     result["base_request"].update(prototype_brief=dynamic["prototype_brief"], selected_ui_capabilities=selection)
     # The capability projection must be rebuilt from the admitted interpretation,
@@ -638,11 +670,12 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     from .semantic_prototype import semantic_prototype_provider_contract
     from .task_preservation import fixture_provider_contract
     requirement_mode = 'total' if profile is not None else 'explicit'
-    if explore_workspaces:
+    if explore_workspaces or retained_workspace:
         from .semantic_workspace import workspace_exploration_provider_contract
         output_schema = workspace_exploration_provider_contract(
             brief=brief, locales=tuple(output_locales), requirement_mode=requirement_mode,
-            related_record_preconditions=related_record_preconditions, review_details=review_details)
+            related_record_preconditions=related_record_preconditions, review_details=review_details,
+            retained_workspace=retained_workspace)
     else:
         output_schema = semantic_prototype_provider_contract(
             version='v2', locales=tuple(output_locales), brief=brief, requirement_mode=requirement_mode,
@@ -686,6 +719,7 @@ def prepare_generation_request(request, *, metadata, model, reasoning, provider,
     retained = retain_generation_admission(Path(journal_dir) / (result["generation_plan"]["generation_plan_id"].replace(":", "-") + ".json"),
           {"schema": "adaos.builder.generation_admission.v1", "task_spec": task,
            'brief': brief,
+           'model_context': dynamic['prototype_brief'],
            'provider_output_schema':output_schema,
            'baseline':dynamic.get('current_semantic'),
            "generation_plan": result["generation_plan"], "interpretation_receipt": receipt,

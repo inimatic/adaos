@@ -205,7 +205,7 @@ def test_real_committed_store_and_owner_content_ignore_conflicting_dev_revision(
     rendered = []
 
     def owner(**kwargs):
-        content, space = WebspaceBuilderPublicationService().preview_content_override(
+        content, space, _ = WebspaceBuilderPublicationService().preview_content_override(
             kwargs["scenario_id"], stage=kwargs["preview_stage"],
             revision=kwargs["revision"], label=kwargs["preview_label"], operations=operations)
         assert space == "dev"

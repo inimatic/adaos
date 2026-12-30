@@ -124,10 +124,15 @@ def decision_copy(ticket: Mapping[str, Any], request: Mapping[str, Any], *, loca
     subject = " ".join(filter(None, (title, str(project.get("version") or "")[:64])))
     ru = str(locale).lower().startswith("ru")
     permissions = sorted(set(request["permissions"]))
-    bullets = [
-        f"• {_PERMISSIONS.get(permission, (permission, permission))[int(ru)]}"
-        for permission in permissions
-    ]
+    purposes = meta.get("permission_purposes")
+    if any(meta.get(key) != request[key] for key in ("task_id", "package_digest")):
+        purposes = None
+    bullets = []
+    for permission in permissions:
+        label = _PERMISSIONS.get(permission, (permission, permission))[int(ru)]
+        purpose = purposes.get(permission) if isinstance(purposes, Mapping) else None
+        description = " ".join(purpose.split())[:220] if isinstance(purpose, str) else ""
+        bullets.append(f"• {label} · {description}" if description else f"• {label}")
     if ru:
         heading = f"{subject} · Разрешения для Trial"
         question = "Builder завершил проверки и ждёт разрешения на пробный запуск перед Beta."

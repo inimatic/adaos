@@ -32,6 +32,12 @@ Integration gitlinks are the source of truth. Run
 generated `.sha` metadata with the gitlinks. Release preparation does this
 automatically; qualification rejects inconsistent archive metadata.
 
+After a shared UI contract changes, run `python scripts/generate_ui_component_contract.py`
+from Core and `npm run inventory:generate` from the Client checkout. Run
+`python scripts/generate_root_context_projection.py --output src/adaos/integrations/adaos-backend/backend/platform-context-publication.json`
+from Core to refresh the Root consumer. Commit and publish the resulting
+consumer revisions before advancing the Core gitlinks and their generated pins.
+
 Private contract consumers admit `dev2027`, `main`, Core release branches and PR merge refs through
 the qualification environment. Both push and PR run the same exact pinned
 consumer checks before Root delivery.

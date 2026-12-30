@@ -114,12 +114,16 @@ def test_frozen_publication_status_does_not_identify_a_channel_or_desktop():
 
 def test_bound_navigation_is_ordinary_webui_with_exact_scope_and_local_cursor():
     r = compile_bound_activity_navigation(BUILDER_ACTIVITY_DESIGN, identifier="journey", region="toolbar",
-        owner_state="workbench.activity", inspected_key="inspected", subject_key="subject", generation_key="generation")
+        owner_state="workbench.activity", inspected_key="inspected", subject_key="workbench.project_ref",
+        generation_key="generation",
+        scope_bindings={"workbench.object_type": "selectedKind", "workbench.object_id": "selectedId"})
     nav = r["navigation"]
     schema = json.loads((Path(__file__).resolve().parents[1] / "src/adaos/abi/webui.v1.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator({"$ref": "#/$defs/widgetConfig", "$defs": schema["$defs"]}).validate(nav)
     assert not widget_input_findings({"widgets": [nav]})
-    assert "$state.workbench.activity.subject_ref === $state.subject" in r["authority_guard"]
+    assert "$state.workbench.activity.subject_ref === $state.workbench.project_ref" in r["authority_guard"]
+    assert "$state.workbench.object_type === $state.selectedKind" in r["decision_guards"]["prototype"]
+    assert "$state.workbench.object_id === $state.selectedId" in r["decision_guards"]["prototype"]
     assert "$state.workbench.activity.generation === $state.generation" in r["authority_guard"]
     assert "$state.workbench.activity.current_ref === 'prototype'" in r["decision_guards"]["prototype"]
     assert nav["actions"] == [{"id": "inspect", "on": "select", "type": "updateState", "params": {"inspected": "$event.id"}}]

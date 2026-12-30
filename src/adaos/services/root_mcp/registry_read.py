@@ -27,10 +27,14 @@ from adaos.ports.resource_registry import (
     RegistryPolicyObservation,
     RegistryReadPort,
 )
-from adaos.services.applications.registry_read import ApplicationRegistryReadProvider
+from adaos.services.applications.registry_read import (
+    DEVELOPMENT_CBS_CAPABILITY, DEVELOPMENT_CBS_TOOL, OWNER_DEVELOPMENT_CBS, ApplicationRegistryReadProvider,
+)
+from adaos.services.applications.node_availability import NODE_AVAILABILITY_CAPABILITY, NODE_AVAILABILITY_TOOL
 
 from .model import RootMcpToolContract, RootMcpToolError
 from .policy import RootMcpPolicyDecision, evaluate_tool_access, has_capability
+from .hosted_application_registry import HOSTED_REGISTRY_AUTH
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +94,10 @@ def _verified_principal(
     elif method == "mcp_session_lease":
         identity = str(auth.get("mcp_session_id") or "")
         valid = bool(auth.get("verified") is True and identity and actor == f"mcp_session_lease:{identity}")
+    elif method == HOSTED_REGISTRY_AUTH:
+        session_id, zone = str(auth.get("mcp_session_id") or ""), str(auth.get("zone") or "")
+        identity = f"{zone}:{session_id}"
+        valid = bool(auth.get("verified") is True and zone and session_id and actor == f"mcp_session_lease:{identity}")
     elif method == "bearer":
         identity = "root"
         valid = auth.get("verified") is True and actor == "bearer:root"
@@ -129,10 +137,17 @@ def _verified_principal(
 def _registry_provider(contract: RootMcpToolContract, arguments: Mapping[str, Any]) -> str | None:
     """Bind an existing read contract to exactly its capability and owner."""
     provider = str((contract.metadata or {}).get("registry_provider") or "")
+    if (provider == "applications" and contract.id == NODE_AVAILABILITY_TOOL
+            and contract.required_capability == NODE_AVAILABILITY_CAPABILITY):
+        return provider
+    if (provider == "applications" and contract.id == DEVELOPMENT_CBS_TOOL
+            and contract.required_capability == DEVELOPMENT_CBS_CAPABILITY):
+        return provider
     if provider == "applications" and contract.required_capability == "applications.read" and (
         contract.id in {"applications.changes", "applications.observe_federated_release", "applications.observe_cbs",
-                        "applications.list_cbs_requirements", "applications.list_package_impact",
-                        "applications.list_cbs_dependency_impact"}
+                        "applications.list_cbs_requirements", "applications.list_cbs_requirement_contracts",
+                        "applications.list_package_impact",
+                        "applications.list_cbs_dependency_impact", "applications.observe_tool_interface"}
         or (contract.id == "applications.list" and arguments.get("view", "summary") == "summary")
         or (contract.id == "applications.show" and arguments.get("view") == "summary")
     ):
@@ -198,6 +213,12 @@ def _active_record(record: Mapping[str, Any] | None) -> bool:
 def _current_auth(ingress: _Ingress) -> dict[str, Any] | None:
     """Observe the existing issued credential owner, without retaining secrets."""
     auth = dict(ingress.auth)
+    if ingress.auth_method == HOSTED_REGISTRY_AUTH:
+        from .hosted_application_registry import current_hosted_registry_authorization
+
+        return current_hosted_registry_authorization(
+            actor=ingress.actor_ref, tool_id=ingress.contract.id, scope=ingress.scope, arguments=ingress.arguments,
+        )
     if ingress.auth_method == "mcp_access_token":
         from .tokens import get_access_token_record
 
@@ -300,6 +321,14 @@ def _root_mcp_registry_policy(
     auth = _current_auth(ingress)
     if auth is None or _subnet_id(auth.get("subnet_id")) not in ("", expected_scope.id):
         return RegistryPolicyObservation(False)
+    # Managed target scopes and physical MemberLink node identities belong to
+    # different owners. This profile requires a subnet-wide operator grant.
+    development_cbs = ingress.contract.id == DEVELOPMENT_CBS_TOOL
+    if development_cbs and ingress.scope.get("target_id") not in (None, f"hub:{expected_scope.id}"):
+        return RegistryPolicyObservation(False)
+    if ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL} and auth.get("allowed_target_ids"):
+        if ingress.auth_method != "root_token" or set(auth["allowed_target_ids"]) != {f"hub:{expected_scope.id}"}:
+            return RegistryPolicyObservation(False)
     scoped_zone = str(ingress.scope.get("zone") or "")
     auth_zone = str(auth.get("zone") or "")
     if scoped_zone and auth_zone and scoped_zone != auth_zone:
@@ -322,7 +351,7 @@ def _root_mcp_registry_policy(
         "subnet": auth.get("subnet_id"), "zone": auth.get("zone"),
         "audience": auth.get("audience"), "targets": sorted(auth.get("allowed_target_ids") or ()),
     })
-    return RegistryPolicyObservation(True, visibility)
+    return RegistryPolicyObservation(True, f"{OWNER_DEVELOPMENT_CBS}:{visibility}" if development_cbs else visibility)
 
 
 def current_application_registry_reader() -> RegistryReaderBinding | None:
@@ -332,6 +361,10 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
         return None
     from adaos.sdk.applications import _local_subnet_ref
     from adaos.sdk.core.errors import SdkRuntimeNotInitialized
+    from adaos.services.agent_context import get_ctx
+    from adaos.services.applications.node_availability import (
+        NodeAvailabilityAddress, NodeAvailabilityUnavailable, observe_node_application_availability,
+    )
     from .opaque_cursor import decode_opaque_cursor, decode_opaque_cursor_position, encode_opaque_cursor
 
     try:
@@ -339,16 +372,47 @@ def current_application_registry_reader() -> RegistryReaderBinding | None:
         scope = ScopeRef("subnet", local_id)
     except (SdkRuntimeNotInitialized, ValueError):
         return None
+    node_availability = ingress.contract.id == NODE_AVAILABILITY_TOOL
     # This slice serves the local authority only. A remote/global Root
     # compatibility scope is not silently interpreted as that authority.
     def authorize(actor: ActorContext, requested_scope: ScopeRef) -> RegistryPolicyObservation:
         return _root_mcp_registry_policy(
-            ingress, actor, requested_scope, scope, require_explicit_subnet=False,
+            ingress, actor, requested_scope, scope,
+            require_explicit_subnet=(ingress.auth_method == HOSTED_REGISTRY_AUTH
+                                     or ingress.contract.id in {NODE_AVAILABILITY_TOOL, DEVELOPMENT_CBS_TOOL}),
         )
+
+    def observe_node(resource_ref: str):
+        from pathlib import Path
+        from adaos.services.application_registry_projection import ApplicationRegistryProjection
+        from adaos.services.applications.federated_node_availability import observe_signed_node_availability
+        from adaos.services.applications.trusted_metadata import TrustedMetadataError
+
+        address = NodeAvailabilityAddress(
+            application_id=ingress.arguments.get("application_id"),
+            node_id=ingress.arguments.get("node_id"),
+            metadata_root_key_id=ingress.arguments.get("metadata_root_key_id"),
+        )
+        if address.resource_ref != resource_ref:
+            raise NodeAvailabilityUnavailable("application_availability_scope_mismatch")
+        context = get_ctx()
+        owner = getattr(context, "authority_context", None) or context
+        if address.metadata_root_key_id is not None:
+            federation = ApplicationRegistryProjection(Path(owner.paths.state_dir())).federation
+            try:
+                remote = observe_signed_node_availability(federation, address.metadata_root_key_id, address)
+                return remote.fact, remote.root_digest
+            except TrustedMetadataError as exc:
+                raise NodeAvailabilityUnavailable("signed_node_availability_trust_unavailable") from exc
+        fact = observe_node_application_availability(owner, address.application_id, address.node_id)
+        if (fact.application_id, fact.subnet_id, fact.node_id) != (address.application_id, scope.id, address.node_id):
+            raise NodeAvailabilityUnavailable("application_availability_reply_mismatch")
+        return fact, None
 
     provider = ApplicationRegistryReadProvider(
         authority_ref=f"subnet:{local_id}", authorize=authorize,
         cursor_codec=RegistryCursorCodec(encode_opaque_cursor, decode_opaque_cursor, decode_opaque_cursor_position),
+        read_node_availability=observe_node if node_availability else None,
     )
     return RegistryReaderBinding(provider, ingress.actor, scope)
 

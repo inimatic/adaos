@@ -38,17 +38,18 @@ def _extract_text_io_input(env: Mapping[str, Any]) -> Tuple[Optional[str], Optio
     # fallback HTTP webhook forwards ChatInputEvent directly. Normalize both
     # representations here so transport failover cannot change dialog
     # semantics or Unicode handling.
-    direct_input = _text(env.get("type")) == "text" and bool(_text(env.get("source")))
+    direct_input = _text(env.get("type")) in {"text", "photo"} and bool(_text(env.get("source")))
     payload = env if direct_input else (env.get("payload") or {})
     if not isinstance(payload, Mapping):
         return None, None, {}
-    if (payload.get("type") or "").strip() != "text":
+    kind = _text(payload.get("type"))
+    if kind not in {"text", "photo"}:
         return None, None, {}
     inner = payload.get("payload") or {}
     if not isinstance(inner, Mapping):
         return None, None, {}
     text = inner.get("text") or ""
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str) or (kind == "text" and not text.strip()):
         return None, None, {}
 
     # Preserve chat routing context so responses can be sent back to the same chat.
@@ -137,6 +138,13 @@ def _extract_text_io_input(env: Mapping[str, Any]) -> Tuple[Optional[str], Optio
     dialog_channel_id = _text(route.get("dialog_channel_id")) or _text(env_meta.get("dialog_channel_id"))
     if dialog_channel_id:
         meta["dialog_channel_id"] = dialog_channel_id
+    if kind == "photo":
+        from adaos.services.conversation_images import ingress_attachments
+
+        attachments = ingress_attachments(inner.get("attachments"), meta.get("idempotency_key", ""))
+        if not attachments:
+            return None, None, {}
+        meta["input_images"] = attachments
     return text.strip(), webspace_id, meta
 
 
@@ -317,11 +325,16 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 conversation_store.mark_transport_ingress_dispatched(idempotency_key)
                 return
             text, webspace_id, meta = _extract_text_io_input(env)
-            if not text:
+            if text is None:
                 return
             transport = _text(meta.get("io_type"))
             user_id = _text(meta.get("user_id"))
             transport_verified = bool(user_id and trusted_callback(transport, evt.source))
+            attachments = meta.pop("input_images", [])
+            if attachments and not transport_verified:
+                return
+            if attachments and not text:
+                text = "[Image attached]" if any(image["status"] == "ready" for image in attachments) else "[Image unavailable]"
             actor_id = f"transport:{transport or 'chat'}:{user_id or 'unknown'}"
             idempotency_key = _text(meta.get("idempotency_key"))
             if idempotency_key:
@@ -329,7 +342,8 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                     idempotency_key=idempotency_key,
                     transport=_text(meta.get("io_type")) or "chat",
                     event_id=_text(env.get("event_id")) or None,
-                    payload={"text": text, "webspace_id": webspace_id, "meta": meta},
+                    payload={"text": text, "webspace_id": webspace_id, "meta": meta,
+                             **({"attachments": attachments} if attachments else {})},
                     meta={"source": "chat_io", "policy": "no_automatic_retry"},
                 )
                 if not receipt.get("claimed"):
@@ -345,7 +359,7 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 if idempotency_key:
                     conversation_store.mark_transport_ingress_dispatched(idempotency_key)
                 return
-            if text.startswith("ia:"):
+            if not attachments and text.startswith("ia:"):
                 try:
                     action_result = conversation_interactions.submit_action_token(
                         text,
@@ -379,7 +393,7 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
                 # alias. Publish the same address that authorizes the invocation.
                 from adaos.services.yjs.webspace import coerce_webspace_id
                 webspace_id = coerce_webspace_id(webspace_id)
-            conversation_id = _bound_conversation_id(webspace_id, meta)
+            conversation_id = _bound_conversation_id(webspace_id, meta) if not attachments else ""
             if conversation_id and bool(dict(meta.get("channel_capabilities") or {}).get("deterministic_actions")):
                 action_result = conversation_interactions.submit_exact_action_label(
                     conversation_id,
@@ -416,6 +430,8 @@ def register_chat_nlu_bridge(bus: LocalEventBus | None = None) -> None:
             except Exception:
                 pass
             payload: Dict[str, Any] = {"text": text}
+            if attachments:
+                payload["attachments"] = attachments
             if webspace_id:
                 payload["webspace_id"] = webspace_id
             if meta:

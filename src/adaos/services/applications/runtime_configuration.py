@@ -46,14 +46,17 @@ class ApplicationRuntimeConfiguration:
 
         def candidates():
             try:
-                return catalog._navigation_projection().component_candidates(
+                indexed = catalog._navigation_projection().component_candidates(
                     ref, installed_compatibility=False, include_placements=False,
                 )
             except NavigationProjectionUnavailable as exc:
                 raise ConfigurationConflict("Application configuration owner observation unavailable") from exc
+            if indexed is None:
+                raise ConfigurationConflict("Application configuration owner projection is preparing")
+            return indexed
 
         indexed = candidates()
-        editions = indexed.selected_editions if indexed is not None else catalog.list_selected_runtime_editions()
+        editions = indexed.selected_editions
         if len({item.application_id for item in editions}) != len(editions):
             raise ConfigurationConflict("Conflicting Application editions require reconciliation")
         matches = {}
@@ -71,7 +74,7 @@ class ApplicationRuntimeConfiguration:
         channel = ApplicationRuntimeChannel(state, selected.application_id)
         native = channel.read_snapshot()
         snapshot = native if native is not None else catalog.read_application_runtime_channel(
-            selected.application_id, require_addressed=indexed is not None,
+            selected.application_id, require_addressed=True,
         )
         if snapshot.selected_edition != selected:
             raise ConfigurationConflict("Application configuration owner changed")
@@ -81,10 +84,8 @@ class ApplicationRuntimeConfiguration:
         def lease():
             with channel.execution(actual_root, selected.release_digest, legacy=snapshot.placements,
                                    expected_edition=(selected.revision, selected.source) if native is not None else None):
-                if indexed is not None:
-                    observed = candidates()
-                    if observed is None or observed.selected_editions != indexed.selected_editions:
-                        raise ConfigurationConflict("Application configuration owner changed")
+                if candidates().selected_editions != editions:
+                    raise ConfigurationConflict("Application configuration owner changed")
                 yield
 
         return selected, schema, defaults, store, lease()

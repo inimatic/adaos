@@ -137,6 +137,13 @@ def list_capability_classes() -> list[dict[str, Any]]:
             default_grants=["owner_token", "bearer"],
         ),
         _capability_entry(
+            "applications.availability.read",
+            surface="operations",
+            risk="medium",
+            summary="Read exact private Application availability on an addressed node within a scoped subnet.",
+            default_grants=["owner_token"],
+        ),
+        _capability_entry(
             "subnet.nodes.read",
             surface="operations",
             risk="low",
@@ -844,7 +851,8 @@ def evaluate_tool_access(
     target_id = str(payload.get("target_id") or "").strip() or None
     effective_scope = dict(scope or {})
 
-    if not has_capability(grants, required_capability):
+    local_control = auth_method == "root_token" and context.get("local_control_authenticated") is True
+    if not has_capability(grants, required_capability) or (contract.metadata.get("local_control_only") and not local_control):
         return RootMcpPolicyDecision(
             allowed=False,
             code="forbidden",

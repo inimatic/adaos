@@ -796,13 +796,14 @@ def test_store_verify_and_extract_each_use_one_verification_pass(
     original = package_module._verify_artifact_package
     calls: list[str | None] = []
 
-    def counted(data, *, expected_digest=None, limits=None, extract_to=None):
+    def counted(data, *, expected_digest=None, limits=None, extract_to=None, include_skill_tool_manifest=False):
         calls.append(expected_digest)
         return original(
             data,
             expected_digest=expected_digest,
             limits=limits,
             extract_to=extract_to,
+            include_skill_tool_manifest=include_skill_tool_manifest,
         )
 
     monkeypatch.setattr(package_module, "_verify_artifact_package", counted)

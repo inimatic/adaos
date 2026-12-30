@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import sqlite3
-from typing import AbstractSet, Any, Mapping, Sequence
+from typing import AbstractSet, Any, Callable, Mapping, Sequence
 
 from adaos.domain.application_access import canonical_payload_digest
 from adaos.services.application_registry_projection import (
@@ -24,6 +24,19 @@ from adaos.services.application_registry_projection import (
 from adaos.domain.application import RuntimeSelection, SelectedRuntimeEdition, utc_now
 from .registry_changes import PUBLIC_CATALOG_MEMBERSHIP
 from .runtime_channel import RuntimeChannelSnapshot
+
+
+INSTALLED_RECENCY_INDEX = "application_index_installed_recent"
+MARKETPLACE_RECENCY_INDEX = "application_index_marketplace_recent"
+CATALOG_TITLE_INDEX = "application_index_catalog_title"
+_VALID_APPLICATION_ROW = "a.source_kind=? AND a.validation_status='valid'"
+_INSTALLED_CATALOG_MEMBER = "(a.installed=1 OR a.local_beta=1)"
+# Only absolute dates from definitions contribute to the index. Legacy rows
+# without a date sort last, including compatibility Workspace Projects.
+_DEFINITION_RECENCY = """CASE WHEN json_valid(payload_json) THEN
+    CASE WHEN json_extract(payload_json,'$.application.updated_at') GLOB '????-??-??*'
+    THEN julianday(json_extract(payload_json,'$.application.updated_at')) END
+END"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +53,8 @@ class CatalogCandidates:
     record_order: tuple[str, ...] = ()
     workspace_project_generation: int | None = None
     card_change_sequence: int = 0
+    workspace_project_journal_generation: int | None = None
+    runtime_sources: CatalogRuntimeSources | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +69,7 @@ class CatalogSummaryPage:
     workspace_project_generation: int | None = None
     home_pin_digest: str | None = None
     card_change_sequence: int = 0
+    workspace_project_journal_generation: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +78,13 @@ class DesktopInstallationFact:
     installed_release_digest: str
     revision: int
     status: str
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogRuntimeSources:
+    installations: tuple[DesktopInstallationFact, ...]
+    channel_application_ids: tuple[str, ...]
+    empty_channels: tuple[RuntimeChannelSnapshot, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +131,19 @@ class LifecycleDefinitionView:
     change_epoch_id: str
     sequence: int
     facts: tuple[LifecycleDefinitionFact, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleRuntimeCut:
+    installations: tuple[DesktopInstallationFact, ...]
+    pending_installations: frozenset[str]
+    channel_application_ids: tuple[str, ...]
+    empty_channels: tuple[RuntimeChannelSnapshot, ...]
+    generation: int
+    epoch_id: str | None
+    publisher_channel_revisions: dict[str, int | None] | None = None
+    pending_channel_sets: frozenset[str] = frozenset()
+    publisher_channel_generation: int = 0
 
 
 def lifecycle_definition_facts(
@@ -182,6 +218,19 @@ def ensure_catalog_schema(con: sqlite3.Connection) -> None:
             except (ValueError, AttributeError):
                 pass  # the current owner rebuild replaces this legacy row
         update_header_columns(con, source_kind, app_id, title, description, definition=definition)
+    execute_projection_schema(con,
+        f"""
+        CREATE INDEX IF NOT EXISTS {INSTALLED_RECENCY_INDEX}
+            ON application_index(source_kind, {_DEFINITION_RECENCY} DESC, application_id)
+            WHERE validation_status='valid' AND (installed=1 OR local_beta=1);
+        CREATE INDEX IF NOT EXISTS {MARKETPLACE_RECENCY_INDEX}
+            ON application_index(source_kind, {_DEFINITION_RECENCY} DESC, application_id)
+            WHERE validation_status='valid' AND {PUBLIC_CATALOG_MEMBERSHIP};
+        CREATE INDEX IF NOT EXISTS {CATALOG_TITLE_INDEX}
+            ON application_index(source_kind, title_folded, application_id)
+            WHERE validation_status='valid';
+        """,
+    )
 
 
 def update_header_columns(
@@ -220,6 +269,8 @@ def write_catalog_header(
     placements_revision: int = 0,
     channels: Mapping[str, Any] | None = None,
     catalog_cleared: bool = False,
+    verify_existing: bool = False,
+    prior_headers: Mapping[str, tuple[str | None, ...]] | None = None,
 ) -> bool:
     """Apply current owner facts and report whether the header changed."""
     from .store import application_definition_record_path
@@ -259,14 +310,23 @@ def write_catalog_header(
     source_path = str(application_definition_record_path(registry.state_dir, application_id))
     source_id = _application_store_source_identity(application_id)
     if not catalog_cleared:
-        previous = con.execute(
-            """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
-               LEFT JOIN projection_source s ON s.source_id=a.source_id
-               WHERE a.source_kind=? AND a.application_id=?""",
-            (APPLICATION_STORE_SOURCE_KIND, application_id),
-        ).fetchone()
+        if prior_headers is None:
+            previous = con.execute(
+                """SELECT a.payload_digest,a.source_id,s.source_path FROM application_index a
+                   LEFT JOIN projection_source s ON s.source_id=a.source_id
+                   WHERE a.source_kind=? AND a.application_id=?""",
+                (APPLICATION_STORE_SOURCE_KIND, application_id),
+            ).fetchone()
+        else:
+            previous = prior_headers.get(application_id)
         if previous is not None and tuple(previous) == (digest, source_id, source_path):
-            return False
+            if not verify_existing:
+                return False
+            try:
+                if canonical_payload_digest(_existing(con, application_id)) == digest:
+                    return False
+            except (TypeError, ValueError):
+                pass  # The verified native payload replaces a damaged header.
         con.execute(
             "DELETE FROM projection_source WHERE source_kind=? AND source_ref=? AND source_id!=?",
             (APPLICATION_STORE_RECORD_SOURCE_KIND, payload["source_ref"], source_id),
@@ -284,8 +344,17 @@ def write_catalog_header(
     return True
 
 
+def catalog_header_witnesses(con: sqlite3.Connection) -> dict[str, tuple[str | None, ...]]:
+    """Read the existing header witnesses on the reconciliation transaction."""
+    return {row[0]: row[1:] for row in con.execute("""
+        SELECT a.application_id,a.payload_digest,a.source_id,s.source_path
+        FROM application_index a LEFT JOIN projection_source s ON s.source_id=a.source_id
+        WHERE a.source_kind=?
+    """, (APPLICATION_STORE_SOURCE_KIND,))}
+
+
 def update_catalog_definition(registry, con: sqlite3.Connection, application_id: str,
-                              definition: Mapping[str, Any] | None) -> None:
+                              definition: Mapping[str, Any] | None, *, verify_existing: bool = False) -> bool:
     if definition is None:
         with registry._ignore_missing_fts(con):
             con.execute(
@@ -293,21 +362,22 @@ def update_catalog_definition(registry, con: sqlite3.Connection, application_id:
                    (SELECT rowid FROM application_index WHERE source_kind=? AND application_id=?)""",
                 (APPLICATION_STORE_SOURCE_KIND, application_id),
             )
-        con.execute("DELETE FROM application_index WHERE source_kind=? AND application_id=?",
-                    (APPLICATION_STORE_SOURCE_KIND, application_id))
+        removed = con.execute("DELETE FROM application_index WHERE source_kind=? AND application_id=?",
+                              (APPLICATION_STORE_SOURCE_KIND, application_id)).rowcount
         con.execute("DELETE FROM projection_source WHERE source_kind=? AND source_ref=?",
                     (APPLICATION_STORE_RECORD_SOURCE_KIND, f"application:{application_id}"))
-        return
+        return bool(removed)
     previous = _existing(con, application_id) or {}
-    write_catalog_header(registry, con, definition, installation=previous.get("installation"),
-                         selections=previous.get("runtime_selections") or (),
-                         selected_edition=previous.get("selected_edition"),
-                         edition_revision=previous.get("edition_revision", 0),
-                         placements_revision=previous.get("placements_revision", 0),
-                         channels=previous.get("channels"))
+    return write_catalog_header(registry, con, definition, installation=previous.get("installation"),
+                                selections=previous.get("runtime_selections") or (),
+                                selected_edition=previous.get("selected_edition"),
+                                edition_revision=previous.get("edition_revision", 0),
+                                placements_revision=previous.get("placements_revision", 0),
+                                channels=previous.get("channels"), verify_existing=verify_existing)
 
 
-def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any) -> None:
+def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, fact: str, value: Any, *,
+                        recover_definition: Callable[[], Mapping[str, Any] | None] | None = None) -> None:
     previous = _existing(con, application_id)
     if previous is None:
         # Older authority state has not been prepared yet. The explicit
@@ -315,11 +385,14 @@ def update_catalog_fact(registry, con: sqlite3.Connection, application_id: str, 
         # current profile a nonempty fact without its definition is instead
         # a dirty obligation, not a successfully observed absent Application.
         state = con.execute("SELECT ready FROM application_navigation_state WHERE singleton=1").fetchone()
-        if value and state is not None and state[0] == 1:
+        if not value or state is None or state[0] != 1:
+            return
+        definition = recover_definition() if recover_definition is not None else None
+        if definition is None:
             from .registry_navigation import NavigationProjectionUnavailable
 
             raise NavigationProjectionUnavailable("catalog_definition_unresolved")
-        return
+        previous = {"application": definition}
     previous[fact] = value
     write_catalog_header(registry, con, previous["application"], installation=previous.get("installation"),
                          selections=previous.get("runtime_selections") or (),
@@ -367,18 +440,14 @@ def prune_catalog_headers(registry, con: sqlite3.Connection, application_ids: Ab
             update_catalog_definition(registry, con, application_id, None)
 
 
-def index_catalog_search(registry, con: sqlite3.Connection) -> None:
+def index_catalog_search(registry, con: sqlite3.Connection, *,
+                         source_kind: str = APPLICATION_STORE_SOURCE_KIND) -> None:
     """Materialize search rows for a cleared catalog in its rebuild transaction."""
     with registry._ignore_missing_fts(con):
         con.execute(
-            """DELETE FROM application_index_fts WHERE rowid IN
-               (SELECT rowid FROM application_index WHERE source_kind=?)""",
-            (APPLICATION_STORE_SOURCE_KIND,),
-        )
-        con.execute(
             """INSERT INTO application_index_fts(rowid, application_id, title, description, search_text)
                SELECT rowid, application_id, title, description, search_text FROM application_index WHERE source_kind=?""",
-            (APPLICATION_STORE_SOURCE_KIND,),
+            (source_kind,),
         )
 
 
@@ -403,14 +472,42 @@ def _unclaimed_workspace_project(owner_filters: str) -> str:
 def _installed_catalog_rows(
     con: sqlite3.Connection, *, presentation: Mapping[str, Any],
     clause: str, args: Sequence[Any], unclaimed: str, claim_args: Sequence[Any],
-    limit: int, offset: int,
+    limit: int, offset: int, query: str,
 ) -> list[sqlite3.Row]:
-    by_title = presentation["sort"] == "application"
-    order_by = ("candidate.title_folded, candidate.application_id" if by_title else
-                "candidate.updated_at DESC, candidate.application_id")
-    updated_at = "NULL" if by_title else "julianday(json_extract(a.payload_json,'$.application.updated_at'))"
     title = presentation["title"]
-    return con.execute(
+    recent: list[sqlite3.Row] = []
+    updated_at = "NULL"
+    if presentation["sort"] == "application":
+        order_by = "candidate.title_folded, candidate.application_id"
+    elif title or query:
+        # A sparse search must test both kinds of rows. Merge it once.
+        order_by = "candidate.updated_at DESC, candidate.application_id"
+        updated_at = _DEFINITION_RECENCY
+    else:
+        # A dated Application precedes every Workspace Project. Finish a
+        # page from the recency index before looking at the undated tail.
+        dated = f"{clause} AND ({_DEFINITION_RECENCY}) IS NOT NULL AND (?='' OR instr(a.title_folded,?)>0)"
+        recent = con.execute(
+            f"""SELECT a.source_kind,a.application_id,a.payload_json
+                FROM application_index a WHERE {dated}
+                ORDER BY {_DEFINITION_RECENCY} DESC,a.application_id LIMIT ? OFFSET ?""",
+            (*args, title, title, limit, offset),
+        ).fetchall()
+        if len(recent) == limit:
+            return recent
+        if offset > 0 and not recent:
+            dated_count = con.execute(
+                f"SELECT COUNT(*) FROM application_index a WHERE {dated}", (*args, title, title),
+            ).fetchone()[0]
+            offset -= dated_count
+        else:
+            offset = 0
+        if limit > 0:
+            limit -= len(recent)
+        clause += f" AND ({_DEFINITION_RECENCY}) IS NULL"
+        order_by = "candidate.application_id"
+
+    tail = con.execute(
         f"""WITH matches AS (
             SELECT a.source_kind,a.application_id,a.title_folded,{updated_at} AS updated_at
             FROM application_index a WHERE {clause}
@@ -430,6 +527,23 @@ def _installed_catalog_rows(
         ORDER BY {order_by}""",
         (*args, title, title, WORKSPACE_PROJECT_SOURCE_KIND, title, title, *claim_args, limit, offset),
     ).fetchall()
+    return recent + tail
+
+
+def empty_runtime_channels(
+    con: sqlite3.Connection, application_ids: tuple[str, ...] | None,
+) -> tuple[RuntimeChannelSnapshot, ...]:
+    scope = ("application_selected_edition_index e" if application_ids is None else
+             "json_each(?) ids JOIN application_selected_edition_index e ON e.application_id=ids.value")
+    params = () if application_ids is None else (json.dumps(application_ids),)
+    return tuple(RuntimeChannelSnapshot(row[0], row[1], None, (), row[2]) for row in con.execute(
+        f"""SELECT e.application_id,e.edition_revision,e.placements_revision FROM {scope}
+            WHERE e.payload_json IS NULL AND e.transition_pending=0
+              AND NOT EXISTS (SELECT 1 FROM application_navigation_intent n
+                              WHERE n.application_id=e.application_id AND n.fact='selection')
+            ORDER BY e.application_id""",
+        params,
+    ))
 
 
 def catalog_candidates(
@@ -444,14 +558,16 @@ def catalog_candidates(
     marketplace: Mapping[str, Any] | None = None,
     installed_presentation: Mapping[str, Any] | None = None,
     candidate_ids: tuple[str, ...] | None = None,
+    include_release_summaries: bool = True,
+    include_runtime_sources: bool = False,
 ) -> CatalogCandidates:
     """Page membership in SQL, then decode only requested compatibility rows."""
     if exact_application_id is not None and exact_project_id is not None:
         raise ValueError("catalog lookup cannot address both Application and Project")
-    common = ["a.source_kind=?", "a.validation_status='valid'"]
+    common = [_VALID_APPLICATION_ROW]
     common_args: list[Any] = [APPLICATION_STORE_SOURCE_KIND]
     if installed_only:
-        common.append("(a.installed=1 OR a.local_beta=1)")
+        common.append(_INSTALLED_CATALOG_MEMBER)
     unclaimed = _unclaimed_workspace_project(" AND ".join(common))
     claim_args = (*common_args, *common_args)
     where = list(common)
@@ -493,7 +609,7 @@ def catalog_candidates(
             where.append("a.installed=0 AND a.local_beta=0")
         order_by = (
             "a.title_folded, a.application_id" if marketplace["sort"] == "application"
-            else "julianday(json_extract(a.payload_json,'$.application.updated_at')) DESC, a.application_id"
+            else f"{_DEFINITION_RECENCY} DESC, a.application_id"
         )
     clause = " AND ".join(where)
     projects: tuple[dict[str, Any], ...] = ()
@@ -502,13 +618,14 @@ def catalog_candidates(
         if not installed_only or not include_workspace_compatibility or exact_application_id or exact_project_id:
             raise ValueError("Installed presentation requires the complete installed catalog")
         rows = _installed_catalog_rows(con, presentation=installed_presentation, clause=clause, args=args,
-                                       unclaimed=unclaimed, claim_args=claim_args, limit=limit, offset=offset)
+                                       unclaimed=unclaimed, claim_args=claim_args, limit=limit, offset=offset, query=query)
         record_order = tuple(identity for _, identity, _ in rows)
         application_rows = [(identity, raw) for source, identity, raw in rows if source == APPLICATION_STORE_SOURCE_KIND]
         projects = tuple(json.loads(raw) for source, _, raw in rows if source == WORKSPACE_PROJECT_SOURCE_KIND)
     else:
+        candidate_payload = "a.payload_json" if include_release_summaries else "NULL"
         application_rows = () if exact_project_id is not None else con.execute(
-            f"""SELECT a.application_id,a.payload_json FROM application_index a WHERE {clause}
+            f"""SELECT a.application_id,{candidate_payload} FROM application_index a WHERE {clause}
                 ORDER BY {order_by} LIMIT ? OFFSET ?""", (*args, limit, offset),
         ).fetchall()
     application_ids = tuple(row[0] for row in application_rows)
@@ -516,12 +633,32 @@ def catalog_candidates(
     # current membership cut. Exact-id fallback remains available if an
     # immutable summary is not prepared. Never enumerate release history.
     release_refs = set()
-    for app_id, raw in application_rows:
-        header = json.loads(raw)
-        digests = set((header.get("channels") or {}).values())
-        digests.add((header.get("installation") or {}).get("installed_release_digest"))
-        digests.add((header.get("selected_edition") or {}).get("release_digest"))
-        release_refs.update((app_id, str(digest)) for digest in digests if digest)
+    if include_release_summaries:
+        for app_id, raw in application_rows:
+            header = json.loads(raw)
+            digests = set((header.get("channels") or {}).values())
+            digests.add((header.get("installation") or {}).get("installed_release_digest"))
+            digests.add((header.get("selected_edition") or {}).get("release_digest"))
+            release_refs.update((app_id, str(digest)) for digest in digests if digest)
+    runtime_sources = None
+    if include_runtime_sources and application_ids:
+        installations = installation_facts(con, application_ids=application_ids, include_removed=False)
+        installed_ids = {item.application_id for item in installations}
+        empty_channels = empty_runtime_channels(con, application_ids)
+        archived_ids = {channel.application_id for channel in empty_channels} - installed_ids
+        channel_ids = {row[0] for row in con.execute(
+            """WITH ids(value) AS (SELECT value FROM json_each(?))
+               SELECT e.application_id FROM ids
+               JOIN application_selected_edition_index e ON e.application_id=ids.value
+               UNION SELECT n.application_id FROM ids
+               JOIN application_navigation_intent n ON n.application_id=ids.value AND n.fact='selection'""",
+            (json.dumps(application_ids),),
+        )}
+        runtime_sources = CatalogRuntimeSources(
+            installations=installations,
+            channel_application_ids=tuple(sorted((channel_ids | installed_ids) - archived_ids)),
+            empty_channels=tuple(channel for channel in empty_channels if channel.application_id in archived_ids),
+        )
     local_definition = None
     # The historical compatibility sequence follows aggregate models, and
     # is excluded by the catalog or managed-project filter. The Installed
@@ -576,7 +713,7 @@ def catalog_candidates(
         if row is not None:
             local_definition = json.loads(row[0]).get("application")
     return CatalogCandidates(application_ids, projects, local_definition, generation,
-                             tuple(sorted(release_refs)), record_order=record_order)
+                             tuple(sorted(release_refs)), record_order=record_order, runtime_sources=runtime_sources)
 
 
 def desktop_projection_pending(con: sqlite3.Connection, application_id: str | None = None, *,
@@ -753,17 +890,58 @@ def _desktop_releases(con: sqlite3.Connection, refs: set[tuple[str, str]]) -> di
 
 def installation_facts(
     con: sqlite3.Connection, *, application_id: str | None = None,
-    application_ids: tuple[str, ...] | None = None,
+    application_ids: tuple[str, ...] | None = None, include_removed: bool = True,
+    statuses: tuple[str, ...] | None = None,
 ) -> tuple[DesktopInstallationFact, ...]:
     scope, params = "", ()
     if application_ids is not None:
         scope, params = " WHERE application_id IN (SELECT value FROM json_each(?))", (json.dumps(application_ids),)
     elif application_id is not None:
         scope, params = " WHERE application_id=?", (application_id,)
+    if not include_removed:
+        scope += (" AND " if scope else " WHERE ") + "status!='removed'"
+    if statuses is not None:
+        scope += (" AND " if scope else " WHERE ") + "status IN (SELECT value FROM json_each(?))"
+        params += (json.dumps(statuses),)
     return tuple(DesktopInstallationFact(*row) for row in con.execute(
         f"SELECT application_id,release_digest,revision,status FROM application_installation_index{scope} ORDER BY application_id",
         params,
     ))
+
+
+def installed_home_entries(con: sqlite3.Connection) -> tuple[dict[str, str], ...]:
+    """Observe choices for a Desktop's Home setting in one prepared read."""
+    from .presentation import HOME_INSTALLATION_STATUSES, installed_home_entry
+    from .registry_navigation import NavigationProjectionUnavailable
+
+    pending = con.execute(
+        """SELECT 1 FROM application_navigation_intent n
+           WHERE n.fact='installation' OR EXISTS (
+               SELECT 1 FROM application_installation_index i
+               WHERE i.application_id=n.application_id
+                 AND i.status IN (SELECT value FROM json_each(?))
+                 AND (n.fact='definition' OR n.fact='release:'||i.release_digest))
+           LIMIT 1""", (json.dumps(HOME_INSTALLATION_STATUSES),),
+    ).fetchone()
+    if pending is not None:
+        raise NavigationProjectionUnavailable("home_application_catalog_pending")
+
+    installations = installation_facts(con, statuses=HOME_INSTALLATION_STATUSES)
+    definitions = _desktop_definitions(con, {item.application_id for item in installations})
+    releases = _desktop_releases(con, {
+        (item.application_id, item.installed_release_digest) for item in installations
+    })
+    entries = []
+    for installation in installations:
+        app = definitions.get(installation.application_id)
+        release = releases.get((installation.application_id, installation.installed_release_digest))
+        if app is None or release is None:
+            continue
+        entry = installed_home_entry(app.application_id, app.display.get("title") or app.slug,
+                                     app.entrypoints, release)
+        if entry is not None:
+            entries.append(entry)
+    return tuple(entries)
 
 
 def desktop_launcher_basis(
@@ -798,7 +976,8 @@ def desktop_inventory(con: sqlite3.Connection, *, space: str, webspace_id: str, 
     basis = desktop_launcher_basis(con, space=space, webspace_id=webspace_id, cut=cut)
     application_ids = ({item.application_id for item in basis.installations}
                        | {item.application_id for item in (*basis.selected_editions, *basis.selections)})
-    refs = {(item.application_id, item.installed_release_digest) for item in basis.installations if item.status == "active"}
+    refs = {(item.application_id, item.installed_release_digest) for item in basis.installations
+            if item.status in {"active", "updating", "degraded"}}
     refs.update((item.application_id, item.release_digest) for item in (*basis.selected_editions, *basis.selections))
     workspace_projects = tuple(json.loads(row[0]) for row in con.execute(
         """SELECT payload_json FROM application_index WHERE source_kind=? AND validation_status='valid'
@@ -870,14 +1049,63 @@ def workspace_placement_generation(con: sqlite3.Connection, webspace_id: str) ->
     return int(row[0]) if row is not None else 0
 
 
-def project_launcher_witness(con: sqlite3.Connection, source_kind: str) -> tuple:
-    """Only for the explicit project projection rebuild, never a launcher read."""
+def project_launcher_witness(con: sqlite3.Connection, source_kind: str, *,
+                             application_ids: tuple[str, ...] | None = None) -> tuple[tuple[str, str], ...]:
+    """Observe the affected projection rows in the owner's write transaction."""
     visibility = " AND visibility!='hidden'" if source_kind == WORKSPACE_PROJECT_SOURCE_KIND else ""
-    return tuple(tuple(row) for row in con.execute(
+    scope = " AND application_id IN (SELECT value FROM json_each(?))" if application_ids is not None else ""
+    params = (source_kind,) if application_ids is None else (source_kind, json.dumps(application_ids))
+    return tuple((row[0], row[1]) for row in con.execute(
         "SELECT application_id,payload_digest FROM application_index "
-        "WHERE source_kind=? AND validation_status='valid'" + visibility + " ORDER BY application_id",
-        (source_kind,),
+        "WHERE source_kind=? AND validation_status='valid'" + visibility + scope + " ORDER BY application_id",
+        params,
     ))
+
+
+def installed_project_changes(con: sqlite3.Connection, *,
+                              before: tuple[tuple[str, str], ...],
+                              after: tuple[tuple[str, str], ...]) -> tuple[tuple[str, str | None], ...]:
+    """Return the exact changed and departed unclaimed Projects."""
+    if before == after:
+        return ()
+    affected = sorted({identity for identity, _ in set(before).symmetric_difference(after)})
+    unclaimed = _unclaimed_workspace_project(
+        f"{_VALID_APPLICATION_ROW} AND {_INSTALLED_CATALOG_MEMBER}",
+    )
+    rows = con.execute(
+        f"""WITH changed(application_id) AS (SELECT value FROM json_each(?))
+            SELECT w.application_id,
+                   CASE WHEN p.application_id IS NOT NULL
+                   THEN COALESCE(json_extract(p.payload_json,'$.manifest_digest'),'legacy-unversioned') END
+            FROM changed w LEFT JOIN application_index p
+              ON p.source_kind=? AND p.application_id=w.application_id
+                 AND p.validation_status='valid' AND p.visibility!='hidden'
+            WHERE {unclaimed} ORDER BY w.application_id""",
+        (json.dumps(affected), WORKSPACE_PROJECT_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND, APPLICATION_STORE_SOURCE_KIND),
+    )
+    return tuple((row[0], row[1]) for row in rows)
+
+
+def installed_project_claim_changes(con: sqlite3.Connection, application_id: str, *,
+                                    before: str | None, after: str | None) -> tuple[tuple[str, str | None], ...]:
+    """Observe the compatibility rows newly covered or exposed by one Application."""
+    previous = {application_id, before} if before is not None else set()
+    current = {application_id, after} if after is not None else set()
+    affected = sorted(previous ^ current)
+    if not affected:
+        return ()
+    unclaimed = _unclaimed_workspace_project(
+        f"{_VALID_APPLICATION_ROW} AND {_INSTALLED_CATALOG_MEMBER} AND a.application_id!=?",
+    )
+    rows = con.execute(
+        f"""SELECT w.application_id,COALESCE(json_extract(w.payload_json,'$.manifest_digest'),'legacy-unversioned')
+            FROM application_index w WHERE w.source_kind=? AND w.validation_status='valid' AND w.visibility!='hidden'
+            AND w.application_id IN (SELECT value FROM json_each(?))
+            AND {unclaimed} ORDER BY w.application_id""",
+        (WORKSPACE_PROJECT_SOURCE_KIND, json.dumps(affected),
+         APPLICATION_STORE_SOURCE_KIND, application_id, APPLICATION_STORE_SOURCE_KIND, application_id),
+    )
+    return tuple((identity, None if identity in current else digest) for identity, digest in rows)
 
 
 def desktop_catalog_cut(state: sqlite3.Row, *, space: str, profile_version: int,

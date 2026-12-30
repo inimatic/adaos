@@ -22,6 +22,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends
 import yaml
 from adaos.services.agent_context import AgentContext, get_ctx
+from adaos.sdk.navigation import client_registration_url
 from adaos.services.eventbus import emit
 from adaos.services.git.safe_commit import check_no_denied, sanitize_message
 
@@ -1001,7 +1002,7 @@ def _rewrite_scenario_template_identity(root: Path, name: str) -> None:
         if not path.is_file() or path.suffix.lower() not in text_suffixes:
             continue
         text = path.read_text(encoding="utf-8")
-        rewritten = text.replace("template-id", name).replace("New Scenario", label)
+        rewritten = text.replace("template-id", name).replace("New Scenario", label).replace("New Application", label)
         if rewritten != text:
             path.write_text(rewritten, encoding="utf-8")
 
@@ -1507,8 +1508,8 @@ class RootDeveloperService:
         auth = DeviceAuthorization(
             device_code=device_code,
             user_code=user_code,
-            verification_uri=verification_uri,
-            verification_uri_complete=verification_complete if isinstance(verification_complete, str) else None,
+            verification_uri=client_registration_url(verification_uri),
+            verification_uri_complete=client_registration_url(verification_complete) if isinstance(verification_complete, str) else None,
             zone_id=zone_id,
             interval=interval,
             expires_in=expires_in,
@@ -3253,7 +3254,8 @@ class RootDeveloperService:
         require_candidate_test_acceptance(self.ctx, publication.candidate_store.load(candidate_id))
         publication.prepare_candidate_public_source(candidate_id)
         return promote_with_local_data(self.ctx, candidate_id, lambda: self._promote_artifact_candidate_source(
-            candidate_id, permission_decision=permission_decision))
+            candidate_id, permission_decision=permission_decision),
+            prepare=lambda: publication.prepare_candidate_promotion(candidate_id))
 
     def _promote_artifact_candidate_source(
         self,
@@ -3339,80 +3341,14 @@ class RootDeveloperService:
             if isinstance(permission_decision, Mapping)
             else {"approved": bool(permission_decision)}
         )
-        accepted_trial = next(
-            (
-                item
-                for item in reversed(promoted.candidate.trials)
-                if item.status == "accepted"
-            ),
-            None,
+        from adaos.services.artifact_pipeline.publication import workspace_apply_evidence
+
+        apply_evidence = workspace_apply_evidence(
+            promoted.candidate, promoted.activation.workspace_lock, promoted.activation.operation_id, activation_receipt, permission,
         )
-        trial_observations = (
-            [dict(item) for item in accepted_trial.observations]
-            if accepted_trial is not None
-            else []
-        )
-        actor_id = str(permission.get("actor") or "").strip()
-        if not actor_id:
-            actor_id = next(
-                (
-                    str(item.get("actor") or item.get("actor_id") or "").strip()
-                    for item in trial_observations
-                    if str(item.get("actor") or item.get("actor_id") or "").strip()
-                ),
-                "builder.user",
-            )
-        runtime_slot = next(
-            (
-                item.slot_id
-                for item in promoted.activation.workspace_lock.slots
-                if item.project_id == promoted.candidate.project_id
-            ),
-            f"workspace-lock:{promoted.activation.workspace_lock.lock_revision}",
-        )
-        policy_evidence = [
-            {
-                "kind": "publication_permission",
-                "approved": permission.get("approved") is True,
-                "actor": actor_id,
-            },
-            *trial_observations,
-        ]
-        apply_evidence = {
-            "draft_ref": {
-                "draft_id": f"candidate:{promoted.candidate.candidate_id}",
-                "revision": promoted.candidate.source_ref.revision,
-            },
-            "validation_evidence": [
-                dict(item) for item in promoted.candidate.validation_evidence
-            ],
-            "approval": {
-                "approval_id": str(
-                    permission.get("approval_id")
-                    or f"candidate:{promoted.candidate.candidate_id}:approval"
-                ),
-                "actor_id": actor_id,
-                "actor_type": str(permission.get("actor_type") or "user"),
-                "approved_at": promoted.candidate.updated_at,
-                "policy_evidence": policy_evidence,
-            },
-            "activation": {
-                "operation_id": promoted.activation.operation_id,
-                "runtime_slot": runtime_slot,
-                "health_receipt": dict(activation_receipt.get("health_receipt") or {}),
-                "reload_receipt": dict(activation_receipt.get("reload_receipt") or {}),
-                "workspace_lock_digest": promoted.activation.workspace_lock.to_dict()[
-                    "lock_digest"
-                ],
-            },
-            "rollback": {
-                "mode": "workspace_lock_restore",
-                "operation_ref": promoted.activation.operation_id,
-            },
-        }
         ticket_reconciliation = self._close_promoted_publication_gate_failures(
             promoted=promoted,
-            actor=actor_id,
+            actor=apply_evidence["approval"]["actor_id"],
         )
         return {
             "ok": True,
@@ -3545,6 +3481,7 @@ class RootDeveloperService:
             raise RootServiceError("unsupported public Application channel")
 
         from adaos.services.applications.development import publication_stage
+        from adaos.domain.application import allows_public_application_release
 
         token = str(candidate_id or "").strip()
         if not token:
@@ -3556,8 +3493,11 @@ class RootDeveloperService:
 
         cfg = self._load_config()
         publication = self._artifact_publication_service(cfg)
-        source_verification = publication.verify_promoted_workspace_source(token)
         plan = publication.get_candidate_release(token)
+        if not allows_public_application_release(plan.release.project_id) or any(
+                not allows_public_application_release(package.artifact_id) for package in plan.release.components):
+            raise RootServiceError("Root Management releases are private-only")
+        source_verification = publication.verify_promoted_workspace_source(token)
         if plan.release.source_branch != branch_name:
             raise RootServiceError("Candidate belongs to another source release list")
         from adaos.services.applications.test_acceptance import export_candidate_test_proof
@@ -3732,6 +3672,16 @@ class RootDeveloperService:
                 continue
             self.ctx.git.sparse_add(str(workspace), path)
         commit = self.ctx.git.current_commit(str(workspace))
+        default_distribution = None
+        if application_catalog_publication is not None:
+            # Keep the distribution's source anchored even if the branch push
+            # loses a race. The public catalog appears after its bundle is ready.
+            self.ctx.git.publish_commit(str(workspace), remote="origin", commit=commit,
+                ref=f"refs/tags/catalog-snapshots/{commit}")
+            default_distribution = self._publish_default_resolved_distribution(
+                plan=plan, registry_revision=commit, semantic_projection=semantic_projection,
+                package_store=publication.package_store,
+            )
         publication_stage("publishing")
         self.ctx.git.publish_commit(str(workspace), remote="origin", commit=commit,
             ref=f"refs/heads/{branch_name}")
@@ -3754,12 +3704,11 @@ class RootDeveloperService:
                 **application_catalog_publication,
                 "registry_commit": commit,
             }
-        default_distribution = self._publish_default_resolved_distribution(
-            plan=plan,
-            registry_revision=commit,
-            semantic_projection=semantic_projection,
-            package_store=publication.package_store,
-        )
+        if default_distribution is None:
+            default_distribution = self._publish_default_resolved_distribution(
+                plan=plan, registry_revision=commit, semantic_projection=semantic_projection,
+                package_store=publication.package_store,
+            )
         return {
             "ok": True,
             "status": "published",
@@ -3780,6 +3729,7 @@ class RootDeveloperService:
     def _publish_project_prerelease_catalog(self, candidate_id: str, *, remote: str,
                                           branch: str, message: str | None, signoff: bool) -> dict[str, Any]:
         """Publish an accepted Beta through the shared catalog, retaining Stable sources."""
+        from adaos.domain.application import allows_public_application_release
         from adaos.services.applications.trial_runtime import NativeTrialRuntime
         from adaos.services.artifact_pipeline.registry_checkout import registry_metadata_checkout
         from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
@@ -3790,6 +3740,9 @@ class RootDeveloperService:
             raise RootServiceError("candidate, registry remote and branch are required")
         publication = self._artifact_publication_service(self._load_config())
         plan = publication.get_candidate_release(token)
+        if not allows_public_application_release(plan.release.project_id) or any(
+                not allows_public_application_release(package.artifact_id) for package in plan.release.components):
+            raise RootServiceError("Root Management releases are private-only")
         if plan.release.source_branch != branch:
             raise RootServiceError("prerelease source branch differs from registry destination")
         candidate = publication.candidate_store.load(token)

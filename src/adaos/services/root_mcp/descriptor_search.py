@@ -587,7 +587,15 @@ def get_descriptor_item(
         if token == 'sdk_metadata':
             observed = _fingerprint(item_mapping)
         if expected_source_digest not in {observed, semantic_surface}:
-            raise ValueError("descriptor.contract_snapshot_incompatible")
+            selected = None
+            if token == "ui_capability_catalog" and "id" in item_mapping:
+                from adaos.services.ui_capabilities import catalog_item_for_workspace_source
+
+                selected = catalog_item_for_workspace_source(item_mapping, expected_source_digest)
+            if selected is None:
+                raise ValueError("descriptor.contract_snapshot_incompatible")
+            item = selected
+            item_mapping = selected
     contract = (
         dict(item_mapping.get("contract") or {})
         if isinstance(item_mapping.get("contract"), Mapping)

@@ -213,7 +213,9 @@ def lower_constructions(value, brief, schema):
         if resource.get('read_only_when') is not None and resource['read_only_when'] != policy:
             reject('transition_policy_conflict', path, 'Explicit resource policy contradicts the admitted source transition')
         policies[resource['id']] = policy
-        locales = [locale for locale in candidate.get('title', {}) if locale in {'en', 'ru'}]
+        from .interface_locales import INTERFACE_LOCALES
+
+        locales = [locale for locale in candidate.get('title', {}) if locale in INTERFACE_LOCALES]
         label = {locale: source['command_label'] for locale in locales}
         if presentation := command.get('presentation_label'):
             # The source language is the exact independently admitted command

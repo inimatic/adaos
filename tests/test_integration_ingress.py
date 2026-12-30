@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
@@ -26,6 +27,8 @@ from adaos.services.integrations.ingress import (
     LOCAL_GOOGLE_OAUTH_CALLBACK_URI,
     PUBLIC_CONNECTED_ENVIRONMENT_REF,
     PUBLIC_GOOGLE_OAUTH_CALLBACK_URI,
+    YANDEX_ISSUER_REF,
+    YANDEX_OAUTH_INGRESS_PROFILE_REF,
     IntegrationIngressBroker,
     IntegrationIngressError,
     bind_ingress_materialization,
@@ -36,6 +39,10 @@ from adaos.services.integrations.ingress import (
     public_google_oauth_callback_uri,
 )
 from adaos.apps.api import provider_oauth
+from adaos.services.artifact_pipeline.storage import atomic_write_json
+from adaos.services.providers.yandex_disk import YandexDiskOAuth, YandexDiskOAuthError
+from adaos.services.storage.file_source_providers import file_source_owner_ref
+from adaos.services.storage import cloud_connections, cloud_file_mounts
 
 
 class Vault:
@@ -170,27 +177,40 @@ def test_attempt_expiry_and_wrong_issuer_fail_closed() -> None:
         )
 
 
-def test_public_attempt_registers_only_hashed_rendezvous_and_decrypts_envelope() -> None:
+@pytest.mark.parametrize(("profile_ref", "issuer_ref", "callback_uri"), [
+    (GOOGLE_OAUTH_INGRESS_PROFILE_REF, GOOGLE_ISSUER_REF, PUBLIC_GOOGLE_OAUTH_CALLBACK_URI),
+    (YANDEX_OAUTH_INGRESS_PROFILE_REF, YANDEX_ISSUER_REF,
+     "https://integrations.inimatic.com/v1/oauth/callback/cbp_yandex_oauth_primary"),
+])
+def test_public_attempt_registers_only_hashed_rendezvous_and_decrypts_envelope(
+    profile_ref, issuer_ref, callback_uri,
+) -> None:
     captured: list[dict] = []
+    now = 2_000_000_000.0
 
     class Registrar:
         def register_attempt(self, projection):
+            root_now = now - 45
+            expiry = datetime.fromisoformat(projection["expires_at"]).timestamp()
+            assert 1 <= expiry - root_now <= 600
             captured.append(dict(projection))
             return {"ok": True}
 
     vault = Vault()
-    now = 2_000_000_000.0
     broker = IntegrationIngressBroker(
         vault=vault,
+        profile_ref=profile_ref,
         environment_profile_ref=PUBLIC_CONNECTED_ENVIRONMENT_REF,
         clock=lambda: now,
         public_registrar=Registrar(),
     )
     started = _begin(broker)
 
-    assert started["redirect_uri"] == PUBLIC_GOOGLE_OAUTH_CALLBACK_URI
+    assert started["redirect_uri"] == callback_uri
     assert len(captured) == 1
     projection = captured[0]
+    assert projection["profile_ref"] == profile_ref
+    assert projection["issuer_ref"] == issuer_ref
     assert projection["zone_id"] == "us"
     assert projection["state_hash"] == started["state_hash"]
     assert started["state"] not in json.dumps(projection)
@@ -312,6 +332,113 @@ def test_public_broker_registers_the_selected_zone() -> None:
     assert captured[0]["zone_id"] == "ru"
 
 
+def test_yandex_root_login_keeps_legacy_mounts_and_accounts_separate(tmp_path, monkeypatch) -> None:
+    from adaos.services import agent_context
+
+    def reply(data):
+        response = SimpleNamespace(status_code=200, content=json.dumps(data).encode(), json=lambda: data)
+        class Result:
+            def __enter__(self):
+                return response
+
+            def __exit__(self, *_args):
+                pass
+        return Result()
+
+    class Transport:
+        exchanges = []
+
+        def post(self, url, *, auth, data, **kwargs):
+            assert url == "https://oauth.yandex.ru/token"
+            assert auth == ("managed-yandex-client", "managed-yandex-secret")
+            assert kwargs["allow_redirects"] is False
+            self.exchanges.append(data)
+            code = data.get("code", "refreshed")
+            return reply({"access_token": code, "refresh_token": "refresh-" + code, "expires_in": 600,
+                          "scope": "cloud_api:disk.read cloud_api:disk.info"})
+
+        def get(self, url, *, headers, **kwargs):
+            assert url == "https://cloud-api.yandex.net/v1/disk"
+            personal = headers["Authorization"] == "OAuth another-account"
+            return reply({"user": {"uid": "user-2" if personal else "user-1",
+                                   "login": "personal" if personal else "work"}})
+
+    captured = []
+    registrar = SimpleNamespace(register_attempt=lambda projection: captured.append(projection))
+    vault = Vault()
+    now = [2_000_000_000.0]
+    request_clock = lambda: now[0]
+    broker = IntegrationIngressBroker(vault=vault, profile_ref=YANDEX_OAUTH_INGRESS_PROFILE_REF,
+                                      environment_profile_ref=PUBLIC_CONNECTED_ENVIRONMENT_REF,
+                                      zone_id="ru", public_registrar=registrar, clock=request_clock)
+    owner_ref = file_source_owner_ref("node-a")
+    oauth = YandexDiskOAuth(state_dir=tmp_path, owner_ref=owner_ref, vault=vault,
+                            ingress=broker, transport=Transport(), clock=request_clock)
+    monkeypatch.setenv("ADAOS_YANDEX_OAUTH_CLIENT_ID", "managed-yandex-client")
+    monkeypatch.setenv("ADAOS_YANDEX_OAUTH_CLIENT_SECRET", "managed-yandex-secret")
+    monkeypatch.setattr(cloud_connections, "_client_path", lambda: tmp_path / "rclone")
+    monkeypatch.setattr(cloud_connections.CloudConnections, "_yandex", lambda *_args, **_kwargs: oauth)
+
+    connections = cloud_connections.CloudConnections(tmp_path, owner_ref=owner_ref)
+    legacy = '[disk]\ntype = yandex\ntoken = {"access_token":"legacy-access"}\n'
+    primary, alias = sorted([connections.adopt("yandex", legacy), connections.adopt("yandex", legacy)])
+    for existing in (primary, alias):
+        atomic_write_json(oauth.root / f"{existing}.account.json", {"identity": "user-1", "label": "work"})
+    mounted_before_reconnect = connections.mount("yandex", alias)
+    assert mounted_before_reconnect.account_id is None
+
+    def begin():
+        started = connections.start("yandex")
+        parsed = urlsplit(started["url"])
+        query = parse_qs(parsed.query)
+        assert parsed.netloc == "oauth.yandex.ru"
+        assert query["redirect_uri"] == ["https://ru.integrations.inimatic.com/v1/oauth/callback/cbp_yandex_oauth_primary"]
+        assert query["force_confirm"] == ["yes"]
+        assert query["code_challenge_method"] == ["S256"]
+        assert "client_secret" not in query
+        assert captured[-1]["issuer_ref"] == YANDEX_ISSUER_REF
+        assert query["state"][0] not in json.dumps(captured[-1])
+        assert connections.status("yandex", started["connection_id"]) == {"status": "waiting"}
+        return started["connection_id"], query, captured[-1]["attempt_ref"]
+
+    def connect(code):
+        login_id, query, attempt_ref = begin()
+        result = oauth.complete_authorization(state=query["state"][0], code=code, error="",
+                                              expected_attempt_ref=attempt_ref)
+        assert oauth.transport.exchanges[-1]["code_verifier"]
+        assert connections.status("yandex", login_id)["connection_id"] == result["connection_id"]
+        return result["connection_id"]
+
+    assert connect("work-account") == primary
+    other = connect("another-account")
+    assert other != primary
+    assert connections.accounts("yandex") == [{"id": other, "label": "personal"}, {"id": primary, "label": "work"}]
+    assert connections.mount("yandex", alias).account_id == primary
+    assert "work-account" not in mounted_before_reconnect.config.read_text(encoding="utf-8")
+
+    monkeypatch.setattr(agent_context, "get_ctx", lambda: SimpleNamespace(config=SimpleNamespace(node_id="node-a")))
+    monkeypatch.setattr(YandexDiskOAuth, "from_context", lambda *_args, **_kwargs: oauth)
+    monkeypatch.setattr(cloud_file_mounts, "_rclone", lambda *_args, credential_environment: credential_environment)
+    rclone_env = mounted_before_reconnect._run([], 1024)
+    assert json.loads(rclone_env["RCLONE_CONFIG_ADAOS_TOKEN"])["access_token"] == "work-account"
+    assert "refresh_token" not in rclone_env["RCLONE_CONFIG_ADAOS_TOKEN"]
+
+    now[0] += 550
+    assert json.loads(oauth.file_source_token(primary))["access_token"] == "refreshed"
+    assert oauth.transport.exchanges[-1]["refresh_token"] == "refresh-work-account"
+
+    login_id, query, attempt_ref = begin()
+    connections.cancel("yandex", login_id)
+    with pytest.raises(YandexDiskOAuthError, match="file_source_authorization_closed"):
+        oauth.complete_authorization(state=query["state"][0], code="cancelled", error="",
+                                     expected_attempt_ref=attempt_ref)
+    assert connections.status("yandex", login_id) == {"status": "cancelled"}
+
+    login_id, _query, _attempt_ref = begin()
+    now[0] = datetime.fromisoformat(captured[-1]["expires_at"]).timestamp()
+    assert connections.status("yandex", login_id) == {"status": "failed", "reason": "oauth_attempt_expired"}
+
+
 def test_root_routed_tool_call_selects_zonal_public_materialization() -> None:
     ctx = SimpleNamespace(
         credential_vault=Vault(),
@@ -351,18 +478,22 @@ def test_root_routed_tool_call_selects_zonal_public_materialization() -> None:
     assert local.endpoint.callback_uri == LOCAL_GOOGLE_OAUTH_CALLBACK_URI
 
 
-def test_public_delivery_returns_digest_addressed_exact_acknowledgement(monkeypatch) -> None:
+@pytest.mark.parametrize(("name", "profile_ref", "issuer_ref"), [
+    ("google", GOOGLE_OAUTH_INGRESS_PROFILE_REF, GOOGLE_ISSUER_REF),
+    ("yandex", YANDEX_OAUTH_INGRESS_PROFILE_REF, YANDEX_ISSUER_REF),
+])
+def test_public_delivery_returns_digest_addressed_exact_acknowledgement(monkeypatch, name, profile_ref, issuer_ref) -> None:
     now = 2_000_000_000.0
     envelope = RoutedIngressEnvelope.create(
         envelope_ref="ingress-envelope:test",
         attempt_ref="callback-attempt:test",
-        endpoint_ref="ingress-endpoint:google-oauth-public-us",
+        endpoint_ref=f"ingress-endpoint:{name}-oauth-public-us",
         endpoint_revision=1,
-        profile_ref=GOOGLE_OAUTH_INGRESS_PROFILE_REF,
-        issuer_ref=GOOGLE_ISSUER_REF,
+        profile_ref=profile_ref,
+        issuer_ref=issuer_ref,
         zone_id="us",
-        audience="ingress-route:google-oauth-public-us",
-        route_binding_ref="ingress-route:google-oauth-public-us",
+        audience=f"ingress-route:{name}-oauth-public-us",
+        route_binding_ref=f"ingress-route:{name}-oauth-public-us",
         generation=1,
         issued_at=datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
         expires_at=datetime.fromtimestamp(now + 120, tz=timezone.utc).isoformat(),
@@ -376,18 +507,20 @@ def test_public_delivery_returns_digest_addressed_exact_acknowledgement(monkeypa
     class Broker:
         def decrypt_routed_envelope(self, _envelope):
             return {
-                "profile_ref": GOOGLE_OAUTH_INGRESS_PROFILE_REF,
+                "profile_ref": profile_ref,
                 "attempt_ref": "callback-attempt:test",
                 "state": "state",
                 "code": "code",
                 "error": "",
             }
 
-    monkeypatch.setattr(
-        provider_oauth,
-        "broker_from_context",
-        lambda _ctx, **_kwargs: Broker(),
-    )
+    def select_broker(_ctx, **kwargs):
+        assert kwargs["profile_ref"] == profile_ref
+        adapter = Broker()
+        adapter.profile_ref = profile_ref
+        return adapter
+
+    monkeypatch.setattr(provider_oauth, "broker_from_context", select_broker)
     scheduled: list[str] = []
     monkeypatch.setattr(provider_oauth, "_schedule_oauth_delivery", lambda _ctx, key: scheduled.append(key))
     vault = Vault()

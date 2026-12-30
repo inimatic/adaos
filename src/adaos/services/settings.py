@@ -1,11 +1,11 @@
 # src/adaos/services/settings.py
 from __future__ import annotations
-from dataclasses import dataclass, replace
+from dataclasses import InitVar, dataclass, replace
 import os
 from pathlib import Path
 from typing import Optional, Dict
 from adaos.config import const
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL, DEFAULT_PUBLIC_ROOT_BASE_URL
+from adaos.services.zone_hosts import DEFAULT_PUBLIC_ROOT_BASE_URL, resolve_public_app_base_url
 import yaml
 
 
@@ -48,7 +48,7 @@ class Settings:
     owner_id: Optional[str] = None
     subnet_id: Optional[str] = None
     api_base: str = DEFAULT_PUBLIC_ROOT_BASE_URL
-    app_base: str = DEFAULT_PUBLIC_APP_BASE_URL
+    app_base: str = ""
     root_token: Optional[str] = None
 
     # имена каталогов для PathProvider (dev/workspace)
@@ -62,6 +62,11 @@ class Settings:
     files_tmp_dir: Optional[str] = None
     route_rules_path: Optional[str] = None
     default_hub: Optional[str] = None
+    source_branch: InitVar[str | None] = None
+
+    def __post_init__(self, source_branch: str | None) -> None:
+        branch = os.getenv("SRC_BRANCH") if source_branch is None else source_branch
+        object.__setattr__(self, "app_base", resolve_public_app_base_url(self.env_type, branch, self.app_base))
 
     @staticmethod
     def from_sources(env_file: Optional[str] = ".env") -> "Settings":
@@ -126,7 +131,7 @@ class Settings:
                     resolved_env_file = str(shared_candidate)
             except Exception:
                 pass
-        if env_file:
+        if env_file and resolved_env_file == env_file:
             try:
                 p = Path(env_file)
                 if not p.is_absolute():
@@ -180,7 +185,7 @@ class Settings:
         subnet_id = node_cfg.get("subnet_id")
         root_cfg = node_cfg.get("root") or {}
         api_base = root_cfg.get("base_url") or root_cfg.get("api_base") or DEFAULT_PUBLIC_ROOT_BASE_URL
-        app_base = root_cfg.get("app_base") or DEFAULT_PUBLIC_APP_BASE_URL
+        app_base = root_cfg.get("app_base") or ""
         root_token = str(root_cfg.get("root_token") or root_cfg.get("token") or "").strip() or None
         owner_cfg = root_cfg.get("owner") or {}
         owner_id = owner_cfg.get("owner_id") or None
@@ -196,7 +201,8 @@ class Settings:
         dev_scenarios_dirname = pick_env("ADAOS_DEV_SCENARIOS_DIRNAME", dev_scenarios_dirname) or dev_scenarios_dirname
         return Settings(
             base_dir=base,
-            env_type=pick_env("ENV_TYPE", "prod") or "prod",
+            env_type=pick_env("ENV_TYPE", "prod"),
+            source_branch=pick_env("SRC_BRANCH"),
             profile=profile,
             skills_monorepo_url=skills_url,
             skills_monorepo_branch=skills_branch,

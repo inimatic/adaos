@@ -44,6 +44,27 @@ def test_full_prototype_preserves_identity_and_never_forwards_root_only_options(
     assert 'cost' not in result['telemetry'] and len(calls) == 1
 
 
+def test_personal_builder_retains_screenshot_parts_and_high_reasoning(monkeypatch):
+    from adaos.sdk.llm.media import image_input
+    from adaos.services.ai.service import _validate_builder_image_input
+
+    screenshot = image_input(b'\x89PNG\r\n\x1a\nknown screenshot', media_type='image/png', detail='high')
+    parts = [{'type': 'input_text', 'text': 'Target layout'},
+             {'type': 'input_image', 'image_url': screenshot['data_url'], 'detail': 'high'}]
+    calls = []
+    monkeypatch.setattr(ai, 'submit', lambda **kw: calls.append(kw) or {'job_id': 'ai-image', 'status': 'queued'})
+
+    PersonalBuilderJobs(metadata()).submit([{'role': 'user', 'content': parts}],
+        model='test-model', request_id='exact-screenshot', reasoning={'effort': 'high'})
+
+    assert calls[0]['inputs'] == [{'role': 'user', 'content': parts}]
+    assert calls[0]['reasoning_effort'] == 'high'
+    _validate_builder_image_input(calls[0]['inputs'])
+    with pytest.raises(ValueError, match='inline_png_required'):
+        _validate_builder_image_input([{'role': 'user', 'content': [
+            {'type': 'input_image', 'image_url': 'https://example.invalid/screenshot.png', 'detail': 'high'}]}])
+
+
 @pytest.mark.parametrize('options', [{'tools': [{'type': 'mcp'}]}, {'tool_choice': 'auto'},
     {'stream_protocol': 'jsonl'}, {'profile_scope': 'automation'}, {'model': 'different-model'}])
 def test_personal_prototype_forbids_tool_and_model_fallback(monkeypatch, options):

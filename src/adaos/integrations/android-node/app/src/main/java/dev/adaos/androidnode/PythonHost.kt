@@ -36,6 +36,7 @@ class PythonHost(context: Context) {
                         8777,
                         deviceLabel(),
                         BuildConfig.DEFAULT_ROOT_URL,
+                        BuildConfig.WEB_CLIENT_ORIGIN,
                     )
                     .toString()
                 val parsed = JSONObject(payload)

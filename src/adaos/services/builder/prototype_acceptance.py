@@ -15,8 +15,8 @@ from adaos.services.resources.prototype import prototype_webui_digest
 from adaos.services.ui_capabilities import evaluate_ui_request
 from adaos.services.ui_widget_inputs import flatten_widgets
 
-from .workflow import BuilderWorkflowError
 from .cbs_intent import validate_cbs_intent
+from .errors import BuilderWorkflowError
 from .prototype_stage import (
     prototype_automation_requirements,
     prototype_builder_metadata,
@@ -25,6 +25,12 @@ from .prototype_stage import (
 
 
 PROTOTYPE_ACCEPTANCE_SCHEMA = "adaos.builder.prototype_acceptance.v1"
+
+
+class UnresolvedPrototypeCapabilities(BuilderWorkflowError):
+    def __init__(self, gaps: Sequence[Mapping[str, Any]]) -> None:
+        super().__init__("prototype acceptance has unresolved platform capability gaps")
+        self.gaps = gaps
 
 
 def _schema(name: str) -> dict[str, Any]:
@@ -160,8 +166,8 @@ def _evaluate_prototype(
     _validate("webui.v1.schema.json", webui, label="prototype WebUI")
     if is_initial_canvas(webui):
         raise BuilderWorkflowError("The initial canvas has no authored prototype to review")
-    if prototype_builder_metadata(webui).get("capability_gaps"):
-        raise BuilderWorkflowError("prototype acceptance has unresolved platform capability gaps")
+    if gaps := prototype_builder_metadata(webui).get("capability_gaps"):
+        raise UnresolvedPrototypeCapabilities(gaps)
     if any(value is not None for value in (intent, prototype_brief, meaning_evidence)) and not all(
         value is not None for value in (intent, prototype_brief, meaning_evidence)
     ):

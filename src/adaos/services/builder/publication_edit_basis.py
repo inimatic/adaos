@@ -35,17 +35,19 @@ class PublicationEditBasis:
     source_scope: dict[str, Any] | None
 
     @classmethod
-    def current(cls, workflow: BuilderWorkflowService, object_id: str) -> PublicationEditBasis | None:
+    def current(cls, workflow: BuilderWorkflowService, object_id: str, *, observe_history=False) -> PublicationEditBasis | None:
         value = workflow._committed_prototype_publication("scenario", object_id)
         if value is None:
             return None
         seed, compiled = value["seed"], value["compiled"]
         document, locales = canonical_document(value), compiled.get("locale_dictionaries")
-        if (not isinstance(locales, dict) or set(locales) != {"en", "ru"}
-                or not all(isinstance(dictionary, dict) for dictionary in locales.values())):
+        if (not isinstance(locales, dict) or not locales
+                or not all(isinstance(dictionary, dict) and dictionary
+                           and all(isinstance(key, str) and isinstance(text, str) for key, text in dictionary.items())
+                           for dictionary in locales.values())):
             raise BuilderWorkflowError("Immutable Prototype needs a localized semantic-v2 edit basis")
         source_scope = seed.get("source_scope")
-        if source_scope is not None:
+        if source_scope is not None and not observe_history:
             from .authoring_scope import verify_frozen_authoring_scope
 
             verify_frozen_authoring_scope(workflow, source_scope)

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from adaos.services.registry.dedicated_member_power import DedicatedMemberPowerState
 
 
 _DEFAULT_DORMANT_AFTER_S = 7.0 * 24.0 * 60.0 * 60.0
@@ -33,6 +36,7 @@ def subnet_member_availability_scope(
     connected: bool,
     online: bool,
     last_seen_at: Any,
+    dedicated_power_state: DedicatedMemberPowerState | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     now_value = time.time() if now is None else float(now)
@@ -49,6 +53,9 @@ def subnet_member_availability_scope(
     elif online:
         scope = "active"
         reason = "directory_online"
+    elif dedicated_power_state in {"sleeping", "waking"}:
+        scope = dedicated_power_state
+        reason = "dedicated_cloud_stopped" if scope == "sleeping" else "dedicated_cloud_starting"
     elif age_s is None:
         scope = "active"
         reason = "last_seen_unknown"

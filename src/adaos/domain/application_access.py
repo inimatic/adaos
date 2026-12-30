@@ -40,7 +40,9 @@ STANDARD_ACTOR_CHAIN_FIELDS = (
     "device_ref",
     "session_ref",
     "webspace_id",
+    "runtime_root_ref",
     "resource_ref",
+    "intent_digest",
     "approval_id",
 )
 
@@ -51,6 +53,15 @@ _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 class ApplicationAccessContractError(ValueError):
     pass
+
+
+def application_access_runtime_root(value: Any) -> str:
+    """Normalize the verified scope, with Workspace as the legacy grant scope."""
+    if value is None or value == "workspace":
+        return "workspace"
+    if isinstance(value, str) and re.fullmatch(r"(?:dev|trial):[A-Za-z0-9][A-Za-z0-9_.-]{0,199}", value):
+        return value
+    raise ApplicationAccessContractError("invalid Application access runtime root")
 
 
 def utc_now() -> str:
@@ -358,6 +369,9 @@ class ApplicationPermissionProfile:
                 return item
         return None
 
+    def defers_optional_permission(self, permission_id: str) -> bool:
+        return any(item.permission_id == permission_id and item.approval_policy == "ask_in_context" for item in self.optional)
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "schema": PERMISSION_PROFILE_SCHEMA,
@@ -642,7 +656,20 @@ class ApplicationAccessGrant:
         object.__setattr__(self, "explicit_denies", _texts(self.explicit_denies, "explicit_denies"))
         if set(self.permission_ceiling) & set(self.explicit_denies):
             raise ApplicationAccessContractError("permission ceiling and denies must not overlap")
-        object.__setattr__(self, "constraints", _mapping(self.constraints or {}, "constraints"))
+        constraints = _mapping(self.constraints or {}, "constraints")
+        if "partition_scope" in constraints:
+            _refs(constraints["partition_scope"], "partition_scope")
+        if "runtime_root_ref" in constraints:
+            constraints["runtime_root_ref"] = application_access_runtime_root(constraints["runtime_root_ref"])
+        if "intent_digest" in constraints:
+            constraints["intent_digest"] = _digest(constraints["intent_digest"], "intent_digest")
+        if "consent_source_grant" in constraints:
+            source = _mapping(constraints["consent_source_grant"], "consent_source_grant")
+            constraints["consent_source_grant"] = {
+                "id": _ref(source.get("id"), "consent_source_grant.id"),
+                "revision": _revision(source.get("revision"), "consent_source_grant.revision"),
+            }
+        object.__setattr__(self, "constraints", constraints)
         object.__setattr__(self, "issuer_ref", _ref(self.issuer_ref, "issuer_ref"))
         object.__setattr__(self, "reviewed_permission_profile_digest", _digest(self.reviewed_permission_profile_digest, "reviewed_permission_profile_digest"))
         if self.status not in GRANT_STATUSES:
@@ -652,6 +679,20 @@ class ApplicationAccessGrant:
         object.__setattr__(self, "revision", _revision(self.revision))
         object.__setattr__(self, "created_at", _timestamp(self.created_at, "created_at"))
         object.__setattr__(self, "updated_at", _timestamp(self.updated_at, "updated_at"))
+
+    @property
+    def runtime_root_ref(self) -> str:
+        return application_access_runtime_root(self.constraints.get("runtime_root_ref"))
+
+    @property
+    def resource_scope(self) -> tuple[str, ...]:
+        return _refs(self.constraints.get("resource_scope") or self.constraints.get("resource_refs") or (), "resource_scope")
+
+    @property
+    def partition_scope(self) -> tuple[str, ...]:
+        if "partition_scope" in self.constraints:
+            return _refs(self.constraints["partition_scope"], "partition_scope")
+        return self.resource_scope
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -810,11 +851,26 @@ def _standard_actor_chain(
         chain["approval_id"] = approval_id
     for field_name in STANDARD_ACTOR_CHAIN_FIELDS:
         chain.setdefault(field_name, None)
+    chain["runtime_root_ref"] = application_access_runtime_root(chain["runtime_root_ref"])
     return chain
 
 
 def _parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def resource_consent_roles(
+    profile: ApplicationPermissionProfile, roles: Iterable[ApplicationRoleDeclaration], grant: ApplicationAccessGrant,
+    *, permission_id: str, app_capability: str,
+) -> tuple[str, ...]:
+    """Keep role capabilities that fit a grant for just this permission."""
+    deferred = profile.defers_optional_permission(permission_id)
+    if not deferred and permission_id not in (*grant.permission_ceiling, *grant.constraints.get("ask_each_time", ())):
+        return ()
+    return tuple(
+        role.role_id for role in roles if role.role_id in grant.application_roles
+        and app_capability in role.grants and set(role.requires_permissions).issubset({permission_id})
+    )
 
 
 def evaluate_application_access(
@@ -828,6 +884,8 @@ def evaluate_application_access(
     component_capabilities: Iterable[str] = (),
     approval_id: str | None = None,
     now: str | None = None,
+    require_resource_scope: bool = False,
+    offer_resource_consent: bool = False,
 ) -> ApplicationAccessDecision:
     permission = _identifier(permission_id, "permission_id")
     capability = _identifier(app_capability, "app_capability")
@@ -864,7 +922,13 @@ def evaluate_application_access(
     if permission not in component_set:
         return decision("deny", "component_capability_missing", "Component manifest did not declare this capability.")
     if grant is None:
+        if require_resource_scope and not offer_resource_consent:
+            return decision("deny", "resource_scope_required", "This operation requires access to the selected resource.")
         return decision("pending_action", "application_grant_missing", "No Application access grant covers this subject.")
+    if grant.runtime_root_ref != chain["runtime_root_ref"]:
+        return decision("deny", "runtime_scope_mismatch", "Application grant belongs to another execution environment.")
+    if grant.constraints.get("intent_digest") and grant.constraints["intent_digest"] != chain.get("intent_digest"):
+        return decision("deny", "intent_scope_mismatch", "Application grant belongs to another operation request.")
     if grant.reviewed_permission_profile_digest != profile.digest:
         return decision("pending_action", "permission_profile_review_required", "Grant reviewed another permission profile digest.")
     if grant.status != "active":
@@ -874,15 +938,21 @@ def evaluate_application_access(
     if permission in grant.explicit_denies:
         return decision("deny", "explicit_deny", "Application access grant explicitly denies this permission.")
     if permission not in grant.permission_ceiling:
-        return decision("pending_action", "permission_not_granted", "Application access grant does not include this permission.")
+        result = "deny" if require_resource_scope and not offer_resource_consent else "pending_action"
+        return decision(result, "permission_not_granted", "Application access grant does not include this permission.")
     webspace_id = str(grant.constraints.get("webspace_id") or "").strip()
     if webspace_id and str(chain.get("webspace_id") or "").strip() != webspace_id:
         return decision("deny", "webspace_scope_mismatch", "Application grant is scoped to another webspace.")
-    resource_scope = grant.constraints.get("resource_scope") or grant.constraints.get("resource_refs") or ()
+    resource_scope = grant.resource_scope
+    if require_resource_scope:
+        scope_result = "pending_action" if offer_resource_consent else "deny"
+        if not grant.partition_scope:
+            return decision(scope_result, "resource_scope_required", "This operation requires access to the selected resource.")
+        if str(chain.get("resource_ref") or "").strip() not in grant.partition_scope:
+            return decision(scope_result, "resource_scope_mismatch", "Application grant is scoped to another partition.")
     if resource_scope:
-        allowed_resources = set(_refs(resource_scope, "resource_scope"))
         resource_ref = str(chain.get("resource_ref") or "").strip()
-        if resource_ref not in allowed_resources:
+        if resource_ref not in resource_scope:
             return decision("deny", "resource_scope_mismatch", "Application grant is scoped to another resource.")
     if grant.constraints.get("requires_trusted_device") and not chain.get("device_trusted"):
         return decision("pending_action", "device_trust_required", "Application grant requires a trusted device.")

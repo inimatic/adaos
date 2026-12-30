@@ -1,0 +1,41 @@
+name: product_manager_rehearsal
+version: 0.1.0
+description: Own the brief and dialogue for the isolated Product Manager workbench rehearsal.
+supported_locales: [en, ru]
+entry: handlers/main.py
+runtime:
+  python: "3.11"
+dependencies: []
+events:
+  publish: [pm_rehearsal.launch_requested]
+exports:
+  tools: [read_thread, submit_brief, launch_rehearsal]
+tools:
+  - name: read_thread
+    description: Read the current author's rehearsal conversation.
+    entry: handlers.main:read_thread
+    side_effects: none
+    input_schema: {type: object, additionalProperties: false}
+    output_schema: {type: object, required: [messages]}
+  - name: submit_brief
+    description: Record a rehearsal brief. Task and review results are owned by their own bindings.
+    entry: handlers.main:submit_brief
+    side_effects: local_write
+    input_schema:
+      type: object
+      required: [text]
+      additionalProperties: false
+      properties:
+        text: {type: string, minLength: 1, maxLength: 1200}
+    output_schema: {type: object, required: [recorded, request_id]}
+  - name: launch_rehearsal
+    description: Confirm the presented brief and request two isolated rehearsal tasks.
+    entry: handlers.main:launch_rehearsal
+    side_effects: local_write
+    input_schema:
+      type: object
+      required: [brief_ref]
+      additionalProperties: false
+      properties:
+        brief_ref: {type: string, minLength: 1}
+    output_schema: {type: object, required: [brief_ref]}

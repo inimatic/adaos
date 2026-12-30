@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 from functools import wraps
 import hashlib
 import json
+from pathlib import Path
 import re
 
 from adaos.sdk import access, development_tickets
@@ -185,10 +186,23 @@ def recent_actions(source, conversation_id, thread_id):
     except PermissionError:
         return []
     with router_topic_context(source_id=source):
-        return conversation_store.read_topic_action_outcomes(
+        actions = conversation_store.read_topic_action_outcomes(
             source, conversation_id=conversation_id, thread_id=thread_id, webspace_id=workspace,
             channel_id=conversation_links.BUILDER_CHANNEL_ID, owner=conversation_links.BUILDER_OWNER,
-            actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor)
+            actor_id=actor, user_ref="user:" + user["id"], focus_ref=invocation.get("conversation_focus_ref") or actor,
+            include_dispatch_identity=True)
+    skill = get_ctx().skill_ctx.get()
+    observed = set()
+    if actions and getattr(skill, "runtime_log_path", None):
+        from .prototype_launch_observation import observe_preflight_rejections
+
+        observed = observe_preflight_rejections(actions, Path(skill.runtime_log_path), Path(skill.path))
+    for action in actions:
+        if action.pop("response_id", None) in observed:
+            action.update(status="rejected", dispatch_status="outcome_unknown",
+                          reason_code="prototype_baseline_rejected_before_provider")
+        action.pop("dispatch_updated_at", None)
+    return actions
 
 
 def _confirmed_project_topic(project_ref, user_ref):

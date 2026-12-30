@@ -30,6 +30,8 @@ from .semantic_related_preconditions import (
     related_precondition_provider_profile, retained_related_precondition_findings,
 )
 from .semantic_selection import compile_selection_filters, selection_findings
+from .interface_locales import INTERFACE_LOCALES, locale_code
+from .semantic_source_migration import selection_filter_defaults
 
 
 FILTER_VALUE_TYPES = frozenset({"boolean", "choice", "date", "number", "short_text"})
@@ -308,7 +310,7 @@ def _candidate_choice_value(
         if any(
             isinstance(option.get("label"), Mapping)
             and str(option["label"].get(locale) or "").strip().casefold() == token
-            for locale in ("en", "ru")
+            for locale in INTERFACE_LOCALES
         )
     ]
     if len(matches) != 1:
@@ -895,13 +897,18 @@ def semantic_prototype_candidate_contract(*, version: str = "v1") -> dict[str, A
         if version == "v2"
         else "builder.semantic_prototype_candidate.v1.schema.json"
     )
-    return copy.deepcopy(_validator(filename).schema)
+    contract = copy.deepcopy(_validator(filename).schema)
+    if version == "v2":
+        document_selection = _validator("webui.semantic.v2.schema.json").schema["$defs"]["selectionPolicy"]
+        if contract["$defs"]["selectionPolicy"] != document_selection:
+            raise BuilderWorkflowError("The candidate and semantic document selection contracts have diverged")
+    return contract
 
 
 from .semantic_schema_bounds import PROVIDER_OMITTED_ASSERTIONS as _PROVIDER_OMITTED_ASSERTIONS, provider_schema_bounds
 
 
-def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
+def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequence[str] = ("en", "ru"), brief: Mapping[str, Any] | None = None, _view_variants: bool = True, _strict_objects: bool = True, requirement_mode: str = "explicit", _workspace_candidate: bool = False, _workspace_candidate_untitled: bool = False, _workspace_candidate_nested: bool = False, _surface_candidate_refs: set[str] | None = None, _activity_candidate: Mapping[str, Any] | None = None, _record_copy_candidate: bool = False, related_record_preconditions: bool = False, review_details: bool = False) -> dict[str, Any]:
     """Return the candidate schema projected to the provider strict subset."""
 
     if requirement_mode not in {"explicit", "owner_local", "total"}:
@@ -910,7 +917,21 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         raise ValueError("Bound evidence output requires an admitted v2 Brief")
     contract = semantic_prototype_candidate_contract(version=version)
     if _strict_objects:
-        contract["$defs"]["audioTimelineValue"]["required"].append("markers")
+        timeline = contract["$defs"]["audioTimelineValue"]
+        base_fields = [*timeline["required"], "markers"]
+        file_clock = ("media_start_ms", "media_end_ms")
+        variants = []
+        # Strict providers require every declared field. Keep the legacy
+        # shape and represent paired file offsets without dependentRequired.
+        for extra_fields in ((), ("breaks",), file_clock, (*file_clock, "breaks")):
+            fields = [*base_fields, *extra_fields]
+            variants.append({
+                "type": "object",
+                "additionalProperties": False,
+                "required": fields,
+                "properties": {name: timeline["properties"][name] for name in fields},
+            })
+        contract["$defs"]["audioTimelineValue"] = {"anyOf": variants}
         if version == "v2":
             contract["$defs"]["media"]["required"].append("timeline_field_ref")
     if version=='v2':
@@ -926,8 +947,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         ["help_text", "placeholder"]
     )
     requested_locales = list(dict.fromkeys(locales))
-    if not requested_locales or set(requested_locales) - {"en", "ru"}:
-        raise ValueError("Prototype locales must be a nonempty subset of en, ru")
+    if not requested_locales or set(requested_locales) - set(INTERFACE_LOCALES):
+        raise ValueError("Prototype locales must be supported interface languages")
     text_schema = contract["$defs"]["localizedText"]
     text_schema.pop("anyOf", None)
     text_schema["required"] = requested_locales
@@ -949,7 +970,8 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
         elif _strict_objects:
             contract["$defs"]["sourceTransitionCommand"]["required"].append("presentation_label")
         workspace_provider_profile(contract, brief, requested_locales, candidate_workspace=_workspace_candidate,
-                                   candidate_untitled_groups=_workspace_candidate_untitled)
+                                   candidate_untitled_groups=_workspace_candidate_untitled,
+                                   candidate_nested_groups=_workspace_candidate_nested, strict=_strict_objects)
         activity_provider_profile(contract, brief, requested_locales, candidate_activity=_activity_candidate)
         surface_provider_profile(contract, brief, requested_locales, candidate_refs=_surface_candidate_refs)
         # Bounded repair uses the unpartitioned view grammar, but still sends
@@ -960,6 +982,16 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             for name in OWNER_SCHEMAS:
                 if name in contract["$defs"]:
                     contract["$defs"][name]["required"].append("fulfills")
+            contract["$defs"]["selectionPolicy"]["required"].append("scope")
+            contract["$defs"]["layoutRegion"]["required"].append("placement")
+            display = contract["$defs"]["fieldDisplay"]
+            plain_display = copy.deepcopy(display)
+            plain_display["properties"].pop("table")
+            display["required"].append("table")
+            contract["$defs"]["plainFieldDisplay"] = plain_display
+            contract["$defs"]["fieldDisplay"] = {"anyOf": [
+                {"$ref": "#/$defs/plainFieldDisplay"}, display,
+            ]}
         if requirement_mode in {"owner_local", "total"}:
             contract["properties"]["requirement_bindings"]["maxItems"] = 0
         transitions = (brief or {}).get("task_contract", {}).get("transitions", [])
@@ -1006,13 +1038,13 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             # Record projections cannot use collection presentations or query links.
             # Keep retained authoring/patch shapes compatible; constrain fresh output.
             from .semantic_view_contract import selection_variants
-            disabled, single = selection_variants(contract['$defs']['selectionPolicy'])
-            contract['$defs']['selectionPolicy'] = {'anyOf': [disabled, single]}
+            contract['$defs']['selectionPolicy'] = {'anyOf': list(selection_variants(contract['$defs']['selectionPolicy']))}
             collection = copy.deepcopy(contract["$defs"]["view"])
             collection["properties"]["role"] = {"type": "string", "enum": ["collection"]}
             collection["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
             collection["properties"]["activation_source_view_ref"] = {"type": "null"}
             collection["properties"].pop("record_title", None)
+            collection["properties"].pop("draft_selection_field_ref")
             for key in DETAIL_PROPERTIES:
                 collection["properties"].pop(key, None)
             collection["properties"]["presentation"] = copy.deepcopy(
@@ -1026,6 +1058,7 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             details = copy.deepcopy(record)
             details["properties"]["role"] = {"type": "string", "enum": ["details"]}
             details["properties"]["surface"] = {"type": "string", "enum": ["inline"]}
+            details["properties"].pop("draft_selection_field_ref")
             if (record_copy or review_details) and _strict_objects:
                 details["required"].append("record_title")
             if review_details and _strict_objects:
@@ -1037,11 +1070,17 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
             for key in DETAIL_PROPERTIES:
                 editor["properties"].pop(key, None)
             editor['properties']['media'] = {'type': 'null'}
+            selection_editor = copy.deepcopy(editor)
+            selection_editor["properties"]["draft_selection_field_ref"] = {"$ref": "#/$defs/id"}
+            selection_editor["required"].append("draft_selection_field_ref")
+            editor["properties"].pop("draft_selection_field_ref")
             from .semantic_view_contract import collection_variants
             contract["$defs"]["view"] = {"anyOf": [
-                *collection_variants(collection, contract['$defs']), details, editor]}
-        elif review_details and _strict_objects:
-            contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
+                *collection_variants(collection, contract['$defs']), details, selection_editor, editor]}
+        elif _strict_objects:
+            contract["$defs"]["view"]["properties"].pop("draft_selection_field_ref")
+            if review_details:
+                contract["$defs"]["view"]["required"].extend(DETAIL_PROPERTIES)
         if brief is not None:
             from .prototype_context import prototype_model_requirement_inventory
             inventory = prototype_model_requirement_inventory(brief)
@@ -1101,6 +1140,9 @@ def semantic_prototype_provider_contract(*, version: str = "v1", locales: Sequen
                     node.pop(keyword, None)
                 if set(node) != {"$ref"}:
                     _fail("provider schema reference has unsupported assertion siblings")
+                ref = node["$ref"]
+                if ref.startswith("#/$defs/") and ref.removeprefix("#/$defs/") not in contract["$defs"]:
+                    _fail(f"provider schema has an unresolved definition: {ref}")
             # A JSON Schema enum/const can imply its type, but the strict
             # provider dialect requires an explicit type at each such leaf.
             # Preserve the exact admitted values; do not widen a literal or
@@ -1137,13 +1179,13 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
     # Workspace-specific omitted assertions travel in the selected C2 units,
     # sealed with the accepted Brief, rather than in all resource tasks.
     from .semantic_surfaces import SURFACE_DEFINITIONS
-    from .semantic_workspace import WORKSPACE_DEFINITIONS
+    from .semantic_workspace import BROWSING_DEFINITIONS, WORKSPACE_DEFINITIONS
     from .semantic_activity import ACTIVITY_DEFINITIONS
     guidance_schema = copy.deepcopy(contract)
     guidance_schema.pop("if", None)
     guidance_schema.pop("else", None)
     guidance_schema["properties"]["capability_surfaces"]["maxItems"] = 8
-    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *ACTIVITY_DEFINITIONS):
+    for name in (*SURFACE_DEFINITIONS, *WORKSPACE_DEFINITIONS, *BROWSING_DEFINITIONS, *ACTIVITY_DEFINITIONS):
         guidance_schema["$defs"].pop(name, None)
     constraints = provider_schema_bounds(guidance_schema)
     return {
@@ -1177,6 +1219,12 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
                 "view_region_role": "Exact declared layout.regions[].id, NOT its role. IDs and roles are different namespaces.",
                 "allowed_region_roles": copy.deepcopy(contract["$defs"]["layoutRegion"]["properties"]["role"]["enum"]),
                 "primary_region": "Exactly ONE region whose role is main OR collection; it must contain a view or surface. Other regions use non-primary roles from allowed_region_roles; secondary is not a role.",
+                "placement": {
+                    "rule": "Role describes purpose. placement.band determines geometry: top and bottom span the workbench, and body places a region alongside the panes. wide describes presentation inside the band. With placement=null, toolbar goes to top, commands and status go to bottom, and all other roles go to body.",
+                    "order": "Within one band, a smaller explicit order comes first. Top and bottom regions remain visible on compact screens with compact=stack. Compact peer members belong in body.",
+                    "witness": {"role": "utility", "wide": "stack", "compact": "stack", "placement": {"band": "bottom", "order": 20}},
+                    "outcome": "This utility occupies a full-width band beneath the panes. Without placement it becomes another body column.",
+                },
             },
             "repair_preservation": "Do not change layout or activation links when repairing an unrelated validation error.",
         },
@@ -1192,7 +1240,8 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         "command_ownership": "Every command belongs to one editor view, while command.exposure declares where the user invokes it. exposure.collection_view_ref names the EXACT same-resource collection for a row/header opener, including a technical modal editor's origin. Null is safe only with one collection; multiple views of one resource never imply the first collection. A source_transition_context targeting a collection derives this ref; targeting an existing editor during evolution must retain the exact ref. Use collection_header for create, row_action for explicit record edit/action, and editor_danger for destructive commands that share an editor with the record update. Never turn row selection into edit unless row_activation explicitly requests it. Editable inputs must be included in both the editor's field_refs and the command's input_field_refs. Stored-state locks remain provider-enforced; Core also hides a row opener when the not_equals record-lock eligibility is false.",
         "view_roles": "A collection browses repeated records and owns its presentation, query controls, empty state, explicit selection policy and selection links. Details projects fields from one selected record of the SAME resource. When a row opens details, set details.activation_source_view_ref to that collection and set its selection.row_activation=open_details; the selection marker still changes selection without opening details. Collections/editors use activation_source_view_ref=null. An editor owns commands and their inputs. Details/editor have presentation=null, compact_presentation=null, presentation_options=null, selection=null, selection_filter=null, filter=null, empty_state=null and query_controls=[], field_display=[], scope_filters=[]. Use a collection for selectable or grouped summaries.",
         "revision_scope": "When current_semantic is supplied, treat it as the baseline: preserve unrelated resources, records, relationships, views, commands, IDs, executable flows and requirement evidence. Change or remove an existing element only when the current request requires it. A revision is not permission to redesign the whole application.",
-        "selection_links": "For every collection declare selection={mode,indicator,row_activation}. Charts do not select records: use mode=none, indicator=none, row_activation=none and initial_selection_id=null; they cannot drive selection_filter. For selectable collections use single/radio/select when a row only selects; use single/radio/open_details plus a same-resource details.activation_source_view_ref when a row also reveals details. The radio marker always selects without opening details. Edit/delete remain explicit command exposures. When selecting a row changes another collection, set the target selection_filter with field_ref, source_view_ref, source_field_ref (null means id), effect and empty_selection. Use effect=emphasize with empty_selection=show_all for a global TABLE child pool whose related rows should be highlighted without disappearing; other presentation targets support effect=filter only. With effect=filter, use empty_selection=show_all for a directory or empty_selection=hide for dependent information such as an exact previous edition. Both endpoints must match one declared singular relationship. Links are acyclic and Core owns their state.",
+        "selection_links": "For every collection declare selection={mode,indicator,row_activation}. Charts do not select records: use mode=none, indicator=none, row_activation=none and initial_selection_id=null; they cannot drive selection_filter. For single-record selection use single/radio/select when a row only selects; use single/radio/open_details plus a same-resource details.activation_source_view_ref when a row also reveals details. The radio marker always selects without opening details. For grouped selection in a table use multiple/checkbox/select. Selection filters require a single-record source. Edit/delete remain explicit command exposures. When selecting a row changes another collection, set the target selection_filter with field_ref, source_view_ref, source_field_ref (null means id), effect and empty_selection. Use effect=emphasize with empty_selection=show_all for a global TABLE child pool whose related rows should be highlighted without disappearing; other presentation targets support effect=filter only. With effect=filter, use empty_selection=show_all for a directory or empty_selection=hide for dependent information such as an exact previous edition. Both endpoints must match one declared singular relationship. Links are acyclic and Core owns their state.",
+        "selection_scope": "Set selection.scope=view for collections of the same resource that maintain independent selection and initial records, such as the two panels of a file manager. Use scope=resource or null for a shared cursor. Tables with multiple/checkbox/select support checkbox selection, Ctrl/Meta toggle, and Shift range. Keep group selection explicit when the brief requests it. Linked details and editor exposures name their owning collection by view reference. Disclose a separate limitation if another interaction requires single selection.",
         "deferred_computations": "When a requested computation or rule is deferred, show plausible representative OUTPUT values and their meaning in an inspectable view. A description or raw inputs alone do not illustrate the requested result. Clearly disclose that these values are fixtures, not live calculations. Do not build data concepts used only by future Automation.",
         "command_guards": "Guards reference fields of the command's own editor resource only. A predicate over several related records is not a single-record field guard; preserve such business rules for Automation with visible representative outcomes.",
         "record_lifecycle": "When creation is requested, expose a create command reachable on an empty collection with no selected record. An update command requires an existing record and cannot satisfy first save. Demonstration records remain fixtures. Show the empty collection and first save on the same resource when the Brief requests that state.",
@@ -1202,12 +1251,13 @@ def semantic_prototype_generation_guidance() -> dict[str, Any]:
         "state_rules": STATE_EVALUATION_POLICY + " States are test cases of the same UI, not separate resources. Every independent state requirement from the Brief must bind exactly one distinct state proof; binding only a view or field is not state evidence. collection_empty runs that collection with an empty response fixture; keep its normal populated records and declare empty_state. Never clone a resource or add a separate Samples collection just to demonstrate emptiness. Other proofs count normal fixtures satisfying ALL predicates. States do not inherit other states' filters; view.filter is a user-controlled value, not a fixed base predicate. query_empty needs a reachable combination of equality filters with zero matches; choice values must be declared options. Before returning or repairing query_empty, count fixture records satisfying ALL predicates. Replacing an invalid choice literal with a declared option is not a repair when that option matches a fixture. If every option of the existing choice filter matches, add a visible filterable scalar field and query control with an exact typed absent value, or use a reachable multi-filter combination that has zero matches. Do not change query_empty into collection_empty. Predicate fields must be visible. An illustrative result is not a business computation. Choose proofs relevant to the request, not one of each kind.",
         "interactions": "Reuse local CRUD, live relationship selectors, query controls, confirmation and field guards. Commands belong to an editor; selection/details require a collection, but lookup-only resources need no standalone view. Foreign-key collections need a reachable selection_filter when the workflow requires inspecting one selected item's linked records: use effect=filter to narrow a contextual child collection, or effect=emphasize to retain a global pool and mark related rows. A raw list of foreign IDs does not provide that workflow. resource.read_only_when locks matching stored records against update/delete in the UI and local provider, independently of draft edits. Do not generate implementation code for these primitives. Details-only fields provide on-demand disclosure; markdown fields render sanitized formatted text and are edited as plain Markdown source.",
         "external_action_previews": "Collection views may declare preview_actions with id, localized label/description, primary and requirement_ref. These are invokable Prototype-only external action reviews, never local resource commands or production effects. Each requirement_ref must match an automation_requirements entry with reason=external_integration. At most two primary actions per collection; others open through More. Use separate scoped collections when different record kinds have different actions. Automation must replace these previews with real reviewed commands. Do not report an external action as a platform gap merely because its production integration is deferred; retain the exact obligation and demonstrate its review. Editors/details use preview_actions=[].",
-        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading. For a seekable audio waveform use media.timeline_field_ref to bind a read-only audio_timeline field outside field_refs. Its value has start_ms, end_ms, real normalized peaks and markers on the same absolute clock. Use an empty markers array in a fixture with no marked ranges.",
+        "media": "A filename field alone never renders media. Use view.media on details for an actual image/video/audio viewer: source_field_ref, optional kind_field_ref (values image/video/audio), optional poster_field_ref. A collection cover must be an image; mixed-media collections should set poster_field_ref to a cover-image field. Built-in fixture references: sample://image, sample://video, sample://document (downloadable text), sample://unavailable. Do not invent local paths for files that do not exist. attachment/attachments fields capture real local bytes, store references and render download links in details; documents do not require mediaKey or an image viewer. Loading/error are native viewer states, not mandatory collection state predicates; do not invent statuses or a proof for native loading. For a seekable audio waveform use media.timeline_field_ref to bind a read-only audio_timeline field outside field_refs. Its value has start_ms, end_ms, real normalized peaks and markers on the same absolute clock. Use an empty markers array in a fixture with no marked ranges. "
+                 "When the source is a whole recording, add media_start_ms and media_end_ms on the file clock for the visible interval. A timeline may have empty peaks while those peaks are being prepared. For an authorized MP3 or WAV use the exact tool attachment with playback=range so the native player can fetch byte ranges.",
         "ux_recommendations": {
             "collection_presentations": "Use list plus presentation_options.draggable=true and order_field_ref for a user-ordered flat collection backed by one editable numeric rank field; filtered, grouped and paginated collections are not reorderable. Use board for lanes of a choice field; board dragging persists moves between lanes, not ordering inside a lane. List/card/board titles use the first projected short_text or long_text field in field_refs (id fallback), not a field-name heuristic. Put the intended card title before other text fields; this view-role choice does not impose an ordering on another table. Use tree for nullable parent record ids, accordion for expandable groups, chart for one numeric point per record (group_field_ref=x, value_field_ref=y). Include rank/lane/group/x/y fields in field_refs; a chart has only x and y. Charts do not calculate aggregates. Plain lists/tables/cards remain valid choices. For a dense CRUD collection that should stay tabular on wide screens and become labeled cards only on narrow screens, use presentation=table with compact_presentation=cards. These are capabilities, not a mandatory checklist. When interface_context.region_content_budgets is present, treat wide_inner_width_px as the real content box, keep tables within max_table_columns, choose only collection_presentations listed for that region, and keep forms within form_columns.",
             "sections": "Plan the requested content partitions before filling views. view.section is a visibility partition, NOT a resource or application category. If the user requests separate views of the same records, give each requested tab its own section.id and title while reusing resource_ref. Views with the SAME section.id are visible TOGETHER; null is visible across ALL tabs. Put contextual details and editor openers in the appropriate section unless intentionally shared. Settings contain real local resources/commands, not automatically implemented external effects; even a single settings record currently needs a collection for selection plus its editor. Do not invent additional sections just to fill the screen.",
             "query_toolbar": "Each collection's query_controls compile into one compact responsive search/filter toolbar with disclosure, active values and reset. Do not create separate resources or views for filter widgets.",
-            "text": "Text wraps by default in list/card metadata and table cells. field_display can explicitly request wrap or truncate and start/center/end alignment per visible field on list/table/cards/accordion collections ONLY; other presentations, details and editors use field_display=[]. Keep essential values readable; use truncation only for compact summaries with details available.",
+            "text": "Text wraps by default in list/card metadata and table cells. field_display can request wrap or truncate and alignment per visible field on lists, cards, tables and accordions. A table field display can set width_px, compact_visibility=hide and sortable. To show a type icon before a name, attach table.leading_icon to the visible name field and bind the icon, optional tooltip and theme tone to read-only record fields. Keep these decoration fields out of field_refs.",
             "query_scope": "scope_filters define permanent equality constraints for a collection, not user filter defaults. They survive reset. Use them when a tab must always show only a subset. Query controls narrow that scope on other fields; never reuse its field for a resettable filter. Representative states count records inside the permanent scope. A section title alone does not filter records.",
             "editor_inputs": "Only fields consumed by this editor's command input_field_refs are writable here. Other listed fields are read-only context; fixed_values are not editable inputs. A field may be writable in one editor and read-only in another.",
             "layout": "A legacy layout string remains valid for simple flow/split/grid/focus-detail screens. For a workspace, use the explicit layout object and name each region. Sizes are usable inline pixels after the application shell: choose min/preferred/max from the content that must fit, keep one main region flexible with grow>0, and ensure fixed preferred widths leave that main region at least 480px at the target wide viewport. region_role references the exact region id. Use compact drawer/sheet/route for secondary panes that cannot remain alongside main content.",
@@ -1330,7 +1380,7 @@ def _mapped_candidate_ref(
 def _candidate_localized_text(value: Mapping[str, Any], *, key: str) -> dict[str, str]:
     return {
         "key": _canonical_candidate_identifier(key, namespace="text"),
-        **{locale: str(value[locale]) for locale in ("en", "ru") if locale in value},
+        **{locale: str(value[locale]) for locale in INTERFACE_LOCALES if locale in value},
     }
 
 
@@ -1954,6 +2004,7 @@ def _runtime_layout_v2(
         "workbench": "workbench",
     }[semantic_pattern]
     views = [view for view in document.get("views") or [] if isinstance(view, Mapping)]
+    multiple_selection = any((view.get("selection") or {}).get("mode") == "multiple" for view in views)
     primary_is_collection = any(
         str(view.get("region_role") or "") == "primary"
         and str(view.get("role") or "") == "collection"
@@ -1994,6 +2045,7 @@ def _runtime_layout_v2(
                         "wide": str(region["wide"]),
                         "compact": str(region["compact"]),
                     },
+                    **({"placement": copy.deepcopy(region["placement"])} if region.get("placement") else {}),
                     **({"size": size} if size else {}),
                 }
             )
@@ -2032,7 +2084,7 @@ def _runtime_layout_v2(
             "scroll": str(semantic_layout.get("scroll") or "page"),
             "regions": runtime_regions,
             "interaction": {
-                "selection": "single" if primary_is_collection else "none",
+                "selection": "multiple" if multiple_selection else "single" if primary_is_collection else "none",
                 "rowActivation": "open-detail" if has_open_detail else "select" if primary_is_collection else "none",
                 "detail": "inline" if has_context else "modal",
                 "filters": "disclosure",
@@ -2084,7 +2136,7 @@ def _runtime_layout_v2(
         "scroll": "regions" if has_supporting else "page",
         "regions": regions,
         "interaction": {
-            "selection": "single" if primary_is_collection else "none",
+            "selection": "multiple" if multiple_selection else "single" if primary_is_collection else "none",
             "rowActivation": "open-detail" if has_open_detail else "select" if primary_is_collection else "none",
             "detail": "inline" if has_supporting else "modal",
             "filters": "disclosure",
@@ -2175,15 +2227,13 @@ def _brief_primary_locale(brief: Mapping[str, Any] | None) -> str | None:
         and isinstance(brief.get("constraints"), Mapping)
         else {}
     )
-    locale = str(constraints.get("locale") or "").strip().lower().replace("_", "-")
-    primary = locale.split("-", 1)[0]
-    return primary if primary in {"en", "ru"} else None
+    return locale_code(constraints.get("locale"))
 
 
 def _text_locales(
     value: Mapping[str, Any], *, primary_locale: str | None = None
 ) -> tuple[str, ...]:
-    supported = [locale for locale in ("en", "ru") if locale in value]
+    supported = [locale for locale in INTERFACE_LOCALES if locale in value]
     primary = str(primary_locale or "").strip().lower()
     if primary in supported:
         supported.remove(primary)
@@ -3191,8 +3241,7 @@ def _canonicalize_semantic_prototype_candidate_v2(
             view.setdefault("media", None)
             if view.get("selection_filter"):
                 view["selection_filter"].setdefault("source_field_ref", None)
-                view["selection_filter"].setdefault("effect", "filter")
-                view["selection_filter"].setdefault("empty_selection", "show_all")
+                selection_filter_defaults(view["selection_filter"])
     for command_index, command in enumerate(candidate.get("commands") or []):
         if not isinstance(command, dict):
             continue
@@ -3226,14 +3275,15 @@ def _canonicalize_semantic_prototype_candidate_v2(
                     }
                 )
     from .semantic_details import uses_detail_choices
-    from .semantic_workspace import has_untitled_workspace_groups
+    from .semantic_workspace import has_nested_workspace_groups, has_untitled_workspace_groups
     candidate_layout = candidate.get("layout")
+    candidate_workspace = candidate_layout.get("workspace") if isinstance(candidate_layout, Mapping) else None
     try:
         Draft202012Validator(
             semantic_prototype_provider_contract(version="v2", locales=_text_locales(candidate["title"]), _view_variants=False, _strict_objects=False,
                 _workspace_candidate=isinstance(candidate_layout, Mapping) and "workspace" in candidate_layout,
-                _workspace_candidate_untitled=isinstance(candidate_layout, Mapping) and
-                    has_untitled_workspace_groups(candidate_layout.get("workspace")),
+                _workspace_candidate_untitled=has_untitled_workspace_groups(candidate_workspace),
+                _workspace_candidate_nested=has_nested_workspace_groups(candidate_workspace),
                 _activity_candidate=candidate_layout.get("activity") if isinstance(candidate_layout, Mapping) else None,
                 related_record_preconditions=any("related_record_precondition" in row
                                                  for row in candidate.get("commands") or []),
@@ -3396,9 +3446,14 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 for key, ref in raw_view["presentation_options"].items()
             } if raw_view.get("presentation_options") else None
             normalized_view["field_display"] = [
-                {**entry, "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
+                {**copy.deepcopy(entry), "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
                 for entry in raw_view.get("field_display") or []
             ]
+            for entry in normalized_view["field_display"]:
+                icon = (entry.get("table") or {}).get("leading_icon") or {}
+                for key, ref in icon.items():
+                    if ref is not None:
+                        icon[key] = field_refs_by_resource[raw_resource_id].get(ref, ref)
             normalized_view["scope_filters"] = [
                 {**entry, "field_ref": field_refs_by_resource[raw_resource_id].get(entry["field_ref"], entry["field_ref"])}
                 for entry in raw_view.get("scope_filters") or []
@@ -3420,6 +3475,8 @@ def _canonicalize_semantic_prototype_candidate_v2(
                 normalized_view["initially_open"] = True
             if anchor := raw_view.get("decision_after_field_ref"):
                 normalized_view["decision_after_field_ref"] = field_refs_by_resource[raw_resource_id].get(anchor, anchor)
+            if field_ref := raw_view.get("draft_selection_field_ref"):
+                normalized_view["draft_selection_field_ref"] = field_refs_by_resource[raw_resource_id].get(field_ref, field_ref)
             if supporting := raw_view.get("supporting_field_refs"):
                 fields = field_refs_by_resource[raw_resource_id]
                 normalized_view["supporting_field_refs"] = [fields.get(field, field) for field in supporting]
@@ -3525,6 +3582,9 @@ def _canonicalize_semantic_prototype_candidate_v2(
             }
         )
 
+    from .semantic_result_viewer import normalize_result_refs
+
+    normalize_result_refs(normalized_surfaces, surface_ids)
     assigned_view_ids = {
         str(item.get("id") or "")
         for resource in resources
@@ -3714,8 +3774,10 @@ def _canonicalize_semantic_prototype_candidate_v2(
 
     from .semantic_workspace import normalize_workspace_members, workspace_refs
     from .semantic_activity import normalize_activity_members, activity_refs
+    from .workspace_browsing import normalize_browsing
     normalize_workspace_members(candidate.get("layout"), view_ids, surface_ids)
     normalize_activity_members(candidate.get("layout"), view_ids, surface_ids)
+    normalize_browsing(candidate, view_ids, field_refs_by_resource)
     for command in normalized_commands:
         related = command.get("related_record_precondition")
         if related is None:
@@ -4175,9 +4237,17 @@ def _lookup_only_resource_ids(document: Mapping[str, Any]) -> set[str]:
 
 
 def _layout_reference_findings(document):
-    regions = document.get("layout", {}).get("regions") or []
+    layout = document.get("layout", {})
+    regions = layout.get("regions") or []
     allowed = {row["id"] for row in regions} if regions else _LEGACY_REGION_ROLES
     findings = []
+    if any(region.get("placement") for region in regions):
+        from adaos.services.webui_layout import placement_findings
+
+        def report(code, path, detail):
+            findings.append({"code": code.replace("ui.layout.", "semantic.layout_"), "path": path, "detail": detail})
+
+        placement_findings(_runtime_layout_v2(document, region_roles=allowed), report=report, path="$.layout")
     for group in ("views", "capability_surfaces"):
         for index, item in enumerate(document.get(group) or []):
             if item["region_role"] in allowed:
@@ -4197,12 +4267,14 @@ def _semantic_v2_model_findings(
     findings: list[dict[str, Any]] = _layout_reference_findings(document)
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
     from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    from .workspace_browsing import browsing_findings
     layout_owners = {
         **{f"view:{item['id']}": item for item in document.get("views") or []},
         **{f"surface:{item['id']}": item for item in document.get("capability_surfaces") or []},
     }
     findings.extend(workspace_layout_findings(document["layout"], layout_owners))
     findings.extend(activity_layout_findings(document["layout"], layout_owners, list(document.get("commands") or [])))
+    findings.extend(browsing_findings(document))
     from .semantic_surfaces import surface_fixture_findings
     findings.extend(surface_fixture_findings(document))
     findings.extend(related_precondition_findings(document, valid_value=_field_value_is_valid))
@@ -4539,6 +4611,17 @@ def _semantic_v2_model_findings(
     return findings
 
 
+def _layout_without_default_placement(layout: Mapping[str, Any]) -> dict[str, Any]:
+    normalized = copy.deepcopy(dict(layout))
+    for region in normalized.get("regions") or []:
+        if isinstance(region, dict) and region.get("placement") is None:
+            region.pop("placement", None)
+    workspace = normalized.get("workspace") or {}
+    if workspace.get("browsing") is None:
+        workspace.pop("browsing", None)
+    return normalized
+
+
 def _validate_semantic_prototype_v2(
     value: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -4550,6 +4633,7 @@ def _validate_semantic_prototype_v2(
         path = ".".join(str(item) for item in exc.absolute_path)
         suffix = f" at {path}" if path else ""
         _fail(f"{exc.message}{suffix}")
+    document["layout"] = _layout_without_default_placement(document["layout"])
 
     related_findings = related_precondition_findings(document, valid_value=_field_value_is_valid)
     if related_findings:
@@ -4563,7 +4647,7 @@ def _validate_semantic_prototype_v2(
     )
     if interface_context is not None:
         expected_layout = interface_context.get("layout")
-        if isinstance(expected_layout, Mapping) and document["layout"] != expected_layout:
+        if isinstance(expected_layout, Mapping) and document["layout"] != _layout_without_default_placement(expected_layout):
             _fail(
                 "semantic layout must match the accepted Prototype interface context"
             )
@@ -4635,11 +4719,13 @@ def _validate_semantic_prototype_v2(
     states = _unique(document["representative_states"], "state")
     from .semantic_workspace import workspace_layout_findings, workspace_semantic_refs
     from .semantic_activity import activity_layout_findings, activity_semantic_refs
+    from .workspace_browsing import browsing_findings
     layout_owners = {
         **{f"view:{key}": value for key, value in views.items()},
         **{f"surface:{key}": value for key, value in surfaces.items()},
     }
     workspace_findings = workspace_layout_findings(document["layout"], layout_owners) + activity_layout_findings(document["layout"], layout_owners, list(commands.values()))
+    workspace_findings.extend(browsing_findings(document))
     if workspace_findings:
         raise SemanticPrototypeValidationError(workspace_findings)
     from .semantic_record_copy import record_title_findings
@@ -5301,6 +5387,13 @@ def _compile_editor_surfaces(
                 _fail(f"{view['role']} view {view['id']!r} requires inline surface")
             continue
         editor = next(widget for widget in widgets if widget["id"] == view["id"])
+        if draft_field := view.get("draft_selection_field_ref"):
+            editor["inputs"].update(
+                draftStateKey=f"draft:{view['id']}", draftFields=[draft_field], draftSelectionField=draft_field,
+            )
+            source_map[f"view:{view['id']}"].append(
+                f"ui.application.desktop.pageSchema.widgets.@{view['id']}.inputs.draftSelectionField"
+            )
         selection = editor["inputs"]["selectedStateKey"]
         commands = [command for command in document["commands"] if command["view_ref"] == view["id"]]
         if _compile_declared_editor_exposure(
@@ -5428,6 +5521,9 @@ def _compile_semantic_prototype_v2(
     resources = {str(item["id"]): dict(item) for item in document["resources"]}
     views = {str(item["id"]): dict(item) for item in document["views"]}
     commands = {str(item["id"]): dict(item) for item in document["commands"]}
+    from .workspace_browsing import browsing_declaration
+    browsing = browsing_declaration(document)
+    fixture_ref = views[browsing["panes"][0]["view_ref"]]["resource_ref"] if browsing else None
     primary_locale = primary_locale or _brief_primary_locale(brief)
     dictionaries: dict[str, dict[str, str]] = {
         locale: {}
@@ -5516,7 +5612,7 @@ def _compile_semantic_prototype_v2(
         ]
         if relationships:
             policy["relationships"] = relationships
-        if policy:
+        if policy and resource_id != fixture_ref:
             resource_policies[runtime_type] = policy
         if not resource_views:
             validated = _validate_semantic_prototype_v1(slice_document, require_primary=False, lookup_only=True)
@@ -5553,6 +5649,8 @@ def _compile_semantic_prototype_v2(
                 target_region = region_by_widget.get(widget_id.removeprefix("open-"))
             if target_region is not None:
                 widget["area"] = target_region
+            if widget["type"] == "ui.table" and document["layout"].get("density") == "compact":
+                widget["inputs"]["rowDensity"] = "compact"
         if lookups:
             properties = page["meta"]["builder"]["prototype_record_schemas"][runtime_type]["properties"]
             for field in resource["fields"]:
@@ -5581,7 +5679,6 @@ def _compile_semantic_prototype_v2(
                         target_id = next(identifier for identifier in resources if _runtime_resource_type(identifier, project_ref, runtime_scope_ref) == target_type)
                         source_map.setdefault(f"resource:{target_id}", []).append(
                             f"ui.application.desktop.pageSchema.widgets.@{widget['id']}.inputs.fields.@{field['id']}.optionsDataSource.resourceType")
-        record_schemas.update(page["meta"]["builder"]["prototype_record_schemas"])
         widgets.extend(copy.deepcopy(page["widgets"]))
         initial_state.update(copy.deepcopy(page.get("initialState") or {}))
         _merge_locale_dictionaries(dictionaries, compiled["locale_dictionaries"])
@@ -5598,13 +5695,15 @@ def _compile_semantic_prototype_v2(
                 source_map.get(f"state:{check['state_id']}") or []
             )
             state_checks.append(check)
-        prototype_resources.append(
-            {
-                "resource_ref": resource_id,
-                "resource_type": _runtime_resource_type(resource_id, project_ref, runtime_scope_ref),
-                "records": copy.deepcopy(compiled["prototype_records"]),
-            }
-        )
+        if resource_id != fixture_ref:
+            record_schemas.update(page["meta"]["builder"]["prototype_record_schemas"])
+            prototype_resources.append(
+                {
+                    "resource_ref": resource_id,
+                    "resource_type": _runtime_resource_type(resource_id, project_ref, runtime_scope_ref),
+                    "records": copy.deepcopy(compiled["prototype_records"]),
+                }
+            )
 
     for relationship in document["relationships"]:
         relationship_ref = f"relationship:{relationship['id']}"
@@ -5616,32 +5715,6 @@ def _compile_semantic_prototype_v2(
                 ]
             )
         )
-
-    initial_selections: dict[str, str] = {}
-    for view in document["views"]:
-        record_id = view.get("initial_selection_id")
-        if record_id is None:
-            continue
-        resource = resources[str(view["resource_ref"])]
-        runtime_record = next(
-            record
-            for record in resource["records"]
-            if str(record["id"]) == str(record_id)
-        )
-        runtime_id = "::".join(
-            str(runtime_record[field_id]).strip()
-            for field_id in resource["identity_field_refs"]
-        )
-        selection_ref = "selected_" + _runtime_state_identifier(
-            resource["id"], fallback="resource"
-        ) + "_id"
-        previous = initial_selections.setdefault(selection_ref, runtime_id)
-        if previous != runtime_id:
-            _fail(
-                f"collections of resource {resource['id']!r} declare conflicting "
-                "initial selections"
-            )
-    initial_state.update(initial_selections)
 
     region_roles = {
         str(item["region_role"])
@@ -5712,13 +5785,18 @@ def _compile_semantic_prototype_v2(
     )
     from .semantic_sections import compile_sections
     compile_sections(document, webui, source_map, dictionaries, localize=_localized)
-    from .semantic_workspace import compile_workspace_layout, has_untitled_workspace_groups, STRUCTURAL_GROUP_PROFILE
+    from .semantic_workspace import (
+        NESTED_WORKSPACE_PROFILE, STRUCTURAL_GROUP_PROFILE,
+        compile_workspace_layout, has_nested_workspace_groups, has_untitled_workspace_groups,
+    )
     compile_workspace_layout(document, webui, source_map, dictionaries, localize=_localized)
     from .semantic_activity import compile_activity_experience
     compile_activity_experience(document, webui, source_map, dictionaries, localize=_localized)
     if (document["layout"].get("workspace") or document["layout"].get("activity")) and "workspace_component_contract" not in page_schema["meta"]["builder"]:
         from adaos.services.ui_component_contracts import project_workspace_component_contract
-        if has_untitled_workspace_groups(document["layout"].get("workspace")):
+        if has_nested_workspace_groups(document["layout"].get("workspace")):
+            version = NESTED_WORKSPACE_PROFILE
+        elif has_untitled_workspace_groups(document["layout"].get("workspace")):
             version = STRUCTURAL_GROUP_PROFILE
         else:
             version = "1.3.0" if document["layout"].get("activity") else "1.1.0"
@@ -5896,8 +5974,8 @@ def compile_semantic_prototype(
     primary_locale: str | None = None,
     collection_presentations: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    if primary_locale not in {None, "en", "ru"}:
-        _fail("primary_locale must be en or ru")
+    if primary_locale is not None and primary_locale not in INTERFACE_LOCALES:
+        _fail("primary_locale must be a supported interface language")
     if value.get("schema") == SEMANTIC_PROTOTYPE_V2_SCHEMA:
         return _compile_semantic_prototype_v2_graph(
             value, brief=brief, project_ref=project_ref, primary_locale=primary_locale,
@@ -5980,6 +6058,8 @@ def compile_semantic_prototype_candidate(
         model_findings.extend(binding_findings(semantic_document, brief))
         from .task_acceptance import task_candidate_findings
         model_findings.extend(task_candidate_findings(semantic_document, brief, previous=previous))
+        from .workspace_browsing import shortcut_findings
+        model_findings.extend(shortcut_findings(semantic_document, brief))
         model_findings.extend(retained_related_precondition_findings(previous, semantic_document))
         from .semantic_reaffirmation import candidate_findings as reaffirmation_findings
         model_findings.extend(reaffirmation_findings(semantic_document, brief, previous))

@@ -369,6 +369,33 @@ def test_prototype_confirmation_uses_current_workflow_command_and_does_not_start
     assert after["generation"] == frame["generation"] + 1
 
 
+def test_prototype_edit_retains_the_model_input_at_its_admitted_length(workflow_project, monkeypatch):
+    owner, _ = workflow_project
+    owner.transition("scenario", "recipes", "plan_change_set", metadata={
+        "change_set_id": "CH-prototype",
+        "request": "Adjust file browsing",
+        "issues": [{"issue_id": "browsing", "title": "File browsing", "lane": "prototype",
+                    "acceptance_criteria": ["Use one browsing row per pane"]}],
+    })
+    frame = owner.interaction_frame("scenario", "recipes", locale="en")
+    turn = {"status": "ready", "scope": "application", "application_id": "recipes", "project_ref": "scenario:recipes",
+            "actor_ref": "user:owner", "webspace_id": "desktop", "thread_id": "prompt-project:scenario:recipes",
+            "conversation_id": "chat:" + uuid4().hex, "source_message_id": "message:" + uuid4().hex, "locale": "en"}
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: owner)
+    _receiver(monkeypatch, turn, [{"project_ref": "project:recipe-edition", "name": "Recipes"}])
+    monkeypatch.setattr(dialogue_ingress.compositions, "project_for_component",
+                        lambda component: {"id": "recipe-edition", "primary_ref": component})
+    monkeypatch.setattr(conversation, "current_turn", lambda: turn)
+
+    proposed = ("Keep file navigation within each source. " * 63).strip()
+    assert 2000 < len(proposed) <= dialogue.DIALOGUE_TEXT_LIMIT
+    result = _proposal(turn, frame, "builder.prototype.edit", proposed)
+    response = conversation.prepare_reply(result)["response_envelope"]
+    action, = response["actions"]
+    saved = conversation_store.get_interaction(response["interaction"]["interaction_id"])
+    assert saved["metadata"]["decision_context"]["proposal_inputs"][action["action_id"]] == proposed
+
+
 def test_chat_implementation_start_binds_the_reviewed_application_identity(workflow_project, monkeypatch):
     owner, _ = workflow_project
     owner.transition("scenario", "recipes", "plan_change_set", metadata={

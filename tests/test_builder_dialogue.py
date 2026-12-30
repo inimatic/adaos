@@ -105,10 +105,12 @@ def test_current_submission_can_answer_from_the_receipt_and_expires_when_the_rev
         frame["context"][key] = before
 
 
-def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_topic(monkeypatch, tmp_path):
+@pytest.mark.parametrize("native", [False, True])
+def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_topic(monkeypatch, tmp_path, native):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
+    from adaos.services.builder.generation_journals import GenerationJournals
     from adaos.services.builder.workflow import BuilderWorkflowService
 
     project = "scenario:checklist"
@@ -116,8 +118,15 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
     focus = {"project_ref": project, "change_ref": "change:checked", "prototype_revision": "001"}
     action = {"operation": "builder.prototype.edit", "status": "dispatched", "attempt_id": "ai-checked",
               "change_ref": "change:checked", "base_revision": "001"}
-    journal = tmp_path / "llm_jobs"
-    journal.mkdir()
+    workflow = SimpleNamespace(state_dir=tmp_path / "state", project_root=lambda kind, identity: tmp_path)
+    if native:
+        journals = GenerationJournals(workflow)
+        assert journals.find(project) is None
+        assert not journals.root.exists()
+        journal = journals.resolve(journals.prepare(project)["journal_ref"])
+    else:
+        journal = tmp_path / "llm_jobs"
+        journal.mkdir()
     result = journal / "ai-checked.json"
     owner_result = {"schema": "adaos.builder.llm_job_result.v1", "scenario_id": "checklist", "job_id": "ai-checked",
                     "status": "failed", "finished_at": "2026-12-13T21:14:08Z", "detail": "PrototypeResourceConflict"}
@@ -127,8 +136,7 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
         return nullcontext()
 
     monkeypatch.setattr("adaos.sdk.core.authoring._authoring_context", authorize)
-    monkeypatch.setattr(BuilderWorkflowService, "from_context",
-                        lambda: SimpleNamespace(project_root=lambda kind, identity: tmp_path))
+    monkeypatch.setattr(BuilderWorkflowService, "from_context", lambda: workflow)
 
     assert dialogue.observe_prototype_edit_failure(focus, [action], thread) is None
     result.write_text(json.dumps({**owner_result, "scenario_id": "another"}), encoding="utf-8")
@@ -136,6 +144,13 @@ def test_terminal_prototype_edit_replaces_a_submission_fact_only_in_its_current_
     result.write_text(json.dumps(owner_result), encoding="utf-8")
     attempt = dialogue.observe_prototype_edit_failure(focus, [action], thread)
     assert attempt["status"] == "failed" and attempt["detail"] == "PrototypeResourceConflict"
+    preflight_rejection = {**action, "status": "rejected", "attempt_id": None,
+                           "reason_code": "prototype_baseline_rejected_before_provider"}
+    assert dialogue.observe_prototype_edit_failure(focus, [preflight_rejection, action], thread) == attempt
+    unresolved = {**preflight_rejection, "status": "outcome_unknown", "reason_code": "inspect_builder_owner_receipt"}
+    assert dialogue.observe_prototype_edit_failure(focus, [unresolved, action], thread) is None
+    launch = {**action, "operation": "builder.change.plan_and_start", "execution_operation": "builder.prototype.edit"}
+    assert dialogue.observe_prototype_edit_failure(focus, [launch], thread) == attempt
     assert dialogue.prototype_submission(focus, {"recent_actions": [action], "prototype_attempt": attempt}) is None
     assert dialogue.observe_prototype_edit_failure({**focus, "prototype_revision": "002"}, [action], thread) is None
     assert dialogue.observe_prototype_edit_failure(focus, [action], "prompt-project:scenario:another") is None
@@ -152,6 +167,45 @@ def test_model_can_copy_a_project_offer_without_reconstructing_the_review_target
     for different in ({**FRAME, "context": {"project_ref": "project:q"}},
                       {**FRAME, "generation": 6, "actions": [{**FRAME["actions"][0], "expected_generation": 6}]}):
         assert not dialogue.inspect_reply(encoded, dialogue.DialogueTools(turn_view(different), HISTORY))["proposals"]
+
+
+def test_prototype_edit_keeps_the_complete_reviewed_plan():
+    plan = "Keep the existing navigation and test the requested behavior.\n" * 45
+    assert 2000 < len(plan) <= dialogue.DIALOGUE_TEXT_LIMIT
+    for command in ("builder.prototype.edit", "custom.ship"):
+        frame = {**FRAME, "actions": [{**FRAME["actions"][0], "command": command}]}
+        tools = dialogue.DialogueTools(turn_view(frame), HISTORY)
+        offered, = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})["actions"]
+        response = json.dumps({"reply": "Review these changes", "proposals": [{
+            "operation": command, "target_ref": offered["offer_ref"], "generation": 0,
+            "review_id": None, "input_text": plan,
+        }]})
+        proposals = dialogue.inspect_reply(response, tools)["proposals"]
+        if command == "builder.prototype.edit":
+            row, = proposals
+            assert row["input_text"] == plan
+        else:
+            assert proposals == []
+
+
+def test_discussion_budget_does_not_block_an_ordinary_prototype_dialogue():
+    discussion = {"revision": 1, "items": [], "source_message_ids": [], "max_tokens": 512000, "source_id": "m.author",
+                  "sources": {"complete": False, "messages": [
+                      {"id": f"m.context.{index}", "text": "a" * 3800} for index in range(7)
+                  ]}}
+    frame = {**FRAME, "status": {"requirements": [
+        {"issue_id": str(index), "title": "é" * 240, "acceptance": "é" * 900} for index in range(8)
+    ]}}
+    view = turn_view(frame, run={"discussion": discussion, "recent_actions": [
+        {"operation": "builder.prototype.edit", "requested_input": "é" * 1000} for _ in range(3)
+    ]})
+    assert len(json.dumps(view, ensure_ascii=False).encode()) > 48 * 1024
+
+    tools = dialogue.DialogueTools(view, HISTORY)
+    overview = tools.execute(dialogue.READ["name"], {"sections": ["actions"]})
+    assert "discussion" not in overview and overview["actions"]
+    full = tools.execute(dialogue.READ["name"], {"sections": ["discussion"]})
+    assert full["discussion"] == discussion
 
 
 def test_owner_recovery_evidence_survives_bounded_dialogue_projection_and_offer_binding():

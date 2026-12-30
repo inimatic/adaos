@@ -34,6 +34,10 @@ class ArtifactReleaseContractError(ValueError):
     pass
 
 
+class CanonicalJsonSizeExceeded(ValueError):
+    pass
+
+
 def canonical_json_bytes(value: Mapping[str, Any] | list[Any]) -> bytes:
     return json.dumps(
         value,
@@ -50,6 +54,20 @@ def sha256_digest(data: bytes) -> str:
 
 def canonical_payload_digest(value: Mapping[str, Any] | list[Any]) -> str:
     return sha256_digest(canonical_json_bytes(value))
+
+
+def bounded_canonical_payload_digest(value: Mapping[str, Any], *, maximum_bytes: int) -> tuple[str, int]:
+    """Hash canonical JSON within a byte budget without buffering its full encoding."""
+    encoder = json.JSONEncoder(allow_nan=False, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in encoder.iterencode(value):
+        encoded = chunk.encode("utf-8")
+        size += len(encoded)
+        if size > maximum_bytes:
+            raise CanonicalJsonSizeExceeded("canonical JSON exceeds its byte limit")
+        digest.update(encoded)
+    return "sha256:" + digest.hexdigest(), size
 
 
 def _text(value: Any, *, field: str) -> str:

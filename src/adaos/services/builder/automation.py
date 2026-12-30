@@ -1912,6 +1912,24 @@ def _continuation_allows_large_manifest_rewrite(
     )
 
 
+def _retained_manifest_scope_guard(run_root: Path, failure: Mapping[str, Any]) -> bool:
+    if str(failure.get("stage") or "") != "deterministic_validation":
+        return False
+    try:
+        report = json.loads((run_root / "output" / "test_report.json").read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(report, Mapping) or report.get("ok") is not False:
+        return False
+    errors = report.get("errors")
+    return (
+        isinstance(errors, list)
+        and len(errors) == 1
+        and str(errors[0]).startswith("large declarative manifest rewrite is not admitted for this bounded Builder task:")
+        and errors[0] in str(failure.get("message") or "")
+    )
+
+
 def _compact_automation_path(state_dir, kind, identifier):
     return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
 
@@ -2370,6 +2388,16 @@ class BuilderAutomationService:
                                 **({"route": "automation_direct"} if reviewed_trial_repair else {}),
                             })
         return True
+
+    def reconcile_stable_acceptance(self, application_id: str, *, object_type: str, object_id: str) -> bool:
+        from adaos.services.applications.store import ApplicationStore
+        from .stable_acceptance import reconcile_stable_acceptance
+
+        workflow = self._workflow()
+        return reconcile_stable_acceptance(
+            workflow, ApplicationStore(workflow.state_dir), application_id,
+            target=self._project_ref(object_type, object_id),
+        )
 
     def current_workflow_head(
         self,
@@ -5224,6 +5252,27 @@ class BuilderAutomationService:
             return Path(self.workspace_service.skills_root)
         return self.repo_root / ".adaos" / "workspace" / "skills"
 
+    def _installed_companion_contracts(
+        self, scenario_id: str, companion_ids: Sequence[str],
+    ) -> dict[str, tuple[Path, str]]:
+        """Locate published CBS reference material for the selected companions."""
+        skills_root = self._workspace_skills_root().resolve()
+        attachments = {}
+        for skill_id in sorted(set(companion_ids)):
+            contracts = skills_root / skill_id / "contracts"
+            if (
+                contracts.is_symlink()
+                or not contracts.resolve().is_relative_to(skills_root)
+                or not (contracts / "capability.contract.json").is_file()
+                or not (contracts / "binding.definition.json").is_file()
+            ):
+                continue
+            attachments[f"current_publication_cbs_{skill_id}"] = (
+                contracts,
+                f"scenarios/{scenario_id}/.builder_current_publication/components/skills/{skill_id}/contracts",
+            )
+        return attachments
+
     def _is_mutable_companion_skill(self, skill_id: str) -> bool:
         """Separate project-owned DEV sources from installed runtime dependencies."""
 
@@ -5990,6 +6039,9 @@ class BuilderAutomationService:
             for item in source_snapshot.get("attachments") or []
             if isinstance(item, Mapping)
         ]
+        source_attachment_names = {
+            str(item.get("name") or "").strip() for item in attachments
+        }
         current_attachments: dict[str, tuple[Path, str]] = {}
         if expected_type == "scenario" and expected_id:
             automation_snapshot = (
@@ -6017,6 +6069,11 @@ class BuilderAutomationService:
                     current_publication,
                     f"scenarios/{expected_id}/.builder_current_publication",
                 )
+            # Earlier snapshots have no companion publication attachment to verify.
+            if any(name.startswith("current_publication_cbs_") for name in source_attachment_names):
+                current_attachments.update(self._installed_companion_contracts(
+                    expected_id, self._session_companion_skill_ids(session),
+                ))
         development_session_id = str(
             session.get("development_session_id") or ""
         ).strip()
@@ -6047,9 +6104,6 @@ class BuilderAutomationService:
                 or "development attachment inputs are unavailable"
             ),
         )
-        source_attachment_names = {
-            str(item.get("name") or "").strip() for item in attachments
-        }
         attachment_set_matches = source_attachment_names == set(current_attachments)
         record(
             "source_snapshot_attachment_set",
@@ -6228,6 +6282,7 @@ class BuilderAutomationService:
             "eligible": not blockers,
             "model_policy": "forbid",
             "source_task_id": selected_task_id,
+            "manifest_scope_review_available": bool(checkpoint and _retained_manifest_scope_guard(run_root, source_failure)),
             "checks": checks,
             "blockers": blockers,
             "checkpoint": checkpoint,
@@ -6391,6 +6446,7 @@ class BuilderAutomationService:
         source_task_id: str | None = None,
         repair_brief: Mapping[str, Any] | None = None,
         validation_timeout_seconds: int | None = None,
+        reviewed_manifest_preflight: str | None = None,
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
@@ -6423,6 +6479,12 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
+            if reviewed_manifest_preflight is not None:
+                if (admission.get("manifest_scope_review_available") is not True
+                        or reviewed_manifest_preflight != checkpoint.get("preflight_digest")
+                        or repair_brief is not None):
+                    raise ValueError("Manifest scope review does not match the retained candidate")
+                checkpoint.update(reason="manifest_scope_requalified_after_guard", allow_large_manifest_rewrite=True)
             wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
                 run = Path(self.runs_root) / _safe_token(checkpoint["source_task_id"])
@@ -13012,6 +13074,10 @@ class BuilderAutomationService:
                         f"scenarios/{project_id}/.builder_current_publication",
                     )
                 )
+            attachments.extend(
+                (name, source, target)
+                for name, (source, target) in self._installed_companion_contracts(project_id, companions).items()
+            )
         development_context: dict[str, Any] | None = None
         development_session_id = str(
             session.get("development_session_id") or ""
@@ -13022,7 +13088,13 @@ class BuilderAutomationService:
                 target_ref=f"{kind}:{project_id}",
             )
             attachments.extend(development_attachments)
-        from .automation_sources import accepted_legacy_revision_snapshot, capture_automation_sources, materialized_automation_matches_acceptance
+        from .automation_form_contract import ARTIFACT_KEY as form_contract_artifact
+        from .automation_sources import (
+            accepted_automation_form_contract,
+            accepted_revision_snapshot,
+            capture_automation_sources,
+            materialized_automation_matches_acceptance,
+        )
 
         retained_prototype_identity = self._retained_accepted_prototype_identity(session)
         preserve_materialized_source = bool(retained_prototype_identity) and materialized_automation_matches_acceptance(
@@ -13033,6 +13105,16 @@ class BuilderAutomationService:
         observation_profile = session.get("workspace_observation_profile")
         observation_scope = (ObservationOwnerScope(**session["workspace_observation_scope"])
                              if observation_profile is not None else None)
+        form_contract = None if session.get("pending_workflow_transition") == "return_to_prototype" else accepted_automation_form_contract(
+            self._workflow(), kind, project_id, session.get("prototype_acceptance"),
+            self.dev_scenarios_root / project_id,
+        )
+        if form_contract and any(form["browser"] for form in form_contract["forms"]):
+            from adaos.services.core_update_policy import current_env_type
+            from .browser_feedback import browser_feedback_unavailable_reason
+
+            if reason := browser_feedback_unavailable_reason(current_env_type()):
+                raise ValueError(f"Automation needs the DEV form verifier before implementation: {reason}")
         source_snapshot = capture_automation_sources(
             workflow=self._workflow(), object_type=kind, object_id=project_id,
             acceptance=session.get("prototype_acceptance"),
@@ -13483,9 +13565,11 @@ class BuilderAutomationService:
                     cbs_model_view.get("registry_ref") if cbs_model_view else None
                 ),
                 "accepted_prototype_identity": retained_prototype_identity,
+                **({form_contract_artifact: form_contract} if form_contract else {}),
                 "accepted_prototype_revision_snapshot": (
-                    accepted_legacy_revision_snapshot(
-                        self.dev_scenarios_root / project_id,
+                    accepted_revision_snapshot(
+                        self._workflow(),
+                        project_id,
                         session.get("prototype_acceptance"),
                     ) if kind == "scenario" else None
                 ),
@@ -14214,6 +14298,7 @@ class BuilderAutomationService:
                     checkpoints=checkpoints,
                 )
             )
+            self._bind_preview_application_checkpoint(object_type, object_id, readiness)
         if self._session_requires_aprobation_trial(current):
             readiness["aprobation"] = self._ensure_governed_aprobation_trial(
                 current,
@@ -14455,6 +14540,7 @@ class BuilderAutomationService:
         current: Mapping[str, Any],
         *,
         webspace_id: str,
+        application: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         from adaos.services.builder.workbench import BuilderWorkbenchService
 
@@ -14490,17 +14576,19 @@ class BuilderAutomationService:
         task_id = str(current.get("current_task_id") or "").strip()
         if not task_id:
             raise RuntimeError("Browser feedback requires an exact Automation task revision")
+        version = str((application or {}).get("version") or "").strip()
         target = {
-            **current_target,
             "schema": "adaos.builder.preview_target.v1",
             "object_type": str(current.get("object_type") or "scenario"),
             "object_id": scenario_id,
             "scenario_id": scenario_id,
             "stage": "automation",
             "revision": task_id,
-            "label": f"active: {scenario_id} @ {task_id}",
+            "label": f"active: {scenario_id} · {version}" if version else f"active: {scenario_id} @ {task_id}",
             "follow_active": bool(current_target.get("follow_active", True)),
         }
+        if application is not None:
+            target["application"] = dict(application)
         # Align the project selection before pinning the exact revision. Otherwise
         # ensure_dev_webspace() can clear the pin while reconciling a changed
         # selection, and an already-open scenario can retain its previous payload.
@@ -15396,14 +15484,20 @@ class BuilderAutomationService:
 
             if pending_transition != "return_to_prototype":
                 from adaos.services.core_update_policy import current_env_type
+                from .automation_form_contract import assigned_form_contract, form_browser_checks
+                from .browser_feedback import browser_feedback_unavailable_reason
 
-                browser_feedback_enabled = bool(
-                    current_env_type() == "dev"
-                    and str(os.getenv("ADAOS_BUILDER_BROWSER_FEEDBACK") or "1")
-                    .strip()
-                    .lower()
-                    not in {"0", "false", "no", "off"}
-                )
+                browser_feedback_enabled = browser_feedback_unavailable_reason(current_env_type()) is None
+                form_checks = []
+                form_contract = None
+                if object_type == "scenario" and object_id and current.get("prototype_acceptance") and readiness["task_id"]:
+                    task = self.factory.read_task(readiness["task_id"])
+                    form_contract = assigned_form_contract(task.get("realize_request"), scenario_id=object_id)
+                    if form_contract:
+                        candidate_webui = self.dev_scenarios_root / object_id / "webui.json"
+                        form_checks = form_browser_checks(form_contract, json.loads(candidate_webui.read_bytes()))
+                if form_checks and not browser_feedback_enabled:
+                    raise RuntimeError("Required Automation form browser checks are unavailable in this environment")
                 if object_type == "scenario" and object_id and browser_feedback_enabled:
                     with self._finalization_stage(
                         current,
@@ -15415,6 +15509,7 @@ class BuilderAutomationService:
                             self._materialize_candidate_for_browser_feedback(
                                 current,
                                 webspace_id=webspace_id,
+                                application=(readiness.get("automation_snapshot") or {}).get("application"),
                             )
                         )
                     try:
@@ -15449,6 +15544,8 @@ class BuilderAutomationService:
                                         current.get("context_packet_digest") or ""
                                     )
                                     or None,
+                                    **({"form_contract": form_contract, "form_checks": form_checks}
+                                       if form_contract else {}),
                                 )
                             )
                     finally:
@@ -15482,7 +15579,7 @@ class BuilderAutomationService:
                     if not bool(feedback.get("ok")):
                         if interruption := browser_environment_interruption(feedback):
                             raise BrowserEnvironmentInterruption(interruption)
-                        deferred_gate = self._defer_browser_feedback_until_trial(
+                        deferred_gate = None if form_checks else self._defer_browser_feedback_until_trial(
                             current, feedback
                         )
                         if deferred_gate is not None:
@@ -15647,6 +15744,7 @@ class BuilderAutomationService:
                             checkpoints=readiness["vcs_checkpoints"],
                         )
                     )
+                    self._bind_preview_application_checkpoint(object_type, object_id, readiness)
 
             if (
                 object_type == "skill"
@@ -16100,6 +16198,13 @@ class BuilderAutomationService:
                 "message": readiness["error"],
                 "updated_at": readiness["completed_at"],
             }
+            from adaos.services.capability_binding_state.catalog import PortableContractConflict
+
+            if isinstance(exc, PortableContractConflict):
+                current["last_failure"].update(
+                    failure_class="portable_contract_conflict",
+                    details=exc.to_dict(),
+                )
             if failed_gate == "forge_checkpoint":
                 current["last_failure"]["details"] = {
                     "preserved_task_id": current.get("current_task_id"),
@@ -16147,6 +16252,9 @@ class BuilderAutomationService:
                         error=readiness["error"],
                         introduced_trial_permissions=(
                             exc.requirements if isinstance(exc, TrialPermissionReviewRequired) else None
+                        ),
+                        trial_permission_purposes=(
+                            (exc.review or {}).get("permission_purposes") if isinstance(exc, TrialPermissionReviewRequired) else None
                         ),
                         evidence_refs=[
                             {
@@ -16247,6 +16355,20 @@ class BuilderAutomationService:
             separators=(",", ":"),
         ).encode("utf-8")
         return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+    def _bind_preview_application_checkpoint(
+        self, object_type: str, object_id: str, readiness: dict[str, Any],
+    ) -> None:
+        snapshot = readiness.get("automation_snapshot") or {}
+        checkpoint = readiness.get("project_composition_checkpoint") or {}
+        if object_type != "scenario" or not snapshot.get("application") or checkpoint.get("status") != "applied":
+            return
+        from .automation_snapshot import bind_application_checkpoint
+
+        snapshot["application"] = bind_application_checkpoint(
+            self._workflow().automation_snapshot_root(object_type, object_id),
+            object_id, str(readiness["task_id"]), checkpoint,
+        )
 
     def _ensure_project_composition_checkpoint(
         self,
@@ -16712,6 +16834,7 @@ class BuilderAutomationService:
         """Run package-external DEV lifecycle steps owned by the orchestrator."""
         from adaos.adapters.db import SqliteSkillRegistry
         from adaos.services.agent_context import get_ctx
+        from adaos.services.applications.cbs_admission import NativeApplicationCBSAdmissionService
         from adaos.services.applications.dev_data_lifecycle import (
             LocalDevSkillDataLifecycle,
         )
@@ -16728,9 +16851,9 @@ class BuilderAutomationService:
             caps=ctx.caps,
             settings=ctx.settings,
         )
-        target_manifest = manager._load_manifest(
-            Path(ctx.paths.dev_skills_dir()) / skill_id
-        )
+        skill_root = Path(ctx.paths.dev_skills_dir()) / skill_id
+        NativeApplicationCBSAdmissionService(self.state_dir).preflight_portable_skill_source(skill_root)
+        target_manifest = manager._load_manifest(skill_root)
         target_version = str(
             expected_version or target_manifest.get("version") or ""
         ).strip()
@@ -17392,6 +17515,7 @@ class BuilderAutomationService:
         candidate_id: str | None = None,
         evidence_refs: Sequence[Mapping[str, Any]] = (),
         introduced_trial_permissions: Sequence[str] | None = None,
+        trial_permission_purposes: Mapping[str, str] | None = None,
     ) -> dict[str, Any] | None:
         object_type = str(session.get("object_type") or "").strip().lower().rstrip("s")
         object_id = str(session.get("object_id") or "").strip()
@@ -17423,6 +17547,8 @@ class BuilderAutomationService:
         permission_ids = list(introduced_trial_permissions or ())
         if permission_decision_required and introduced_trial_permissions is None:
             permission_ids = self._declared_trial_permission_ids(session)
+        permission_purposes = {permission: trial_permission_purposes[permission] for permission in permission_ids
+                               if trial_permission_purposes and permission in trial_permission_purposes}
         package_digest = ""
         package_version = None
         try:
@@ -17479,6 +17605,7 @@ class BuilderAutomationService:
                     else None
                 ),
                 "declared_permissions": permission_ids,
+                **({"permission_purposes": permission_purposes} if permission_purposes else {}),
                 "package_digest": package_digest or None,
                 "package_version": package_version,
                 "trial_project": trial_project,

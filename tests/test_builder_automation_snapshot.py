@@ -27,7 +27,7 @@ def test_exact_task_snapshot(snapshot):
 def test_missing_snapshot_never_uses_live_source(snapshot):
     root, _ = snapshot
     (root / "snapshot.json").unlink()
-    with pytest.raises(ValueError, match="no DEV fallback"):
+    with pytest.raises(ValueError, match="requires the exact retained task revision"):
         read_automation_ui(root, "example", "task.current")
 
 

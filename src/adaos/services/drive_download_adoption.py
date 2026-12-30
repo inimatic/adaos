@@ -1,4 +1,4 @@
-"""Adopt Drive download telemetry written by older Desktop runtimes."""
+"""Adopt Drive download telemetry written into legacy skill data roots."""
 from __future__ import annotations
 
 import hashlib
@@ -47,7 +47,7 @@ def _events(body):
     return rows
 
 
-def _adopt(owner, lifecycle, source, area):
+def _adopt(owner, lifecycle, source, area, *, node_owned=False):
     storage = ApplicationRecoveryStorage(lifecycle.private)
     source = storage.path(source)
     receipt = storage.path(area / "receipt.json")
@@ -81,7 +81,8 @@ def _adopt(owner, lifecycle, source, area):
         # Drive's normal writers take this same lock. The marker is committed
         # with the summaries so a later download survives a crash and replay.
         journal_id = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
-        destination = drive._download_skill_root(owner)
+        node_store = drive._node_download_root(owner) if node_owned and not drive._download_root_override() else None
+        destination = node_store or drive._download_skill_root(owner)
         if source.resolve() == destination.resolve():
             raise ValueError("Drive history is already at the proposed adoption source")
         event_path, summary_path = (storage.path(destination / name) for name in _FILES)
@@ -122,6 +123,10 @@ def _adopt(owner, lifecycle, source, area):
             combined = sorted(events + added, key=lambda event: event["epoch"])
             atomic_write_bytes(event_path, b"".join(
                 json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n" for event in combined))
+        if node_store is not None:
+            owner_record = storage.path(drive._node_download_owner_record(owner))
+            if not owner_record.is_file():
+                atomic_write_json(owner_record, {"schema": "adaos.drive.download_owner.v1", "scope": "node"})
         for name, body in observed.items():
             path = storage.path(source / name)
             if _read(path) != body or _read(storage.path(area / name)) != body:
@@ -138,4 +143,21 @@ def adopt_desktop_downloads(owner, lifecycle):
             if component.component_ref == "skill:web_desktop_runtime_skill" and component.stable_root is not None:
                 _adopt(owner, lifecycle, component.stable_root / "files/public_downloads",
                        lifecycle.recovery / "drive-public-downloads")
+    return {"ok": True}
+
+
+def adopt_application_downloads(owner, lifecycle):
+    """Keep the node's download history outside versioned application data."""
+    if lifecycle.application_id == "web_desktop":
+        return adopt_desktop_downloads(owner, lifecycle)
+    if lifecycle.application_id == "adaos_drive":
+        for component in lifecycle.components:
+            if component.component_ref != "skill:adaos_drive":
+                continue
+            stable = component.stable_root
+            previous_beta = component.beta_source_root
+            for label, root in (("stable", stable), ("previous-beta", previous_beta)):
+                if root is not None and (label == "stable" or root != stable):
+                    _adopt(owner, lifecycle, root / "files/public_downloads",
+                           lifecycle.recovery / f"drive-node-downloads-{label}", node_owned=True)
     return {"ok": True}

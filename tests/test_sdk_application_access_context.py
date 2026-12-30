@@ -20,6 +20,7 @@ def test_application_context_role_capability_and_policy_explanation(monkeypatch,
     grant = SimpleNamespace(
         grant_id="appgrant.1",
         status="active",
+        runtime_root_ref="workspace",
         reviewed_permission_profile_digest=context["permission_profile_digest"],
         application_roles=("editor",),
         permission_ceiling=("workspace.read", "workspace.write"),

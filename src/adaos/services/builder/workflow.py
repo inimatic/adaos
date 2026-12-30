@@ -26,6 +26,7 @@ from adaos.services.builder.action_contracts import build_builder_action
 from adaos.services.builder.activity_executors import (
     builder_lifecycle_executor_registrations,
 )
+from adaos.services.builder.errors import BuilderWorkflowError as BuilderWorkflowError
 from adaos.services.builder.governed import (
     admit_legacy_transition,
     canonical_command,
@@ -243,10 +244,6 @@ def _reset_compatibility_head_for_new_change(
             }
         )
         workflow["prototype"] = prototype
-
-
-class BuilderWorkflowError(ValueError):
-    """Raised when a Builder lifecycle transition is not permitted."""
 
 
 def _file_signature(path: Path) -> tuple[int, int]:
@@ -3146,6 +3143,8 @@ class BuilderWorkflowService:
         object_id: str,
         workflow: Mapping[str, Any],
         value: Mapping[str, Any] | None = None,
+        *,
+        retain_source: bool = False,
     ) -> dict[str, Any]:
         from adaos.services.builder.prototype_acceptance import (
             admit_prototype_acceptance,
@@ -3169,7 +3168,7 @@ class BuilderWorkflowService:
             webui=webui,
             webui_digest=webui_digest,
         )
-        _, locale_snapshot = self._prototype_locale_snapshot(
+        locale_dictionaries, locale_snapshot = self._prototype_locale_snapshot(
             object_type, object_id, webui, revision
         )
         if locale_snapshot is not None:
@@ -3213,6 +3212,11 @@ class BuilderWorkflowService:
                     or review.get("viewports") != observed
                     or any(row["evidence_ref"] != reference for row in accepted["visual_checks"])):
                 raise BuilderWorkflowError("The owner's review receipt does not match this Prototype acceptance")
+        if retain_source:
+            from .accepted_prototype_source import retain_accepted_source
+
+            retain_accepted_source(self, object_type, object_id, accepted, webui,
+                                   locale_dictionaries=locale_dictionaries)
         return accepted
 
     def _initial_prototype_canvas(self, object_type, object_id):
@@ -3922,6 +3926,25 @@ class BuilderWorkflowService:
                 selected = normalize_portfolio(workflow.get('change_portfolio'), workflow).get(change_id) or {}
             return {'change_id': change_id, 'delivery': copy.deepcopy(selected.get('delivery') or {})}
 
+    def _waiting_for_core_task(self, kind: str, project_id: str, workflow: Mapping[str, Any]) -> str | None:
+        task_id = _mapping(workflow.get("automation")).get("head_task_id")
+        if (kind != "scenario" or workflow.get("active_phase") != "automation"
+                or not task_id or workflow.get("pending_transition")):
+            return None
+        change_id = _mapping(workflow.get("change")).get("change_id")
+        mutation = next((row.get("mutation_status") for row in _mapping(workflow.get("project")).get("changes", [])
+                         if row.get("change_id") == change_id), None)
+        if mutation not in {"active", "idle"}:
+            return None
+        from .automation import observe_saved_automation_status
+
+        observation = observe_saved_automation_status(self.state_dir, kind, project_id)
+        session = _mapping((observation.payload or {}).get("session"))
+        if (observation.state == "current" and session.get("current_task_id") == task_id
+                and session.get("status") == "waiting_for_core"):
+            return str(task_id)
+        return None
+
     def describe(self, object_type: str, object_id: str, *, include_inspection: bool = True) -> dict[str, Any]:
         kind = _kind(object_type)
         project_id = _project_id(object_id)
@@ -3952,6 +3975,10 @@ class BuilderWorkflowService:
         projection['capabilities']['can_checkpoint'] = not projection['archived'] and any(
             item.get('command') == 'accept_verification'
             for item in projection['workflow_description'].get('allowed_commands', []))
+        projection["capabilities"]["can_plan_parallel_prototype"] = (
+            not projection["archived"] and not projection["capabilities"]["can_plan_change_set"]
+            and bool(self._waiting_for_core_task(kind, project_id, workflow))
+        )
         if include_inspection:
             projection["workflow_inspection"] = self._workflow_inspection(kind, project_id)
             projection["process"] = self._process_projection(projection, normalized=True)
@@ -4734,7 +4761,6 @@ class BuilderWorkflowService:
         """Build a topology-aware link from an accepted ProjectPlacement."""
 
         from adaos.sdk import navigation
-        from adaos.services.zone_hosts import DEFAULT_PUBLIC_APP_BASE_URL
 
         projection = self.describe(object_type, object_id)
         project = _mapping(projection.get("project"))
@@ -4770,10 +4796,7 @@ class BuilderWorkflowService:
             "schema": "adaos.builder.placement_navigation.v1",
             "placement": copy.deepcopy(placement),
             "destination": destination,
-            "url": navigation.build_url(
-                destination,
-                base_url=str(base_url or DEFAULT_PUBLIC_APP_BASE_URL),
-            ),
+            "url": navigation.build_url(destination, base_url=base_url),
         }
 
     def select_binding_profile(
@@ -5498,6 +5521,8 @@ class BuilderWorkflowService:
                 **({"prototype_behavior_checks": review_basis["behavior_checks"],
                     "prototype_visual_checks": review_basis["visual_checks"]} if review_basis else {}),
                 "development_route": (change or {}).get("route"),
+                **({"can_plan_parallel_prototype": True}
+                   if _mapping(projection.get("capabilities")).get("can_plan_parallel_prototype") else {}),
                 "requirements": requirements,
                 "requirement_count": len(issues),
                 "open_requirement_count": len(unfinished),
@@ -5635,7 +5660,10 @@ class BuilderWorkflowService:
                 project_plan = (
                     surface_command == "builder.change.plan"
                     and not workflow_command
-                    and can_plan_successor
+                    and (can_plan_successor or (
+                        desired == "plan_prototype_change"
+                        and projection["capabilities"]["can_plan_parallel_prototype"]
+                    ))
                 )
                 if desired not in allowed_workflow_commands and not project_plan:
                     continue
@@ -6307,6 +6335,9 @@ class BuilderWorkflowService:
                 "id"
             ),
         }
+        if command == "plan_prototype_change" and current["capabilities"]["can_plan_parallel_prototype"]:
+            details["parallel"] = True
+            details["parallel_from_task"] = current["automation"]["head_task_id"]
         result = self.transition(
             object_type,
             object_id,
@@ -6454,13 +6485,21 @@ class BuilderWorkflowService:
             parallel_plan = (
                 bool(details.get("parallel")) and action_token == "plan_change_set"
             )
+            if task_id := details.get("parallel_from_task"):
+                if not parallel_plan or self._waiting_for_core_task(kind, project_id, workflow) != task_id:
+                    raise BuilderWorkflowError("The Automation task is no longer waiting for Core")
             current_change = _normalize_change(
                 workflow.get("change") or workflow.get("change_set")
             )
             if action_token in {"change_issues_added", "plan_change_set"} and details.get("source_message_ids"):
                 from .discussion import is_reviewed_prototype_intake_replay
+                from .semantic_request_scope import matches_reviewed_edit_intake
 
-                if is_reviewed_prototype_intake_replay(workflow, details):
+                reviewed_edit = current_change and actor == "builder.prototype_intake" and matches_reviewed_edit_intake(
+                    f"{kind}:{project_id}", f"change:{current_change['change_id']}",
+                    details["source_message_ids"], details.get("request"),
+                )
+                if reviewed_edit or is_reviewed_prototype_intake_replay(workflow, details):
                     # A compatibility prototype executor can register intake
                     # while carrying out a signed plan. It must not split,
                     # duplicate or supersede requirements already admitted by
@@ -6474,6 +6513,12 @@ class BuilderWorkflowService:
                 and str(current_change.get("status") or "")
                 not in _CHANGE_SET_TERMINAL_STATES
             ):
+                if details.get("parallel_from_task"):
+                    # The exact worker turn ended at a Core dependency. The
+                    # Change remains open and releases its active source write.
+                    workflow["project"] = finish_mutation(
+                        _mapping(workflow.get("project")), current_change["change_id"], now=changed_at
+                    )
                 portfolio = normalize_portfolio(
                     workflow.get("change_portfolio"), workflow
                 )
@@ -6580,8 +6625,9 @@ class BuilderWorkflowService:
                     self.require_current_prototype_acceptance(kind, project_id)
             if action_token == "stabilize_prototype" and self._initial_prototype_canvas(kind, project_id):
                 raise BuilderWorkflowError("Create the first working prototype before reviewing the initial canvas")
-            if action_token == "stabilize_prototype" and bool(
+            if action_token == "stabilize_prototype" and (
                 _mapping(workflow.get("prototype")).get("acceptance_required")
+                or bool(_mapping(details.get("acceptance")))
             ):
                 if details.get("review_evidence_ref") and details["review_evidence_ref"] != (
                         _mapping(workflow.get("prototype")).get("review_evidence") or {}).get("ref"):
@@ -6593,6 +6639,7 @@ class BuilderWorkflowService:
                     details.get("acceptance")
                     if isinstance(details.get("acceptance"), Mapping)
                     else None,
+                    retain_source=True,
                 )
             mutation_started = False
             mutation_change_id = str(
@@ -6680,13 +6727,30 @@ class BuilderWorkflowService:
                 or workflow.get("change_set")
             ):
                 definition = self._governed_definition()
+                idempotency_key = str(details.get("idempotency_key") or "").strip()
+                delivery = _mapping(workflow.get("delivery"))
+                governed = _mapping(workflow.get("governed"))
+                trial_run_id = f"candidate:{project_id}:activate"
+                if (
+                    action_token == "candidate_preparation_started"
+                    and details.get("run_id") == trial_run_id
+                    and delivery.get("package_digest")
+                    and idempotency_key == f"{trial_run_id}:{delivery['package_digest']}"
+                ):
+                    if delivery.get("status") == "activating":
+                        raise BuilderWorkflowError("Trial activation is already in progress")
+                    if governed.get("state") == "trial_ready" and delivery.get("status") == "checkpoint":
+                        # The installed Builder uses a package-scoped key. A newly
+                        # admitted attempt needs its own transition receipt while
+                        # Forge still reconciles the original source operation.
+                        idempotency_key = f"{idempotency_key}:admission:{governed['generation']}"
                 governed_decision = admit_legacy_transition(
                     workflow,
                     action_token,
                     details,
                     project_ref=f"{kind}:{project_id}",
                     actor=str(actor or "builder"),
-                    idempotency_key=str(details.get("idempotency_key") or "").strip()
+                    idempotency_key=idempotency_key
                     or f"legacy:{kind}:{project_id}:{int(workflow.get('generation') or 0)}:{action_token}",
                     now=changed_at,
                     definition=definition,
@@ -6909,7 +6973,12 @@ class BuilderWorkflowService:
 
                 revision = str(details.get("revision") or "")
                 if revision.isdigit() and 3 <= len(revision) <= 6:
-                    PrototypeHistoryService(self).retain(kind, project_id, revision)
+                    prototype_history = PrototypeHistoryService(self)
+                    prototype_history.retain(kind, project_id, revision)
+                    if actor == "builder.prototype":
+                        prototype_history.restore_legacy_semantic_source(
+                            kind, project_id, revision, str(details.get("previous_revision") or ""),
+                        )
             self._write_state(kind, project_id, state)
 
         projection = {
@@ -9872,14 +9941,18 @@ class BuilderWorkflowService:
         project_id = _project_id(object_id)
         root = self.project_root(kind, project_id)
         snapshot_root = self.automation_snapshot_root(kind, project_id)
+        from .automation_snapshot import automation_revision_path, snapshot_application
+
         temporary = snapshot_root.with_name(f".{snapshot_root.name}.tmp")
         if temporary.exists():
             shutil.rmtree(temporary)
         temporary.mkdir(parents=True, exist_ok=False)
         copied: list[str] = []
         components: list[dict[str, Any]] = []
+        from .interface_locales import INTERFACE_LOCALES
+
         names = (
-            ("webui.json", "scenario.yaml", "scenario.json", "assets/i18n/en.json", "assets/i18n/ru.json")
+            ("webui.json", "scenario.yaml", "scenario.json", *(f"assets/i18n/{locale}.json" for locale in INTERFACE_LOCALES))
             if kind == "scenario"
             else ("skill.yaml",)
         )
@@ -9896,6 +9969,7 @@ class BuilderWorkflowService:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
                 copied.append(name)
+            application = None
             project_token = str(project_ref or "").strip()
             if project_token.startswith("project:"):
                 project_manifest_id = _project_id(project_token.split(":", 1)[1])
@@ -9911,6 +9985,7 @@ class BuilderWorkflowService:
                 project_target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(project_source, project_target)
                 copied.append("project/project.yaml")
+                application = snapshot_application(temporary, project_token)
 
             for component_ref in dict.fromkeys(
                 str(item or "").strip() for item in component_refs
@@ -9951,6 +10026,7 @@ class BuilderWorkflowService:
                 "object_type": kind,
                 "object_id": project_id,
                 "project_ref": project_token or None,
+                "application": application,
                 "components": components,
                 "task_id": str(task_id or "").strip() or None,
                 "version": self._project_version(kind, project_id),
@@ -9967,13 +10043,34 @@ class BuilderWorkflowService:
             )
             snapshot_root.parent.mkdir(parents=True, exist_ok=True)
             previous = snapshot_root.with_name(f".{snapshot_root.name}.previous")
+            if previous.exists() and not snapshot_root.exists():
+                _replace_path(previous, snapshot_root)
             if previous.exists():
                 shutil.rmtree(previous)
             if snapshot_root.exists():
                 _replace_path(snapshot_root, previous)
-            _replace_path(temporary, snapshot_root)
+            try:
+                _replace_path(temporary, snapshot_root)
+            except OSError:
+                if previous.exists():
+                    _replace_path(previous, snapshot_root)
+                raise
             if previous.exists():
-                shutil.rmtree(previous)
+                try:
+                    prior = json.loads((previous / "snapshot.json").read_text(encoding="utf-8-sig"))
+                    prior_task = str(prior.get("task_id") or "")
+                    archive = (
+                        automation_revision_path(snapshot_root, prior_task)
+                        if kind == "scenario" and prior.get("project_ref")
+                        and prior_task and prior_task != metadata["task_id"] else None
+                    )
+                except (OSError, ValueError, AttributeError):
+                    archive = None
+                if archive is not None and not archive.exists():
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                    _replace_path(previous, archive)
+                else:
+                    shutil.rmtree(previous)
         except Exception:
             if temporary.exists():
                 shutil.rmtree(temporary)

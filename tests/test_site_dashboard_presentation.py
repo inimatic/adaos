@@ -23,6 +23,19 @@ def test_compact_indicators_and_dated_series_preserve_numeric_source_and_missing
     assert source==original and projected['rows']==data['rows']
     assert projected['columns']==data['columns'] and projected['series']==data['series']
 
+def test_repeatable_detail_records_and_row_provenance_are_typed_and_retained():
+    source,data=dashboard_source()
+    data['rows'][0].update(events=[{'title':'First rename','act':'A'},{'title':'Second rename','act':'B'}],citation='Rosstat row 42',scope='city')
+    data['detailColumns']=[{'field':'history','label':'History','sourceField':'citation','coverageField':'scope'}]
+    data['detailCollections']=[{'field':'events','label':'Name history','titleField':'title','columns':[{'field':'act','label':'Act'}]}]
+    data['map']={'publicKey':'','latitudeField':'lat','longitudeField':'lon','showLegend':False}
+    result=compile_site_revision(source)
+    projected=next(w['inputs']['data'] for w in result['preview']['page']['widgets'] if w['id']=='cities')
+    assert projected['detailCollections']==data['detailCollections']
+    assert projected['rows'][0]['events']==data['rows'][0]['events']
+    assert projected['detailColumns'][0]['sourceField']=='citation'
+    assert projected['map']['showLegend'] is False
+
 @pytest.mark.parametrize('bad',[{'tone':'url(evil)'},{'symbol':'<script>alert(1)</script>'},{'css':'color:red'}])
 def test_indicator_contract_cannot_expand_into_arbitrary_styles_or_code(bad):
     source,data=dashboard_source();data['columns'][0]['prefix']['mapping']['low'].update(bad)

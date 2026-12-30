@@ -190,10 +190,16 @@ def test_root_finalize_automatically_prepares_source_before_data_cutover(reviewe
         qualified.append(value.candidate_id)
     monkeypatch.setattr('adaos.services.applications.test_acceptance.require_candidate_test_acceptance', qualify)
 
-    def adopt(_ctx, candidate_id, publish):
+    def adopt(_ctx, candidate_id, publish, *, prepare):
         assert qualified == [candidate_id]
         assert candidate_id == candidate.candidate_id
         assert service.source_checkpoints.receipt(candidate)["status"] == "completed"
+        prepare()
+        receipt = service.load_promotion(candidate_id)
+        assert receipt["phase"] == "cutover_prepared"
+        assert receipt["stable_cutover_started"] is False
+        assert "channel_moved" not in receipt["receipts"]
+        assert "workspace_activated" not in receipt["receipts"]
         return publish()
 
     monkeypatch.setattr("adaos.services.applications.local_release_transition.promote_with_local_data", adopt)

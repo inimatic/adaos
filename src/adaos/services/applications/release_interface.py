@@ -16,7 +16,7 @@ from adaos.domain.artifact_release import ProjectRelease
 from .presentation import home_pin_entrypoint
 
 
-RELEASE_INTERFACE_COMPILER_VERSION = 5
+RELEASE_INTERFACE_COMPILER_VERSION = 6
 RELEASE_INTERFACE_SCHEMA = "adaos.application.prepared_release_interface.v1"
 _LAUNCHER_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -198,7 +198,9 @@ def prepare_release_interface(release: ApplicationRelease) -> dict[str, Any]:
         # compact fact so a cold shared Desktop need not decode the complete
         # immutable release or its contract/component closure per launcher.
         "desktop_launcher": {
-            "title": str((project.catalog or {}).get("title") or release.application_id),
+            # Keep absence distinct from a title deliberately equal to the id.
+            # Home can fall back to the indexed Application display name.
+            "title": str((project.catalog or {}).get("title") or ""),
             "icon": str((project.catalog or {}).get("icon") or ""),
             "scenario_components": sorted(item.key for item in project.components if item.kind == "scenario"),
         },

@@ -51,6 +51,47 @@ def test_adoption_resumes_after_partial_commit_and_preserves_a_new_download(hist
     assert all((lifecycle.recovery / "drive-public-downloads" / name).read_bytes() == body for name, body in before.items())
 
 
+def test_drive_adoption_switches_to_node_owner_before_retiring_the_legacy_copy(tmp_path, monkeypatch):
+    owner = SimpleNamespace(paths=SimpleNamespace(base_dir=lambda: tmp_path))
+    source = drive._legacy_download_skill_root(owner)
+    record = {"public_token": drive.issue_public_token(), "filename": "sample"}
+    with monkeypatch.context() as patch:
+        patch.setenv("ADAOS_DRIVE_PUBLIC_DOWNLOAD_DIR", str(source))
+        original = drive.record_hub_public_download_event(record, status="completed", bytes_sent=12, ctx=owner)
+    lifecycle = SimpleNamespace(
+        application_id="adaos_drive",
+        private=tmp_path,
+        recovery=tmp_path / "recovery/applications/drive/trial",
+        components=[SimpleNamespace(
+            component_ref="skill:adaos_drive", stable_root=source.parent.parent, beta_source_root=None,
+        )],
+    )
+    expected = {path.name: path.read_bytes() for path in source.iterdir()}
+    assert drive.list_hub_public_download_events(ctx=owner)["events"] == [original]
+    real_write = adoption.atomic_write_json
+
+    def interrupt_after_owner_change(path, data):
+        real_write(path, data)
+        if path == drive._node_download_owner_record(owner):
+            raise OSError("interrupted after committing the node owner")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adoption, "atomic_write_json", interrupt_after_owner_change)
+        with pytest.raises(OSError, match="committing the node owner"):
+            adoption.adopt_application_downloads(owner, lifecycle)
+    assert {path.name: path.read_bytes() for path in source.iterdir()} == expected
+
+    subsequent = drive.record_hub_public_download_event(record, status="completed", bytes_sent=8, ctx=owner)
+    for _ in range(2):
+        assert adoption.adopt_application_downloads(owner, lifecycle)["ok"]
+    result = drive.list_hub_public_download_events(ctx=owner)
+    assert {event["id"] for event in result["events"]} == {original["id"], subsequent["id"]}
+    assert result["summary"]["bytes_completed"] == 20
+    assert not source.exists()
+    recovery = lifecycle.recovery / "drive-node-downloads-stable"
+    assert all((recovery / name).read_bytes() == body for name, body in expected.items())
+
+
 @pytest.mark.parametrize("conflict", ["event", "summary", "unknown_file", "different_application"])
 def test_adoption_preserves_unrecognized_or_conflicting_data(history, conflict):
     owner, lifecycle, source, target, record, original, _ = history

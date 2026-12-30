@@ -1,9 +1,13 @@
 import copy
+from itertools import product
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
 
-from adaos.services.builder.semantic_prototype import semantic_prototype_provider_contract
+from adaos.services.builder.semantic_prototype import (
+    semantic_prototype_candidate_contract,
+    semantic_prototype_provider_contract,
+)
 from adaos.services.builder.semantic_presentations import presentation_findings
 from test_builder_semantic_prototype import _multi_resource_fixture, _multi_resource_candidate
 
@@ -12,7 +16,7 @@ def schema_and_view(presentation):
     _, doc = _multi_resource_fixture()
     view = copy.deepcopy(next(v for v in _multi_resource_candidate(doc)['views'] if v['role'] == 'collection'))
     view.update(presentation=presentation, surface='inline', media=None, compact_presentation=None,
-                presentation_options=None, field_display=[], section=None, scope_filters=[],
+                presentation_options=None, field_display=[], preview_actions=[], section=None, scope_filters=[],
                 selection=None, selection_filter=None)
     if presentation in {'board', 'tree', 'chart', 'accordion'}:
         active = {'board': {'group_field_ref'}, 'tree': {'parent_field_ref'},
@@ -87,6 +91,24 @@ def test_inconsistent_selection_properties_rejected_structurally(policy):
     validator, view = schema_and_view('table')
     view['selection'] = policy
     with pytest.raises(ValidationError): validator.validate(view)
+
+
+def test_generated_selection_policies_are_admitted_by_candidate_and_repair_contracts():
+    generated = semantic_prototype_provider_contract(version='v2')['$defs']['selectionPolicy']
+    admitted = semantic_prototype_candidate_contract(version='v2')['$defs']['selectionPolicy']
+    repair = semantic_prototype_provider_contract(version='v2', _view_variants=False)['$defs']['selectionPolicy']
+    validators = [Draft202012Validator(schema) for schema in (admitted, repair)]
+
+    for variant in generated['anyOf']:
+        properties = variant['properties']
+        for values in product(*(prop['enum'] for prop in properties.values())):
+            policy = dict(zip(properties, values))
+            for validator in validators:
+                validator.validate(policy)
+
+    table_validator, table = schema_and_view('table')
+    table['selection'] = {'mode': 'multiple', 'indicator': 'checkbox', 'row_activation': 'select'}
+    table_validator.validate(table)
 
 
 @pytest.mark.parametrize('presentation', ['list', 'cards', 'board', 'tree', 'chart', 'accordion'])

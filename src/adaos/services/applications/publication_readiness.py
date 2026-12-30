@@ -9,6 +9,17 @@ from adaos.domain.artifact_release import ArtifactPackageRef
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 
 
+STABLE_PREFLIGHT_CHECKS = {
+    "recovery_storage": "Admit recovery storage",
+    "reviewed_beta": "Verify the reviewed Beta",
+    "release_access": "Verify the release and its permissions",
+    "workspace_admission": "Check Workspace dependencies",
+    "data_inventory": "Check Stable and Beta data",
+    "candidate_tests": "Qualify the exact Beta",
+    "review_recheck": "Recheck the reviewed selection",
+}
+
+
 class PublicationPreconditionFailed(ValueError):
     """A bounded, read-only rejection; never an observation of external effects."""
 
@@ -19,6 +30,10 @@ class PublicationPreconditionFailed(ValueError):
         "ReviewedApplicationChannelChanged": "The reviewed selected edition or its placement cut changed. Review the current Application before publishing.",
         "TrialWorkspaceLockUnavailable": "The Trial has no immutable WorkspaceLock evidence.",
         "TrialPackageUnavailable": "An exact package required by this Beta is missing from the local archive. Restore the package before renewing or accepting the Beta.",
+        "StableDatabaseSnapshotMissing": "The reviewed Stable database snapshot is missing. Reconcile the Stable and Beta data before accepting Stable.",
+        "StableDatabaseSnapshotUnverified": "The retained Stable database snapshot could not be verified. Restore the exact snapshot and its receipt.",
+        "StableAdoptionInputsRejected": "Undeclared runtime data or incompatible storage prevents Stable acceptance. Review the affected component's data.",
+        "CommittedStablePublicationUnverified": "The Stable runtime switched, but Core could not verify the retained publication result. Recover this exact operation.",
         "CandidateReleasePlanUnavailable": "The exact Candidate release plan is missing locally. Restore it and review Stable acceptance again.",
         "CandidateSourceUnavailable": "The reviewed source snapshot is unavailable.",
         "CandidateTestsUnverified": "Builder needs to qualify the complete Project test plan for this Beta.",
@@ -29,6 +44,7 @@ class PublicationPreconditionFailed(ValueError):
         "CandidateTestEnvironmentChanged": "The test environment changed during validation. Resume publication to repeat checks for this release.",
         "CandidateTestExecutionUnavailable": "The full test plan could not run in this environment. Inspect the test execution.",
         "PublicationVerificationRequired": "Verify the exact active Beta for publication and retry.",
+        "SelectedTrialChanged": "The selected Beta or its desktop placements changed after review. Review the current selection before accepting Stable.",
         "RecoveryRelocationInProgress": "Application recovery relocation is in progress. The confirmed acceptance will resume after storage admission reopens.",
     }
 
@@ -41,6 +57,10 @@ class PublicationPreconditionFailed(ValueError):
 TEST_QUALIFICATION_BLOCKERS = frozenset({
     "CandidateTestsUnverified", "CandidateTestSourceUnavailable", "CandidateTestSourceListChanged",
     "CandidateTestPlanMissing", "CandidateTestsFailed", "CandidateTestExecutionUnavailable",
+})
+
+STABLE_DATA_PREFLIGHT_FAILURES = frozenset({
+    "StableDatabaseSnapshotMissing", "StableDatabaseSnapshotUnverified", "StableAdoptionInputsRejected",
 })
 
 

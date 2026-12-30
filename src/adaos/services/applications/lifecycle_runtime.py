@@ -19,9 +19,10 @@ from .lifecycle import EXPIRING_SECONDS, observe_effective_runtime_admission, ti
 from .lifecycle_events import LifecycleEventCut, LifecycleEvents
 from .materialization import (
     MaterializationDispatch, MaterializationWakeup, materialization_request_name, reconcile_materializations,
-    recover_materialization_requests, request_path,
+    recover_materialization_requests, request_path, wake_reconciliation_after_navigation,
 )
-from .store import ApplicationStore
+from .runtime_channel import runtime_channel_record_key
+from .store import ApplicationStore, ApplicationStoreError
 
 if TYPE_CHECKING:
     from .registry_catalog import LifecycleDefinitionView
@@ -110,25 +111,42 @@ def observe_lifecycle_leases(
         applications[application.application_id] = application
     phases["definitions_and_operations"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
+    channel_record_keys = None
+    runtime_cut = None
+    projected_channel_revisions = None
+    pending_channel_sets = frozenset()
     if due_applications is None:
         try:
-            installed_cut = navigation.lifecycle_installation_cut() if definitions is not None else None
+            runtime_cut = (navigation.lifecycle_runtime_cut(tuple(applications), include_publisher_channels=True)
+                           if definitions is not None else None)
         except NavigationProjectionUnavailable as exc:
             if require_addressed:
                 return deferred(exc.reason_code)
-            installed_cut = None
-        if installed_cut is None:
+            runtime_cut = None
+        if runtime_cut is None:
             if require_addressed:
                 return deferred("installation_profile_unprepared")
             installed, pending_installations = store.list_installations(), frozenset()
         else:
-            installed, pending_installations = installed_cut
+            installed, pending_installations = runtime_cut.installations, runtime_cut.pending_installations
+            projected_channel_revisions = runtime_cut.publisher_channel_revisions
+            pending_channel_sets = runtime_cut.pending_channel_sets
+            if projected_channel_revisions is None and require_addressed:
+                return deferred("publisher_channel_profile_unprepared")
+            channel_record_keys = {
+                runtime_channel_record_key(application_id) for application_id in runtime_cut.channel_application_ids
+            }
     installations = {item.application_id: item for item in installed}
     pending_applications: set[str] = set()
     if due_applications is None:
-        channels, _ = store.runtime_channel_catalog_snapshot(include_pending=False,
-                                                            pending_application_ids=pending_applications)
-        channel_sets = store.list_channel_sets()
+        try:
+            channels, _ = store.runtime_channel_catalog_snapshot(
+                include_pending=False, pending_application_ids=pending_applications, channel_record_keys=channel_record_keys,
+                legacy_application_ids=runtime_cut.channel_application_ids if runtime_cut is not None else None,
+            )
+        except NavigationProjectionUnavailable as exc:
+            return deferred(exc.reason_code)
+        channel_sets = store.list_channel_sets() if projected_channel_revisions is None else None
         request_candidates = (state / "applications/materialization_requests").glob("*.json")
     else:
         channels = []
@@ -141,6 +159,9 @@ def observe_lifecycle_leases(
         channel_sets = {application_id: store.get_channels(application_id) for application_id in applications}
         request_candidates = (request_path(state, application_id) for application_id in due_applications)
     request_paths = {path.name: path for path in request_candidates}
+    if runtime_cut is not None:
+        for snapshot in runtime_cut.empty_channels:
+            grouped[snapshot.application_id] = snapshot
     for snapshot in channels:
         if snapshot.selected_edition is not None or snapshot.application_id in grouped:
             grouped[snapshot.application_id] = snapshot
@@ -150,7 +171,7 @@ def observe_lifecycle_leases(
     slot_observations = {}
     deadlines = {}
     for application_id, snapshot in grouped.items():
-        if application_id in pending_installations:
+        if application_id in pending_installations or application_id in pending_channel_sets:
             # Keep the last journal fact until the exact owner write settles.
             continue
         selection = snapshot.selected_edition if snapshot else None
@@ -161,7 +182,8 @@ def observe_lifecycle_leases(
         release_digest = selection.release_digest if selection else baseline.installed_release_digest if baseline_active else None
         runtime_root_ref = selection.runtime_root_ref if selection else "workspace" if baseline_active else None
         application = applications.get(application_id)
-        channel_set = channel_sets.get(application_id, {})
+        channel_set = channel_sets.get(application_id, {}) if channel_sets is not None else None
+        projected_revision = projected_channel_revisions.get(application_id, 0) if projected_channel_revisions is not None else 0
         fact = {"source": source, "release_digest": release_digest, "runtime_root_ref": runtime_root_ref,
                 "webspace_ids": sorted(s.webspace_id for s in selections),
                 "selected_edition": selection.to_dict() if selection else None,
@@ -182,10 +204,16 @@ def observe_lifecycle_leases(
                 fact["runtime_generation"] = "unavailable"
         try:
             baseline_kind = None
-            if runtime_root_ref == "workspace" and baseline_active and release_digest == baseline.installed_release_digest:
+            observes_baseline = (runtime_root_ref == "workspace" and baseline_active
+                                 and release_digest == baseline.installed_release_digest)
+            if application and channel_set is None and (observes_baseline or projected_revision is None):
+                # Active Workspace admission and legacy revision formats use
+                # the exact native channel even before a watcher sees a change.
+                channel_set = store.get_channels(application_id)
+            if observes_baseline:
                 baseline_kind = workspace_release_kind(store, application_id, release_digest,
                                                        verified_lifecycle=verified_lifecycle,
-                                                       channels=channel_set.get("channels", {}) if application else None)
+                                                       channels=channel_set.get("channels", {}) if channel_set is not None and application else None)
             admission = observe_effective_runtime_admission(
                 state, application_id, selection, baseline, now=observed, store=store, baseline_kind=baseline_kind,
                 transition_pending=application_id in pending_applications,
@@ -199,14 +227,15 @@ def observe_lifecycle_leases(
                     if admission["admission"] == "admitted":
                         deadline -= timedelta(seconds=EXPIRING_SECONDS)
                     deadlines[application_id] = deadline
-        except (OSError, ValueError, KeyError):
+        except (ApplicationStoreError, OSError, ValueError, KeyError):
             fact.update(admission="unavailable", reason="InvalidAdmissionMetadata")
         fact["transition_pending"] = application_id in pending_applications
         fact["application_revision"] = application.revision if application else None
         if application:
             fact['publisher_display_name'] = publishers.resolve(getattr(application, 'publisher_ref', ''),
                 getattr(application, 'publisher', {})).get('display_name')
-        fact["channel_revision"] = channel_set.get("revision", 0) if application else None
+        fact["channel_revision"] = (channel_set.get("revision", 0) if channel_set is not None
+                                    else projected_revision) if application else None
         operation = latest_operations.get(application_id)
         if operation:
             fact['operation'] = {key: operation[key] for key in ('operation_id', 'status', 'revision')}
@@ -221,6 +250,15 @@ def observe_lifecycle_leases(
         observations[application_id] = fact
     phases["lifecycle_facts"] = round((time.perf_counter() - phase_started) * 1000, 3)
     phase_started = time.perf_counter()
+    if runtime_cut is not None and (runtime_cut.empty_channels or projected_channel_revisions is not None):
+        # A channel write advances this cut before it takes effect. Keep the
+        # journal on a consistent generation of publisher and retirement facts.
+        try:
+            current = navigation.lifecycle_runtime_cut_current(runtime_cut)
+        except NavigationProjectionUnavailable as exc:
+            return deferred(exc.reason_code)
+        if not current:
+            return deferred("lifecycle_runtime_cut_changed")
     journal = LifecycleEvents(state)
     if observation is None or due_applications is not None:
         changed = journal.record_batch(observations.items(), observed_at=observed.isoformat())
@@ -251,7 +289,10 @@ def prepare_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
     projection = ApplicationRegistryProjection(state).navigation
     if projection.interactive_navigation_readiness(require_prepared=True) == "ready":
         return {"status": "ready", "reused": True}
-    return projection.rebuild(ApplicationStore(state), cancelled=cancelled, only_if_unprepared=True)
+    result = projection.rebuild(ApplicationStore(state), cancelled=cancelled, only_if_unprepared=True)
+    if result.get("status") == "ready" and not cancelled():
+        wake_reconciliation_after_navigation(state)
+    return result
 
 
 def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
@@ -271,7 +312,7 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
             if cancelled():
                 break
             try:
-                results[family] = projection.rebuild_owner_operations(store, family, cancelled=cancelled)
+                results[family] = projection.rebuild_owner_operations(store, family, reuse_sources=True, cancelled=cancelled)
             except Exception as exc:
                 # One damaged native journal must not make the other owner
                 # unavailable or disable independent runtime recovery.
@@ -293,11 +334,11 @@ def reconcile_navigation_projection(owner, *, cancelled=lambda: False) -> dict:
             # Complete the independent operation owner phase before
             # spending another reconciliation tick on unrelated work.
             # Each method retains its own authority lock/transaction.
-            result = {**result, "operations": projection.rebuild_operations(store, cancelled=cancelled)}
+            result = {**result, "operations": projection.rebuild_operations(store, reuse_sources=True, cancelled=cancelled)}
             result["owner_operations"] = prepare_owner_profiles()
         return result
     if work == "operations_unprepared":
-        result = projection.rebuild_operations(store, cancelled=cancelled)
+        result = projection.rebuild_operations(store, reuse_sources=True, cancelled=cancelled)
         return {**result, "owner_operations": prepare_owner_profiles()}
     if work == "owner_operations_unprepared":
         # Still rotate any interrupted exact obligations even if another
@@ -321,21 +362,58 @@ async def _reconcile(owner):
     from adaos.services.project_deployment.catalog_observation import reconcile_deployment_catalog_observation
     from adaos.services.project_deployment.operation_observation import reconcile_operation_observation
     from adaos.services.distributed_runtime.relation_observation import reconcile_distributed_observations
+    from .registry_cbs_dependencies import WorkspaceCBSDependencyWatch
+    from .registry_channel_set_watch import ChannelSetSourceWatch
+    from .registry_definition_watch import DefinitionSourceWatch
+    from .registry_installation_watch import InstallationSourceWatch
+    from .registry_runtime_channel_watch import RuntimeChannelSourceWatch
 
     recovered_requests = False
     navigation_stop = Event()
     loop = asyncio.get_running_loop()
     wakeup = MaterializationWakeup(Path(owner.paths.state_dir()))
     dispatch = MaterializationDispatch()
+    definition_sources = DefinitionSourceWatch()
+    installation_sources = InstallationSourceWatch()
+    channel_sources = ChannelSetSourceWatch()
+    runtime_sources = RuntimeChannelSourceWatch()
+    cbs_dependencies = WorkspaceCBSDependencyWatch()
+    application_store = ApplicationStore(Path(owner.paths.state_dir()))
     wakeup.register()
     try:
         while True:
             try:
-                await asyncio.to_thread(reconcile_navigation_projection, owner, cancelled=navigation_stop.is_set)
+                navigation = await asyncio.to_thread(reconcile_navigation_projection, owner, cancelled=navigation_stop.is_set)
             except Exception:
                 # A derived registry must not disable the independent
                 # lifecycle recovery rail when it needs reconstruction.
                 _LOG.warning("Application navigation projection reconciliation deferred", exc_info=True)
+            else:
+                if isinstance(navigation, dict) and navigation.get("status") == "ready" and not navigation_stop.is_set():
+                    try:
+                        await asyncio.to_thread(
+                            cbs_dependencies.observe, application_store.state_dir, Path(owner.paths.workspace_dir()),
+                            cancelled=navigation_stop.is_set,
+                        )
+                    except Exception:
+                        _LOG.warning("Current CBS dependency projection deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(definition_sources.observe, application_store, cancelled=navigation_stop.is_set)
+                await asyncio.to_thread(definition_sources.discover, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application definition source reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(installation_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application installation source reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(channel_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application channel set reconciliation deferred", exc_info=True)
+            try:
+                await asyncio.to_thread(runtime_sources.observe, application_store, cancelled=navigation_stop.is_set)
+            except Exception:
+                _LOG.warning("Application runtime channel reconciliation deferred", exc_info=True)
             try:
                 await asyncio.to_thread(reconcile_activation_observation, owner, cancelled=navigation_stop.is_set)
             except Exception:
@@ -356,8 +434,8 @@ async def _reconcile(owner):
                 await asyncio.to_thread(reconcile_completed_workspace_promotions, owner)
                 await asyncio.to_thread(reconcile_finalizations, owner)
                 if not recovered_requests:
-                    await asyncio.to_thread(recover_materialization_requests, owner)
-                    recovered_requests = True
+                    recovered = await asyncio.to_thread(recover_materialization_requests, owner)
+                    recovered_requests = recovered["status"] != "deferred"
                 await reconcile_materializations(owner, dispatch=dispatch)
             except Exception:
                 _LOG.warning("Core lifecycle reconciliation failed", exc_info=True)
@@ -378,6 +456,8 @@ async def _reconcile(owner):
     finally:
         wakeup.close()
         navigation_stop.set()
+        definition_sources.close()
+        installation_sources.close()
 
 
 async def _observe(owner):
@@ -407,12 +487,48 @@ async def _observe(owner):
 
 
 async def _run(owner, key: str):
+    from adaos.services.application_launcher_events import observe_application_catalog_events
+    from .registry_installation_watch import observe_application_source_notifications
+
     try:
+        workspace_path = getattr(owner.paths, "workspace_dir", None)
+        workspace_dir = Path(workspace_path()) if callable(workspace_path) else None
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(_observe(owner), name="application-lifecycle-observation")
             tasks.create_task(_reconcile(owner), name="application-lifecycle-reconciliation")
+            tasks.create_task(_prepare_development_cbs(owner), name="application-development-cbs-preparation")
+            tasks.create_task(observe_application_catalog_events(owner), name="application-catalog-observation")
+            tasks.create_task(
+                observe_application_source_notifications(ApplicationStore(Path(owner.paths.state_dir())), workspace_dir),
+                name="application-source-notifications",
+            )
     finally:
         _TASKS.pop(key, None)
+
+
+async def _prepare_development_cbs(owner):
+    from adaos.services.application_registry_projection import ApplicationRegistryProjection
+    from adaos.services.runtime_identity import runtime_shared_state_write_authorized
+
+    location = getattr(owner.paths, "dev_projects_dir", None)
+    if not callable(location) or not runtime_shared_state_write_authorized():
+        return
+    projection = ApplicationRegistryProjection(Path(owner.paths.state_dir()))
+    root = Path(location())
+    cancelled = Event()
+    try:
+        while True:
+            try:
+                started = time.perf_counter()
+                prepared = await asyncio.to_thread(projection.prepare_development_cbs, root, cancelled=cancelled.is_set)
+                if prepared:
+                    _LOG.info("DEV requirement projection ready duration_ms=%.3f", (time.perf_counter() - started) * 1000)
+                    return
+            except Exception:
+                _LOG.warning("DEV requirement projection preparation deferred", exc_info=True)
+            await asyncio.sleep(15)
+    finally:
+        cancelled.set()
 
 
 @subscribe("sys.ready")

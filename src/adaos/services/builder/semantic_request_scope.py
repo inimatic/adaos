@@ -32,6 +32,19 @@ def matches_reviewed_edit(submission):
     return True
 
 
+def matches_reviewed_edit_intake(project_ref, change_ref, source_message_ids, request):
+    """Recognize the compatibility intake of the edit already authorized for this Change."""
+    expected = _REVIEWED_EDIT.get()
+    if not expected or expected.get('project_ref') != project_ref or expected.get('change_ref') != change_ref:
+        return False
+    author_sources = {expected.get('response_id'), expected.get('source_message_id')}
+    if None in author_sources or len(author_sources) != 2 or set(source_message_ids) != author_sources:
+        return False
+    from .discussion import _legacy_intake_summary
+
+    return bool(expected.get('input_text')) and _legacy_intake_summary(expected['input_text']) == request
+
+
 @contextmanager
 def request_target(project_ref):
     token = _TARGET.set(project_ref)

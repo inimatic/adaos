@@ -21,7 +21,7 @@ from .store import ApplicationStore
 _LOG = logging.getLogger(__name__)
 
 
-def _has_unresolved_current_operation(store, application_id, release_digest, promotion):
+def _has_unresolved_current_operation(store, application_id, release_digest, promotion, *, completing=None):
     """Fence live work while ignoring uncertainty superseded by this promotion.
 
     An older ``unknown`` operation for another exact release cannot still own
@@ -39,6 +39,8 @@ def _has_unresolved_current_operation(store, application_id, release_digest, pro
     except (TypeError, ValueError):
         completed_at = None
     for operation in unresolved:
+        if completing is not None and operation == completing:
+            continue  # Its exact committed cutover is being observed under its operation lease.
         if operation.status != 'unknown':
             return True
         target_digest = operation.plan.get('release_digest')
@@ -84,10 +86,13 @@ def completed_promotion(state, candidate):
     return record
 
 
-def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=None):
+def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=None, completing=None):
     owner = getattr(owner, 'authority_context', None) or owner
     state, workspace = Path(owner.paths.state_dir()), Path(owner.paths.workspace_dir())
     store = ApplicationStore(state)
+    if completing is not None and (application_id != completing.application_id
+            or completing.plan.get('action') != 'promote_stable'):
+        raise ValueError('Completed publication must belong to the exact Application acceptance')
     config = getattr(owner, 'config', None)
     subnet = str(getattr(config, 'subnet_id_value', None) or getattr(config, 'subnet_id', None) or '')
     if not subnet:
@@ -133,7 +138,12 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
                 continue
             digest = installed.installed_release_digest
             channels = store.get_channels(app.application_id).get('channels') or {}
-            if channels.get('stable') == digest or channels.get('prerelease') not in {None, digest}:
+            if channels.get('stable') == digest:
+                continue
+            if completing is None and channels.get('prerelease') not in {None, digest}:
+                continue
+            if completing is not None and (digest != completing.plan['release_digest']
+                    or channels.get('stable') != completing.plan['stable_release_digest']):
                 continue
             try:
                 if editions is None:
@@ -156,19 +166,19 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
                 candidate = CandidateStore(state / 'artifact_pipeline/candidates').load(release.accepted_candidate_id)
                 if candidate.status != 'accepted' or candidate.project_id != app.legacy_project_id or candidate.release_digest != digest:
                     continue
+                if completing is not None and candidate.candidate_id != completing.plan['candidate_id']:
+                    continue
                 record = completed_promotion(state, candidate)
                 if record is None:
                     continue
-                if _has_unresolved_current_operation(
-                        store, app.application_id, digest, record):
+                if _has_unresolved_current_operation(store, app.application_id, digest, record, completing=completing):
                     continue
                 # Normal installation reconciliation verifies the current exact
                 # component/dependency closure and preserves local data.
                 from .service import ApplicationService
                 ApplicationService(store).reconcile_workspace_installation(app.application_id, digest, lock)
                 with mutation_lock(store.lock_path, timeout_s=30):
-                    if _has_unresolved_current_operation(
-                            store, app.application_id, digest, record):
+                    if _has_unresolved_current_operation(store, app.application_id, digest, record, completing=completing):
                         continue
                     current_installation = store.get_installation(app.application_id)
                     if current_installation.status != 'active' or current_installation.installed_release_digest != digest:
@@ -188,8 +198,11 @@ def _reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=
     return results
 
 
-def reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=None):
+def reconcile_completed_workspace_promotions(owner, *, limit=2, application_id=None, completing=None):
     try:
-        return _reconcile_completed_workspace_promotions(owner, limit=limit, application_id=application_id)
+        return _reconcile_completed_workspace_promotions(owner, limit=limit, application_id=application_id,
+                                                         completing=completing)
     except MutationLockTimeout:
+        if completing is not None:
+            raise
         return []  # A foreground publication owns the same writer; observe on the next cadence.

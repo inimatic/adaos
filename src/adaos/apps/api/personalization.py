@@ -9,7 +9,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from urllib.request import Request as UrlRequest, urlopen
 from uuid import uuid4
 
@@ -22,8 +22,12 @@ from adaos.domain.personalization_access import GrantConstraint, ScopeRef, Subje
 from adaos.sdk import navigation as sdk_navigation
 from adaos.services import personalization_runtime
 from adaos.services.agent_context import AgentContext, get_ctx
+from adaos.services.node_config import NodeConfig, load_config
 from adaos.services.personalization_access import PersonalizationAccessError
-from adaos.services.zone_hosts import DEFAULT_PUBLIC_ROOT_BASE_URL
+from adaos.services.zone_hosts import (
+    DEFAULT_PUBLIC_ROOT_BASE_URL, RU_PUBLIC_HOST,
+    canonical_zone_id, default_zone_for_server, zone_public_base_url,
+)
 
 
 router = APIRouter(prefix="/personalization", tags=["personalization"])
@@ -35,6 +39,8 @@ _PROFILE_FIELDS = frozenset(
 _PREFERENCE_FIELDS = frozenset(
     (
         "theme",
+        "density",
+        "text_size",
         "ui_density",
         "memory_privacy",
         "accessibility_contrast",
@@ -361,8 +367,41 @@ def _root_hub_base(ctx: AgentContext) -> str:
     return api_base
 
 
-def _base_join_url(request: Request, ctx: AgentContext, invite_id: str) -> str:
-    app_base = _setting_text(ctx, "app_base", str(request.base_url)).rstrip("/") or str(request.base_url).rstrip("/")
+def desktop_invite_target(config: NodeConfig) -> dict[str, str]:
+    subnet_id = config.subnet_id_value
+    if not subnet_id:
+        raise HTTPException(status_code=409, detail="desktop_invite_subnet_unavailable")
+    zone = canonical_zone_id(config.zone_id)
+    if not zone:
+        root_host = urlsplit(config.root_settings.base_url).hostname
+        zone = default_zone_for_server("ru" if root_host == RU_PUBLIC_HOST else None)
+    return {
+        "subnet_id": subnet_id,
+        "zone": zone,
+        "hub_base": f"{zone_public_base_url(zone)}/hubs/{quote(subnet_id, safe='')}",
+    }
+
+
+def desktop_invite_url(invite_id: str, webspace_id: str, target: Mapping[str, str]) -> str:
+    query = urlencode({
+        "adaos_invite": invite_id,
+        "adaos_hub_base": target["hub_base"],
+        "subnet_id": target["subnet_id"],
+        "webspace_id": webspace_id,
+        "zone": target["zone"],
+        "try_local_hub": "0",
+    })
+    return f"{sdk_navigation.public_app_base()}/?{query}"
+
+
+def _desktop_browser_invite(invite: Mapping[str, Any], ctx: AgentContext) -> dict[str, Any]:
+    # Published clients use this discriminator for profile-free claims. Core
+    # still issues the desktop session and role from its stored invitation.
+    return {**invite, **desktop_invite_target(load_config(ctx=ctx)), "kind": "guest_join_link"}
+
+
+def _base_join_url(ctx: AgentContext, invite_id: str) -> str:
+    app_base = _setting_text(ctx, "app_base").rstrip("/") or sdk_navigation.public_app_base()
     subnet_id = personalization_runtime.current_subnet_id(ctx)
     params: dict[str, str] = {"adaos_invite": invite_id}
     if subnet_id:
@@ -394,7 +433,6 @@ def _current_zone_id(ctx: AgentContext) -> str:
 
 def _register_root_invite_session(
     invite: Mapping[str, Any],
-    request: Request,
     ctx: AgentContext,
     fallback_claim_url: str,
 ) -> str | None:
@@ -408,7 +446,7 @@ def _register_root_invite_session(
     api_base = _setting_text(ctx, "api_base", "").rstrip("/")
     if not api_base:
         return None
-    app_base = _setting_text(ctx, "app_base", str(request.base_url)).rstrip("/") or str(request.base_url).rstrip("/")
+    app_base = _setting_text(ctx, "app_base").rstrip("/") or sdk_navigation.public_app_base()
     body = {
         "invite_id": invite_id,
         "subnet_id": subnet_id,
@@ -464,7 +502,7 @@ def _register_root_invite_session(
             and destination.get("user_code")
             and destination.get("zone")
         ):
-            return claim_url
+            return sdk_navigation.client_registration_url(claim_url, base_url=app_base)
     except Exception:
         return None
     return None
@@ -532,11 +570,18 @@ def _public_invite_view(invite: Mapping[str, Any], request: Request, ctx: AgentC
     invite_id = str(invite.get("invite_id") or "").strip()
     result = dict(invite)
     result.pop('_browser_claim', None)
-    fallback_claim_url = _base_join_url(request, ctx, invite_id)
+    if result.get("kind") == "desktop_join_link":
+        result = _desktop_browser_invite(result, ctx)
+        result["claim_url"] = (
+            desktop_invite_url(invite_id, result["scope"]["id"], result)
+            if _invite_is_publicly_claimable(invite) else ""
+        )
+        return result
+    fallback_claim_url = _base_join_url(ctx, invite_id)
     if not _invite_is_publicly_claimable(invite):
         result["claim_url"] = ""
         return result
-    claim_url = _register_root_invite_session(result, request, ctx, fallback_claim_url) or fallback_claim_url
+    claim_url = _register_root_invite_session(result, ctx, fallback_claim_url) or fallback_claim_url
     result["claim_url"] = claim_url
     if claim_url == fallback_claim_url:
         result["claim_url_error"] = "root_invite_session_unavailable"
@@ -583,6 +628,8 @@ def _preferences_patch(body: Mapping[str, Any]) -> dict[str, Any]:
     for key in _PREFERENCE_FIELDS:
         if key in data:
             patch[key] = data.get(key)
+    if "ui_density" in patch:
+        patch.setdefault("density", patch["ui_density"])
     return patch
 
 
@@ -817,7 +864,7 @@ def get_current_user_header(request: Request, ctx: AgentContext = Depends(get_ct
     identity = _profile_session_identity(request, ctx)
     subject = (identity or {}).get('subject') or {}
     if identity and subject.get('kind') != 'user':
-        settings = {'display_name': 'Guest', 'theme': 'system'}
+        settings = {'display_name': 'Member' if identity['role'] == 'member' else 'Guest', 'theme': 'system'}
     elif identity and subject.get('id') != personalization_runtime.current_user_id(ctx):
         user = SubjectRef('user', subject['id'])
         settings = _profile(ctx).header_settings(user.id, actor=user)
@@ -1119,6 +1166,8 @@ def list_invites(request: Request, ctx: AgentContext = Depends(get_ctx)) -> dict
 def preview_invite(invite_id: str, ctx: AgentContext = Depends(get_ctx)) -> dict[str, Any]:
     try:
         preview = _access(ctx).preview_invite(invite_id)
+        if preview.get("kind") == "desktop_join_link":
+            preview = _desktop_browser_invite(preview, ctx)
         return {"ok": True, "preview": preview}
     except Exception as exc:
         raise _http_error(exc) from exc
@@ -1176,14 +1225,25 @@ def claim_invite(invite_id: str, body: InviteClaimRequest, ctx: AgentContext = D
         desktop_invite = ((preview.get("scope") or {}).get("kind") == "webspace"
                           and kind not in {'device_pairing_link', 'admin_recovery_link'})
         if desktop_invite:
+            from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
+
             # Possession of a desktop invitation authenticates this new
             # participation session, never an existing user named by the body.
-            # A browser-supplied session ID could name another participant's
-            # session and inherit its existing grants when a bearer is minted.
             session_id = f"desktop-{uuid4().hex}"
-            subject = SubjectRef("session", _safe_id(session_id, fallback=f"join-{uuid4().hex}"))
-            device_id = claim_device_id
-        elif kind == "guest_join_link":
+            subject = SubjectRef("session", session_id)
+            with service.batch():
+                data = service.claim_invite(
+                    invite_id, accepted_by=subject, actor=subject, session_id=session_id,
+                    expected_scope=_scope(body.expected_scope, ctx) if body.expected_scope else None,
+                )
+                credential = DesktopAccessService(service).issue_credential(
+                    DesktopPrincipal(subject, session_id), ttl_seconds=data.get("session_ttl_seconds") or 3600,
+                )
+            if kind == "desktop_join_link":
+                data = {**data, "kind": "guest_join_link"}
+            return {"ok": True, "invite": data, "session_id": session_id,
+                    "device_id": claim_device_id, "desktop_credential": credential}
+        if kind == "guest_join_link":
             subject = SubjectRef("session", _safe_id(session_id, fallback=f"join-{uuid4().hex}"))
             device_id = claim_device_id
         elif kind == "device_pairing_link":
@@ -1252,14 +1312,14 @@ def claim_invite(invite_id: str, body: InviteClaimRequest, ctx: AgentContext = D
             expected_scope=_scope(body.expected_scope, ctx) if body.expected_scope else None,
             session_id=_safe_id(session_id, fallback=subject.id) if session_id else None,
         )
-        if kind == "guest_join_link" and not desktop_invite:
+        if kind == "guest_join_link":
             _sync_guest_browser_link(
                 device_id,
                 session_id=session_id,
                 display_name=body.device_name,
                 expires_at=preview.get("expires_at"),
             )
-        elif kind == "targeted_invite_link" and not desktop_invite:
+        elif kind == "targeted_invite_link":
             _sync_browser_device_link(claim_device_id, display_name=body.device_name)
             display_name = str(
                 body.display_name or preview.get("profile_hint") or ""
@@ -1270,17 +1330,12 @@ def claim_invite(invite_id: str, body: InviteClaimRequest, ctx: AgentContext = D
                     user_id=subject.id,
                     actor=subject,
                 )
-        desktop_credential = None
-        if desktop_invite:
-            from adaos.services.desktop_access import DesktopAccessService, DesktopPrincipal
-            desktop_credential = DesktopAccessService(service).issue_credential(
-                DesktopPrincipal(subject, _safe_id(session_id, fallback=subject.id)))
         return {
             "ok": True,
             "invite": data,
             "session_id": session_id,
             "device_id": claim_device_id if kind in {"guest_join_link", "targeted_invite_link"} else None,
-            "desktop_credential": desktop_credential,
+            "desktop_credential": None,
         }
     except Exception as exc:
         raise _http_error(exc) from exc

@@ -12,9 +12,10 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import traceback
 from typing import Any
 
-from adaos.domain.application import ApplicationOperation, RuntimeSelection, SelectedRuntimeEdition, utc_now
+from adaos.domain.application import ApplicationOperation, ApplicationRelease, RuntimeSelection, SelectedRuntimeEdition, utc_now
 from adaos.domain.artifact_release import WorkspaceLock, canonical_payload_digest
 from adaos.services.artifact_pipeline.candidates import CandidateStore
 from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
@@ -501,11 +502,9 @@ class ApplicationLifecycleOperations:
             if source and action != "restore_stable":
                 NativeTrialRuntime.resolve(self.owner, source["runtime_root_ref"].removeprefix("trial:"), source["release_digest"])
             elif binding.get("stable_release_digest"):
-                baseline = self.store.get_installation(application_id)
-                lock = WorkspaceLock.from_mapping(json.loads((self.workspace / ".adaos/workspace.lock.json").read_text(encoding="utf-8")))
-                if (baseline.status != "active" or baseline.installed_release_digest != binding["stable_release_digest"]
-                        or not any(s.project_id == candidate.project_id and s.release_digest == baseline.installed_release_digest for s in lock.slots)):
-                    raise RuntimeChannelConflict("StableSourceChanged")
+                self._verify_stable_source(application_id, candidate.project_id, binding["stable_release_digest"])
+            elif action == "restore_stable":
+                raise RuntimeChannelConflict("VerifiedStableBaselineRequired")
         plan = {"schema": PLAN_SCHEMA, "action": action, "application_id": application_id,
                 "source_version": snapshot['runtime'].get('version'),
                 "target_version": candidate.version if action in {'promote_stable', 'renew_beta', 'retain_local_beta'} else None,
@@ -651,7 +650,16 @@ class ApplicationLifecycleOperations:
                 result["execution"] = {"attempts": int(previous.get("attempts", 0)) + 1,
                     "status": "running", "effects_started": effects_started,
                     "started_at": datetime.now(timezone.utc).isoformat()}
+                if not effects_started:
+                    result["execution"]["preflight_check"] = "recovery_storage"
             applying = self.service._transition_operation(operation, "reconciling" if recover else "applying", result=result)
+
+            def observe_check(check: str) -> None:
+                nonlocal applying
+                applying = self.service._transition_operation(applying, applying.status, result={
+                    **applying.result, "execution": {**applying.result["execution"], "preflight_check": check},
+                })
+
             try:
                 from .recovery_storage import ApplicationRecoveryStorage
                 admission = (ApplicationRecoveryStorage(self.workspace.parent).access()
@@ -661,7 +669,7 @@ class ApplicationLifecycleOperations:
                 with admission:
                     if (applying.plan.get("action") == "promote_stable"
                             and not applying.result["execution"]["effects_started"]):
-                        self._preflight_finalization(applying)
+                        self._preflight_finalization(applying, observe_check)
                         # Persist the boundary before calling any effect adapter. A
                         # crash after this write requires exact reconciliation.
                         applying = self.service._transition_operation(applying, applying.status,
@@ -707,7 +715,15 @@ class ApplicationLifecycleOperations:
                         "status": "retrying" if retryable else "blocked",
                         "failure": failure}
                     if not result["execution"]["effects_started"]:
-                        result["execution"]["failure"]["stage"] = "preflight"
+                        failure["stage"] = "preflight"
+                        check = result["execution"]["preflight_check"]
+                        if failure["code"] == "FinalizationBlocked":
+                            # Log the code location without exception text, which can contain user paths or upstream bodies.
+                            frame = traceback.extract_tb(exc.__traceback__, limit=-1)[0]
+                            _LOG.error(
+                                "Stable preflight failed operation=%s check=%s exception=%s location=%s:%s",
+                                operation_id, check, type(exc).__name__, Path(frame.filename).name, frame.lineno,
+                            )
                     if retryable:
                         result["execution"]["retry_at"] = (
                             datetime.now(timezone.utc) + timedelta(seconds=min(15 * 2 ** attempts, 120))).isoformat()
@@ -732,7 +748,7 @@ class ApplicationLifecycleOperations:
         if candidate_publication_blocker(candidate, self.state):
             raise PublicationPreconditionFailed("CandidateSourceUnavailable")
 
-    def _publication_release(self, application_id, candidate):
+    def _publication_release(self, application_id, candidate) -> ApplicationRelease:
         try:
             release = self.store.get_release(application_id, candidate.release_digest)
         except (OSError, ValueError, ApplicationStoreError) as exc:
@@ -742,8 +758,9 @@ class ApplicationLifecycleOperations:
             raise PublicationPreconditionFailed("TrialIdentityMismatch")
         return release
 
-    def _preflight_finalization(self, operation):
+    def _preflight_finalization(self, operation, observe_check=lambda _check: None):
         """Verify the exact Beta and test the published package before Stable cutover."""
+        from .local_release_transition import bind_local_data_lifecycle
         from .publication_readiness import verify_candidate_publication_tests
         from .trial_runtime import reviewed_beta_runtime
 
@@ -752,13 +769,15 @@ class ApplicationLifecycleOperations:
         def require_current_review():
             actual = self.store.read_application_runtime_channel(operation.application_id)
             if not actual.matches_review(expected, review):
-                raise RuntimeChannelConflict("SelectedTrialChanged")
+                raise PublicationPreconditionFailed("SelectedTrialChanged")
+        observe_check("reviewed_beta")
         require_current_review()
         candidate, activation = self._trial(operation.application_id, operation.plan["candidate_id"])
         if (candidate.digest != operation.plan["candidate_digest"]
                 or candidate.release_digest != operation.plan["release_digest"]
                 or canonical_payload_digest(activation.get("runtime_binding") or {}) != operation.plan["trial_binding_digest"]):
             raise RuntimeChannelConflict("ExactCandidateOrBindingChanged")
+        observe_check("release_access")
         release = self._publication_release(operation.application_id, candidate)
         if not self.service._access_declarations_match_review(release, operation.plan.get("publication_access") or {}):
             raise PublicationPreconditionFailed("PublicationVerificationRequired",
@@ -772,11 +791,21 @@ class ApplicationLifecycleOperations:
             )
         except ApplicationAccessError as exc:
             raise PublicationPreconditionFailed("PublicationVerificationRequired") from exc
-        self._verify_reviewed_beta(candidate, activation)
+        observe_check("workspace_admission")
+        runtime = self._verify_reviewed_beta(candidate, activation)
         self._verify_publication_placement(operation.application_id, candidate, activation, operation.plan["webspace_id"])
         self._verify_workspace_admission(candidate)
+        observe_check("data_inventory")
         with reviewed_beta_runtime(self.owner, candidate.candidate_id, candidate.release_digest):
+            trial = trial_workspace_root(self.workspace, candidate.candidate_id)
+            if (trial / ".adaos/data-transition.json").is_file():
+                bind_local_data_lifecycle(
+                    self.owner, runtime, release.project_release,
+                    application_id=operation.application_id, persist_binding=False,
+                ).verify_stable_adoption_preflight()
+            observe_check("candidate_tests")
             verify_candidate_publication_tests(self.owner, candidate)
+        observe_check("review_recheck")
         require_current_review()
 
     def _verify_workspace_admission(self, candidate):
@@ -836,20 +865,29 @@ class ApplicationLifecycleOperations:
                 db.rollback()
             return {"ok": True, "status": "beta_renewed", "expires_at": plan["renewed_expires_at"]}
         if action == "promote_stable":
-            from .candidate_acceptance import accept_selected_candidate
+            from .candidate_acceptance import accept_selected_candidate, finish_committed_candidate
+            from .finalization_recovery import committed_finalization_publication, reviewed_finalization_transition
             from .trial_runtime import reviewed_beta_runtime
-            with reviewed_beta_runtime(self.owner, candidate_id, candidate.release_digest), reviewed_publication(
-                    {**operation.to_dict(), "action": action, "plan": plan}):
-                if candidate.status == 'stale':
-                    from adaos.services.root.service import RootDeveloperService
-                    root = RootDeveloperService()
-                    publication = root._artifact_publication_service(root._load_config(), migrate_legacy_layouts=False)
-                    publication.prepare_candidate_public_source(candidate_id)
-                    candidate = publication.candidate_store.load(candidate_id)
-                self._verify_reviewed_beta(candidate, activation)
-                result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
-                    candidate_id=candidate_id, candidate_digest=candidate.package_digest,
-                    actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
+            cutover = reviewed_finalization_transition(self, operation)
+            publication = committed_finalization_publication(self, operation, candidate, cutover)
+            if publication is not None:
+                result = finish_committed_candidate(self, operation, candidate, publication)
+            else:
+                if (cutover and cutover.get("completed")
+                        and (cutover["intent"].get("publication_review") or {}).get("review_id") == operation.operation_id):
+                    raise PublicationPreconditionFailed("CommittedStablePublicationUnverified")
+                with reviewed_beta_runtime(self.owner, candidate_id, candidate.release_digest), reviewed_publication(
+                        {**operation.to_dict(), "action": action, "plan": plan}):
+                    if candidate.status == 'stale':
+                        from adaos.services.root.service import RootDeveloperService
+                        root = RootDeveloperService()
+                        publication = root._artifact_publication_service(root._load_config(), migrate_legacy_layouts=False)
+                        publication.prepare_candidate_public_source(candidate_id)
+                        candidate = publication.candidate_store.load(candidate_id)
+                    self._verify_reviewed_beta(candidate, activation)
+                    result = accept_selected_candidate(self.owner, application_id, webspace_id=plan["webspace_id"],
+                        candidate_id=candidate_id, candidate_digest=candidate.package_digest,
+                        actor_ref=operation.actor_ref, subnet_ref=operation.subnet_ref)
             selected = self.store.read_application_runtime_channel(application_id).selected_edition
             if (not result.get("ok", True) or selected is None or selected.source != "stable_installation"
                     or selected.runtime_root_ref != "workspace" or selected.release_digest != candidate.release_digest):
@@ -933,6 +971,23 @@ class ApplicationLifecycleOperations:
                     runtime.verified_source(package)
                 except FileNotFoundError as exc:
                     raise PublicationPreconditionFailed("TrialPackageUnavailable") from exc
+            return runtime
+
+    def _verify_stable_source(self, application_id: str, project_id: str, release_digest: str) -> None:
+        from .runtime_integrity import _release_observation
+
+        try:
+            baseline = self.store.get_installation(application_id)
+            lock = WorkspaceLock.from_mapping(json.loads((self.workspace / ".adaos/workspace.lock.json").read_text(encoding="utf-8")))
+            release = self.store.get_release(application_id, release_digest)
+        except (OSError, ValueError) as exc:
+            raise RuntimeChannelConflict("StableSourceChanged") from exc
+        if (baseline.status != "active" or baseline.installed_release_digest != release_digest
+                or not any(slot.project_id == project_id and slot.release_digest == release_digest for slot in lock.slots)):
+            raise RuntimeChannelConflict("StableSourceChanged")
+        observed = _release_observation(self.owner, release, root=self.workspace, runtime_root_ref="workspace", deep=False)
+        if observed["status"] in {"drift", "unavailable"}:
+            raise RuntimeChannelConflict("StableSourceChanged")
 
     def _restore_source(self, operation: ApplicationOperation) -> dict:
         from .local_release_transition import bind_local_data_lifecycle
@@ -951,12 +1006,9 @@ class ApplicationLifecycleOperations:
                 NativeTrialRuntime.resolve(self.owner, lifecycle.beta_source_ref[0].removeprefix("trial:"),
                                             lifecycle.beta_source_ref[1])
             elif lifecycle.stable_digest:
-                lock = WorkspaceLock.from_mapping(json.loads((metadata / "workspace.lock.json").read_text(encoding="utf-8")))
-                baseline = self.store.get_installation(operation.application_id)
-                if (baseline.status != "active" or baseline.installed_release_digest != lifecycle.stable_digest
-                        or not any(s.project_id == release.project_id and s.release_digest == lifecycle.stable_digest
-                                   for s in lock.slots)):
+                if plan["action"] == "restore_stable" and plan["stable_release_digest"] != lifecycle.stable_digest:
                     raise RuntimeChannelConflict("StableSourceChanged")
+                self._verify_stable_source(operation.application_id, release.project_id, lifecycle.stable_digest)
             else:
                 try:
                     installed = self.store.get_installation(operation.application_id)

@@ -21,7 +21,7 @@ from .analytics import derived_field_schema, derive_analytics_data
 RENDERER_ABI = "adaos.public-renderer.v1"
 THEME_CONTRACT = "adaos.site-theme.v1"
 PACKAGE_VERSION = "1.2.0"
-ANALYTICS_PACKAGE_VERSION = "1.4.0"
+ANALYTICS_PACKAGE_VERSION = "1.5.0"
 PACKAGE_QUALIFIED_AT = "2026-11-16T00:00:00+00:00"
 THEME_TOKENS = {
     "color.canvas": "--ada-site-canvas",
@@ -300,6 +300,7 @@ def _analytics_properties() -> dict[str, Any]:
                        "scale": {"type": "number", "exclusiveMinimum": 0},
                        "decimals": {"type": "integer", "minimum": 0, "maximum": 8},
                        "sortField": field,
+                       "sourceField": field, "coverageField": field,
                        "prefix": {"type": "object", "required": ["field", "mapping"], "additionalProperties": False,
                            "properties": {"field": field, "mapping": {"type": "object", "maxProperties": 100, "additionalProperties": indicator}}}},
         "additionalProperties": False,
@@ -316,9 +317,14 @@ def _analytics_properties() -> dict[str, Any]:
         "columns": {"type": "array", "minItems": 1, "maxItems": 50, "items": column},
         "detailColumns": {"type": "array", "maxItems": 100, "items": column},
         "exportColumns": {"type": "array", "maxItems": 100, "items": column},
+        "detailCollections": {"type": "array", "maxItems": 6, "items": {
+            "type": "object", "required": ["field", "label", "columns"], "additionalProperties": False,
+            "properties": {"field": field, "label": field, "titleField": field,
+                "emptyLabel": {"type": "string", "maxLength": 1200},
+                "columns": {"type": "array", "minItems": 1, "maxItems": 20, "items": column}}}},
         "series": {"type": "array", "maxItems": 6, "items": {
             "type": "object", "required": ["field", "label", "periods"], "additionalProperties": False,
-            "properties": {"field": field, "label": field, "unit": field, "breakIndicesField": field,
+            "properties": {"field": field, "label": field, "unit": field, "breakIndicesField": field, "sourceField": field, "xAxisLabel": field,
                 "note": {"type": "string", "maxLength": 1600},
                 "periods": {"type": "array", "minItems": 1, "maxItems": 40, "items": {
                     "type": "object", "required": ["label"], "additionalProperties": False,
@@ -345,6 +351,7 @@ def _analytics_properties() -> dict[str, Any]:
             "type": "object", "required": ["publicKey", "latitudeField", "longitudeField"],
             "properties": {"publicKey": {"type": "string", "maxLength": 100},
                            "latitudeField": field, "longitudeField": field, "valueField": field,
+                           "showLegend": {"type": "boolean"},
                            "center": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}},
                            "zoom": {"type": "number", "minimum": 1, "maximum": 18}},
             "additionalProperties": False,

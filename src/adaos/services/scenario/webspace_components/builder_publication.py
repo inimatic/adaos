@@ -67,9 +67,11 @@ class WebspaceBuilderPublicationService:
             from adaos.services.resources.prototype import prototype_webui_digest
             from adaos.services.builder.dev_dependencies import selected_data_binding
 
-            content, _ = self.preview_content_override(
+            content, _, application = self.preview_content_override(
                 selected, stage=stage, revision=revision, label=target.get("label"), operations=operations,
             )
+            if "application" in target and target["application"] != application:
+                raise ValueError("Selected Preview Application version changed")
             data_binding = selected_data_binding(selected, webspace_id=webspace_id)
             return {
                 "scenario_id": selected,
@@ -81,6 +83,7 @@ class WebspaceBuilderPublicationService:
                     source_fingerprint=f"{stage}:{prototype_webui_digest(content)}",
                     dependencies_fingerprint=data_binding.get("fingerprint"),
                     data_binding=data_binding,
+                    preview={"stage": stage, "application": application},
                 ),
             }
         candidate = str(target.get("candidate_id") or "").strip() or None
@@ -90,7 +93,7 @@ class WebspaceBuilderPublicationService:
         release_digest = str((activation.get("candidate_ref") or {}).get("release_digest") or "").strip()
         if not release_digest:
             raise ValueError("selected Trial release digest is missing")
-        content, _ = self.preview_content_override(
+        content, _, _ = self.preview_content_override(
             selected, stage="trial", revision=revision, candidate_id=candidate,
             label=target.get("label"), operations=operations,
         )
@@ -316,10 +319,10 @@ class WebspaceBuilderPublicationService:
         label: str | None,
         operations: BuilderPublicationOperations,
         candidate_id: str | None = None,
-    ) -> tuple[dict[str, Any] | None, str | None]:
+    ) -> tuple[dict[str, Any] | None, str | None, dict | None]:
         stage_token = str(stage or "").strip().lower()
         if stage_token not in {"prototype", "automation", "trial", "publication"}:
-            return None, None
+            return None, None, None
         source_space = {
             "prototype": "dev",
             "automation": "dev",
@@ -327,6 +330,7 @@ class WebspaceBuilderPublicationService:
             "publication": "workspace",
         }[stage_token]
         content: Mapping[str, Any] | None = None
+        preview_application = None
         locale_dictionaries: Mapping[str, Any] = {}
         revision_token = str(revision or "").strip()
         if stage_token == "prototype" and not revision_token:
@@ -374,20 +378,13 @@ class WebspaceBuilderPublicationService:
             )
             if isinstance(revision_payload, Mapping):
                 locale_dictionaries = revision_payload.get("locale_dictionaries") or {}
+                preview_application = revision_payload.get("application")
         elif stage_token == "automation":
             from adaos.services.runtime_paths import current_state_dir
-            from adaos.services.builder.automation_snapshot import read_automation_ui
+            from adaos.services.builder.automation_snapshot import automation_snapshot_root, read_automation_preview
 
-            snapshot_path = (
-                current_state_dir()
-                / "builder"
-                / "workflow_snapshots"
-                / "scenario"
-                / scenario_id
-                / "automation"
-                / "webui.json"
-            )
-            content = read_automation_ui(snapshot_path.parent, scenario_id, revision_token or None, runtime_presentation=True)
+            root = automation_snapshot_root(current_state_dir(), scenario_id)
+            content, preview_application = read_automation_preview(root, scenario_id, revision_token or None)
         elif stage_token == "trial":
             _, selected_root = self.trial_workspace_for_preview(
                 scenario_id,
@@ -552,7 +549,7 @@ class WebspaceBuilderPublicationService:
                     "releaseStage": release_stage,
                     "releaseStageSource": "builder_materialization",
                     "materialization": dict(metadata["materialization"])}
-        return dict(override), source_space
+        return dict(override), source_space, preview_application
 
     async def apply_revision_materialization(
         self,
@@ -634,37 +631,32 @@ class WebspaceBuilderPublicationService:
             )
         )
         recovered_preview_identity = False
-        if state.is_dev and not preview_stage_token:
-            # Revision notifications from older SDK/skill workers omit stage.
-            # They must not race an exact selected Preview with a generic DEV
-            # reload that loses the retained revision and its ALPHA identity.
-            # Inherit only the owner's current, explicitly paired target; no
-            # stage is inferred from an arbitrary revision number or request.
+        if state.is_dev and str(binding.get("dev_webspace_id") or "").strip() == webspace_id:
             target = binding.get("preview_target")
             target = target if isinstance(target, Mapping) else {}
             target_scenario = str(target.get("scenario_id") or target.get("object_id") or "").strip()
             target_stage = str(target.get("stage") or "").strip().lower()
             target_revision = str(target.get("revision") or "").strip()
-            if (
-                str(binding.get("dev_webspace_id") or "").strip() == webspace_id
-                and target_scenario == requested_scenario
-                and target_stage in {"prototype", "automation"}
-                and target_revision
-            ):
-                if str(revision or "").strip() != target_revision:
-                    return {
-                        "ok": True, "accepted": False,
-                        "skipped": "superseded_builder_revision",
-                        "action": "builder_revision_apply", "webspace_id": webspace_id,
-                        "scenario_id": requested_scenario, "revision": str(revision or "").strip() or None,
-                        "desired_revision": target_revision,
-                    }
-                preview_stage = preview_stage_token = target_stage
-                preview_label = str(target.get("label") or "").strip() or None
-                # An unqualified worker fingerprint describes generic source,
-                # not the retained, stage-enriched document being applied.
-                source_fingerprint = None
-                recovered_preview_identity = True
+            requested_revision = str(revision or "").strip()
+            if target_scenario == requested_scenario and target_stage in {"prototype", "automation"} and target_revision:
+                if not preview_stage_token:
+                    # Older revision notifications inherit only the paired,
+                    # selected target and its retained WebUI identity.
+                    if requested_revision != target_revision:
+                        return {
+                            "ok": True, "accepted": False,
+                            "skipped": "superseded_builder_revision",
+                            "action": "builder_revision_apply", "webspace_id": webspace_id,
+                            "scenario_id": requested_scenario, "revision": requested_revision or None,
+                            "desired_revision": target_revision,
+                        }
+                    preview_stage = preview_stage_token = target_stage
+                    source_fingerprint = None
+                    recovered_preview_identity = True
+                if preview_stage_token == target_stage and requested_revision == target_revision:
+                    if recovered_preview_identity or not preview_label:
+                        # Reopening the room uses the label stored with the pin.
+                        preview_label = str(target.get("label") or "").strip() or None
         if preview_stage_token == "trial" and resolved_scenario_id:
             trial_activation, trial_workspace = self.trial_workspace_for_preview(
                 resolved_scenario_id,
@@ -752,7 +744,7 @@ class WebspaceBuilderPublicationService:
             )
 
         # Reject an invalid retained revision before changing persisted identity.
-        content_override, skill_source_mode = self.preview_content_override(
+        content_override, skill_source_mode, preview_application = self.preview_content_override(
             resolved_scenario_id,
             stage=str(preview_stage or ""),
             revision=revision,
@@ -862,6 +854,8 @@ class WebspaceBuilderPublicationService:
             user_id=user_id,
             roles=roles,
             policy_fingerprint=policy_fingerprint,
+            **({"preview": {"stage": preview_stage_token, "application": preview_application}}
+               if preview_stage_token in {"prototype", "automation"} else {}),
             dependencies_fingerprint=(
                 dependency_preflight.get("fingerprint")
                 if dependency_preflight

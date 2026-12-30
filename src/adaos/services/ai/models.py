@@ -17,9 +17,13 @@ def descriptor(row, observed_at=None):
     known=CATALOG.get(identity,{})
     capabilities=row.get('capabilities') if isinstance(row.get('capabilities'),dict) else {}
     efforts=capabilities.get('reasoning_efforts',row.get('supported_reasoning_efforts'))
+    # The subscription catalogue exposes levels with display metadata.
+    if efforts is None and isinstance(row.get('supported_reasoning_levels'), list):
+        efforts=[level.get('effort') if isinstance(level, dict) else None
+                 for level in row['supported_reasoning_levels']]
     declared=isinstance(efforts,list) and all(isinstance(v,str) and v and len(v)<=40 for v in efforts)
     if not declared: efforts=known.get('efforts')
-    default=capabilities.get('default_reasoning_effort',known.get('default'))
+    default=capabilities.get('default_reasoning_effort',row.get('default_reasoning_level',known.get('default')))
     if not efforts or default not in efforts: default=None
     web=capabilities.get('web_search',known.get('web_search'))
     if not isinstance(web,bool): web=None

@@ -336,19 +336,17 @@ class RootHttpClient:
             cache_key = ("default",)
         elif isinstance(effective_verify, str):
             mode = (os.getenv("ADAOS_ROOT_CA_MODE") or "append").strip().lower()
-            if mode == "append":
-                ca_path = Path(effective_verify)
-                if ca_path.exists():
-                    try:
-                        stat = ca_path.stat()
-                        cache_key = (
-                            "append",
-                            str(ca_path.resolve()),
-                            int(stat.st_mtime_ns),
-                            int(stat.st_size),
-                        )
-                    except OSError:
-                        cache_key = None
+            ca_path = Path(effective_verify)
+            try:
+                stat = ca_path.stat()
+                cache_key = (
+                    "append" if mode == "append" else "replace",
+                    str(ca_path.resolve()),
+                    int(stat.st_mtime_ns),
+                    int(stat.st_size),
+                )
+            except OSError:
+                cache_key = None
         if cache_key is None:
             return effective_verify
         if cert is not None:
@@ -367,9 +365,10 @@ class RootHttpClient:
             cached = _SSL_CONTEXT_CACHE.get(cache_key)
             if cached is not None:
                 return cached
-            ctx = ssl.create_default_context()
-            if ca_path is not None:
-                ctx.load_verify_locations(cafile=str(ca_path))
+            ca = {} if ca_path is None else {"capath" if ca_path.is_dir() else "cafile": str(ca_path)}
+            ctx = ssl.create_default_context(**(ca if cache_key[0] == "replace" else {}))
+            if ca and cache_key[0] == "append":
+                ctx.load_verify_locations(**ca)
             if cert is not None:
                 # Finish configuration under the cache lock, before publishing
                 # the context to concurrent clients and TLS handshakes.
@@ -1127,6 +1126,10 @@ class RootHttpClient:
             )
         )
 
+    def resolve_mcp_registry_read(self, ticket: str) -> Any:
+        return self._request("POST", "/v1/hub/mcp/registry-read/resolve", json={"ticket": ticket},
+                             verify=self.verify, cert=self.cert, timeout=2.0)
+
     def get_development_report_relay_identity(self, *, relay_token: str) -> dict:
         return dict(
             self.request(
@@ -1430,6 +1433,42 @@ class RootHttpClient:
                 timeout=30.0,
             )
         )
+
+    def put_application_catalog_bundle(self, bundle: bytes) -> dict[str, Any]:
+        """Publish the current subnet's public signed catalog through its Hub certificate."""
+        return dict(self.request(
+            "PUT", "/v1/artifacts/application-catalog", data=bundle,
+            headers={"Content-Type": "application/vnd.adaos.application-catalog+json"},
+        ))
+
+    def get_application_catalog_bundle(
+        self, publisher_subnet: str, *, accepted_digest: str | None = None, allow_delta: bool = False,
+    ) -> bytes | None:
+        """Read a bounded transport envelope. Only the pinned receiver may admit it."""
+        path = "/v1/artifacts/application-catalog/" + quote(publisher_subnet, safe="")
+        media = "application/vnd.adaos.application-catalog+json"
+        media_types = [media]
+        if allow_delta and accepted_digest is not None:
+            media_types.append("application/vnd.adaos.application-catalog-delta+json")
+        headers = {"Accept": ", ".join(media_types)}
+        if accepted_digest is not None:
+            headers["If-None-Match"] = f'"{accepted_digest}"'
+        try:
+            with self.session() as session, session.client.stream("GET", path, headers=headers) as response:
+                if response.status_code == 304 and accepted_digest is not None:
+                    return None
+                if response.status_code != 200:
+                    raise RootHttpError("Root Application catalog request failed", status_code=response.status_code)
+                if response.headers.get("content-type", "").split(";", 1)[0].strip() not in media_types:
+                    raise RootHttpError("Root returned an unexpected Application catalog type", status_code=502)
+                bundle = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(bundle) + len(chunk) > 16 * 1024 * 1024:
+                        raise RootHttpError("Root Application catalog exceeds the transport limit", status_code=502)
+                    bundle.extend(chunk)
+                return bytes(bundle)
+        except httpx.RequestError as exc:
+            raise RootHttpError("Root Application catalog transport unavailable", status_code=0) from exc
 
     def put_project_release(
         self,

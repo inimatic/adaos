@@ -400,8 +400,9 @@ def media_capabilities() -> dict[str, Any]:
 
 
 def media_runtime_snapshot(items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    items = list(items) if isinstance(items, list) else list_media_files()
-    total_bytes = sum(int(item.get("size_bytes") or 0) for item in items)
+    """Observe live media routes and use inventory totals only when supplied."""
+    file_total = len(items) if items is not None else None
+    total_bytes = sum(int(item.get("size_bytes") or 0) for item in items) if items is not None else None
     try:
         from adaos.services.webrtc.peer import webrtc_peer_snapshot
 
@@ -520,7 +521,7 @@ def media_runtime_snapshot(items: list[dict[str, Any]] | None = None) -> dict[st
         "member_browser_direct": member_browser_direct,
         "delivery_activity": delivery_activity,
         "counts": {
-            "file_total": len(items),
+            "file_total": file_total,
             "total_bytes": total_bytes,
             "live_peer_total": int(live_webrtc.get("peer_total") or 0),
             "live_connected_peers": int(live_webrtc.get("connected_peers") or 0),

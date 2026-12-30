@@ -13,8 +13,10 @@ from adaos.services.agent_context import get_ctx
 from adaos.services.artifact_pipeline.channels import ReleaseRepository
 from adaos.services.artifact_pipeline.packages import ContentAddressedPackageStore
 from adaos.services.artifact_pipeline.project_build import (
+    ProjectReleaseBuildError,
     build_workspace_project_release,
     project_release_build_evidence,
+    validate_project_webui_inputs,
 )
 from adaos.services.workspace_release_guard import load_active_workspace_lock
 from adaos.services.semver import bump_version
@@ -497,6 +499,7 @@ def release_inspect(
     project_id: str,
     release_digest: str,
     json_output: bool = typer.Option(False, "--json"),
+    check_webui: bool = typer.Option(False, "--check-webui", help="Validate the cached release's WebUI inputs against its exact Skills."),
 ) -> None:
     _, artifact_root = _roots(None)
     plan = ReleaseRepository(
@@ -506,6 +509,18 @@ def release_inspect(
         "schema": "adaos.artifact.release_plan.v1",
         **plan.explain(),
     }
+    if check_webui:
+        store = ContentAddressedPackageStore(artifact_root / "packages")
+        try:
+            checked = validate_project_webui_inputs(plan, store.read)
+        except ProjectReleaseBuildError as exc:
+            if json_output:
+                payload["webui_input_validation"] = {"ok": False, "detail": str(exc)}
+                typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        payload["webui_input_validation"] = {"ok": True, "checked_calls": checked}
     if json_output:
         typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return
@@ -513,6 +528,8 @@ def release_inspect(
         f"{plan.release.project_id}@{plan.release.version} "
         f"{plan.release.release_digest} packages={len(plan.packages)}"
     )
+    if check_webui:
+        typer.echo(f"Validated {checked} packaged WebUI calls")
 
 
 @app.command("distribution-export")

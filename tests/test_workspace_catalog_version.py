@@ -158,6 +158,28 @@ def test_addressed_manifest_observation_projects_defaults_without_writer_or_sche
     assert workspace_index.workspace_catalog_version() == version + 1
 
 
+def test_native_manifest_observation_shares_the_current_workspace_reader(monkeypatch, tmp_path):
+    from adaos.adapters.db.sqlite_store import SQLite
+
+    sql = SQLite(SimpleNamespace(state_dir=lambda: tmp_path))
+    monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))
+    monkeypatch.setattr(workspace_index, "ystore_path_for_webspace", lambda target: tmp_path / f"{target}.yjs")
+    initial = workspace_index.ensure_workspace("known")
+    try:
+        assert workspace_index.get_workspace_kind("known") == initial.effective_kind
+        (_, reader), = sql._idle_readers
+        with sql.connect() as writer:
+            writer.execute("UPDATE y_workspaces SET display_name='Changed' WHERE workspace_id='known'")
+            assert workspace_index.observe_workspace_manifest("known") == initial
+            writer.commit()
+        assert workspace_index.observe_workspace_manifest("known").display_name == "Changed"
+        assert workspace_index.observe_workspace_manifest("missing") is None
+        (_, current_reader), = sql._idle_readers
+        assert current_reader is reader
+    finally:
+        sql.close_cached_readers()
+
+
 def test_native_manifest_canonicalizes_owner_overlay_once_and_returns_detached_views(monkeypatch, tmp_path):
     sql = _Sql(tmp_path / "canonical-manifest.db")
     monkeypatch.setattr(workspace_index, "get_ctx", lambda: SimpleNamespace(sql=sql))

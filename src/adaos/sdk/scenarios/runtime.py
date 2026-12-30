@@ -359,6 +359,7 @@ class _InMemorySecrets:
 
 
 def ensure_runtime_context(base_dir: Path):
+    from adaos.sdk.navigation import public_app_base
     from adaos.services.agent_context import AgentContext, clear_ctx, get_ctx, set_ctx
     from adaos.services.eventbus import LocalEventBus
     from adaos.services.settings import Settings
@@ -378,9 +379,11 @@ def ensure_runtime_context(base_dir: Path):
                 current_base = None
         if current_base == base_dir.resolve():
             return ctx
+    app_base = public_app_base()
+    if ctx is not None:
         clear_ctx()
 
-    settings = Settings(base_dir=base_dir.resolve(), profile="sandbox")
+    settings = Settings(base_dir=base_dir.resolve(), profile="sandbox", app_base=app_base)
     paths = PathProvider(settings)
     paths.ensure_tree()
 

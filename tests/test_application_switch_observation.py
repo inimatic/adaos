@@ -1077,6 +1077,7 @@ def observation_fixture(monkeypatch, tmp_path):
     from adaos.services.applications.registry_navigation import MaterializationReadCut
     basis = runtime.ScenarioSwitchIdentityBasis(
         webspace, "workspace", MaterializationReadCut(7, "epoch", "desktop-cut"), "skills", rows, {},
+        runtime._RUNTIME.cache.skill_declarations_generation(),
     )
     def prepare(*_, workspace_row, timing_sink=None):
         assert workspace_row is row
@@ -1208,7 +1209,7 @@ def test_changed_authority_cut_never_returns_obsolete_warm_entries(observation_f
 
 @pytest.mark.parametrize("condition", [
     "workspace_scope_changed", "desktop_overlay_changed", "navigation_fence_changed",
-    "projection_changed", "rebuild_changed", "owner_observation_unavailable",
+    "projection_changed", "rebuild_changed", "owner_observation_unavailable", "skill_source_generation_changed",
 ])
 def test_observes_first_changed_owner_condition_without_stale_entries(observation_fixture, monkeypatch, condition):
     from adaos.services.workspaces import index
@@ -1216,12 +1217,14 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
     fixture = observation_fixture
     resolve = runtime._scenario_switch_materialization_identity
     changed = False
+    resolved = []
 
     def unavailable(*args, **kwargs):
         raise OSError("private owner diagnostic")
 
     def resolve_during_change(**kwargs):
         nonlocal changed
+        resolved.append(kwargs["scenario_id"])
         result = resolve(**kwargs)
         if changed:
             return result
@@ -1235,10 +1238,12 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
         elif condition == "navigation_fence_changed":
             monkeypatch.setattr(convergence, "current_navigation_fence", lambda _: "nav:new")
         elif condition == "projection_changed":
-            projected = convergence.snapshot(fixture.webspace)
-            monkeypatch.setattr(convergence, "snapshot", lambda _: {**projected, "generation": "new"})
+            projected = convergence._projections[fixture.webspace]
+            monkeypatch.setitem(convergence._projections, fixture.webspace, {**projected, "generation": "new"})
         elif condition == "rebuild_changed":
             fixture.status.update(status="running", pending=True)
+        elif condition == "skill_source_generation_changed":
+            fixture.cache.invalidate_catalog_dependencies(("skill:reader",))
         else:
             monkeypatch.setattr(index, "observe_workspace_manifest", unavailable)
         return result
@@ -1250,6 +1255,9 @@ def test_observes_first_changed_owner_condition_without_stale_entries(observatio
     assert result["condition"] == condition
     assert result["entries"] == []
     assert "private owner diagnostic" not in repr(result)
+    if condition in {"navigation_fence_changed", "projection_changed", "rebuild_changed"}:
+        assert resolved == ["active"]
+        assert fixture.workspace_reads == [fixture.webspace]
 
 
 def test_candidate_cut_unavailable_is_diagnosed_without_expansion(observation_fixture, monkeypatch):

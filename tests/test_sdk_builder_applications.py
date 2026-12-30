@@ -12,6 +12,7 @@ from adaos.sdk.builder import automation
 from adaos.sdk.core.exporter import export
 from adaos.sdk.developer import compositions, projects
 from adaos.domain.application import Application, SelectedRuntimeEdition
+from adaos.domain.application_access import ApplicationPermissionProfile, PermissionDeclaration
 from adaos.domain.artifact_release import WorkspaceLock, WorkspaceSlot
 from adaos.services.applications import (
     ApplicationDevelopmentCoordinator,
@@ -477,7 +478,7 @@ def test_create_trial_derives_and_persists_sealed_automation_evidence(
 
 @pytest.mark.parametrize("recovery", [False, True])
 @pytest.mark.parametrize("unplaced", [False, True])
-def test_promote_stable_publishes_attested_project_and_link_trial_first(
+def test_promote_stable_publishes_attested_project_before_local_stabilization(
     monkeypatch, tmp_path: Path, recovery: bool, unplaced: bool,
 ) -> None:
     from adaos.services.artifact_pipeline import trial_activation
@@ -609,12 +610,15 @@ def test_promote_stable_publishes_attested_project_and_link_trial_first(
     assert [item[0] for item in calls] == [
         "project_observation",
         "project",
-        "trial",
         "stable",
     ]
-    assert calls[2][1][2]["mode"] == "link_only"
+    assert calls[2][1] == ("mail_reader", candidate_id, {
+        "publisher_ref": "subnet:home",
+        "expected_stable_digest": None,
+        "local_stabilization": True,
+    })
     assert result["project_publication"]["status"] == "promoted"
-    assert result["trial_publication"]["mode"] == "link_only"
+    assert result["trial_publication"] is None
     assert result["publication_verification"]["publication_allowed"] is True
     assert verification_webspaces == [None]
 
@@ -1076,6 +1080,7 @@ def test_promote_existing_private_stable_preserves_visibility(
     )
     registered = []
     published = []
+    promoted = []
 
     class _Applications:
         store = SimpleNamespace(
@@ -1106,7 +1111,8 @@ def test_promote_existing_private_stable_preserves_visibility(
             return {"mode": kwargs["mode"]}
 
         @staticmethod
-        def promote_stable(*_args, **_kwargs):
+        def promote_stable(application_id, candidate_id, **kwargs):
+            promoted.append((application_id, candidate_id, kwargs))
             return {"channel": {"release_digest": "sha256:" + "c" * 64}}
 
     monkeypatch.setattr(applications, "_application", lambda *_args: application)
@@ -1136,7 +1142,13 @@ def test_promote_existing_private_stable_preserves_visibility(
     assert registered == []
     assert application.visibility == "private"
     assert application.revision == 4
-    assert published[0]["mode"] == "link_only"
+    assert published == []
+    assert promoted == [("mail_reader", "mail-reader-0-2-0-candidate", {
+        "publisher_ref": "subnet:home",
+        "expected_stable_digest": "sha256:" + "a" * 64,
+        "local_stabilization": True,
+    })]
+    assert result["trial_publication"] is None
     assert result["visibility_transition"] is None
 
 
@@ -1616,11 +1628,13 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
         assignable_to=("owner",),
         default_for={"owner": "coordinator"},
     )
-    profile = SimpleNamespace(
-        flat_permissions=("workspace.read", "workspace.write"),
-        digest="sha256:" + "a" * 64,
+    read = PermissionDeclaration("workspace.read", "Read the roster")
+    write = PermissionDeclaration("workspace.write", "Update the roster")
+    release = SimpleNamespace(
+        application_roles=(role,),
+        permission_profile=ApplicationPermissionProfile(required=(read, write)),
+        accepted_candidate_id="candidate.roster",
     )
-    release = SimpleNamespace(application_roles=(role,), permission_profile=profile)
     grants = []
 
     def make_grant(**values):
@@ -1631,7 +1645,8 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
             permission_ceiling=tuple(values["permission_ceiling"]),
             explicit_denies=tuple(values.get("explicit_denies") or ()),
             constraints=dict(values["constraints"]),
-            reviewed_permission_profile_digest=profile.digest,
+            runtime_root_ref=values["constraints"]["runtime_root_ref"],
+            reviewed_permission_profile_digest=release.permission_profile.digest,
             expires_at=values.get("expires_at"),
             revision=(grants[0].revision + 1 if grants else 1),
         )
@@ -1669,22 +1684,28 @@ def test_builder_provisions_and_rebinds_publisher_owner_access(monkeypatch) -> N
     )
     assert first["subject_ref"] == "user:owner"
     assert first["application_roles"] == ["coordinator"]
+    assert first["runtime_root_ref"] == "workspace"
+    assert grants[0].permission_ceiling == ("workspace.read", "workspace.write")
     assert first["revision"] == 1
 
-    profile.digest = "sha256:" + "b" * 64
+    role.grants = ("workspace.read",)
+    release.permission_profile = ApplicationPermissionProfile(required=(read,))
     second = applications._ensure_publisher_owner_access(
         "roster", release_digest="sha256:" + "2" * 64
     )
-    assert second["permission_profile_digest"] == profile.digest
+    assert second["permission_profile_digest"] == release.permission_profile.digest
+    assert grants[0].permission_ceiling == ("workspace.read",)
     assert second["revision"] == 2
 
 
 def test_builder_provisions_roleless_publisher_permission_grant(monkeypatch) -> None:
-    profile = SimpleNamespace(
-        flat_permissions=("workspace.read", "workspace.write"),
-        digest="sha256:" + "c" * 64,
+    profile = ApplicationPermissionProfile(
+        required=(PermissionDeclaration("workspace.read", "Browse files"),),
+        optional=(PermissionDeclaration("workspace.write", "Modify files", approval_policy="ask_in_context"),),
     )
-    release = SimpleNamespace(application_roles=(), permission_profile=profile)
+    release = SimpleNamespace(
+        application_roles=(), permission_profile=profile, accepted_candidate_id="candidate.adaos_drive"
+    )
     grants = []
 
     class Access:
@@ -1728,7 +1749,7 @@ def test_builder_provisions_roleless_publisher_permission_grant(monkeypatch) -> 
     assert result["application_roles"] == []
     assert result["role_resolution"] == "permission_profile_only"
     assert result["permission_profile_digest"] == profile.digest
-    assert grants[0].permission_ceiling == profile.flat_permissions
+    assert grants[0].permission_ceiling == ("workspace.read",)
 
 
 

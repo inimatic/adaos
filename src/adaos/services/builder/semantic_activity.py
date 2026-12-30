@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterator
 
+from .interface_locales import INTERFACE_LOCALES
 from .workflow import BuilderWorkflowError
 
 
@@ -117,15 +118,15 @@ def _parameter_value(parameter, owners, locales):
         if value is None:
             # Explicitly unobserved is different from a missing field. It
             # has the same local presentation fallback as the field stack.
-            return {"translations": {locale: {"en":"Not observed","ru":"Нет наблюдения"}[locale] for locale in locales}}
+            return {"translations": {locale: "Нет наблюдения" if locale == "ru" else "Not observed" for locale in locales}}
     else:
         value = surface
         for field in parameter["field"].split("."):
             value = value.get(field) if isinstance(value, Mapping) else None
-    if isinstance(value, Mapping) and value and set(value) <= {"key", "en", "ru"}:
+    if isinstance(value, Mapping) and value and set(value) <= {"key", *INTERFACE_LOCALES}:
         if not all(isinstance(value.get(locale), str) and value[locale].strip() for locale in locales):
             raise ValueError("Localized message parameter lacks a template locale")
-        return {"translations": {locale: value[locale] for locale in ("en", "ru") if locale in value}}
+        return {"translations": {locale: value[locale] for locale in INTERFACE_LOCALES if locale in value}}
     if isinstance(value, (str, bool, int, float)):
         return value
     raise ValueError("Message parameter field is not an existing scalar/localized value")
@@ -281,8 +282,8 @@ def activity_provider_profile(
     # Reviewed localized slots must survive strict wire admission unchanged.
     def text_signatures(value: Any) -> Iterator[tuple[str, ...]]:
         if isinstance(value, Mapping):
-            if value and set(value) <= {"en", "ru"}:
-                yield tuple(code for code in ("en", "ru") if code in value)
+            if value and set(value) <= set(INTERFACE_LOCALES):
+                yield tuple(code for code in INTERFACE_LOCALES if code in value)
             else:
                 for child in value.values():
                     yield from text_signatures(child)
@@ -329,17 +330,19 @@ def moment_members(moment: Mapping[str, Any]) -> Iterator[tuple[str, list[str]]]
 def compile_bound_activity_navigation(
     moments: list[Mapping[str, Any]], *,
     identifier: str, region: str, owner_state: str, inspected_key: str,
-    subject_key: str, generation_key: str,
+    subject_key: str, generation_key: str, scope_bindings: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Trusted source/Automation lowering over an existing owner state read.
 
     A model-facing Prototype still uses only the fixture grammar. This helper
     does not grant tools or create a dataSource for an arbitrary owner; the
     caller must bind the exact typed activity observation through its existing
-    admitted owner read. Only local inspection is generated.
+    admitted owner read. Scope bindings match fields from that read against
+    the current selection. Only local inspection is generated.
     """
     path_pattern = r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)*"
-    for value in (owner_state, subject_key, generation_key):
+    scope = tuple((scope_bindings or {}).items())
+    for value in (owner_state, subject_key, generation_key, *(path for pair in scope for path in pair)):
         if not re.fullmatch(path_pattern, value):
             raise BuilderWorkflowError("Activity owner binding needs a bounded state path")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", inspected_key):
@@ -351,8 +354,10 @@ def compile_bound_activity_navigation(
     cursor = "$state." + inspected_key
     # A late or foreign project read cannot make decisions or new inspection
     # states visible in the currently selected subject.
+    scope_guard = "".join(f" && $state.{observed} === $state.{selected}" for observed, selected in scope)
     authority = (f"{owner}.state === 'ready' && {owner}.schema === 'adaos.ui.activity_observation.v1' && "
-                 f"{owner}.subject_ref === $state.{subject_key} && {owner}.generation === $state.{generation_key}")
+                 f"{owner}.subject_ref === $state.{subject_key}{scope_guard} && "
+                 f"{owner}.generation === $state.{generation_key}")
     rows, guards, decisions = [], {}, {}
     for moment in moments:
         identity = moment["id"]
@@ -457,10 +462,33 @@ def activity_layout_findings(
                 if (surface.get("capability_ref") != "visual.workspacePreview" or type(surface.get("min_height_px")) is not int
                         or not 280 <= surface["min_height_px"] < 960):
                     report("geometry_viewport_invalid", f".geometry.viewport_refs[{index}]", "Only an existing exact Preview with a non-fixed admitted height can be adjusted", ref)
-    group_owners = {f"group:{row['id']}": {"region_role": row["region_ref"]} for row in workspace.get("groups") or []}
     groups_by_ref = {f"group:{row['id']}": row for row in workspace.get("groups") or []}
-    grouped = {member["ref"] for row in workspace.get("groups") or [] for member in row["members"]}
-    top_owners = {**{key: row for key, row in (owners or {}).items() if key not in grouped}, **group_owners}
+    group_owners = {ref: {"region_role": group["region_ref"]} for ref, group in groups_by_ref.items()}
+    grouped = {member["ref"] for group in groups_by_ref.values() for member in group["members"]}
+    from .semantic_result_viewer import result_child_refs, result_items
+
+    viewer_children = {
+        ref: children for ref, row in (owners or {}).items()
+        if (children := [child for item in result_items(row) for child in result_child_refs(item)])
+    }
+    grouped.update(child for children in viewer_children.values() for child in children)
+    top_owners = {ref: row for ref, row in {**(owners or {}), **group_owners}.items() if ref not in grouped}
+
+    def leaf_members(ref):
+        pending = [ref]
+        visited = set()
+        while pending:
+            member = pending.pop()
+            if member in visited:
+                continue
+            visited.add(member)
+            if member in groups_by_ref:
+                pending.extend(entry["ref"] for entry in groups_by_ref[member]["members"])
+            elif member in viewer_children:
+                pending.extend(viewer_children[member])
+            else:
+                yield member
+
     companion = activity["companion_ref"]
     if companion is not None:
         if not companion.startswith("surface:"):
@@ -532,9 +560,8 @@ def activity_layout_findings(
                 # ambiguous historical realization rather than hiding buttons
                 # after compilation or guessing the command attachment.
                 if owners is not None and observation and moment["id"] != observation["current_ref"] and slot != "decision.surface_refs":
-                    members = [entry["ref"] for entry in groups_by_ref[ref]["members"]] if ref in groups_by_ref else [ref]
                     if any(member.startswith("view:") and owners.get(member, {}).get("resource_ref") in mutable_resources
-                           for member in members):
+                           or owners.get(member, {}).get("capability_ref") == "feedback.nextDecision" for member in leaf_members(ref)):
                         report("historical_mutation_ambiguous", path, "Historical moment content must not expose a mutable resource realization", moment_ref, ref)
     if owners is not None:
         remaining = {ref for ref, owner in top_owners.items()
@@ -576,6 +603,7 @@ def compile_activity_experience(
         return prefix + ".widgets.@" + identifier
 
     from adaos.services.ui_widget_inputs import flatten_widgets
+    from .semantic_workspace import workspace_member_widget_id
     reserved = {widget["id"] for widget in flatten_widgets(widgets)}
 
     def reserve(identifier):
@@ -599,11 +627,10 @@ def compile_activity_experience(
     def take_members(refs):
         children = []
         for ref in refs:
-            kind, _, identity = ref.partition(":")
-            identifier = "workspace-group-" + identity if kind == "group" else identity
+            identifier = workspace_member_widget_id(ref)
             owned = {identifier}
-            if kind == "view":
-                owned.update({"queries-" + identity, "open-" + identity})
+            if ref.startswith("view:"):
+                owned.update({"queries-" + identifier, "open-" + identifier})
             found = [widget for widget in widgets if widget["id"] in owned]
             if not any(widget["id"] == identifier for widget in found):
                 raise BuilderWorkflowError(f"Activity member {ref!r} has no inline realization")
@@ -650,7 +677,7 @@ def compile_activity_experience(
                "dataSource": {"kind": "static", "literal": True, "value": rows},
                "actions": [{"id": "inspect", "on": "select", "type": "updateState", "params": {inspected_key: "$event.id"}}]}
 
-    goal = group(root + "-goal", header, {k: v for k, v in document["title"].items() if k in {"en", "ru"}},
+    goal = group(root + "-goal", header, {k: v for k, v in document["title"].items() if k in INTERFACE_LOCALES},
                  activity["goal"], surface="plain", heading="page", level=1)
     widgets.insert(0, goal)
     activity_paths = [path(goal["id"])]

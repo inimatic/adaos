@@ -13,10 +13,12 @@ from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.policy.live_input_diagnostics import LivePolicyInput, record_live_policy_input_commits
 
 from adaos.domain.personalization_access import (
     AuditRecord,
     DATA_ZONE_RULES,
+    DesktopInviteRole,
     DeviceKey,
     Grant,
     GrantConstraint,
@@ -42,6 +44,7 @@ class PersonalizationAccessError(RuntimeError):
 _AUDIT_DIAGNOSTICS_LOCK = threading.Lock()
 _ACCESS_TRANSACTIONS = threading.local()
 _ACCESS_READ_TRANSACTIONS = threading.local()
+_LIVE_POLICY_INPUTS: dict[str, LivePolicyInput] = {"memberships": "membership", "sessions": "session"}
 _AUDIT_DIAGNOSTICS: dict[str, Any] = {
     "schema": "adaos.personalization.audit_diagnostics.v1",
     "successful_read_suppressed_total": 0,
@@ -206,6 +209,7 @@ class PersonalizationAccessStore:
         self._batch_depth = 0
         self._batch_dirty = False
         self._batch_failed = False
+        self._batch_policy_before: dict[tuple[str, str], Any] = {}
         with self.read_batch():
             pass
 
@@ -290,6 +294,10 @@ class PersonalizationAccessStore:
     def save(self) -> None:
         with self.batch():
             self._batch_dirty = True
+
+    def _track_policy_input(self, bucket: str, key: str) -> None:
+        owner = _ACCESS_TRANSACTIONS.active[self._transaction_key]
+        owner._batch_policy_before.setdefault((bucket, key), self._data[bucket].get(key))
 
     def _save_now(self) -> None:
         if self.path is None:
@@ -394,6 +402,13 @@ class PersonalizationAccessStore:
                         raise PersonalizationAccessError("access transaction was aborted by a nested operation")
                     if self._batch_dirty:
                         self._save_now()
+                        changed = {
+                            _LIVE_POLICY_INPUTS[bucket]
+                            for (bucket, key), previous_value in self._batch_policy_before.items()
+                            if self._data[bucket].get(key) != previous_value
+                        }
+                        if changed:
+                            record_live_policy_input_commits(*changed)
             except BaseException:
                 self._batch_failed = True
                 if outer:
@@ -408,6 +423,7 @@ class PersonalizationAccessStore:
                 self._batch_depth -= 1
                 if outer:
                     self._batch_dirty = self._batch_failed = False
+                    self._batch_policy_before.clear()
                     active.pop(key, None)
 
     @_access_read_transaction
@@ -477,6 +493,8 @@ class PersonalizationAccessStore:
             values = self._data[bucket]
             keys = [key for key, value in values.items() if predicate(value)]
             for key in keys:
+                if bucket in _LIVE_POLICY_INPUTS:
+                    self._track_policy_input(bucket, key)
                 values.pop(key, None)
             removed[bucket] = len(keys)
 
@@ -594,6 +612,7 @@ class PersonalizationAccessStore:
     @_access_transaction
     def put_session(self, session: SessionKey) -> dict[str, Any]:
         data = session.to_dict()
+        self._track_policy_input("sessions", session.session_id)
         self._data["sessions"][session.session_id] = data
         self.save()
         return data
@@ -609,6 +628,7 @@ class PersonalizationAccessStore:
         if data is None:
             raise PersonalizationAccessError(f"session not found: {session_id}")
         data.update(dict(patch))
+        self._track_policy_input("sessions", session_id)
         self._data["sessions"][session_id] = data
         self.save()
         return data
@@ -617,6 +637,7 @@ class PersonalizationAccessStore:
     def put_membership(self, membership: Membership) -> dict[str, Any]:
         data = membership.to_dict()
         key = membership.grant_id or f"{membership.subject.ref()}@{membership.scope.ref()}"
+        self._track_policy_input("memberships", key)
         self._data["memberships"][key] = data
         self.save()
         return data
@@ -1218,6 +1239,32 @@ class PersonalizationAccessService:
             )
         )
 
+    def create_desktop_join_link(
+        self,
+        *,
+        invite_id: str,
+        scope: ScopeRef,
+        role: DesktopInviteRole,
+        issued_by: SubjectRef,
+        expires_at: float,
+        max_sessions: int,
+        session_ttl_seconds: int,
+    ) -> dict[str, Any]:
+        self._check_invite_rate(issued_by, "desktop_join_link", 5)
+        return self.put_invite(
+            Invite(
+                invite_id=invite_id,
+                kind="desktop_join_link",
+                scope=scope,
+                role=role,
+                issued_by=issued_by,
+                expires_at=expires_at,
+                single_use=False,
+                max_sessions=max_sessions,
+                session_ttl_seconds=session_ttl_seconds,
+            )
+        )
+
     def create_device_pairing_link(
         self,
         *,
@@ -1488,7 +1535,7 @@ class PersonalizationAccessService:
             raise PersonalizationAccessError(f"invite scope mismatch: {invite_id}")
         status = _record_status(invite)
         can_accept = status == "pending" and _not_expired(invite, now=_now_ts())
-        return {
+        preview = {
             "invite_id": invite_id,
             "kind": invite.get("kind"),
             "scope": scope.to_dict(),
@@ -1506,6 +1553,9 @@ class PersonalizationAccessService:
             "claim_count": int(invite.get("claim_count") or 0),
             "max_sessions": int(invite.get("max_sessions") or 1),
         }
+        if "session_ttl_seconds" in invite:
+            preview["session_ttl_seconds"] = invite["session_ttl_seconds"]
+        return preview
 
     def claim_invite(
         self,
@@ -1537,6 +1587,10 @@ class PersonalizationAccessService:
         kind = str(invite.get("kind") or "")
         if kind == "guest_join_link" and accepted_by.kind == "user":
             raise PersonalizationAccessError("guest_join_link cannot bind a personal profile")
+        if kind == "desktop_join_link" and (
+            accepted_by.kind != "session" or accepted_by.id != session_id
+        ):
+            raise PersonalizationAccessError("desktop_join_link requires a participation session")
         claim = {
             "subject": accepted_by.to_dict(),
             "accepted_at": now,
@@ -1559,7 +1613,9 @@ class PersonalizationAccessService:
         )
         grant_id: str | None = None
         if create_grant:
-            grant_id = self._issue_invite_grant(data, accepted_by=accepted_by, actor=actor or accepted_by, session_id=clean_session_id)
+            grant_id = self._issue_invite_grant(
+                data, accepted_by=accepted_by, actor=actor or accepted_by, session_id=clean_session_id, accepted_at=now,
+            )
         self._audit(
             "invite.accepted",
             actor=actor or accepted_by,
@@ -1658,7 +1714,7 @@ class PersonalizationAccessService:
         invite = self.store.get_invite(invite_id)
         if invite is None:
             raise PersonalizationAccessError(f"invite not found: {invite_id}")
-        if str(invite.get("kind") or "") != "guest_join_link":
+        if invite.get("kind") not in {"guest_join_link", "desktop_join_link"}:
             raise PersonalizationAccessError(f"invite is not a guest join link: {invite_id}")
         return self.revoke_invite(invite_id, actor=actor, reason=reason, deny_access_link=deny_access_link)
 
@@ -1685,13 +1741,19 @@ class PersonalizationAccessService:
         accepted_by: SubjectRef,
         actor: SubjectRef,
         session_id: str | None,
+        accepted_at: float,
     ) -> str:
         invite_id = str(invite.get("invite_id") or "")
         kind = str(invite.get("kind") or "")
         role = str(invite.get("role") or "guest")
         scope = _scope_from_dict(_dict(invite.get("scope")))
         grant_id = f"invite:{invite_id}:{accepted_by.ref()}"
-        constraints = _grant_constraint_from_dict(_dict(invite.get("constraints")), fallback_expires_at=invite.get("expires_at"))
+        session_expires_at = invite.get("expires_at")
+        if kind == "desktop_join_link" and invite.get("session_ttl_seconds") is not None:
+            session_expires_at = accepted_at + invite["session_ttl_seconds"]
+        constraints = _grant_constraint_from_dict(
+            _dict(invite.get("constraints")), fallback_expires_at=session_expires_at,
+        )
         grant = Grant(
             grant_id=grant_id,
             subject=accepted_by,
@@ -1702,17 +1764,15 @@ class PersonalizationAccessService:
             issued_by=actor,
         )
         self.put_grant(grant, actor=actor)
-        self.store.update_grant(
-            grant_id,
-            {
-                "metadata": {
-                    "invite_id": invite_id,
-                    "invite_kind": kind,
-                    "session_id": session_id,
-                    "desktop_participation_only": scope.kind == "webspace",
-                }
-            },
-        )
+        metadata = {
+            "invite_id": invite_id,
+            "invite_kind": kind,
+            "session_id": session_id,
+            "desktop_participation_only": scope.kind == "webspace",
+        }
+        if kind == "desktop_join_link":
+            metadata["desktop_role"] = role
+        self.store.update_grant(grant_id, {"metadata": metadata})
         if accepted_by.kind == "user" and scope.kind != "webspace":
             self.put_user(accepted_by, actor=actor)
             self.put_membership(
@@ -1736,7 +1796,7 @@ class PersonalizationAccessService:
                         key_id=f"invite:{invite_id}",
                         subject=accepted_by,
                         device_id=session_id if scope.kind != "webspace" else None,
-                        expires_at=invite.get("expires_at"),
+                        expires_at=session_expires_at,
                     )
                 )
             else:

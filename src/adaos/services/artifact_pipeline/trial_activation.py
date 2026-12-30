@@ -67,9 +67,8 @@ def _safe_candidate_id(candidate_id: str) -> str:
     return token
 
 
-def _workspace_child(workspace_root: Path, *parts: str) -> Path:
-    root = Path(workspace_root).resolve()
-    target = root.joinpath(*parts)
+def _workspace_child(canonical_root: Path, *parts: str) -> Path:
+    target = canonical_root.joinpath(*parts)
     if target.resolve() != target:
         raise TrialActivationError("Trial path traverses a Workspace link or junction")
     return target
@@ -80,14 +79,11 @@ def trial_workspace_root(workspace_root: Path, candidate_id: str) -> Path:
 
     workspace = Path(workspace_root).resolve()
     from adaos.services.applications.private_storage import load_candidate_storage
-    placement = load_candidate_storage(workspace.parent, _safe_candidate_id(candidate_id))
+    candidate_id = _safe_candidate_id(candidate_id)
+    placement = load_candidate_storage(workspace.parent, candidate_id)
     if placement is not None:
         return placement.workspace
-    return _workspace_child(
-        workspace.parent,
-        "trials",
-        _safe_candidate_id(candidate_id),
-    )
+    return _workspace_child(workspace.parent, "trials", candidate_id)
 
 
 def trial_rollback_workspace(workspace_root: Path, state_root: Path, candidate_id: str, trial_id: str) -> Path:
@@ -111,7 +107,7 @@ def legacy_workspace_trial_root(workspace_root: Path, candidate_id: str) -> Path
     """Return the superseded Trial root that was nested below Workspace."""
 
     return _workspace_child(
-        workspace_root,
+        Path(workspace_root).resolve(),
         "trials",
         _safe_candidate_id(candidate_id),
     )
@@ -119,7 +115,7 @@ def legacy_workspace_trial_root(workspace_root: Path, candidate_id: str) -> Path
 
 def legacy_runtime_trial_root(workspace_root: Path, candidate_id: str) -> Path:
     return _workspace_child(
-        workspace_root,
+        Path(workspace_root).resolve(),
         ".runtime",
         "trials",
         _safe_candidate_id(candidate_id),

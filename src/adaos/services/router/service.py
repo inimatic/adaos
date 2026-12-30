@@ -522,13 +522,24 @@ def _webio_stream_admit(*args: Any, **kwargs: Any) -> Any:
 
 
 class RouterService:
-    def __init__(self, eventbus: LocalEventBus, base_dir: Path, *, hub_restarted: bool = False) -> None:
+    def __init__(
+        self,
+        eventbus: LocalEventBus,
+        base_dir: Path,
+        *,
+        hub_restarted: bool = False,
+        runtime_ready: Callable[[], bool] | None = None,
+    ) -> None:
         self.bus = eventbus
         self.base_dir = base_dir
         self._hub_restarted = hub_restarted
         self._started = False
         self._conversation_store_active = False
+        self._runtime_ready = runtime_ready
         self._conversation_registry_task: asyncio.Task[None] | None = None
+        self._prototype_launch_listener = None
+        self._prototype_launch_recheck_task: asyncio.Task[None] | None = None
+        self._prototype_launch_in_flight: set[str] = set()
         self._stop_watch: Callable[[], None] | None = None
         self._rules: list[dict[str, Any]] = []
         self._subscribed = False
@@ -2538,10 +2549,16 @@ class RouterService:
             # Decorate the live stream after building that cache and re-read on resubscription.
             from adaos.services import conversation_inference
             visible = cached_messages
-            if any(row.get("dialog_channel_id") == "builder" for row in cached_messages):
-                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(cached_messages))
+            launch_states = []
+            if any(row.get("dialog_channel_id") == BUILDER_DIALOG_CHANNEL_ID for row in cached_messages):
+                from adaos.services.builder.prototype_chat_feedback import project as project_prototype_launches
+
+                visible, launch_states = project_prototype_launches(cached_messages)
+                visible, _ = _bound_voice_chat_stream_messages(conversation_inference.overlays(visible))
             parameter_signature = json.dumps(stream_params, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             projection_signature = f"{signature}:agent:{resolved_active_agent_id}:params:{parameter_signature}"
+            if launch_states:
+                projection_signature += ":prototype-launch:" + hashlib.sha256(json.dumps(launch_states).encode()).hexdigest()
             if visible != cached_messages:
                 projection_signature += ":" + hashlib.sha256(json.dumps(
                     [(r["id"], r["inference_revision"]) for r in visible if r.get("transient")],
@@ -3348,18 +3365,16 @@ class RouterService:
                     ts=float(local_msg.get("ts") or time.time()),
                 )
 
-            if (wait_for_ledger and not ledger_materialized and channel_id == BUILDER_DIALOG_CHANNEL_ID
-                    and owner == conversation_links.BUILDER_OWNER and worker_msg.get("from") == "user"):
-                # Admission waits for one durable ingress row, not the shared
-                # browser projection lock, history paging, or an earlier
-                # message's slow UI refresh. Builder reads this same row.
+            if wait_for_ledger and not ledger_materialized and worker_msg.get("from") == "user":
+                # The agent reads this committed turn. Browser projection and
+                # history paging can finish independently.
                 await asyncio.to_thread(_persist_dialog_message_sync, worker_msg, worker_meta,
                                         turn_trace_id, project_channel=False)
                 committed = await asyncio.to_thread(conversation_store.confirm_message, str(worker_msg.get("id") or ""),
                     conversation_id=conversation_id, thread_id=topic_id, webspace_id=worker_webspace_id,
                     channel_id=channel_id, owner=owner, role="user", text=str(worker_msg.get("text") or ""))
                 if not committed:
-                    raise RuntimeError("Builder durable ingress was not observed")
+                    raise RuntimeError("Durable dialog ingress was not observed")
                 ledger_materialized = True
                 wait_for_ledger = False
 
@@ -4823,6 +4838,37 @@ class RouterService:
             tool = str(policy.get("tool") or "handle_text").strip() or "handle_text"
             return _call_runtime_skill_tool(skill, tool, {"text": text}, meta)
 
+        def _publish_updated_voice_chat_message(updated: Mapping[str, Any]) -> None:
+            message_id = str(updated.get("id") or "").strip()
+            webspace_id = str(updated.get("webspace_id") or "").strip()
+            if not message_id:
+                return
+            for cache_key, cached in list(_voice_chat_stream_cache.items()):
+                if webspace_id and cache_key[0] != webspace_id:
+                    continue
+                raw_messages = cached.get("messages") if isinstance(cached, dict) else None
+                if not isinstance(raw_messages, list) or not any(
+                    str(item.get("id") or "") == message_id for item in raw_messages if isinstance(item, Mapping)
+                ):
+                    continue
+                next_messages = [
+                    dict(updated) if str(item.get("id") or "") == message_id else dict(item)
+                    for item in raw_messages
+                    if isinstance(item, Mapping)
+                ]
+                cursor = str(cached.get("before_cursor") or "")
+                has_more = bool(cached.get("has_more_before"))
+                total = int(cached.get("total_message_count") or len(next_messages))
+                refreshed_at = time.time()
+                _publish_voice_chat_stream(
+                    cache_key[0], cache_key[1] or None, next_messages, refreshed_at,
+                    before_cursor=cursor, has_more_before=has_more, total_message_count=total,
+                )
+                _schedule_voice_chat_persist(
+                    cache_key[0], cache_key[1] or None, next_messages, refreshed_at,
+                    before_cursor=cursor, has_more_before=has_more, total_message_count=total,
+                )
+
         async def _consume_voice_chat_interaction_controls(
             interaction: Mapping[str, Any],
             response: Mapping[str, Any],
@@ -4861,41 +4907,9 @@ class RouterService:
                 text=updated_text,
                 payload={"actions": [], "interaction_consumed": consumed_state},
             )
-            updated_webspace_id = str(updated.get("webspace_id") or response_meta.get("webspace_id") or "").strip()
-            for cache_key, cached in list(_voice_chat_stream_cache.items()):
-                if updated_webspace_id and cache_key[0] != updated_webspace_id:
-                    continue
-                raw_messages = cached.get("messages") if isinstance(cached, dict) else None
-                if not isinstance(raw_messages, list) or not any(
-                    str(item.get("id") or "") == source_message_id
-                    for item in raw_messages
-                    if isinstance(item, Mapping)
-                ):
-                    continue
-                next_messages = [
-                    dict(updated) if str(item.get("id") or "") == source_message_id else dict(item)
-                    for item in raw_messages
-                    if isinstance(item, Mapping)
-                ]
-                last_refresh_ts = time.time()
-                _publish_voice_chat_stream(
-                    cache_key[0],
-                    cache_key[1] or None,
-                    next_messages,
-                    last_refresh_ts,
-                    before_cursor=str(cached.get("before_cursor") or ""),
-                    has_more_before=bool(cached.get("has_more_before")),
-                    total_message_count=int(cached.get("total_message_count") or len(next_messages)),
-                )
-                _schedule_voice_chat_persist(
-                    cache_key[0],
-                    cache_key[1] or None,
-                    next_messages,
-                    last_refresh_ts,
-                    before_cursor=str(cached.get("before_cursor") or ""),
-                    has_more_before=bool(cached.get("has_more_before")),
-                    total_message_count=int(cached.get("total_message_count") or len(next_messages)),
-                )
+            _publish_updated_voice_chat_message({
+                **updated, "webspace_id": updated.get("webspace_id") or response_meta.get("webspace_id"),
+            })
 
         async def _on_conversation_interaction_responded(ev: Event) -> None:
             raw_payload = ev.payload if isinstance(ev.payload, Mapping) else {}
@@ -4989,6 +5003,16 @@ class RouterService:
                 "interaction_id": str(interaction.get("interaction_id") or "").strip(),
                 "interaction_response_id": str(response.get("response_id") or "").strip(),
             }
+            from adaos.services.builder.prototype_chat_feedback import is_web_prototype_launch
+
+            prototype_launch = is_web_prototype_launch(interaction, response)
+            if ev.source == "router.prototype_launch_recheck" and not prototype_launch:
+                return
+            response_id = response["response_id"]
+            if prototype_launch:
+                if response_id in self._prototype_launch_in_flight:
+                    return
+                self._prototype_launch_in_flight.add(response_id)
             try:
                 from adaos.services.policy.invocation import verified_invocation
 
@@ -5007,6 +5031,26 @@ class RouterService:
                     execution_webspace_id,
                     exc_info=True,
                 )
+            finally:
+                if prototype_launch and response_meta.get("source_message_id"):
+                    try:
+                        from datetime import datetime, timezone
+
+                        await asyncio.to_thread(
+                            conversation_store.reject_interaction_dispatch_if_pending,
+                            response["response_id"], reason_code="prototype_dispatch_unacknowledged",
+                            now_iso=datetime.now(timezone.utc).isoformat(),
+                        )
+                        updated = await asyncio.to_thread(conversation_store.get_message, response_meta["source_message_id"])
+                        if updated is not None:
+                            _publish_updated_voice_chat_message(updated)
+                    except Exception:
+                        logging.getLogger("adaos.router.voice_chat").warning(
+                            "Builder Prototype launch feedback refresh failed response_id=%s",
+                            response.get("response_id"), exc_info=True,
+                        )
+                if prototype_launch:
+                    self._prototype_launch_in_flight.discard(response_id)
 
         def _chat_append_matches_dialog_action(
             payload: Mapping[str, Any],
@@ -5295,6 +5339,12 @@ class RouterService:
             tool_started = time.perf_counter()
             tool_meta = dict(action_meta)
             tool_meta["_router_tool_scheduled_at"] = tool_started
+            from adaos.services.policy.invocation import dialog_source_message_id
+
+            source_id = dialog_source_message_id(webspace_id)
+            user_text = action_payload.get("text")
+            if source_id and action_meta.get("source_message_id") == source_id and isinstance(user_text, str):
+                tool_meta["_dialog_input_digest"] = hashlib.sha256(user_text.encode()).hexdigest()
 
             try:
                 result = await asyncio.to_thread(
@@ -6579,10 +6629,27 @@ class RouterService:
                     pass
                 _log_voice_phase("general_channel_requested")
             # Ensure voice chat history is updated even if io.out.chat.append routing breaks.
+            from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
+
+            transport_ingress_id = None
+            attachments = []
+            if event_kind == DIALOG_USER_MESSAGE_EVENT and ev.source == "chat_io.max":
+                invocation = current_invocation() or {}
+                if invocation.get("conversation_actor_id") == f"transport:max:{meta.get('user_id')}":
+                    transport_ingress_id = dialog_source_message_id(ws)
+                    if transport_ingress_id and payload.get("attachments"):
+                        from adaos.services.conversation_images import ingress_attachments
+
+                        attachments = ingress_attachments(payload["attachments"], invocation.get("idempotency_key") or "")
+            channel_activated = False
+            if (transport_ingress_id and requested_dialog_channel_id
+                    and requested_dialog_channel_id not in {GENERAL_DIALOG_CHANNEL_ID, BUILDER_DIALOG_CHANNEL_ID}):
+                # Resolve the selected channel before recording an image the
+                # agent must read from the same conversation as its turn.
+                channel_activated = await _activate_requested_dialog_channel(ws, requested_dialog_channel_id, meta)
             ingress_id = None
             ingress_thread = None
             if requested_dialog_channel_id == BUILDER_DIALOG_CHANNEL_ID:
-                from adaos.services.policy.invocation import dialog_source_message_id, current_invocation
                 # Do not trust a client-supplied historical author marker.
                 # The invocation identifies the user who actually owns this
                 # admitted Router turn; future draft recovery can use it.
@@ -6609,12 +6676,14 @@ class RouterService:
                     meta["conversation_topic_id"] = ingress_thread
                     meta["topic_id"] = ingress_thread
             msg = {
-                "id": ingress_id or _make_id("m"),
+                "id": ingress_id or transport_ingress_id or _make_id("m"),
                 "from": "user",
                 "text": text,
                 "ts": time.time(),
                 "_meta": dict(meta),
             }
+            if attachments:
+                msg["attachments"] = attachments
             # Bind downstream skill changes to the actual durable user turn.
             # Keep message_id free for assistant/output identities; it is not
             # interchangeable with the source message's provenance.
@@ -6632,13 +6701,14 @@ class RouterService:
             msg["_meta"] = dict(meta)
             try:
                 await _append_voice_chat_message(ws, msg, target_node_id, stored_thread_id=ingress_thread,
-                                                 wait_for_ledger=bool(ingress_id))
+                                                 wait_for_ledger=bool(ingress_id or transport_ingress_id))
             except Exception:
-                if ingress_id:
+                if ingress_id or transport_ingress_id:
                     logging.getLogger("adaos.router.dialog").warning(
-                        "Builder ingress was not committed; no model or workflow action dispatched", exc_info=True)
-                    await _append_dialog_tool_failed(ws, BUILDER_DIALOG_CHANNEL_ID, meta, target_node_id,
-                                                     error_class="BuilderIngressUncommitted")
+                        "Dialog ingress was not committed; no model or workflow action dispatched", exc_info=True)
+                    await _append_dialog_tool_failed(ws, requested_dialog_channel_id or GENERAL_DIALOG_CHANNEL_ID,
+                                                     meta, target_node_id, error_class=("BuilderIngressUncommitted"
+                                                                                       if ingress_id else "DialogIngressUncommitted"))
                     return
             _log_voice_phase("append_user_message")
             try:
@@ -6652,6 +6722,7 @@ class RouterService:
                             "from": msg["from"],
                             "text": msg["text"],
                             "ts": msg["ts"],
+                            **({"attachments": attachments} if attachments else {}),
                             "_meta": {**meta, "route_id": turn_route_id, "skip_voice_chat": True},
                           },
                       )
@@ -6676,7 +6747,7 @@ class RouterService:
                         if requested_dialog_channel_id and requested_dialog_channel_id != GENERAL_DIALOG_CHANNEL_ID
                         else ""
                     )
-                    if requested_non_general_channel:
+                    if requested_non_general_channel and not channel_activated:
                         await _activate_requested_dialog_channel(ws, requested_non_general_channel, meta)
                         _log_voice_phase("requested_dialog_channel_activated", extra=f"channel={requested_non_general_channel}")
                     if requested_non_general_channel == BUILDER_DIALOG_CHANNEL_ID and ingress_id:
@@ -7435,8 +7506,44 @@ class RouterService:
         if not self._subscribed:
             for event_type, handler in self._compose_handlers():
                 self.bus.subscribe(event_type, handler)
+                if event_type == "conversation.interaction.responded":
+                    self._prototype_launch_listener = handler
             self._subscribed = True
+        if self._prototype_launch_listener is not None:
+            self._prototype_launch_recheck_task = asyncio.create_task(
+                self._recheck_prototype_launches(self._prototype_launch_listener),
+                name="builder-prototype-launch-recheck",
+            )
         self._start_rules_watch()
+
+    async def _recheck_prototype_launches(self, listener) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        while self._started:
+            await asyncio.sleep(10)
+            if not self._conversation_store_active or not runtime_shared_state_write_authorized():
+                continue
+            if self._runtime_ready is not None and not self._runtime_ready():
+                continue
+            now = datetime.now(timezone.utc)
+            try:
+                pending = await asyncio.to_thread(
+                    conversation_store.pending_prototype_launch_notifications,
+                    before=(now - timedelta(seconds=20)).isoformat(),
+                    now=now.isoformat(),
+                )
+                for payload in pending:
+                    if not runtime_shared_state_write_authorized():
+                        break
+                    if payload["response"]["response_id"] not in self._prototype_launch_in_flight:
+                        await listener(Event(
+                            type="conversation.interaction.responded",
+                            payload=payload,
+                            source="router.prototype_launch_recheck",
+                            ts=time.time(),
+                        ))
+            except Exception:
+                _log.warning("Pending Builder Prototype launch reconciliation deferred", exc_info=True)
 
     async def activate_after_promotion(self, *, background_registry: bool = False) -> None:
         if self._conversation_store_active:
@@ -7466,6 +7573,11 @@ class RouterService:
 
     async def stop(self) -> None:
         self._started = False
+        recheck_task = self._prototype_launch_recheck_task
+        self._prototype_launch_recheck_task = None
+        if recheck_task is not None:
+            recheck_task.cancel()
+            await asyncio.gather(recheck_task, return_exceptions=True)
         registry_task = self._conversation_registry_task
         self._conversation_registry_task = None
         if registry_task is not None and not registry_task.done():

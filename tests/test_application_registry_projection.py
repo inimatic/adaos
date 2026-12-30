@@ -79,6 +79,27 @@ def test_interrupted_initial_schema_preparation_leaves_no_partial_registry(tmp_p
         assert con.execute("SELECT COUNT(*) FROM application_index").fetchone()[0] == 0
 
 
+def test_legacy_skill_interface_header_is_migrated_and_reprepared(tmp_path):
+    from adaos.services.applications.registry_navigation import navigation_schema_current
+    from adaos.services.applications.release_tool_interfaces import SKILL_PACKAGE_INTERFACE_SCHEMA
+
+    registry = ApplicationRegistryProjection(tmp_path)
+    with closing(registry._connect()) as con, con:
+        con.execute("ALTER TABLE application_skill_package_interface DROP COLUMN package_version")
+        con.execute(
+            """INSERT INTO application_skill_package_interface
+               (package_digest,interface_schema,component_ref,package_manifest_digest,interface_digest)
+               VALUES (?,?,?,?,?)""",
+            (_DIGEST_A, SKILL_PACKAGE_INTERFACE_SCHEMA, "skill:example", _DIGEST_B, _DIGEST_C),
+        )
+        assert not navigation_schema_current(con)
+
+    with closing(registry._connect()) as con:
+        assert navigation_schema_current(con)
+        assert con.execute("SELECT package_version FROM application_skill_package_interface").fetchone()[0] == ""
+    assert registry.navigation.prepared_skill_package_digests((_DIGEST_A,)) == frozenset()
+
+
 class _StoreRecord:
     def __init__(self, payload: dict) -> None:
         self._payload = payload
@@ -600,7 +621,7 @@ def test_registry_projection_rebuild_reuses_unchanged_sources_without_manifest_p
     assert service.project_for_component("scenario:cached")[0]["id"] == "cached"
 
 
-def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path) -> None:
+def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Path, monkeypatch) -> None:
     projects = tmp_path / "projects"
     project_ids = [f"project-{index:02d}" for index in range(12)]
     for project_id in project_ids:
@@ -611,11 +632,19 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     changed_id = project_ids[6]
     _write_project(projects, _project(changed_id, "scenario:changed"))
     parsed: list[bytes] = []
+    resolved: list[str] = []
+    resolve = Path.resolve
 
     def observe_parser(raw: bytes, schema: bytes) -> dict:
         parsed.append(raw)
         return compositions._parse_project(raw, schema)
 
+    def observe_resolution(path, *args, **kwargs):
+        if path.name == "project.yaml" and path.parent.parent == projects:
+            resolved.append(path.parent.name)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", observe_resolution)
     result = service.rebuild_development_projects(
         projects,
         parser=observe_parser,
@@ -629,6 +658,7 @@ def test_registry_projection_revalidates_only_the_changed_manifest(tmp_path: Pat
     assert result["manifest_parse_validation_calls"] == 1
     assert result["timings_ms"]["manifest_parse_validation"] >= 0
     assert len(parsed) == 1
+    assert sorted(resolved) == project_ids
     with closing(service._connect()) as con:
         persisted = con.execute(
             "SELECT payload_json FROM projection_journal WHERE operation_id=?",
@@ -1017,6 +1047,40 @@ def test_runtime_shutdown_closes_epoch_without_scanning_or_trusting_projection(t
     assert not receipt["trusted"]
     assert service.latest_epoch()["epoch_id"] == epoch["epoch_id"]
     assert not service.snapshot_trust_state(for_startup=True)["trusted_snapshot"]
+
+
+def test_shutdown_seal_checks_its_witness_and_defers_when_out_of_time(tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+
+    service = ApplicationRegistryProjection(tmp_path)
+    closed = service.start_epoch(runtime_instance_id="runtime.verified")
+    receipt = service.seal_epoch(closed["epoch_id"], verification_budget_s=1.0)
+    assert receipt["seal_status"] == "complete"
+    previous = service.snapshot_trust_state(for_startup=True)
+    assert previous["trusted_snapshot"] is True and previous["sqlite_seal_witness_ms"] >= 0
+    with closing(service._connect()) as con:
+        con.execute("UPDATE projection_epoch SET projection_digest=? WHERE epoch_id=?",
+                    ("sha256:" + "0" * 64, closed["epoch_id"]))
+        con.commit()
+    assert service.snapshot_trust_state(for_startup=True)["reason"] == "snapshot_seal_witness_changed"
+
+    open_epoch = service.start_epoch(runtime_instance_id="runtime.bounded")
+    original = service._source_watermark
+    clock = [time.perf_counter()]
+
+    def finish_after_deadline(con):
+        digest = original(con)
+        clock[0] += 2
+        return digest
+
+    with monkeypatch.context() as slow:
+        slow.setattr(service, "_source_watermark", finish_after_deadline)
+        slow.setattr(time, "perf_counter", lambda: clock[0])
+        receipt = service.seal_epoch(open_epoch["epoch_id"], verification_budget_s=1.0)
+    assert receipt["seal_status"] == "verification_deferred"
+    assert "projection_digest" not in receipt["timings_ms"]
+    assert service.snapshot_trust_state(for_startup=True)["reason"] == "seal_incomplete"
 
 
 def test_corrupt_snapshot_trust_is_retained_before_epoch_start_fails(tmp_path: Path) -> None:

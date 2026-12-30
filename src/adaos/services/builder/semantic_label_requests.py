@@ -39,7 +39,9 @@ def parse_request(instruction: str) -> dict[str, Any] | None:
     return {"kind": "rename", "target_kind": kind, "expected": old, "text": new, "locale": locale}
 
 
-def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, Any]:
+def plan(
+    document: Mapping[str, Any], parsed: Mapping[str, Any], *, brief: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Resolve exact text to one existing ref AND locale, then validate replay."""
     if parsed["kind"] == "clarification":
         return {"status": "clarification_required", "reason": parsed["reason"], "candidates": []}
@@ -60,5 +62,5 @@ def plan(document: Mapping[str, Any], parsed: Mapping[str, Any]) -> dict[str, An
     if parsed["expected"] == parsed["text"]:
         return {"status": "no_change", "reason": "label_already_matches", "candidates": matches}
     op = {"seq": 1, "kind": "label.set", **matches[0], "expected": parsed["expected"], "text": parsed["text"]}
-    reduced = reduce_graph(document, [op], write_refs=[op["ref"]])
+    reduced = reduce_graph(document, [op], write_refs=[op["ref"]], brief=brief)
     return {"status": "planned", "ops": [op], "write_refs": [op["ref"]], "semantic_digest": reduced["semantic_digest"]}

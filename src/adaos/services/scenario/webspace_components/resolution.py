@@ -350,11 +350,20 @@ def _merge_trial_and_ambient_skill_decls(
     return merged
 
 
-def _selected_ui_authority(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
+def _requires_addressed_ui_selection(ctx, identity: Mapping[str, Any] | None) -> bool:
+    return bool(
+        getattr(ctx, "application_registry_profile_required", False) and identity
+        and identity.get("application_id") and identity.get("application_release_digest")
+    )
+
+
+def _selected_ui_authority(
+    ctx, webspace_id, kind, component_id, *, workspace_is_dev=None, require_addressed=False,
+):
     """UI follows this host's exact channel, never another host's legacy Trial."""
     from adaos.services.applications.runtime_selection import selected_application, selected_trial_exact
     authority = selected_application(ctx, webspace_id, kind, component_id,
-        installed_compatibility=False, workspace_is_dev=workspace_is_dev)
+        installed_compatibility=False, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
     if authority is None or authority.runtime_root_ref == "workspace":
         return None, None
     provider = selected_trial_exact(ctx, webspace_id, authority.application_id,
@@ -362,13 +371,9 @@ def _selected_ui_authority(ctx, webspace_id, kind, component_id, *, workspace_is
     return authority, provider
 
 
-def _selected_ui_trial(ctx, webspace_id, kind, component_id, *, workspace_is_dev=None):
-    return _selected_ui_authority(ctx, webspace_id, kind, component_id, workspace_is_dev=workspace_is_dev)[1]
-
-
 def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, declarations,
                                  *, required_skills: set[str] | None = None,
-                                 workspace_is_dev: bool | None = None):
+                                 workspace_is_dev: bool | None = None, require_addressed: bool = False):
     """Read shared UI from the host-selected immutable provider, without starting it."""
     # Only a local, selected immutable provider may mint this render receipt.
     # Mutable and member declarations can contain arbitrary application UI.
@@ -390,7 +395,7 @@ def _selected_shared_skill_decls(runtime, operations, webspace_id, source_mode, 
 
         try:
             authority, provider = _selected_ui_authority(runtime.ctx, webspace_id, "skill", skill,
-                workspace_is_dev=workspace_is_dev)
+                workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
             if provider is None:
                 result.append(declaration)
                 continue
@@ -464,13 +469,14 @@ class WebspaceResolutionService:
         ]
         effective_fingerprint = str(skill_decls_fingerprint or "").strip()
         effective_identity = dict(materialization_identity or {})
+        require_addressed = _requires_addressed_ui_selection(runtime.ctx, effective_identity)
         scenario_content: dict[str, Any] | None = None
         verified_scenario_root = None
         # The workspace read normalizes the UI overlay. Share this classification
         # across the scenario and its providers within this materialization.
         workspace_is_dev = application_workspace_is_dev(runtime.ctx, webspace_id)
         trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id,
-            workspace_is_dev=workspace_is_dev)
+            workspace_is_dev=workspace_is_dev, require_addressed=require_addressed)
         if trial is not None:
             verified_scenario_root = trial.verified_source(trial.component("scenario", scenario_id))
             scenario_content = json.loads(
@@ -504,7 +510,7 @@ class WebspaceResolutionService:
             # the desktop has no explicit runtime selection for this scenario.
             authority = selected_application(
                 runtime.ctx, webspace_id, "scenario", scenario_id,
-                installed_compatibility=True, workspace_is_dev=workspace_is_dev,
+                installed_compatibility=True, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed,
             )
             if authority is not None:
                 store = ApplicationStore(Path(runtime.ctx.paths.state_dir()))
@@ -515,7 +521,7 @@ class WebspaceResolutionService:
                 }
         effective_decls = _selected_shared_skill_decls(
             runtime, operations, webspace_id, source_mode, effective_decls,
-            required_skills=required_skills, workspace_is_dev=workspace_is_dev,
+            required_skills=required_skills, workspace_is_dev=workspace_is_dev, require_addressed=require_addressed,
         )
         effective_fingerprint = operations.fingerprint_json_like(effective_decls)
         source_timings["shared_ui"] = round((time.perf_counter() - stage_started) * 1000, 3)
@@ -526,8 +532,11 @@ class WebspaceResolutionService:
         icons = trial_launcher_icon_resources(runtime.ctx, launchers)
         from adaos.services.applications.runtime_selection import presentation_metadata
 
-        application = presentation_metadata(runtime.ctx, webspace_id, "scenario", scenario_id,
-                                             source_mode=source_mode)
+        preview = effective_identity.get("preview")
+        application = (
+            preview.get("application") if isinstance(preview, Mapping)
+            else presentation_metadata(runtime.ctx, webspace_id, "scenario", scenario_id, source_mode=source_mode)
+        )
         source_timings["launcher_icons"] = round((time.perf_counter() - stage_started) * 1000, 3)
         return effective_decls, effective_fingerprint, {
             "prepared": True,
@@ -590,7 +599,10 @@ class WebspaceResolutionService:
             if isinstance(prepared_identity, Mapping):
                 materialization_identity = dict(prepared_identity)
         else:
-            trial_authority, trial = _selected_ui_authority(runtime.ctx, webspace_id, "scenario", scenario_id)
+            trial_authority, trial = _selected_ui_authority(
+                runtime.ctx, webspace_id, "scenario", scenario_id,
+                require_addressed=_requires_addressed_ui_selection(runtime.ctx, materialization_identity),
+            )
             trial_active = trial is not None
         if external_inputs is None and trial_active:
             ambient_skill_decls = skill_decls_override
@@ -691,7 +703,10 @@ class WebspaceResolutionService:
             metadata["trial_apps"] = trial_launcher_entries(runtime.ctx, webspace_id)
             metadata["trial_icon_resources"] = trial_launcher_icon_resources(runtime.ctx, metadata["trial_apps"])
         metadata["legacy_scenario_fallback"] = legacy_fallback
-        if external_inputs is not None:
+        preview = (materialization_identity or {}).get("preview")
+        if isinstance(preview, Mapping):
+            metadata["application"] = preview.get("application")
+        elif external_inputs is not None:
             metadata["application"] = external_inputs.get("application")
         else:
             from adaos.services.applications.runtime_selection import presentation_metadata
@@ -849,15 +864,23 @@ class WebspaceResolutionService:
         except Exception:
             scenario_dir = None
         if inputs.scenario_source == "application_trial":
-            from adaos.services.applications.runtime_selection import selected_trial
+            from adaos.services.applications.runtime_selection import selected_trial, selected_trial_exact
 
-            selected = selected_trial(runtime.ctx, inputs.webspace_id, "scenario", scenario_id)
+            identity = (inputs.metadata.get("materialization", {}).get("identity", {})
+                        if inputs.verified_scenario_root is not None else {})
+            application_id = identity.get("application_id")
+            release_digest = identity.get("application_release_digest")
+            if inputs.verified_scenario_root is not None and application_id and release_digest:
+                selected = selected_trial_exact(
+                    runtime.ctx, inputs.webspace_id, application_id, release_digest, "scenario", scenario_id, fresh=True,
+                )
+            else:
+                selected = selected_trial(runtime.ctx, inputs.webspace_id, "scenario", scenario_id)
             if selected is None:
                 raise ValueError("Selected Trial disappeared before resource materialization")
             if inputs.verified_scenario_root is not None:
-                identity = inputs.metadata.get("materialization", {}).get("identity", {})
                 if (
-                    identity.get("application_release_digest") != selected.release_digest
+                    release_digest != selected.release_digest
                     or identity.get("revision") != selected.candidate_id
                 ):
                     raise ValueError("Selected Trial changed during materialization")
@@ -1387,6 +1410,7 @@ class WebspaceResolutionService:
             if overlay_has_pinned_applications
             else list(installed_with_auto.get("apps") or [])
         )
+        desktop_config.pop("iconOrderPositions", None)
         desktop_config["iconOrder"] = list(overlay_icon_order)
         desktop_config["iconMediaOverrides"] = operations.coerce_dict((inputs.overlay_snapshot or {}).get("iconMediaOverrides") or {})
         desktop_config["widgetOrder"] = list(overlay_widget_order)
@@ -1426,6 +1450,7 @@ class WebspaceResolutionService:
         desktop_next["pinnedApplications"] = list(
             desktop_config.get("pinnedApplications") or []
         )
+        desktop_next.pop("iconOrderPositions", None)
         desktop_next["iconOrder"] = list(desktop_config.get("iconOrder") or [])
         desktop_next["iconMediaOverrides"] = operations.coerce_dict(desktop_config.get("iconMediaOverrides") or {})
         desktop_next["widgetOrder"] = list(desktop_config.get("widgetOrder") or [])
@@ -1442,13 +1467,24 @@ class WebspaceResolutionService:
             "widgets": [dict(it) for it in merged_widgets],
             "resources": operations.clone_json_like(merged_resources),
         }
+        installed = {
+            "apps": list(installed_with_auto.get("apps") or []),
+            "widgets": list(installed_with_auto.get("widgets") or []),
+        }
         if source_mode == "workspace":
-            # A room participant may inspect its whole Yjs document. Resolve
-            # exact local Application launchers through the authenticated
-            # catalog view, where Application grants can be applied.
-            from adaos.services.applications.presentation import shared_workspace_launcher_catalog
+            from adaos.services.applications.presentation import (
+                shared_workspace_application_layout,
+                shared_workspace_desktop_layout,
+                shared_workspace_installed_layout,
+                shared_workspace_launcher_catalog,
+                shared_workspace_launcher_ids,
+            )
 
             shared_catalog = shared_workspace_launcher_catalog(shared_catalog)
+            shared_launchers = shared_workspace_launcher_ids(shared_catalog)
+            app_with_modals = shared_workspace_application_layout(app_with_modals, shared_launchers)
+            desktop_next = shared_workspace_desktop_layout(desktop_next, shared_launchers)
+            installed = shared_workspace_installed_layout(installed, shared_launchers)
 
         resolved = operations.resolver_outputs_type(
             webspace_id=inputs.webspace_id,
@@ -1460,10 +1496,7 @@ class WebspaceResolutionService:
                 "modals": list(merged_registry.get("modals") or []),
                 "widgets": list(merged_registry.get("widgets") or []),
             },
-            installed={
-                "apps": list(installed_with_auto.get("apps") or []),
-                "widgets": list(installed_with_auto.get("widgets") or []),
-            },
+            installed=installed,
             desktop=desktop_next,
             webio=webio_dict,
             routing=routing_dict,

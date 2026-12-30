@@ -53,6 +53,7 @@ def prepare_initial_replay(*, project_ref, artifact_root, journal_dir, job_id,
     if not re.fullmatch(r'[A-Za-z0-9_.-]{1,160}',job_id):
         raise GenerationInputRejected('context.replay_job_invalid','Recovery needs an exact retained job identity')
     root, journal = Path(artifact_root).resolve(),Path(journal_dir).resolve()
+    owner = None
     if journal.parent != root:
         from .generation_journals import GenerationJournals
         from .authoring_scope import verify_frozen_authoring_scope
@@ -117,7 +118,19 @@ def prepare_initial_replay(*, project_ref, artifact_root, journal_dir, job_id,
             or model_brief.get('brief_ref')!=brief['brief_id'] or model_brief.get('brief_digest')!=brief['digest']
             or plan.get('model_context_digest') and digest(model_brief)!=plan['model_context_digest']):
         raise GenerationInputRejected('context.replay_task_conflict','Recovery cannot change the admitted task, Brief, project or original empty semantic base')
-    return {'schema':'adaos.builder.initial_replay_context.v1','status':'admitted',
+    result = {'schema':'adaos.builder.initial_replay_context.v1','status':'admitted',
         'project_ref':project_ref,'job_id':job_id,'base_ref':expected_base_ref,
         'generation_plan_ref':ref,'brief':copy.deepcopy(brief),
         'original_input_receipt_ref':input_ref['evidence_receipt']['ref'],'provider_calls':0}
+    if plan.get('execution_run_required'):
+        from .generation_authoring import _result_context, retained_generation_result
+
+        if owner is None:
+            raise GenerationInputRejected('context.replay_scope_conflict', 'Run recovery requires a Core-owned journal')
+        inputs = _result_context(journal, source['request_id'])
+        if (inputs['wire'] != wires[0] or inputs['plan'] != plan
+                or any(inputs['origin'].get(key) != value for key, value in owner['source_scope'].items())):
+            raise GenerationInputRejected('context.replay_plan_conflict', 'Recovery needs the original Run and wire admission')
+        if provider_result := retained_generation_result(workflow, inputs, owner['journal_ref']):
+            result['core_generation_result'] = provider_result
+    return result

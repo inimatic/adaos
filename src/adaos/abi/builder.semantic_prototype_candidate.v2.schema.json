@@ -10,7 +10,11 @@
     {"required": ["preserve_baseline"], "propertyNames": {"enum": ["schema", "preserve_baseline"]}}
   ],
   "if": {"required": ["layout"], "properties": {"layout": {"type": "object", "required": ["activity"]}}},
-  "else": {"properties": {"capability_surfaces": {"maxItems": 8}}},
+  "else": {
+    "if": {"required": ["layout"], "properties": {"layout": {"type": "object", "required": ["workspace"]}}},
+    "then": {"properties": {"capability_surfaces": {"maxItems": 16}}},
+    "else": {"properties": {"capability_surfaces": {"maxItems": 8}}}
+  },
   "properties": {
     "schema": { "type": "string", "const": "adaos.builder.semantic_prototype_candidate.v2" },
     "preserve_baseline": {"type": "object", "additionalProperties": false, "required": ["baseline_digest"], "properties": {"baseline_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}}},
@@ -102,7 +106,7 @@
         {
           "type": "object", "additionalProperties": false, "required": ["kind", "id"],
           "properties": {
-            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode",
+            "kind": { "type": "string", "enum": ["resource", "relationship", "view", "section", "query", "surface", "command", "state", "group", "mode", "operation", "command_bar",
               "activity",
               "moment"] },
             "id": { "$ref": "#/$defs/id" }
@@ -199,6 +203,21 @@
               "required": [
                 "ru"
               ]
+            },
+            {
+              "required": [
+                "fr"
+              ]
+            },
+            {
+              "required": [
+                "ch"
+              ]
+            },
+            {
+              "required": [
+                "ar"
+              ]
             }
           ],
           "properties": {
@@ -208,6 +227,21 @@
               "maxLength": 400
             },
             "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "fr": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ch": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            "ar": {
               "type": "string",
               "minLength": 1,
               "maxLength": 400
@@ -239,6 +273,21 @@
                   "required": [
                     "ru"
                   ]
+                },
+                {
+                  "required": [
+                    "fr"
+                  ]
+                },
+                {
+                  "required": [
+                    "ch"
+                  ]
+                },
+                {
+                  "required": [
+                    "ar"
+                  ]
                 }
               ],
               "properties": {
@@ -248,6 +297,21 @@
                   "maxLength": 400
                 },
                 "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "fr": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ch": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "ar": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 400
@@ -580,6 +644,21 @@
           "required": [
             "ru"
           ]
+        },
+        {
+          "required": [
+            "fr"
+          ]
+        },
+        {
+          "required": [
+            "ch"
+          ]
+        },
+        {
+          "required": [
+            "ar"
+          ]
         }
       ],
       "properties": {
@@ -592,7 +671,130 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 160
+        },
+        "fr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ar": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
         }
+      }
+    },
+    "workspaceOperationDescription": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Body copy for an operation review or transfer confirmation. Keep each translation within 600 characters.",
+      "anyOf": [{"required": ["en"]}, {"required": ["ru"]}, {"required": ["fr"]}, {"required": ["ch"]}, {"required": ["ar"]}],
+      "properties": {
+        "en": {"type": "string", "minLength": 1, "maxLength": 600},
+        "ru": {"type": "string", "minLength": 1, "maxLength": 600}, "fr": {"type": "string", "minLength": 1, "maxLength": 600}, "ch": {"type": "string", "minLength": 1, "maxLength": 600}, "ar": {"type": "string", "minLength": 1, "maxLength": 600}
+      }
+    },
+    "workspaceBrowsing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["panes", "locations", "entry_location_field_ref", "entry_child_location_field_ref", "name_field_ref", "description_field_ref", "preview_field_refs", "summary_region_ref", "queue_region_ref", "operations", "command_bars"],
+      "description": "Bounded fixture browsing for two existing table views. Resource records supply entries. The declared locations provide a hierarchy, independent pane state, current rows, and marked groups.",
+      "properties": {
+        "panes": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/workspaceBrowsingPane"}},
+        "pane_chrome": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["show_titles", "navigation"],
+          "properties": {
+            "show_titles": {"type": "boolean", "description": "Show each table title above its rows. Pane switch labels and accessible names are independent."},
+            "navigation": {"type": "string", "enum": ["stacked", "inline"], "description": "Inline puts the source picker beside source-relative breadcrumbs. The picker returns to the source root, and breadcrumbs replace the separate Up button."}
+          }
+        },
+        "locations": {"type": "array", "minItems": 2, "maxItems": 30, "items": {"$ref": "#/$defs/workspaceLocation"}},
+        "entry_location_field_ref": {"$ref": "#/$defs/workspaceId"},
+        "entry_child_location_field_ref": {"type": ["string", "null"]},
+        "name_field_ref": {"$ref": "#/$defs/workspaceId"},
+        "description_field_ref": {"type": ["string", "null"], "description": "Optional short text or choice field for the selected-record summary. Use null if no compact metadata applies."},
+        "preview_field_refs": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceId"}, "description": "Fields displayed in the preview pane, including any long text or file contents."},
+        "summary_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
+        "queue_region_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]},
+        "operations": {"type": "array", "maxItems": 20, "items": {"$ref": "#/$defs/workspaceOperation"}},
+        "command_bars": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/workspaceCommandBar"}}
+      }
+    },
+    "workspaceBrowsingPane": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["view_ref", "initial_location_ref"],
+      "description": "A table view in one compact peer region and its initial location.",
+      "properties": {
+        "view_ref": {"$ref": "#/$defs/workspaceId"},
+        "initial_location_ref": {"$ref": "#/$defs/workspaceId"}
+      }
+    },
+    "workspaceLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "parent_ref"],
+      "description": "A localized location. A root location has a null parent.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "parent_ref": {"anyOf": [{"$ref": "#/$defs/workspaceId"}, {"type": "null"}]}
+      }
+    },
+    "workspaceOperation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "operation", "target", "description"],
+      "description": "An operation names its effect and target. Its invocation surfaces and keys are declared by command bars. A review is an explicitly simulated operation with contextual information.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "operation": {"type": "string", "enum": ["preview", "select_all", "clear_selection", "open_view", "review", "enqueue", "toggle_queue"]},
+        "target": {"type": "string", "enum": ["workspace", "current_record", "active_location", "marked_records", "marked_records_to_peer"]},
+        "view_ref": {"type": "string", "pattern": "^(view|section):[a-z][a-z0-9_-]{0,63}$", "description": "Only for open_view. Reference an existing modal editor, a collection inside a settings section, or the settings section itself."},
+        "description": {"anyOf": [{"$ref": "#/$defs/workspaceOperationDescription"}, {"type": "null"}]}
+      }
+    },
+    "workspaceCommandBar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "region_ref", "band", "visibility", "buttons", "menus"],
+      "description": "A set of buttons or grouped menus in one declared region. Menu options and buttons can reference the same operation.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "region_ref": {"$ref": "#/$defs/workspaceId"},
+        "band": {"type": "string", "enum": ["top", "bottom"]},
+        "visibility": {"type": "string", "enum": ["all", "wide", "compact"]},
+        "buttons": {"type": "array", "minItems": 0, "maxItems": 14, "items": {"$ref": "#/$defs/workspaceCommandButton"}},
+        "menus": {"type": "array", "minItems": 0, "maxItems": 8, "items": {"$ref": "#/$defs/workspaceCommandMenu"}}
+      }
+    },
+    "workspaceCommandButton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation_ref", "shortcut"],
+      "description": "Invoke an operation with a button and an optional function key.",
+      "properties": {
+        "operation_ref": {"$ref": "#/$defs/workspaceId"},
+        "shortcut": {"anyOf": [{"type": "string", "enum": ["F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]}, {"type": "null"}]}
+      }
+    },
+    "workspaceCommandMenu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "operation_refs"],
+      "description": "A menu grouping declared operations. Each menu item invokes the referenced operation.",
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "label": {"$ref": "#/$defs/workspaceText"},
+        "operation_refs": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/workspaceId"}}
       }
     },
     "workspaceComposition": {
@@ -604,6 +806,7 @@
         "compact_peers"
       ],
       "properties": {
+        "browsing": { "anyOf": [{ "$ref": "#/$defs/workspaceBrowsing" }, { "type": "null" }] },
         "mode_switcher": {
           "anyOf": [
             {
@@ -766,7 +969,7 @@
       "properties": {
         "ref": {
           "type": "string",
-          "pattern": "^(view|surface):[A-Za-z][A-Za-z0-9_.-]*$"
+          "pattern": "^(view|surface|group):[A-Za-z][A-Za-z0-9_.-]*$"
         },
         "slot": {
           "enum": [
@@ -825,6 +1028,15 @@
       "properties": {
         "id": { "$ref": "#/$defs/id" },
         "role": { "enum": ["navigation", "toolbar", "collection", "main", "detail", "inspector", "utility", "status", "commands"] },
+        "placement": {
+          "type": ["object", "null"], "additionalProperties": false,
+          "required": ["band", "order"],
+          "properties": {
+            "band": { "enum": ["top", "body", "bottom"] },
+            "order": { "type": "integer", "minimum": 0, "maximum": 100 }
+          },
+          "description": "Place a region in a full-width band above or below the body panes, or order it within the body of a split/workbench layout. Null retains role-based placement."
+        },
         "priority": { "type": "integer", "minimum": 0, "maximum": 100,
           "description": "Higher numbers place implicitly ordered inline regions earlier when they stack on compact screens." },
         "scroll": { "enum": ["page", "region", "none"] },
@@ -863,6 +1075,11 @@
           "$ref": "#/$defs/workspaceMetricSurface"
         },
         {
+          "$ref": "#/$defs/workspaceChartSurface"
+        },
+        {"$ref": "#/$defs/workspaceResultSurface"},
+        {"$ref": "#/$defs/workspaceDecisionSurface"},
+        {
           "$ref": "#/$defs/workspacePreviewSurface"
         }
       ]
@@ -880,6 +1097,21 @@
           "required": [
             "ru"
           ]
+        },
+        {
+          "required": [
+            "fr"
+          ]
+        },
+        {
+          "required": [
+            "ch"
+          ]
+        },
+        {
+          "required": [
+            "ar"
+          ]
         }
       ],
       "properties": {
@@ -889,6 +1121,21 @@
           "maxLength": 1000
         },
         "ru": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "fr": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "ar": {
           "type": "string",
           "minLength": 1,
           "maxLength": 1000
@@ -1893,6 +2140,118 @@
         }
       }
     },
+    "workspaceChartPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": {"type": "string", "minLength": 1, "maxLength": 80},
+        "y": {"type": ["number", "null"], "minimum": -1000000000000000, "maximum": 1000000000000000,
+              "description": "Use null for a missing observation at this position."}
+      }
+    },
+    "workspaceChartFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "points"],
+      "properties": {
+        "label": {"$ref": "#/$defs/surfaceText"},
+        "points": {"type": "array", "maxItems": 32,
+                   "items": {"$ref": "#/$defs/workspaceChartPoint"}}
+      }
+    },
+    "workspaceChartProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "point_count", "observed_count"],
+      "properties": {
+        "kind": {"type": "string", "const": "metric_series"},
+        "point_count": {"type": "integer", "minimum": 0, "maximum": 32},
+        "observed_count": {"type": "integer", "minimum": 0, "maximum": 32}
+      }
+    },
+    "workspaceChartSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "visual.metricChart"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.workspace_chart_fixture.v1"},
+        "fixture": {"$ref": "#/$defs/workspaceChartFixture"},
+        "proof": {"$ref": "#/$defs/workspaceChartProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
+      }
+    },
+    "workspaceResultItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "revision", "status", "current", "eligible", "result_ref", "decision_ref"],
+      "properties": {
+        "id": {"$ref": "#/$defs/surfaceRecordId"},
+        "title": {"$ref": "#/$defs/surfaceText"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 120},
+        "status": {"$ref": "#/$defs/surfaceText"},
+        "current": {"type": "boolean"},
+        "eligible": {"type": "boolean"},
+        "result_ref": {"type": ["string", "null"], "pattern": "^surface:[A-Za-z][A-Za-z0-9_.-]*$"},
+        "decision_ref": {"type": ["string", "null"], "pattern": "^surface:[A-Za-z][A-Za-z0-9_.-]*$"}
+      }
+    },
+    "workspaceResultFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initial_selection_ref", "items"],
+      "properties": {
+        "initial_selection_ref": {"anyOf": [{"$ref": "#/$defs/surfaceRecordId"}, {"type": "null"}]},
+        "items": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"$ref": "#/$defs/workspaceResultItem"}}
+      }
+    },
+    "workspaceResultSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "presentation", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "visual.resultViewer"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.workspace_results_fixture.v1"},
+        "presentation": {"type": "string", "enum": ["list", "cards"]},
+        "fixture": {"$ref": "#/$defs/workspaceResultFixture"},
+        "proof": {"$ref": "#/$defs/workspaceInspectionProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
+      }
+    },
+    "workspaceDecisionFixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "question"],
+      "properties": {
+        "status": {"type": "string", "enum": ["unknown", "input_required", "completed"]},
+        "question": {"anyOf": [{"$ref": "#/$defs/surfaceText"}, {"type": "null"}]}
+      }
+    },
+    "workspaceDecisionSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "capability_ref", "region_role", "title", "binding_mode", "binding_contract", "fixture", "proof"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "capability_ref": {"type": "string", "const": "feedback.nextDecision"},
+        "region_role": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/localizedText"},
+        "binding_mode": {"type": "string", "const": "fixture"},
+        "binding_contract": {"type": "string", "const": "adaos.ui.task_progress.v1"},
+        "fixture": {"$ref": "#/$defs/workspaceDecisionFixture"},
+        "proof": {"$ref": "#/$defs/workspaceOperationProof"},
+        "fulfills": {"$ref": "#/$defs/fulfills"}
+      }
+    },
     "sitePreviewSurface": {
       "type": "object",
       "additionalProperties": false,
@@ -1921,11 +2280,18 @@
     },
     "audioTimelineValue": {
       "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms", "peaks"],
+      "dependentRequired": { "media_start_ms": ["media_end_ms"], "media_end_ms": ["media_start_ms"] },
       "properties": {
         "start_ms": { "type": "integer" },
         "end_ms": { "type": "integer" },
+        "media_start_ms": { "type": "integer", "minimum": 0 },
+        "media_end_ms": { "type": "integer", "minimum": 0 },
         "peaks": { "type": "array", "items": { "type": "number" } },
         "markers": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
+          "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
+        } },
+        "breaks": { "type": "array", "items": {
           "type": "object", "additionalProperties": false, "required": ["start_ms", "end_ms"],
           "properties": { "start_ms": { "type": "integer" }, "end_ms": { "type": "integer" } }
         } }
@@ -1934,10 +2300,13 @@
     "localizedText": {
       "type": "object",
       "additionalProperties": false,
-      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }],
+      "anyOf": [{ "required": ["en"] }, { "required": ["ru"] }, { "required": ["fr"] }, { "required": ["ch"] }, { "required": ["ar"] }],
       "properties": {
         "en": { "type": "string", "minLength": 1, "maxLength": 500 },
-        "ru": { "type": "string", "minLength": 1, "maxLength": 500 }
+        "ru": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "fr": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ch": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "ar": { "type": "string", "minLength": 1, "maxLength": 500 }
       }
     },
     "resource": {
@@ -2149,6 +2518,10 @@
           "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
           "description": "In a reading view, place its decision after this visible evidence field. Leave null to keep decisions after all fields."
         },
+        "draft_selection_field_ref": {
+          "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }],
+          "description": "In a selected-record update editor, expose the current caret or selection in this editable long-text field. Use null when the workflow only submits the whole draft."
+        },
         "supporting_field_refs": {
           "type": "array", "maxItems": 24, "uniqueItems": true, "items": { "$ref": "#/$defs/id" },
           "description": "In a reading view, supplementary fields the user can reveal after the main evidence and decision. Choose a subset of field_refs without the decision anchor. Use an empty list when all fields belong in the main view."
@@ -2189,9 +2562,13 @@
       "type": "object", "additionalProperties": false,
       "required": ["mode", "indicator", "row_activation"],
       "properties": {
-        "mode": { "enum": ["none", "single"] },
-        "indicator": { "enum": ["none", "radio", "row_accent"] },
-        "row_activation": { "enum": ["none", "select", "open_details"] }
+        "mode": { "enum": ["none", "single", "multiple"] },
+        "indicator": { "enum": ["none", "radio", "row_accent", "checkbox"] },
+        "row_activation": { "enum": ["none", "select", "open_details"] },
+        "scope": {
+          "enum": ["resource", "view", null],
+          "description": "Use view for collections that browse the same resource with independent selection. Otherwise share the resource cursor."
+        }
       }
     },
     "previewAction": {
@@ -2234,9 +2611,31 @@
       "properties": {
         "field_ref": { "$ref": "#/$defs/id" },
         "overflow": { "enum": ["wrap", "truncate"] },
-        "align": { "enum": ["start", "center", "end"] }
+        "align": { "enum": ["start", "center", "end"] },
+        "table": { "$ref": "#/$defs/tableFieldPresentation" }
       },
       "description": "Optional per-visible-field text policy for lists/cards/tables. Wrap is the default; truncate is an explicit compact summary with full text available on hover."
+    },
+    "tableFieldPresentation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["width_px", "compact_visibility", "sortable", "leading_icon"],
+      "properties": {
+        "width_px": { "type": ["integer", "null"], "minimum": 48, "maximum": 480 },
+        "compact_visibility": { "enum": ["hide", null] },
+        "sortable": { "type": "boolean" },
+        "leading_icon": { "anyOf": [{ "$ref": "#/$defs/tableLeadingIcon" }, { "type": "null" }] }
+      },
+      "description": "Presentation of a table column. A leading icon uses invisible record fields and precedes the named field in a narrow unlabeled cell."
+    },
+    "tableLeadingIcon": {
+      "type": "object", "additionalProperties": false,
+      "required": ["icon_field_ref", "tooltip_field_ref", "tone_field_ref"],
+      "properties": {
+        "icon_field_ref": { "$ref": "#/$defs/id" },
+        "tooltip_field_ref": { "type": ["string", "null"] },
+        "tone_field_ref": { "type": ["string", "null"] }
+      },
+      "description": "Bind the icon name and optional tooltip and theme tone to short text fields on the same record. Keep the icon field out of visible field_refs."
     },
     "media": {
       "type": "object", "additionalProperties": false,
@@ -2364,7 +2763,7 @@
       "additionalProperties": false,
       "required": ["kind", "id"],
       "properties": {
-        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode",
+        "kind": { "type": "string", "enum": ["resource", "relationship", "field", "view", "query", "surface", "command", "state", "group", "mode", "operation", "command_bar",
               "activity",
               "moment"] },
         "id": { "$ref": "#/$defs/id" }

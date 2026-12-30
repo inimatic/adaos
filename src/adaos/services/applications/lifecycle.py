@@ -89,13 +89,20 @@ def workspace_release_kind(store, application_id: str, digest: str, *, verified_
 _INSTALLATION_UNOBSERVED = object()
 
 
+def matches_active_installation(installation: Any, release_digest: str) -> bool:
+    return bool(installation is not None and installation.status == "active"
+                and installation.installed_release_digest == release_digest)
+
+
 def observe_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                               store=None, transition_pending: bool | None = None,
                               installation: Any = _INSTALLATION_UNOBSERVED,
-                              workspace_kind: str | None = None) -> dict[str, Any]:
+                              workspace_kind: str | None = None,
+                              workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     """One cheap admission projection shared by inventory, detail and clock observer."""
     fact = _observe_selected_runtime_admission(state, selected, now=now, store=store,
-                                               installation=installation, workspace_kind=workspace_kind)
+                                               installation=installation, workspace_kind=workspace_kind,
+                                               workspace_channels=workspace_channels)
     if selected is not None and (transition_pending if transition_pending is not None
                                  else bool(ApplicationRuntimeChannel(state, selected.application_id).pending_transitions())):
         fact.update(admission="recovery_required", reason="RuntimeTransitionPending")
@@ -110,16 +117,17 @@ def _workspace_admission(kind: str) -> dict[str, Any]:
 
 def observe_effective_runtime_admission(state: Path, application_id: str, edition: Any, installation: Any = None,
                                         *, now: datetime | None = None, store=None, baseline_kind: str | None = None,
-                                        transition_pending: bool | None = None) -> dict[str, Any]:
+                                        transition_pending: bool | None = None,
+                                        workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Observe selection or the installed baseline without fabricating a placement."""
     if edition is not None:
         return observe_runtime_admission(state, edition, now=now, store=store,
                                          transition_pending=transition_pending, installation=installation,
-                                         workspace_kind=baseline_kind)
+                                         workspace_kind=baseline_kind, workspace_channels=workspace_channels)
     baseline_active = installation is not None and installation.status == "active"
     if baseline_active:
         kind = baseline_kind or workspace_release_kind(store or ApplicationStore(state), application_id,
-                                                       installation.installed_release_digest)
+                                                       installation.installed_release_digest, channels=workspace_channels)
         fact = _workspace_admission(kind)
     else:
         fact = _observe_selected_runtime_admission(state, None, now=now, store=store)
@@ -144,7 +152,8 @@ def trial_launcher_blocker(admission: dict[str, Any]) -> str | None:
 
 def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: datetime | None = None,
                                         store=None, installation: Any = _INSTALLATION_UNOBSERVED,
-                                        workspace_kind: str | None = None) -> dict[str, Any]:
+                                        workspace_kind: str | None = None,
+                                        workspace_channels: Mapping[str, str] | None = None) -> dict[str, Any]:
     observed = now or datetime.now(timezone.utc)
     if selected is None:
         return {"admission": "not_selected", "reason": "NoSelectedRuntime", "expires_at": None,
@@ -156,12 +165,12 @@ def _observe_selected_runtime_admission(state: Path, selected: Any, *, now: date
                 installation = actual_store.get_installation(selected.application_id)
             except FileNotFoundError:
                 installation = None
-        if (installation is None or installation.status != "active"
-                or installation.installed_release_digest != selected.release_digest):
+        if not matches_active_installation(installation, selected.release_digest):
             return {"admission": "unavailable", "reason": "SelectedInstallationChanged",
                     "expires_at": None, "remaining_seconds": None, "admission_kind": None,
                     "trial_expires_at": None}
-        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest)
+        kind = workspace_kind or workspace_release_kind(actual_store, selected.application_id, selected.release_digest,
+                                                        channels=workspace_channels)
         return _workspace_admission(kind)
     from .local_beta_admission import read_local_beta_admission
     candidate_id = selected.runtime_root_ref.removeprefix("trial:")
@@ -383,7 +392,13 @@ class ApplicationLifecycleService:
                     break
         integrity = dict(runtime_revisions or {})
         if integrity.get("status") in {"unavailable", "drift"} and admission in {"admitted", "expiring"}:
-            admission, reason = "unavailable", "RuntimeIntegrityUnavailable"
+            expired = any(item.get("release_digest") == digest and item.get("reason") == "TrialExpired"
+                          for item in integrity.get("beta") or ())
+            admission, reason = ("expired", "TrialExpired") if is_beta and expired else (
+                "unavailable", "RuntimeIntegrityUnavailable")
+        stable_integrity = integrity.get("stable") or {}
+        stable_drift = (baseline_active and stable_integrity.get("release_digest") == baseline.installed_release_digest
+                        and stable_integrity.get("status") in {"drift", "unavailable"})
         operation = self.store.latest_application_operation(application_id,
             require_addressed=bool(getattr(self.owner, "application_registry_profile_required", False)))
         from .materialization import request_path, _materialization_identity
@@ -424,6 +439,8 @@ class ApplicationLifecycleService:
                 "review": _operation_review(operation, baseline),
                 "automatic": bool((operation.result.get("confirmation") or {}).get("confirmed")),
                 "execution_status": (operation.result.get("execution") or {}).get("status"),
+                "execution_effects_started": (operation.result.get("execution") or {}).get("effects_started"),
+                "preflight_check": (operation.result.get("execution") or {}).get("preflight_check"),
                 "execution_failure": (operation.result.get("execution") or {}).get("failure"),
                 "retry_at": (operation.result.get("execution") or {}).get("retry_at"),
                 "status": operation.status, "revision": operation.revision,
@@ -483,8 +500,8 @@ class ApplicationLifecycleService:
                 "ExactAcceptedTrialRequired", "applications.apply"),
             "deactivate_beta": _action(is_beta and transition is None,
                 "SelectedBetaRequired" if not is_beta else "ReviewRuntimeAndDataDisposition"),
-            "restore_stable": _action(is_beta and stable_baseline and transition is None,
-                "VerifiedStableBaselineRequired"),
+            "restore_stable": _action(is_beta and stable_baseline and not stable_drift and transition is None,
+                "StableSourceChanged" if stable_drift else "VerifiedStableBaselineRequired"),
             "uninstall_beta": _action(is_beta and not baseline_active and removable and transition is None,
                 "BetaOnlyInstallationRequired"),
             "uninstall": _action(bool(digest) and removable and transition is None,
