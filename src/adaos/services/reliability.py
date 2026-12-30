@@ -4148,7 +4148,6 @@ def _member_access_policy_inventory_map() -> dict[str, dict[str, Any]]:
             display_name
             or (node_names[0] if node_names else "")
             or str(raw.get("hostname") or "").strip()
-            or node_id
         )
         result[node_id] = {
             "ref": f"member:{node_id}",
