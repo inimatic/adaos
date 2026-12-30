@@ -4628,7 +4628,9 @@ def test_automation_snapshot_uses_project_owned_skill_ui_when_scenario_has_none(
 
 
 def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_path: Path) -> None:
-    from adaos.services.builder.automation_snapshot import read_automation_application, read_automation_ui
+    from adaos.services.builder.automation_snapshot import (
+        bind_application_checkpoint, read_automation_application, read_automation_ui,
+    )
 
     scenarios = tmp_path / "scenarios"
     projects = tmp_path / "projects"
@@ -4654,6 +4656,23 @@ def test_automation_snapshot_keeps_application_versions_with_their_exact_ui(tmp_
     for task, version in snapshots.items():
         assert read_automation_application(root, "drive_view", task)["version"] == version
         assert read_automation_ui(root, "drive_view", task)["ui"]["application"]["title"] == task
+    checkpoint = {
+        "schema": "adaos.builder.project_composition_checkpoint.v1",
+        "status": "applied",
+        "project_ref": "project:drive",
+        "task_id": "task.new",
+        "previous_version": "0.1.25",
+        "version": "0.1.26",
+        "manifest_digest": "sha256:" + "a" * 64,
+    }
+    with pytest.raises(ValueError, match="this Automation task"):
+        bind_application_checkpoint(root, "drive_view", "task.old", checkpoint)
+    frozen_metadata = (root / "snapshot.json").read_bytes()
+    bind_application_checkpoint(root, "drive_view", "task.new", checkpoint)
+    assert (root / "snapshot.json").read_bytes() == frozen_metadata
+    assert read_automation_application(root, "drive_view", "task.old")["version"] == "0.1.24"
+    assert read_automation_application(root, "drive_view", "task.new")["version"] == "0.1.26"
+    assert read_automation_ui(root, "drive_view", "task.new")["ui"]["application"]["title"] == "task.new"
 
 
 def test_automation_snapshot_rejects_descriptorless_scenario_without_owned_ui(

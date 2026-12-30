@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from adaos.services.artifact_pipeline.storage import mutation_lock
+from adaos.services.artifact_pipeline.storage import atomic_write_json, mutation_lock
 from adaos.services.yaml_documents import load_safe_yaml
 
 
@@ -62,10 +62,62 @@ def snapshot_application(root: Path, project_ref: str) -> dict | None:
 def read_automation_application(root: Path, scenario_id: str, task_id: str) -> dict | None:
     with mutation_lock(snapshot_lock_path(root)):
         snapshot, metadata = _read_snapshot(root, scenario_id, task_id)
-        return _saved_application(snapshot, metadata)
+        return _saved_application(root, snapshot, metadata)
 
 
-def _saved_application(snapshot: Path, metadata: dict) -> dict | None:
+def _application_checkpoint_path(root: Path, metadata: dict) -> Path:
+    task_id = str(metadata.get("task_id") or "")
+    if not _TASK_ID.fullmatch(task_id):
+        raise ValueError("Invalid Automation Application checkpoint task")
+    return root.parent / "automation_application_checkpoints" / f"{task_id}.json"
+
+
+def _application_checkpoint(root: Path, metadata: dict) -> dict:
+    path = _application_checkpoint_path(root, metadata)
+    if not path.is_file():
+        return {}
+    record = json.loads(path.read_bytes())
+    if (not isinstance(record, dict) or record.get("task_id") != metadata.get("task_id")
+            or record.get("project_ref") != metadata.get("project_ref")
+            or record.get("file_digests") != metadata.get("file_digests")):
+        raise ValueError("Application checkpoint does not match the retained Automation source")
+    return record
+
+
+def read_application_checkpoint(root: Path, scenario_id: str, task_id: str) -> dict:
+    with mutation_lock(snapshot_lock_path(root)):
+        _, metadata = _read_snapshot(root, scenario_id, task_id)
+        return _application_checkpoint(root, metadata)
+
+
+def bind_application_checkpoint(root: Path, scenario_id: str, task_id: str, checkpoint: dict) -> dict:
+    """Persist the accepted Project version alongside the exact validated UI."""
+    project_ref = str(checkpoint.get("project_ref") or "")
+    version = str(checkpoint.get("version") or "")
+    if (checkpoint.get("schema") != "adaos.builder.project_composition_checkpoint.v1"
+            or checkpoint.get("status") != "applied" or checkpoint.get("task_id") != task_id
+            or not project_ref.startswith("project:") or not version or not checkpoint.get("manifest_digest")):
+        raise ValueError("An applied Project checkpoint for this Automation task is required")
+    with mutation_lock(snapshot_lock_path(root)):
+        snapshot, metadata = _read_snapshot(root, scenario_id, task_id)
+        application = _saved_application(root, snapshot, metadata) or {}
+        if (metadata.get("project_ref") != project_ref
+                or application.get("id") != project_ref.removeprefix("project:")
+                or application.get("version") not in {version, checkpoint.get("previous_version")}):
+            raise ValueError("Project checkpoint does not match the retained Automation source")
+        accepted = {**application, "version": version}
+        # Keep the frozen source readable by exact-digest continuations.
+        record = {key: checkpoint[key] for key in ("project_ref", "task_id", "version", "manifest_digest")}
+        record.update(application=accepted, file_digests=metadata.get("file_digests"))
+        if _application_checkpoint(root, metadata) != record:
+            atomic_write_json(_application_checkpoint_path(root, metadata), record)
+        return accepted
+
+
+def _saved_application(root: Path, snapshot: Path, metadata: dict) -> dict | None:
+    checkpoint = _application_checkpoint(root, metadata)
+    if checkpoint:
+        return checkpoint["application"]
     if "application" in metadata:
         return metadata["application"]
     project_ref = str(metadata.get("project_ref") or "")
@@ -94,9 +146,9 @@ def _read_automation_ui(
 ) -> tuple[dict, dict | None]:
     with mutation_lock(snapshot_lock_path(root)):
         try:
-            root, metadata = _read_snapshot(root, scenario_id, task_id)
-            raw = (root / "webui.json").read_bytes()
-            application = _saved_application(root, metadata) if include_application else None
+            snapshot, metadata = _read_snapshot(root, scenario_id, task_id)
+            raw = (snapshot / "webui.json").read_bytes()
+            application = _saved_application(root, snapshot, metadata) if include_application else None
             digests = metadata.get("file_digests")
             if isinstance(digests, dict) and digests.get("webui.json") != hashlib.sha256(raw).hexdigest():
                 raise ValueError("Automation Preview snapshot content changed")
@@ -107,8 +159,8 @@ def _read_automation_ui(
                     relative = f"assets/i18n/{locale}.json"
                     if relative not in digests:
                         continue
-                    path = root / relative
-                    if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()) or path.stat().st_size > 1024*1024:
+                    path = snapshot / relative
+                    if path.is_symlink() or not path.resolve().is_relative_to(snapshot.resolve()) or path.stat().st_size > 1024*1024:
                         raise ValueError("Automation Preview locale snapshot is unavailable")
                     locale_raw = path.read_bytes()
                     if hashlib.sha256(locale_raw).hexdigest() != digests[relative]:

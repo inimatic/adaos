@@ -1912,6 +1912,24 @@ def _continuation_allows_large_manifest_rewrite(
     )
 
 
+def _retained_manifest_scope_guard(run_root: Path, failure: Mapping[str, Any]) -> bool:
+    if str(failure.get("stage") or "") != "deterministic_validation":
+        return False
+    try:
+        report = json.loads((run_root / "output" / "test_report.json").read_bytes())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(report, Mapping) or report.get("ok") is not False:
+        return False
+    errors = report.get("errors")
+    return (
+        isinstance(errors, list)
+        and len(errors) == 1
+        and str(errors[0]).startswith("large declarative manifest rewrite is not admitted for this bounded Builder task:")
+        and errors[0] in str(failure.get("message") or "")
+    )
+
+
 def _compact_automation_path(state_dir, kind, identifier):
     return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
 
@@ -6264,6 +6282,7 @@ class BuilderAutomationService:
             "eligible": not blockers,
             "model_policy": "forbid",
             "source_task_id": selected_task_id,
+            "manifest_scope_review_available": bool(checkpoint and _retained_manifest_scope_guard(run_root, source_failure)),
             "checks": checks,
             "blockers": blockers,
             "checkpoint": checkpoint,
@@ -6427,6 +6446,7 @@ class BuilderAutomationService:
         source_task_id: str | None = None,
         repair_brief: Mapping[str, Any] | None = None,
         validation_timeout_seconds: int | None = None,
+        reviewed_manifest_preflight: str | None = None,
     ) -> dict[str, Any]:
         """Validate retained source, optionally applying exact guarded edits."""
 
@@ -6459,6 +6479,12 @@ class BuilderAutomationService:
             # gates; a no-model successor must not silently lose UI authority.
             session = self.get_session(object_type, object_id) or {}
             checkpoint = dict(admission.get("checkpoint") or {})
+            if reviewed_manifest_preflight is not None:
+                if (admission.get("manifest_scope_review_available") is not True
+                        or reviewed_manifest_preflight != checkpoint.get("preflight_digest")
+                        or repair_brief is not None):
+                    raise ValueError("Manifest scope review does not match the retained candidate")
+                checkpoint.update(reason="manifest_scope_requalified_after_guard", allow_large_manifest_rewrite=True)
             wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
                 run = Path(self.runs_root) / _safe_token(checkpoint["source_task_id"])
@@ -14272,6 +14298,7 @@ class BuilderAutomationService:
                     checkpoints=checkpoints,
                 )
             )
+            self._bind_preview_application_checkpoint(object_type, object_id, readiness)
         if self._session_requires_aprobation_trial(current):
             readiness["aprobation"] = self._ensure_governed_aprobation_trial(
                 current,
@@ -15717,6 +15744,7 @@ class BuilderAutomationService:
                             checkpoints=readiness["vcs_checkpoints"],
                         )
                     )
+                    self._bind_preview_application_checkpoint(object_type, object_id, readiness)
 
             if (
                 object_type == "skill"
@@ -16327,6 +16355,20 @@ class BuilderAutomationService:
             separators=(",", ":"),
         ).encode("utf-8")
         return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+    def _bind_preview_application_checkpoint(
+        self, object_type: str, object_id: str, readiness: dict[str, Any],
+    ) -> None:
+        snapshot = readiness.get("automation_snapshot") or {}
+        checkpoint = readiness.get("project_composition_checkpoint") or {}
+        if object_type != "scenario" or not snapshot.get("application") or checkpoint.get("status") != "applied":
+            return
+        from .automation_snapshot import bind_application_checkpoint
+
+        snapshot["application"] = bind_application_checkpoint(
+            self._workflow().automation_snapshot_root(object_type, object_id),
+            object_id, str(readiness["task_id"]), checkpoint,
+        )
 
     def _ensure_project_composition_checkpoint(
         self,

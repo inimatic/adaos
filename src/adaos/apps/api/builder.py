@@ -5,7 +5,7 @@ import logging
 import re
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.requests import ClientDisconnect
@@ -302,6 +302,7 @@ class BuilderAutomationPreservedValidationRequest(BuilderAutomationPreservedCand
     validation_timeout_seconds: int | None = Field(
         default=None, strict=True, ge=1, le=MAX_PRESERVED_PYTEST_WALL_SECONDS
     )
+    reviewed_manifest_preflight: str | None = Field(default=None, pattern=r"^sha256:[a-f0-9]{64}$")
 
 
 class BuilderAutomationRepackageRequest(BuilderAutomationRecoveryRequest):
@@ -715,6 +716,8 @@ def validate_preserved_automation_candidate(
             object_id=body.object_id,
             source_task_id=body.source_task_id,
             validation_timeout_seconds=body.validation_timeout_seconds,
+            **({"reviewed_manifest_preflight": body.reviewed_manifest_preflight}
+               if body.reviewed_manifest_preflight is not None else {}),
         )
     except (FileNotFoundError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1080,6 +1083,7 @@ async def open_workbench_dev_webspace(
     ticket_id: str | None = None,
     selected_object_type: str | None = None,
     selected_object_id: str | None = None,
+    expected_alpha_version: str | None = Query(default=None, min_length=1, max_length=128),
     service: BuilderWorkbenchService = Depends(_get_workbench_service),
 ) -> dict[str, Any]:
     try:
@@ -1091,6 +1095,7 @@ async def open_workbench_dev_webspace(
             ticket_id=ticket_id,
             selected_object_type=selected_object_type,
             selected_object_id=selected_object_id,
+            **({"expected_alpha_version": expected_alpha_version} if expected_alpha_version is not None else {}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
