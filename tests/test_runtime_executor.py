@@ -9,6 +9,21 @@ import pytest
 from adaos.services import runtime_executor
 
 
+def test_browser_control_busy_hint_uses_recent_lane_pressure_and_bounds(monkeypatch):
+    lane = "revocation_control"
+    now = time.perf_counter()
+    monkeypatch.setitem(runtime_executor._STATE, f"{lane}_configured_workers", 2)
+    monkeypatch.setitem(runtime_executor._STATE, f"{lane}_pending", 4)
+    monkeypatch.setitem(runtime_executor._CONTROL_NATIVE_TIMINGS, lane, [(now, 150.0, 1300.0)])
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now, 6086.0)])
+
+    assert runtime_executor.browser_control_busy_close_reason(lane) == "browser_control_busy;retry_after_ms=8686"
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now, 45_000.0)])
+    assert runtime_executor.browser_control_busy_close_reason(lane) == "browser_control_busy;retry_after_ms=30000"
+    monkeypatch.setitem(runtime_executor._CONTROL_DELIVERY_DELAYS, lane, [(now - 60, 45_000.0)])
+    assert runtime_executor.browser_control_busy_close_reason(lane) == runtime_executor.BROWSER_CONTROL_BUSY_CLOSE_REASON
+
+
 def test_runtime_default_executor_is_fully_started_before_use(monkeypatch) -> None:
     monkeypatch.setenv("ADAOS_RUNTIME_DEFAULT_EXECUTOR_WORKERS", "4")
     monkeypatch.setenv("ADAOS_RUNTIME_INTERACTIVE_EXECUTOR_WORKERS", "2")

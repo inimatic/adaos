@@ -6,8 +6,10 @@ import logging
 import os
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from math import ceil
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -20,6 +22,11 @@ _INTERACTIVE_OBSERVATION_SLOTS: WeakValueDictionary[
 ] = WeakValueDictionary()
 _CONTROL_EXECUTORS: dict[str, ThreadPoolExecutor] = {}
 _CONTROL_LANES = ("system_control", "browser_control", "attachment_control", "revocation_control")
+_CONTROL_RETRY_WINDOW_S = 30.0
+_CONTROL_RETRY_DEFAULT_MS = 3000
+_CONTROL_RETRY_MAX_MS = 30000
+_CONTROL_NATIVE_TIMINGS = {lane: deque(maxlen=32) for lane in _CONTROL_LANES}
+_CONTROL_DELIVERY_DELAYS = {lane: deque(maxlen=32) for lane in _CONTROL_LANES}
 _LOG = logging.getLogger("adaos.runtime.executor")
 _STATE: dict[str, Any] = {
     "schema": "adaos.runtime.default_executor.v1",
@@ -68,9 +75,27 @@ class BrowserControlBusy(RuntimeError):
     """Short browser control admission is temporarily saturated, not denied."""
 
 
-# 1013 due to transient executor pressure is not a reconnect-storm quarantine.
-# Supply an explicit retry floor on every browser sync carrier.
-BROWSER_CONTROL_BUSY_CLOSE_REASON = "browser_control_busy;retry_after_ms=3000"
+# Minimum retry interval, also used before the control lane has measurements.
+BROWSER_CONTROL_BUSY_CLOSE_REASON = f"browser_control_busy;retry_after_ms={_CONTROL_RETRY_DEFAULT_MS}"
+
+
+def browser_control_busy_close_reason(lane: str = "browser_control") -> str:
+    """Estimate when the lane can accept a retry from recent native and owner-loop timings."""
+    cutoff = time.perf_counter() - _CONTROL_RETRY_WINDOW_S
+    with _LOCK:
+        workers = max(1, _STATE[f"{lane}_configured_workers"])
+        pending = _STATE[f"{lane}_pending"]
+        waves = ceil(pending / workers)
+        native_ms = max(
+            (max(queued + execution, waves * execution)
+             for at, queued, execution in _CONTROL_NATIVE_TIMINGS[lane] if at >= cutoff),
+            default=0.0,
+        )
+        delivery_ms = max((delay for at, delay in _CONTROL_DELIVERY_DELAYS[lane] if at >= cutoff), default=0.0)
+    retry_ms = min(_CONTROL_RETRY_MAX_MS, max(_CONTROL_RETRY_DEFAULT_MS, ceil(native_ms + delivery_ms)))
+    if retry_ms == _CONTROL_RETRY_DEFAULT_MS:
+        return BROWSER_CONTROL_BUSY_CLOSE_REASON
+    return f"browser_control_busy;retry_after_ms={retry_ms}"
 
 
 def runtime_default_executor_workers() -> int:
@@ -424,7 +449,8 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
             failed = True
             raise
         finally:
-            execution_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            work_finished_at = time.perf_counter()
+            execution_ms = round((work_finished_at - started_at) * 1000.0, 3)
             with _LOCK:
                 _STATE[key("inflight")] -= 1
                 _STATE[key("completed_total")] += 1
@@ -432,6 +458,7 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
                     _STATE[key("failed_total")] += 1
                 _STATE[key("last_execution_ms")] = execution_ms
                 _STATE[key("max_execution_ms")] = max(_STATE[key("max_execution_ms")], execution_ms)
+                _CONTROL_NATIVE_TIMINGS[lane].append((work_finished_at, queue_ms, execution_ms))
             if queue_ms >= 250.0 or execution_ms >= 1_000.0:
                 _LOG.warning("realtime control slow lane=%s function=%s queue_wait_ms=%.3f execution_ms=%.3f failed=%s",
                              lane, getattr(func, "__qualname__", type(func).__name__), queue_ms, execution_ms, failed)
@@ -454,10 +481,13 @@ async def _run_control(lane: str, func, /, *args, **kwargs):
         return await asyncio.wrap_future(future)
     finally:
         if native_finished_at is not None and future.done() and not future.cancelled():
-            delay_ms = round((time.perf_counter() - native_finished_at) * 1000.0, 3)
+            delivered_at = time.perf_counter()
+            delay_ms = round((delivered_at - native_finished_at) * 1000.0, 3)
             with _LOCK:
                 _STATE[key("last_delivery_delay_ms")] = delay_ms
                 _STATE[key("max_delivery_delay_ms")] = max(_STATE[key("max_delivery_delay_ms")], delay_ms)
+                if delay_ms >= 250.0:
+                    _CONTROL_DELIVERY_DELAYS[lane].append((delivered_at, delay_ms))
             if delay_ms >= 250.0:
                 _LOG.warning("realtime control delivery delayed lane=%s function=%s owner_delay_ms=%.3f",
                              lane, getattr(func, "__qualname__", type(func).__name__), delay_ms)
@@ -502,6 +532,9 @@ def _reset_runtime_default_executor_for_tests() -> None:
     for control in controls:
         control.shutdown(wait=True, cancel_futures=True)
     with _LOCK:
+        for lane in _CONTROL_LANES:
+            _CONTROL_NATIVE_TIMINGS[lane].clear()
+            _CONTROL_DELIVERY_DELAYS[lane].clear()
         _STATE.update(
             {
                 "state": "not_installed",

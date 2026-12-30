@@ -91,8 +91,7 @@ from adaos.domain.application import ApplicationReleaseChanged
 from adaos.domain.node_identity import node_identities_match
 from adaos.services.agent_context import get_ctx as get_agent_ctx
 from adaos.services.runtime_executor import (
-    BROWSER_CONTROL_BUSY_CLOSE_REASON,
-    BrowserControlBusy, run_runtime_browser_control, run_runtime_attachment_control,
+    BrowserControlBusy, browser_control_busy_close_reason, run_runtime_browser_control, run_runtime_attachment_control,
     runtime_attachment_pending_limit,
 )
 
@@ -10665,11 +10664,15 @@ async def _workspace_bootstrap_snapshot(webspace_id: str) -> dict[str, Any]:
     return await run_runtime_attachment_control(_workspace_bootstrap_snapshot_sync, webspace_id)
 
 
-async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False) -> None:
+async def _close_browser_control_busy(websocket: WebSocket, *, accepted: bool = False,
+                                      lane: str = "attachment_control", attempt_id: str | None = None) -> None:
     """Backpressure is retriable transport state, never an authentication result."""
+    reason = browser_control_busy_close_reason(lane)
+    if attempt_id is not None:
+        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=reason)
     if accepted or await _accept_websocket(websocket, channel="browser.control.busy"):
         with contextlib.suppress(Exception):
-            await websocket.close(code=1013, reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
+            await websocket.close(code=1013, reason=reason)
 
 
 async def ensure_webspace_ready(webspace_id: str, scenario_id: str | None = None) -> None:
@@ -10773,7 +10776,7 @@ class FastAPIWebsocketAdapter:
             # or consume a frame. Actually close the transport with a
             # retryable reason before the room prunes this recipient.
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                await self.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON)
+                await self.close(1013, browser_control_busy_close_reason())
             return False
         except (PermissionError, ValueError, RuntimeError):
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
@@ -11461,8 +11464,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
             navigation_preparation=getattr(app_state, "application_navigation_task", None),
         )
     except BrowserControlBusy:
-        _remember_yws_attempt(attempt_id, "closed", close_code=1013, close_reason=BROWSER_CONTROL_BUSY_CLOSE_REASON)
-        await _close_browser_control_busy(websocket, accepted=True)
+        await _close_browser_control_busy(websocket, accepted=True, attempt_id=attempt_id)
         return
     except asyncio.TimeoutError:
         _remember_yws_attempt(attempt_id, "room_timeout")
@@ -11545,7 +11547,7 @@ async def _yws_impl(websocket: WebSocket, room: str | None) -> None:
 
         desktop_access_watch = asyncio.create_task(watch_desktop_access(
             desktop_principal, webspace_id, _close_revoked_desktop,
-            close_busy=lambda: adapter.close(1013, BROWSER_CONTROL_BUSY_CLOSE_REASON),
+            close_busy=lambda: adapter.close(1013, browser_control_busy_close_reason("revocation_control")),
             yws_attempt_id=attempt_id,
             client_attempt_id=client_attempt_id or None,
             access_ready=adapter.desktop_access_ready,
@@ -13195,7 +13197,7 @@ async def events_ws(websocket: WebSocket):
                     removed = _unregister_ws_event_subscription_topics(websocket, message.get("topics"))
                     await _notify_ws_subscription_change(websocket, removed, "unsubscribed")
             except BrowserControlBusy:
-                await _close_browser_control_busy(websocket, accepted=True)
+                await _close_browser_control_busy(websocket, accepted=True, lane="browser_control")
                 return
             except Exception:
                 _log.warning("events subscription processing failed", exc_info=True)
@@ -13446,7 +13448,7 @@ async def events_ws(websocket: WebSocket):
                     subscription_queue.put_nowait(msg)
                     last_subscription_key = key
                 except asyncio.QueueFull:
-                    await _close_browser_control_busy(websocket, accepted=True)
+                    await _close_browser_control_busy(websocket, accepted=True, lane="browser_control")
                     break
                 continue
 
