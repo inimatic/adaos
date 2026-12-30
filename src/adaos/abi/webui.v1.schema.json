@@ -232,6 +232,19 @@
           },
           "dependentRequired": {"refreshSource": ["refreshIdentityStateKey"], "refreshIdentityStateKey": ["refreshSource"]}
         },
+        "leadingActionRow": {
+          "type": "object", "additionalProperties": false, "required": ["id", "label"],
+          "description": "An interactive row shown before table records. It dispatches click:<id> and stays outside sorting, paging, counts and record selection.",
+          "properties": {
+            "id": { "$ref": "#/$defs/id" },
+            "label": { "type": "string", "minLength": 1 },
+            "label_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+            "ariaLabel": { "type": "string" },
+            "ariaLabel_i18n": { "$ref": "#/$defs/i18nTextSpec" },
+            "icon": { "type": "string" },
+            "visibleIf": { "type": "string", "minLength": 1 }
+          }
+        },
         "rowDensity": {"enum": ["comfortable", "compact"], "description": "Dense tabular rows retain a larger target on coarse pointers."},
         "selectionBehavior": {"const": "modifiers"},
         "selectionDisabledKey": {"$ref": "#/$defs/fieldPath"},
@@ -4552,6 +4565,10 @@
       "additionalProperties": true,
       "properties": {
         "modalId": { "$ref": "#/$defs/id" },
+        "localSourcesModalId": {
+          "$ref": "#/$defs/id",
+          "description": "For adaos-file-source-settings, offer an app-declared local-folder settings modal within the file source settings flow."
+        },
         "id": { "$ref": "#/$defs/id" },
         "route": { "$ref": "#/$defs/id" },
         "view": { "$ref": "#/$defs/id" },

@@ -107,6 +107,16 @@ def test_system_file_source_picker_opens_without_an_application_modal():
     ]
 
 
+def test_source_settings_hosts_only_a_declared_local_folder_modal():
+    params = {"modalId": "adaos-file-source-settings", "localSourcesModalId": "editor"}
+    app = _local_modal_application(params)
+    assert not validate_application_ui_contract(app)
+    params["localSourcesModalId"] = "nonexistent"
+    assert [issue.code for issue in validate_application_ui_contract(app)] == [
+        "webui.action.navigate_modal_unknown_target",
+    ]
+
+
 @pytest.mark.parametrize(('params', 'code'), [
     ({}, 'navigate_modal_outside_modal'),
     ({"modalId": "missing"}, 'navigate_modal_unknown_target'),

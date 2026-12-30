@@ -1167,6 +1167,11 @@ def _validate_action(
                 issues.append(_issue("error", "webui.action.navigate_system_picker_route",
                                      f"System picker '{target_id}' opens directly.", where,
                                      skill_id=skill_id, modal_id=target_id, source=source))
+            local_sources_modal = _clean_token(params.get("localSourcesModalId"))
+            if local_sources_modal and (target_id != "adaos-file-source-settings" or not _mapping(modals.get(local_sources_modal))):
+                issues.append(_issue("error", "webui.action.navigate_modal_unknown_target",
+                                     f"File source settings reference an undeclared local modal '{local_sources_modal}'.",
+                                     f"{where}.params.localSourcesModalId", skill_id=skill_id, source=source))
             return issues
         # Resolve the declared owner before checking its local routes.
         if target_id:
