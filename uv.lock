@@ -11,7 +11,7 @@ resolution-markers = [
 
 [[package]]
 name = "adaos"
-version = "0.1.1479"
+version = "0.1.1480"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

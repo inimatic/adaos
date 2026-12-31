@@ -1078,6 +1078,10 @@
           "then": { "properties": { "inputs": { "$ref": "#/$defs/collectionGridInputs" } } }
         },
         {
+          "if": { "properties": { "type": { "const": "input.fileUpload" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/fileUploadInputs" } } }
+        },
+        {
           "if": { "properties": { "type": { "const": "visual.frameViewer" } } },
           "then": {
             "properties": {
@@ -1654,6 +1658,10 @@
         {
           "if": { "properties": { "type": { "const": "collection.grid" } } },
           "then": { "properties": { "inputs": { "$ref": "#/$defs/collectionGridInputs" } } }
+        },
+        {
+          "if": { "properties": { "type": { "const": "input.fileUpload" } } },
+          "then": { "properties": { "inputs": { "$ref": "#/$defs/fileUploadInputs" } } }
         },
         {
           "if": { "properties": { "type": { "const": "visual.frameViewer" } } },
@@ -3289,6 +3297,18 @@
         "loadingText": { "type": "string" },
         "valuePath": { "$ref": "#/$defs/fieldPath" },
         "bindField": { "$ref": "#/$defs/fieldPath" }
+      }
+    },
+
+    "fileUploadInputs": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "multiple": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow selecting several files. The widget transfers files in selection order, dispatches the same uploaded event for each receipt, awaits that file's actions, and reports success or failure for each file. Keep the widget mounted until the batch finishes."
+        }
       }
     },
 

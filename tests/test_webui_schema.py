@@ -30,6 +30,16 @@ def test_large_form_attachments_require_qualified_skill_storage():
     assert not fields.is_valid({**upload, **binding, "fileStorage": "skill", "maxBytes": 3_000_000_001})
 
 
+def test_file_upload_accepts_an_optional_boolean_multiple_selection():
+    schema = _load_schema()
+    for kind in ("widgetConfig", "widgetCatalogEntry"):
+        widget = Draft202012Validator({"$ref": f"#/$defs/{kind}", "$defs": schema["$defs"]})
+        value = {"id": "drive-upload", "type": "input.fileUpload", "area": "main"}
+        assert widget.is_valid(value)
+        assert widget.is_valid({**value, "inputs": {"multiple": True, "skill": "drive"}})
+        assert not widget.is_valid({**value, "inputs": {"multiple": "true"}})
+
+
 def _layout(
     *regions: tuple[str, str],
     pattern: str = "document",

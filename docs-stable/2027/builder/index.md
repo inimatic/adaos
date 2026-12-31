@@ -63,12 +63,22 @@ current data source (`widget_source`). An action addressed to a member uses
 its regular `target_node_id` binding. The member's managed sleep affects
 that action while a wake operation can still use its own route.
 
+A skill action after `callCapability` uses local routing by default. Give the
+follow-up its own explicit target when it needs to run on a member.
+
 A read can wait briefly for recovery. The user can cancel before submission.
 To allow a versioned `resourceOperation` to wait, set `availability.recovery`
 to `wait` and supply the exact `record_id` and its `expected_revision`. Set
 `recovery: "reject"` to require immediate availability. If a submitted
 operation loses its confirmation, check the operation's receipt before
 repeating it.
+
+### File uploads
+
+Set `inputs.multiple` to `true` on `input.fileUpload` to allow a batch. The
+widget uploads files in selection order and runs the existing `uploaded`
+actions for each file before continuing. Keep the upload widget open through
+the batch so the user can see each result and retry any failed files.
 
 ### Long-running work
 
