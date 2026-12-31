@@ -91,6 +91,14 @@ same reference with `playback=range` and an attachment read tool that returns
 `playback: true` after it authorizes the object. Core checks access again when
 the browser requests bytes from the short-lived session.
 
+### Preview layout on narrow screens
+
+For a layout with `compactPeers`, set `revealStateKey` to a separate page state
+key initialized to an empty string. Set that key to the preview region ID when
+the user opens a file. The renderer opens the region in a modal on narrow
+surfaces and preserves the active pane. The same region stays inline on wide
+surfaces. Closing the narrow preview clears the reveal key.
+
 ### Long-running work
 
 Use the existing Core operation for publication, Beta acceptance and automatic

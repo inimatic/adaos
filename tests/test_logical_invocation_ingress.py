@@ -617,6 +617,14 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
         return receipt
 
     monkeypatch.setattr(member, "_send_ws_message", send)
+    check_dispatch = member._check_application_dispatch
+    authorization_deadlines = []
+
+    async def check_with_deadline(*args, deadline_at=None, **kwargs):
+        authorization_deadlines.append(deadline_at)
+        return await check_dispatch(*args, deadline_at=deadline_at, **kwargs)
+
+    monkeypatch.setattr(member, "_check_application_dispatch", check_with_deadline)
     monkeypatch.setattr(link_manager, "get_hub_link_manager", lambda: SimpleNamespace(
         application_execution_link_ref=lambda node_id, *, require_protocol: link_ref if node_id == "member" else None,
         rpc_call_sync=rpc,
@@ -707,6 +715,8 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
     local_outcome = InvocationJournal(state).current(member_attempt["invocation_id"])
     assert local_outcome.attempt.outcome == "completed"
     assert "accept" in phases
+    assert authorization_deadlines and all(deadline == local_outcome.deadline_at
+                                           for deadline in authorization_deadlines)
 
     original_get_node = fixture.runtime.inventory.get_node
 

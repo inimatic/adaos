@@ -1930,6 +1930,30 @@ def _retained_manifest_scope_guard(run_root: Path, failure: Mapping[str, Any]) -
     )
 
 
+def _retained_restore_manifest_scope_guard(
+    run_root: Path, failure: Mapping[str, Any], checkpoint: Mapping[str, Any],
+) -> bool:
+    message = str(failure.get("message") or "")
+    if (failure.get("stage") != "workspace_preparing" or failure.get("failure_class") != "policy_failure"
+            or not message.startswith("ValueError: large declarative manifest rewrite is not admitted for this bounded Builder task:")):
+        return False
+    try:
+        assignment = json.loads((run_root / "input" / "assignment.json").read_bytes())
+        state = json.loads((run_root / "runtime" / "state.json").read_bytes())
+        attempted = assignment["realize_request"]["artifacts"]["continuation_checkpoint"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return (
+        isinstance(state, Mapping) and state.get("status") == "failed"
+        and state.get("stage") == "workspace_preparing" and state.get("error") == message
+        and isinstance(attempted, Mapping)
+        and all(attempted.get(key) == checkpoint[key] for key in (
+            "mode", "model_policy", "source_task_id", "failure_id", "candidate_digest",
+            "source_snapshot_digest", "preflight_digest", "continuation_contract",
+        ))
+    )
+
+
 def _compact_automation_path(state_dir, kind, identifier):
     return Path(state_dir) / "builder" / "automation" / f"{_safe_token(kind)}.{_safe_token(identifier)}.summary.json"
 
@@ -6277,12 +6301,21 @@ class BuilderAutomationService:
                     old_obligations=old_change.get("issues"), new_obligations=new_change.get("issues"), scope=name)
             except (OSError, ValueError, IndexError, subprocess.SubprocessError, KeyError):
                 pass  # Missing historical bytes remain explicit missing evidence.
+        current_task = str(session.get("current_task_id") or "").strip()
+        latest_failure = session.get("last_failure") or {}
+        review_available = bool(checkpoint and (
+            _retained_manifest_scope_guard(run_root, source_failure)
+            or (current_task and current_task != selected_task_id and latest_failure.get("task_id") == current_task
+                and _retained_restore_manifest_scope_guard(
+                    Path(self.runs_root) / _safe_token(current_task), latest_failure, checkpoint,
+                ))
+        ))
         return {
             "schema": "adaos.builder.preserved_candidate_preflight.v1",
             "eligible": not blockers,
             "model_policy": "forbid",
             "source_task_id": selected_task_id,
-            "manifest_scope_review_available": bool(checkpoint and _retained_manifest_scope_guard(run_root, source_failure)),
+            "manifest_scope_review_available": review_available,
             "checks": checks,
             "blockers": blockers,
             "checkpoint": checkpoint,

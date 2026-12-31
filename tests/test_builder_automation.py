@@ -5019,6 +5019,29 @@ def test_preserved_candidate_preflight_selects_older_handoff_and_reports_all_che
     assert admission["checkpoint"]["candidate_digest"].startswith("sha256:")
     assert all(check["status"] == "passed" for check in admission["checks"])
 
+    retry_root = service.runs_root / empty_retry_task_id
+    (retry_root / "input").mkdir(parents=True)
+    (retry_root / "runtime").mkdir()
+    failure = {
+        "task_id": empty_retry_task_id, "stage": "workspace_preparing", "failure_class": "policy_failure",
+        "message": "ValueError: large declarative manifest rewrite is not admitted for this bounded Builder task: "
+                   "scenarios/recipes/webui.json (+2000/-1000)",
+    }
+    session.update(status="failed", last_failure=failure)
+    (retry_root / "runtime" / "state.json").write_text(json.dumps({
+        "status": "failed", "stage": failure["stage"], "error": failure["message"],
+    }), encoding="utf-8")
+    retry_input = retry_root / "input" / "assignment.json"
+    attempted = dict(admission["checkpoint"])
+    assignment = {"realize_request": {"artifacts": {"continuation_checkpoint": attempted}}}
+    retry_input.write_text(json.dumps(assignment), encoding="utf-8")
+    restored = service._preserved_candidate_admission(session, source_task_id=candidate_task_id)
+    assert restored["manifest_scope_review_available"] is True
+    assert "allow_large_manifest_rewrite" not in restored["checkpoint"]
+    attempted["candidate_digest"] = "sha256:different"
+    retry_input.write_text(json.dumps(assignment), encoding="utf-8")
+    assert service._preserved_candidate_admission(session, source_task_id=candidate_task_id)["manifest_scope_review_available"] is False
+
     (source / "webui.json").write_text(
         json.dumps({"schema": "adaos.webui.v1", "ui": {"new_base": True}}),
         encoding="utf-8",

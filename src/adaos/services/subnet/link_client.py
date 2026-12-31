@@ -2200,7 +2200,10 @@ class MemberLinkClient:
         except ValueError as exc:
             raise InvocationAdmissionError("binding_unavailable", "member_clock_observation_unavailable") from exc
 
-    async def _check_application_dispatch(self, ws: Any, params: Any, witness, *, execution_phase: str | None = None) -> dict[str, Any]:
+    async def _check_application_dispatch(
+        self, ws: Any, params: Any, witness, *, execution_phase: str | None = None,
+        deadline_at: float | None = None,
+    ) -> dict[str, Any]:
         from adaos.domain.invocation import FAILURE_CODES, InvocationAdmissionError
         from adaos.services.applications.member_invocation import MemberAuthorizationRequest, verify_member_dispatch
         from adaos.services.subnet.peer_clock import authority_time
@@ -2211,11 +2214,14 @@ class MemberLinkClient:
         if config.role != "member" or not config.node_id:
             raise InvocationAdmissionError("not_authorized", "member_dispatch_scope_mismatch")
         authorization = MemberAuthorizationRequest.from_mapping(params)
+        wait_seconds = 5.0 if deadline_at is None else deadline_at - authority_time()
+        if wait_seconds <= 0:
+            raise InvocationAdmissionError("deadline_exceeded", "member_dispatch_expired")
         request_id = "rpc_" + uuid4().hex
         reply = asyncio.get_running_loop().create_future()
         self._application_authorizations[request_id] = (ws, reply)
         try:
-            async with asyncio.timeout(5.0):
+            async with asyncio.timeout(wait_seconds):
                 proof = authorization.to_dict()
                 await self._send_ws_message(ws, {"t": "rpc.req", "id": request_id,
                     "method": MEMBER_EXECUTION_AUTHORIZATION_METHOD if execution_phase else MEMBER_AUTHORIZATION_METHOD,
@@ -2260,8 +2266,10 @@ class MemberLinkClient:
         async def authorize(accepted: bool):
             if self._application_execution_version != MEMBER_EXECUTION_VERSION or not self._current_executor_link(witness):
                 raise InvocationAdmissionError("not_authorized", "member_dispatch_link_changed")
-            receipt = await self._check_application_dispatch(ws, request.authorization.to_dict(), witness,
-                                                              execution_phase="accept" if accepted else "verify")
+            receipt = await self._check_application_dispatch(
+                ws, request.authorization.to_dict(), witness, execution_phase="accept" if accepted else "verify",
+                deadline_at=envelope.control.deadline_at,
+            )
             grant = receipt["grant"]
             if (receipt["deadline_at"] != envelope.control.deadline_at or grant.grant_id != envelope.grant_ref
                     or grant.revision != envelope.grant_revision or grant.application_id != envelope.application.application_id
