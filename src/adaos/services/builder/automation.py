@@ -1931,22 +1931,22 @@ def _retained_manifest_scope_guard(run_root: Path, failure: Mapping[str, Any]) -
 
 
 def _retained_restore_manifest_scope_guard(
-    run_root: Path, failure: Mapping[str, Any], checkpoint: Mapping[str, Any],
+    run_root: Path, checkpoint: Mapping[str, Any],
 ) -> bool:
-    message = str(failure.get("message") or "")
-    if (failure.get("stage") != "workspace_preparing" or failure.get("failure_class") != "policy_failure"
-            or not message.startswith("ValueError: large declarative manifest rewrite is not admitted for this bounded Builder task:")):
-        return False
     try:
-        assignment = json.loads((run_root / "input" / "assignment.json").read_bytes())
         state = json.loads((run_root / "runtime" / "state.json").read_bytes())
+        if (state["status"] != "failed" or state["stage"] != "workspace_preparing"
+                or state["classification"]["failure_class"] != "policy_failure"
+                or not str(state["error"]).startswith(
+                    "ValueError: large declarative manifest rewrite is not admitted for this bounded Builder task:"
+                )):
+            return False
+        assignment = json.loads((run_root / "input" / "assignment.json").read_bytes())
         attempted = assignment["realize_request"]["artifacts"]["continuation_checkpoint"]
     except (OSError, ValueError, TypeError, KeyError):
         return False
     return (
-        isinstance(state, Mapping) and state.get("status") == "failed"
-        and state.get("stage") == "workspace_preparing" and state.get("error") == message
-        and isinstance(attempted, Mapping)
+        isinstance(attempted, Mapping)
         and all(attempted.get(key) == checkpoint[key] for key in (
             "mode", "model_policy", "source_task_id", "failure_id", "candidate_digest",
             "source_snapshot_digest", "preflight_digest", "continuation_contract",
@@ -6301,14 +6301,10 @@ class BuilderAutomationService:
                     old_obligations=old_change.get("issues"), new_obligations=new_change.get("issues"), scope=name)
             except (OSError, ValueError, IndexError, subprocess.SubprocessError, KeyError):
                 pass  # Missing historical bytes remain explicit missing evidence.
-        current_task = str(session.get("current_task_id") or "").strip()
-        latest_failure = session.get("last_failure") or {}
         review_available = bool(checkpoint and (
             _retained_manifest_scope_guard(run_root, source_failure)
-            or (current_task and current_task != selected_task_id and latest_failure.get("task_id") == current_task
-                and _retained_restore_manifest_scope_guard(
-                    Path(self.runs_root) / _safe_token(current_task), latest_failure, checkpoint,
-                ))
+            or any(_retained_restore_manifest_scope_guard(Path(self.runs_root) / _safe_token(task_id), checkpoint)
+                   for task_id in reversed(history[-8:]) if task_id != selected_task_id)
         ))
         return {
             "schema": "adaos.builder.preserved_candidate_preflight.v1",
@@ -6517,7 +6513,9 @@ class BuilderAutomationService:
                         or reviewed_manifest_preflight != checkpoint.get("preflight_digest")
                         or repair_brief is not None):
                     raise ValueError("Manifest scope review does not match the retained candidate")
-                checkpoint.update(reason="manifest_scope_requalified_after_guard", allow_large_manifest_rewrite=True)
+                # The review permits the exact manifest delta. The original
+                # source stop reason still decides eligibility in the worker.
+                checkpoint["allow_large_manifest_rewrite"] = True
             wall = preserved_test_wall_limit(session.get("execution_budget"))
             if validation_timeout_seconds is None and wall and checkpoint.get("source_task_id"):
                 run = Path(self.runs_root) / _safe_token(checkpoint["source_task_id"])

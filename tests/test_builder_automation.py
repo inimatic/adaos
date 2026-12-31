@@ -5030,6 +5030,7 @@ def test_preserved_candidate_preflight_selects_older_handoff_and_reports_all_che
     session.update(status="failed", last_failure=failure)
     (retry_root / "runtime" / "state.json").write_text(json.dumps({
         "status": "failed", "stage": failure["stage"], "error": failure["message"],
+        "classification": {"failure_class": failure["failure_class"]},
     }), encoding="utf-8")
     retry_input = retry_root / "input" / "assignment.json"
     attempted = dict(admission["checkpoint"])
@@ -5038,6 +5039,10 @@ def test_preserved_candidate_preflight_selects_older_handoff_and_reports_all_che
     restored = service._preserved_candidate_admission(session, source_task_id=candidate_task_id)
     assert restored["manifest_scope_review_available"] is True
     assert "allow_large_manifest_rewrite" not in restored["checkpoint"]
+    later_task = "task.later-retry"
+    session.update(current_task_id=later_task, last_failure={"task_id": later_task})
+    session["task_history"].append(later_task)
+    assert service._preserved_candidate_admission(session, source_task_id=candidate_task_id)["manifest_scope_review_available"] is True
     attempted["candidate_digest"] = "sha256:different"
     retry_input.write_text(json.dumps(assignment), encoding="utf-8")
     assert service._preserved_candidate_admission(session, source_task_id=candidate_task_id)["manifest_scope_review_available"] is False
@@ -5654,6 +5659,24 @@ def test_preserved_timeout_retry_grows_only_within_the_original_execution_budget
     budget = calls[0]["_continuation_checkpoint_override"]["validation_budget"]
     assert response["model_policy"] == "forbid"
     assert budget["packaged_pytest_wall_seconds"] == budget["execution_max_wall_seconds"] == 100
+
+
+def test_reviewed_manifest_keeps_the_preserved_source_reason(tmp_path, monkeypatch):
+    service = _service(tmp_path)
+    checkpoint = {"mode": "validate_preserved_candidate", "model_policy": "forbid", "source_task_id": "task.tests",
+                  "reason": "blocking_development_feedback", "preflight_digest": "sha256:reviewed"}
+    monkeypatch.setattr(type(service), "preflight_preserved_candidate", lambda *_args, **_kwargs: {
+        "session_id": "automation.scenario.recipes", "preflight": {
+            "eligible": True, "checkpoint": checkpoint, "manifest_scope_review_available": True,
+        }})
+    monkeypatch.setattr(type(service), "get_session", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(type(service), "submit_turn", lambda _self, **kwargs: calls.append(kwargs) or {})
+
+    service.validate_preserved_candidate(object_type="scenario", object_id="recipes",
+                                        reviewed_manifest_preflight=checkpoint["preflight_digest"])
+
+    assert calls[0]["_continuation_checkpoint_override"] == {**checkpoint, "allow_large_manifest_rewrite": True}
 
 
 def test_preserved_candidate_repair_refuses_model_brief(tmp_path: Path) -> None:
