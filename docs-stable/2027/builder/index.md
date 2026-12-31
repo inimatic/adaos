@@ -217,7 +217,8 @@ The selected application's operational runtime is observed through Core, not
 Builder's mutable authoring history. **Manage runtime and Trials** opens the same
 reviewed controls used by Applications and Management. Candidate acceptance,
 temporary admission, installed local Beta and publication are separate decisions;
-accepting a Candidate does not by itself remove its Trial deadline. See
+accepting a Candidate keeps the selected Beta usable under its existing
+permissions and Trial deadline. See
 [Application runtime lifecycle](../operations/versioning.md#application-runtime-lifecycle-local-beta).
 
 Core keeps progress events for development operations, including failed attempts

@@ -709,7 +709,7 @@ class NativeApplicationCBSActivationService:
                 activation, source = observed
                 candidate = activation["candidate_ref"]
                 allowed_refs = {application_ref, f"scenario:{(activation.get('target') or {}).get('scenario_id', '')}"}
-                if (activation["status"] != "active" or candidate["candidate_id"] != candidate_id
+                if (activation["status"] not in {"active", "completed"} or candidate["candidate_id"] != candidate_id
                         or candidate["release_digest"] != project_release_digest
                         or scoped_admission["project_release_digest"] != project_release_digest
                         or scoped_admission["application_ref"] not in allowed_refs or scoped_admission["status"] != "admitted"):
@@ -860,6 +860,22 @@ class NativeApplicationCBSActivationService:
             if trial:
                 current_trial = admission_service.inspect_trial(runtime_root_ref)
                 current = current_trial is not None and current_trial["admission_digest"] == admission["admission_digest"]
+                if activation["status"] == "completed":
+                    from .lifecycle import observe_runtime_admission, trial_launcher_blocker
+                    from .runtime_channel import ApplicationRuntimeChannel
+
+                    # Accepting a Candidate completes its Trial record while the
+                    # same isolated runtime can remain selected as Beta.
+                    channel = ApplicationRuntimeChannel(
+                        self.state_dir, application_ref.removeprefix("application:"),
+                    ).observe_snapshot()
+                    edition = channel.snapshot.selected_edition if channel.snapshot is not None else None
+                    if (edition is None or edition.runtime_root_ref != runtime_root_ref
+                            or edition.release_digest != project_release_digest
+                            or trial_launcher_blocker(observe_runtime_admission(
+                                self.state_dir, edition, now=self.now(), transition_pending=channel.transition_pending,
+                            ))):
+                        raise CurrentCBSBindingUnavailable("trial_cbs_scope_changed")
                 if not current or not activation_store.observation_current(candidate_id, source):
                     raise CurrentCBSBindingUnavailable("binding_owner_changed_during_observation")
             else:

@@ -520,8 +520,8 @@ def test_permission_settings_bind_the_transport_subject_and_active_webspace(logi
 
 
 @pytest.mark.parametrize("world", ["file_mount"], indirect=True)
-@pytest.mark.parametrize("trial", [False, True], ids=["workspace", "trial"])
-def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch, trial):
+@pytest.mark.parametrize("edition", ["workspace", "active", "completed"], ids=["workspace", "trial", "accepted-beta"])
+def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch, edition):
     import asyncio
     from contextvars import Context
 
@@ -538,6 +538,7 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
     from test_exact_invocation_ingress import prepare_worker_slot
 
     fixture = logical_executor
+    trial = edition != "workspace"
     paths = PathProvider(tmp_path / "member-runtime")
     state = paths.state_dir()
     receiver = replace(fixture.ctx, paths=paths, authority_state_dir=state)
@@ -636,8 +637,9 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
         )
         atomic_write_json(trial_root / ".adaos/workspace.lock.json", lock.to_dict())
         atomic_write_json(trial_root / ".adaos/releases" / (project.release_digest.split(":")[1] + ".json"), project.to_dict())
-        TrialActivationStore(fixture.world.state / "artifact_pipeline/trial-activations").save({
-            "schema": "adaos.trial.activation.v1", "status": "active", "data_mode": "empty",
+        trial_activations = TrialActivationStore(fixture.world.state / "artifact_pipeline/trial-activations")
+        trial_activations.save({
+            "schema": "adaos.trial.activation.v1", "status": edition, "data_mode": "empty",
             "candidate_ref": {"candidate_id": trial_release.accepted_candidate_id, "release_digest": project.release_digest},
             "runtime_binding": {"authority": "immutable_candidate", "kind": "isolated_trial_workspace",
                                 "path": str(trial_root), "workspace_lock_digest": lock.to_dict()["lock_digest"]},
@@ -706,6 +708,14 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
     assert response.status_code == 403, response.text
     assert response.json()["detail"]["reason"] == "resource_scope_mismatch"
     assert response.json()["detail"]["attempt"]["accepted"] is False
+
+    if edition == "completed":
+        trial_activations.update(trial_release.accepted_candidate_id, expires_at="2000-01-01T00:00:00Z")
+        with pytest.raises(CurrentCBSBindingUnavailable, match="trial_cbs_scope_changed"):
+            fixture.owner.observe_current_binding(
+                application_ref=compilation["application_ref"], project_release_digest=project.release_digest,
+                capability_ref=FILES_CAPABILITY, operation_id="directory.list", runtime_root_ref=trial_scope,
+            )
 
 
 def drain(executor):
