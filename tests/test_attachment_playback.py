@@ -8,6 +8,7 @@ from adaos.apps.api import attachment_playback
 
 
 @pytest.mark.parametrize(("extension", "media_type"), [
+    (".png", "image/png"),
     (".mp3", "audio/mpeg"),
     (".mp4", "video/mp4"),
     (".webm", "video/webm"),
@@ -65,6 +66,28 @@ def test_open_media_handle_is_invalidated_on_file_replacement(tmp_path):
         assert browser.head(path).headers["content-length"] == str(len(b"first disk file"))
         replacement.replace(audio)
         assert browser.get(path).status_code == 404
+
+
+def test_download_handle_preserves_name_and_uses_attachment_disposition(tmp_path):
+    artifact = tmp_path / "blob.bin"
+    artifact.write_bytes(b"private document")
+    app = FastAPI()
+    app.include_router(attachment_playback.router, prefix="/api")
+
+    @app.get("/grant")
+    def grant(request: Request):
+        return attachment_playback.issue_playback(
+            request, artifact, lambda: None, filename="report.md", download=True,
+        )
+
+    with TestClient(app, base_url="http://localhost:8777") as browser:
+        receipt = browser.get("/grant")
+        path = receipt.json()["url"]
+        assert TestClient(app).get(path).status_code == 404
+        response = browser.get(path)
+        assert response.content == b"private document"
+        assert response.headers["content-type"] == "application/octet-stream"
+        assert response.headers["content-disposition"] == 'attachment; filename="report.md"'
 
 
 def test_preview_grant_is_scoped_to_its_owner_and_project_skill(tmp_path, monkeypatch):

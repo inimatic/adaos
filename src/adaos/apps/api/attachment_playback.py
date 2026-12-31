@@ -21,6 +21,12 @@ router = APIRouter()
 PLAYBACK_PATH = "/api/tools/attachment-playback/"
 PLAYBACK_QUERY = "range"
 MEDIA_TYPES = {
+    ".avif": "image/avif",
+    ".gif": "image/gif",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".mp4": "video/mp4",
@@ -78,6 +84,7 @@ class Playback:
     verify_access: Callable[[], None]
     file_state: tuple[int, int, int, int]
     deadline: float
+    download_name: str | None = None
 
 
 _lock = Lock()
@@ -113,10 +120,14 @@ def _file_state(path: Path) -> tuple[int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def issue_playback(request: Request, path: Path, verify_access: Callable[[], None]) -> JSONResponse:
+def issue_playback(
+    request: Request, path: Path, verify_access: Callable[[], None], *,
+    filename: str | None = None, download: bool = False,
+) -> JSONResponse:
     if not same_host_origin(request):
         raise HTTPException(403, "attachment_playback_origin_mismatch")
-    media_type = MEDIA_TYPES.get(path.suffix.lower())
+    name = filename or path.name
+    media_type = "application/octet-stream" if download else MEDIA_TYPES.get(Path(name).suffix.lower())
     if not media_type:
         raise HTTPException(415, "attachment_playback_format_unsupported")
     try:
@@ -131,7 +142,9 @@ def issue_playback(request: Request, path: Path, verify_access: Callable[[], Non
             del _playbacks[key]
         if len(_playbacks) >= _MAX_PLAYBACKS:
             raise HTTPException(503, "attachment_playback_capacity")
-        _playbacks[identifier] = Playback(secret, path, media_type, verify_access, file_state, now + _TTL_SECONDS)
+        _playbacks[identifier] = Playback(
+            secret, path, media_type, verify_access, file_state, now + _TTL_SECONDS, name if download else None,
+        )
     url = f"{PLAYBACK_PATH}{identifier}"
     response = JSONResponse({"url": url, "expires_in": _TTL_SECONDS}, headers=_PRIVATE)
     response.set_cookie(_COOKIE, secret, max_age=_TTL_SECONDS, path=url, httponly=True,
@@ -159,4 +172,4 @@ async def play_attachment(identifier: str, request: Request) -> FileResponse:
         with _lock:
             _playbacks.pop(identifier, None)
         raise HTTPException(404, "attachment_playback_unavailable", headers=_PRIVATE) from exc
-    return FileResponse(playback.path, media_type=playback.media_type, headers=_PRIVATE)
+    return FileResponse(playback.path, media_type=playback.media_type, filename=playback.download_name, headers=_PRIVATE)

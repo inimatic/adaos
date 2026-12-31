@@ -80,6 +80,17 @@ widget uploads files in selection order and runs the existing `uploaded`
 actions for each file before continuing. Keep the upload widget open through
 the batch so the user can see each result and retry any failed files.
 
+### Private downloads and previews
+
+Use the relative tool-attachment reference for files owned by an Application.
+An `openUrl` action with `download: true` asks Core to authorize the attachment
+and start a browser download under its original name. A `callSkill` can use
+`openResultUrl: true` and `resultDownload: true` when its result supplies
+`open_url` with the attachment reference. For image or video previews, use the
+same reference with `playback=range` and an attachment read tool that returns
+`playback: true` after it authorizes the object. Core checks access again when
+the browser requests bytes from the short-lived session.
+
 ### Long-running work
 
 Use the existing Core operation for publication, Beta acceptance and automatic

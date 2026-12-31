@@ -110,19 +110,29 @@ def _observe_logical_target(
     transport: Literal["local", "member"] | None,
 ) -> tuple[LogicalInvocationTarget, LogicalServiceRouteObservation]:
     runtime = _runtime(ctx, application)
-    try:
-        observation = _observe_logical_service_owner(
-            runtime, group_id=address.group_id, partition_id=address.partition_id,
-            **_binding_address(application, address),
-        )
-    except LogicalServiceRouteUnavailable as exc:
-        reason = str(exc)
-        if reason not in {"logical_group_ambiguous", "logical_group_selection_unavailable",
-                          "logical_group_selection_changed", "logical_group_unavailable",
-                          "logical_partition_unavailable", "logical_partition_scope_mismatch",
-                          "logical_partition_observation_incomplete", "logical_partition_observation_changed"}:
-            reason = "logical_service_unavailable"
-        raise InvocationAdmissionError("binding_unavailable", reason) from exc
+    for can_refresh in (True, False):
+        try:
+            observation = _observe_logical_service_owner(
+                runtime, group_id=address.group_id, partition_id=address.partition_id,
+                **_binding_address(application, address),
+            )
+            break
+        except LogicalServiceRouteUnavailable as exc:
+            reason = str(exc)
+            # A source update can cross the two owner observations. Start a
+            # fresh observation once. Acceptance still compares its entire
+            # route to the reserved target, and no tool invocation is replayed.
+            if can_refresh and address.partition_id is not None and reason in {
+                "logical_partition_observation_changed", "logical_membership_observation_changed",
+                "logical_route_owner_changed",
+            }:
+                continue
+            if reason not in {"logical_group_ambiguous", "logical_group_selection_unavailable",
+                              "logical_group_selection_changed", "logical_group_unavailable",
+                              "logical_partition_unavailable", "logical_partition_scope_mismatch",
+                              "logical_partition_observation_incomplete", "logical_partition_observation_changed"}:
+                reason = "logical_service_unavailable"
+            raise InvocationAdmissionError("binding_unavailable", reason) from exc
     current = observation.active_binding
     _require_operation(current)
     candidate = observation.selected
@@ -165,13 +175,18 @@ def _observe_logical_target(
         observation.group_id, address.capability_ref, address.operation_id,
         observation.requirement_ref, address.partition_id,
     )
+    candidate_facts = candidate.to_dict()
+    if address.partition_id is not None:
+        # A renewal of the same live membership is independent of the
+        # admitted address. Replacement memberships have a distinct lease ID.
+        del candidate_facts["instance_revision"], candidate_facts["lease_valid_until"]
     route_digest = canonical_payload_digest({
         "schema": f"adaos.invocation.{selected_transport}_logical_route.v1",
         "address": exact_address.to_dict(),
         "binding_digest": observation.binding_digest,
         "group_revision": observation.group_revision,
         "topology_generation": observation.topology_generation,
-        "candidate": candidate.to_dict(),
+        "candidate": candidate_facts,
         **({"partition_digest": observation.partition_digest} if observation.partition_digest is not None else {}),
         **({"executor_binding_digest": observation.executor_binding.binding_digest} if observation.executor_binding is not None else {}),
     })

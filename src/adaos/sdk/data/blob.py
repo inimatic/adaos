@@ -53,12 +53,15 @@ def put_upload(name: str = "attachments") -> dict:
     ``readTarget`` names. Core invokes these tools and turns the receipt into an
     authenticated same-origin ``/api/tools/.../attachments/...`` reference.
 
-    A read tool can also return ``playback: true`` for an owned MP3, WAV, MP4
-    or WebM.
+    A read tool can also return ``playback: true`` for an owned image, MP3,
+    WAV, MP4 or WebM.
     Use its exact attachment reference with ``playback=range`` in a media
     preview. The Client exchanges the admitted read for a short-lived URL
     and uses HTTP byte ranges. For a window over the same file, the audio
     timeline supplies both ``media_start_ms`` and ``media_end_ms`` in file time.
+    A WebUI ``openUrl`` action with ``download: true`` uses the same admitted
+    attachment reference to save the file with its filename. For a skill
+    result use ``openResultUrl: true`` and ``resultDownload: true``.
 
     Returns an ``adaos.storage.blob.object.v1`` receipt with ``ref`` (an
     internal ``adaos-blob:`` identity), ``digest``, ``size_bytes``,

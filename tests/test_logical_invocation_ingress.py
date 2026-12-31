@@ -524,9 +524,11 @@ def test_permission_settings_bind_the_transport_subject_and_active_webspace(logi
 def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_executor, tmp_path, monkeypatch, edition):
     import asyncio
     from contextvars import Context
+    from datetime import UTC, datetime, timedelta
 
     from adaos.adapters.fs.path_provider import PathProvider
     from adaos.services.agent_context import use_ctx
+    from adaos.services.applications import logical_invocation
     from adaos.services.applications.member_invocation import (
         MEMBER_EXECUTION_AUTHORIZATION_METHOD, MEMBER_EXECUTION_METHOD, MEMBER_EXECUTION_VERSION,
         MemberAuthorizationRequest, authorize_member_dispatch,
@@ -675,9 +677,31 @@ def test_packaged_provider_reads_on_its_member_and_checks_the_receipt(logical_ex
         "capability": FILES_CAPABILITY, "operation": "file.read", "partition_id": "files-b",
         "args": {"resource_ref": "partition:files-b", "relative": "note.txt"},
     }
-    response = logical_call(fixture, ref, **request)
+    actual_observe = logical_invocation._observe_logical_service_owner
+    observations = 0
+
+    def observe_during_source_update(*args, **kwargs):
+        nonlocal observations
+        observations += 1
+        if observations == 2:
+            raise logical_invocation.LogicalServiceRouteUnavailable("logical_partition_observation_changed")
+        if observations == 3:
+            partition = fixture.runtime.store.get_partition("files-b")
+            lease = fixture.runtime.store.get_lease(partition.authority_lease_id)
+            instance = fixture.runtime.store.get_instance(lease.owner_instance_id)
+            fixture.runtime.renew_instance(instance.instance_id, expected_revision=instance.revision,
+                readiness=True, status="ready", health=instance.health, pressure=instance.pressure,
+                lease_seconds=180, principal=_principal())
+            valid_until = (datetime.fromisoformat(lease.valid_until).astimezone(UTC) + timedelta(seconds=30)).isoformat()
+            fixture.runtime.store.put_lease(replace(lease, valid_until=valid_until))
+        return actual_observe(*args, **kwargs)
+
+    with monkeypatch.context() as source_update:
+        source_update.setattr(logical_invocation, "_observe_logical_service_owner", observe_during_source_update)
+        response = logical_call(fixture, ref, **request)
     assert response.status_code == 200, response.text
     assert base64.b64decode(response.json()["result"]["data_base64"]) == b"present only on the member"
+    assert observations > 2 and len(receipts) == 1
     member_attempt = receipts[0]["attempt"]
     assert member_attempt["node_ref"] == "node:member"
     local_outcome = InvocationJournal(state).current(member_attempt["invocation_id"])

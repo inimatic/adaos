@@ -233,7 +233,10 @@ def _partition_owner(runtime: DistributedRuntime, group: ServiceGroup, partition
         raise LogicalServiceRouteUnavailable("logical_partition_unavailable") from exc
     digest = canonical_payload_digest({
         "dataset": dataset.to_dict(), "partition": partition.to_dict(),
-        "lease": lease.to_dict(), "replica": owner.to_dict(),
+        # Renewal updates the validity window of the same fenced authority.
+        # Each observation still checks expiry, owner, epoch and generation.
+        "lease": {key: value for key, value in lease.to_dict().items() if key not in {"renew_by", "valid_until"}},
+        "replica": owner.to_dict(),
     })
     return owner.instance_id, owner.node_id, digest
 

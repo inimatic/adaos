@@ -3661,7 +3661,7 @@ async def download_tool_attachment(
     from adaos.services.storage.upload_context import attachment_filename
 
     webspace_id = _attachment_invocation_webspace(request, webspace_id)
-    wants_playback = playback == PLAYBACK_QUERY and not download
+    wants_playback = playback == PLAYBACK_QUERY
     explicit_context = request.headers.get(CONTEXT_HEADER) is not None
     if wants_playback and not same_host_origin(request):
         raise HTTPException(403, "attachment_playback_context_required")
@@ -3716,7 +3716,7 @@ async def download_tool_attachment(
     authorization = _tool_attachment_result(envelope)
     if authorization.get("ref") != f"sha256:{hex_digest}" or authorization.get("ok") is False:
         raise HTTPException(status_code=403, detail="attachment read tool did not authorize this object")
-    if wants_playback and authorization.get("playback") is not True:
+    if wants_playback and not download and authorization.get("playback") is not True:
         raise HTTPException(403, "attachment playback was not authorized by the read tool")
     exact_envelope = getattr(request.state, "adaos_invocation_envelope", None)
     try:
@@ -3763,15 +3763,17 @@ async def download_tool_attachment(
                 await asyncio.to_thread(verify_preview_playback)
             except OSError as exc:
                 raise HTTPException(409, "attachment_playback_preview_changed") from exc
-            return issue_playback(request, path, verify_preview_playback)
+            return issue_playback(request, path, verify_preview_playback, filename=safe_filename, download=download)
 
         def verify_playback():
             with verified_caller(actor, scope), verified_invocation(
-                request_id=body.request_id, webspace_id=webspace_id,
+                request_id=exact_envelope.control.request_id,
+                idempotency_key=exact_envelope.control.idempotency_key,
+                webspace_id=webspace_id,
             ), admitted_invocation(exact_envelope), _current_tool_attachment(manager, exact_envelope):
                 pass
 
-        return issue_playback(request, path, verify_playback)
+        return issue_playback(request, path, verify_playback, filename=safe_filename, download=download)
     guessed = mimetypes.guess_type(safe_filename)[0] or "application/octet-stream"
     allowed_inline = {"image/png", "image/jpeg", "image/gif", "image/webp"}
     headers = {
