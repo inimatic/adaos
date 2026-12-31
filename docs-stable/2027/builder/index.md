@@ -99,6 +99,13 @@ the user opens a file. The renderer opens the region in a modal on narrow
 surfaces and preserves the active pane. The same region stays inline on wide
 surfaces. Closing the narrow preview clears the reveal key.
 
+### Keyboard commands
+
+In an `autoOverflow` command bar, put `shortcut` on a command or an authored
+menu option. For example, `Alt+F7` can invoke the menu's search option while
+the menu is closed. Shortcuts apply within the focused workspace and use the
+same availability and action checks as a click.
+
 ### Long-running work
 
 Use the existing Core operation for publication, Beta acceptance and automatic

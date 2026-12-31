@@ -2904,9 +2904,8 @@
         },
         "enabledIf": { "type": "string", "minLength": 1 },
         "shortcut": {
-          "type": "string",
-          "pattern": "^F([2-9]|1[0-2])$",
-          "description": "Function key for a declared autoOverflow command within the focused workspace."
+          "$ref": "#/$defs/actionFunctionKey",
+          "description": "Function key or modified function key for a declared autoOverflow command in the focused workspace."
         },
         "value": {},
         "stateKey": { "type": "string", "minLength": 1 },
@@ -2936,8 +2935,14 @@
         "emptyOptionsLabel_i18n": { "$ref": "#/$defs/i18nTextSpec" },
         "options": {
           "type": "array",
-          "items": { "type": "object", "additionalProperties": true },
-          "description": "Static options for a menu-style action. Dynamic options may be supplied by optionsDataSource."
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "properties": {
+              "shortcut": { "description": "A function key or modified function key supported by actionFunctionKey. Other values are ignored by the renderer." }
+            }
+          },
+          "description": "Static options for a menu-style action. A shortcut invokes the option in an autoOverflow bar even when its menu is closed. Dynamic options may be supplied by optionsDataSource."
         },
         "optionsDataSource": {
           "$ref": "#/$defs/dataSource",
@@ -2991,6 +2996,11 @@
           "then": { "required": ["optionsDataSource"] }
         }
       ]
+    },
+
+    "actionFunctionKey": {
+      "type": "string",
+      "pattern": "^(Control\\+)?(Alt\\+)?(Shift\\+)?(Meta\\+)?F([2-9]|1[0-2])$"
     },
 
     "actionButtonList": {
